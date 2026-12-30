@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, fmt};
 
-use querent_core::Error;
+use querent_core::{Error, Notice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -58,6 +58,14 @@ impl RpcError {
         (self.code == code::DATABASE)
             .then(|| serde_json::from_value(self.data.clone()?).ok())
             .flatten()
+    }
+
+    /// What the database said before the statement failed.
+    pub fn notices(&self) -> Vec<Notice> {
+        self.data
+            .as_ref()
+            .and_then(|data| serde_json::from_value(data.get("notices")?.clone()).ok())
+            .unwrap_or_default()
     }
 }
 

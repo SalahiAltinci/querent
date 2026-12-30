@@ -18,6 +18,7 @@
 //! | `select sleep(1.5)` | Waits, then returns one row. |
 //! | `select notice('hello')` | Sends a notice, then returns one row. |
 //! | `select fail('broken')` | Fails with this message at the position of the text. |
+//! | `select fail('broken', 'hello')` | The same, after a notice. |
 //! | `select disconnect()` | Loses the connection. |
 //! | `insert into orders ...`, also `update`, `delete`, `truncate` | Pretends to write: it reports changed rows but changes nothing. |
 //! | `create ...`, `alter ...`, `drop ...` | Pretends to change the schema. |
@@ -307,21 +308,23 @@ impl DemoSession {
                 Ok(one_value(output, limits, Some("done")).await)
             }
             Statement::Notice(message) => {
-                let notice = Notice {
-                    severity: "NOTICE".to_owned(),
-                    code: None,
-                    message,
-                    detail: None,
-                    hint: None,
-                };
-                send(output, Output::Notice(notice)).await;
+                send_notice(output, message).await;
                 Ok(one_value(output, limits, Some("done")).await)
             }
-            Statement::Fail { message, position } => Err(Error::new(ErrorKind::Statement, message)
-                .code("P0001")
-                .detail("The statement asked for this error.")
-                .hint("Leave out fail() to avoid it.")
-                .position(position)),
+            Statement::Fail {
+                message,
+                position,
+                notice,
+            } => {
+                if let Some(notice) = notice {
+                    send_notice(output, notice).await;
+                }
+                Err(Error::new(ErrorKind::Statement, message)
+                    .code("P0001")
+                    .detail("The statement asked for this error.")
+                    .hint("Leave out fail() to avoid it.")
+                    .position(position))
+            }
             Statement::Disconnect => {
                 self.lost = true;
                 Err(Error::new(
@@ -331,6 +334,17 @@ impl DemoSession {
             }
         }
     }
+}
+
+async fn send_notice(output: &mpsc::Sender<Output>, message: String) {
+    let notice = Notice {
+        severity: "NOTICE".to_owned(),
+        code: None,
+        message,
+        detail: None,
+        hint: None,
+    };
+    send(output, Output::Notice(notice)).await;
 }
 
 async fn one_value(output: &mpsc::Sender<Output>, limits: Limits, value: Option<&str>) -> Summary {

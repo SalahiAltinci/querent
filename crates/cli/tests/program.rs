@@ -108,9 +108,28 @@ fn a_statement_prints_rows_for_other_programs() {
     assert!(!output.status.success());
     let error = text(&output.stderr);
     assert!(error.contains("1 | select * from ordrs\n"), "{error}");
+    // What the database said before it failed is often the explanation.
+    let output = home.run(&["run", "demo", "select fail('broken', 'look here')"]);
+    let error = text(&output.stderr);
+    assert!(
+        error.starts_with("NOTICE: look here\nquerent: broken"),
+        "{error}"
+    );
     // More than comes with the first answer.
     let output = home.run(&["run", "demo", "select rows(4000)"]);
     assert!(text(&output.stdout).ends_with("4000\trow 4000\n"));
+}
+
+#[test]
+fn a_statement_whose_rows_do_not_fit_is_not_reported_as_failed() {
+    let home = Home::new();
+    let output = home.run(&["run", "demo", "select text(67108750)"]);
+    assert!(!output.status.success());
+    let error = text(&output.stderr);
+    assert!(
+        error.contains("the statement has run, but its rows"),
+        "{error}"
+    );
 }
 
 #[test]

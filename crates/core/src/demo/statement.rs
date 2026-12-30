@@ -7,14 +7,26 @@ use crate::{Error, ErrorKind};
 
 #[derive(Debug, PartialEq)]
 pub enum Statement {
-    Read { relation: String, limit: usize },
+    Read {
+        relation: String,
+        limit: usize,
+    },
     Value(Option<String>),
-    Rows { count: usize, time: Duration },
+    Rows {
+        count: usize,
+        time: Duration,
+    },
     Sleep(Duration),
     Notice(String),
-    Fail { message: String, position: usize },
+    Fail {
+        message: String,
+        position: usize,
+        notice: Option<String>,
+    },
     Disconnect,
-    Write { affected: u64 },
+    Write {
+        affected: u64,
+    },
     ChangeSchema,
     Begin,
     Commit,
@@ -204,6 +216,15 @@ impl Parser {
                     Kind::Text(message) if name == "fail" => Statement::Fail {
                         message,
                         position: argument.position,
+                        notice: if self.accept(&Kind::Symbol(',')) {
+                            let notice = self.advance();
+                            let Kind::Text(text) = notice.kind else {
+                                return Err(unexpected(&notice));
+                            };
+                            Some(text)
+                        } else {
+                            None
+                        },
                     },
                     Kind::Text(message) => Statement::Notice(message),
                     _ => return Err(unexpected(&argument)),

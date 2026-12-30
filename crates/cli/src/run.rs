@@ -72,7 +72,12 @@ pub fn run(args: Args) -> Result<(), Failure> {
             }
             result => result,
         };
-        let result = result.map_err(|error| describe(error, &params.sql))?;
+        let result = result.map_err(|error| {
+            if let ClientError::Rpc(error) = &error {
+                error.notices().iter().for_each(print_notice);
+            }
+            describe(error, &params.sql)
+        })?;
         match print(&client, &result, as_table).await {
             // As with `querent run ... | head`.
             Err(error) if is_broken_pipe(&*error) => Ok(()),
@@ -109,7 +114,13 @@ async fn print(client: &Client, result: &RunResult, as_table: bool) -> Result<()
                 offset: rows.len(),
                 limit: result.row_count - rows.len(),
             };
-            rows.extend(client.request::<Rows>(params)?.await?.rows);
+            let more = client.request::<Rows>(params)?.await.map_err(|error| {
+                // It must not look as if nothing had happened, or a write is run again.
+                let affected = result.affected.map(|n| format!(", {} affected", count(n)));
+                let affected = affected.unwrap_or_default();
+                format!("the statement has run{affected}, but its rows can't be shown: {error}")
+            })?;
+            rows.extend(more.rows);
         }
         let mut output = BufWriter::new(io::stdout().lock());
         if as_table {
@@ -119,10 +130,6 @@ async fn print(client: &Client, result: &RunResult, as_table: bool) -> Result<()
         }
         output.flush()?;
     }
-    let count = |count: u64| match count {
-        1 => "1 row".to_owned(),
-        count => format!("{count} rows"),
-    };
     if result.truncated {
         eprintln!(
             "Only the first {}, there are more. --max-rows changes the limit, up to 64 MB.",
@@ -138,6 +145,13 @@ async fn print(client: &Client, result: &RunResult, as_table: bool) -> Result<()
         eprintln!("{what}, {} ms", result.elapsed_ms);
     }
     Ok(())
+}
+
+fn count(rows: u64) -> String {
+    match rows {
+        1 => "1 row".to_owned(),
+        rows => format!("{rows} rows"),
+    }
 }
 
 fn print_notice(notice: &Notice) {
