@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     Failure,
     client::{self, block_on},
+    interrupt::Caught,
     terminal::{self, printable},
 };
 
@@ -86,20 +87,19 @@ pub fn run(args: Args) -> Result<(), Failure> {
     })?
 }
 
-/// Runs the statement. Ctrl-C cancels it in the database instead of just leaving.
+/// Runs the statement. The first Ctrl-C cancels it in the database, so that the answer tells
+/// what became of it. The next one doesn't wait for that.
 async fn execute(client: &Client, params: RunParams) -> Result<RunResult, ClientError> {
+    // Without a handler Ctrl-C ends this program, and then the engine cancels the statement.
+    let caught = Caught::new().ok();
     let mut answer = client.request::<Run>(params)?;
-    loop {
+    if let Some(mut caught) = caught {
         tokio::select! {
             result = &mut answer => return result,
-            interrupted = tokio::signal::ctrl_c() => {
-                answer.cancel();
-                if interrupted.is_err() {
-                    return answer.await;
-                }
-            }
+            () = caught.next() => answer.cancel(),
         }
     }
+    answer.await
 }
 
 async fn print(client: &Client, result: &RunResult, as_table: bool) -> Result<(), Failure> {

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
+libc.workspace = true
 querent-core.workspace = true
 querent-engine.workspace = true
 querent-mcp.workspace = true
@@ -21,7 +22,7 @@ toml.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
-libc.workspace = true
+async-trait.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

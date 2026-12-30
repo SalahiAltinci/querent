@@ -5,6 +5,7 @@ mod connection;
 mod control;
 mod drivers;
 mod engine;
+mod interrupt;
 mod lsp;
 mod mcp;
 mod run;
