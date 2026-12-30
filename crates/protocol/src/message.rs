@@ -1,6 +1,6 @@
 //! The envelopes of JSON-RPC 2.0.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
 use querent_core::Error;
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,7 @@ impl From<Error> for RpcError {
 /// Any message, as it arrives. With `method` and `id` it is a request, with only `method` a
 /// notification, otherwise a response. The parameters stay unread, because only the receiver
 /// of a method knows their type, and because a passphrase should not be copied around.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct Incoming<'a> {
     #[serde(default)]
     pub id: Option<RequestId>,
@@ -86,6 +86,17 @@ pub struct Incoming<'a> {
     pub result: Option<&'a RawValue>,
     #[serde(default)]
     pub error: Option<RpcError>,
+}
+
+/// Without the parameters and the result, which can contain the passphrase or rows.
+impl fmt::Debug for Incoming<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Incoming")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("error", &self.error.as_ref().map(|error| error.code))
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -175,6 +186,16 @@ mod tests {
             response,
             r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"no"}}"#
         );
+    }
+
+    #[test]
+    fn printing_a_message_hides_its_content() {
+        let text = r#"{"id":1,"method":"querent/unlock","params":{"passphrase":"hunter2"},
+            "result":"hunter3","error":{"code":1,"message":"hunter4"}}"#;
+        let message: Incoming = serde_json::from_str(text).unwrap();
+        let printed = format!("{message:?} {message:#?}");
+        assert!(printed.contains("querent/unlock"), "{printed}");
+        assert!(!printed.contains("hunter"), "{printed}");
     }
 
     #[test]

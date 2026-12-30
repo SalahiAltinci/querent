@@ -1,5 +1,7 @@
 //! Cuts a stream of bytes into messages: `Content-Length: 12\r\n\r\n` and then 12 bytes.
 
+use std::{fmt, ops::Deref};
+
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::{Zeroize, Zeroizing};
@@ -10,8 +12,23 @@ const MAX_HEADER: usize = 4096;
 const SEPARATOR: &[u8] = b"\r\n\r\n";
 const READ: usize = 64 * 1024;
 
-/// One message. It may carry the passphrase, so its memory is wiped.
-pub type Frame = Zeroizing<Vec<u8>>;
+/// One message. It may carry the passphrase, so its memory is wiped and it doesn't print.
+#[derive(Default)]
+pub struct Frame(Zeroizing<Vec<u8>>);
+
+impl Deref for Frame {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Frame({} bytes)", self.0.len())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
@@ -88,7 +105,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         if self.buffer.len() < end {
             return Ok(None);
         }
-        let frame = Zeroizing::new(self.buffer[header..end].to_vec());
+        let frame = Frame(Zeroizing::new(self.buffer[header..end].to_vec()));
         let rest = self.buffer.len() - end;
         self.buffer.copy_within(end.., 0);
         self.buffer[rest..].zeroize();
@@ -127,7 +144,7 @@ pub fn encode(message: &impl Serialize) -> Result<Frame, FrameError> {
     let mut frame = Zeroizing::new(Vec::with_capacity(body.len() + 32));
     frame.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
     frame.extend_from_slice(&body);
-    Ok(frame)
+    Ok(Frame(frame))
 }
 
 #[cfg(test)]
@@ -215,6 +232,15 @@ mod tests {
         assert!(matches!(error, Some(FrameError::TooLarge(_))), "{error:?}");
         let error = encode(&"a".repeat(MAX_MESSAGE)).unwrap_err();
         assert!(matches!(error, FrameError::TooLarge(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_frame_does_not_print_what_it_carries() {
+        let frame = encode(&"hunter2").unwrap();
+        assert_eq!(
+            format!("{frame:?} {frame:#?}"),
+            "Frame(30 bytes) Frame(30 bytes)"
+        );
     }
 
     #[tokio::test]
