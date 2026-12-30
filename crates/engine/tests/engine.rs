@@ -1,0 +1,555 @@
+//! The engine through its socket, the way clients use it.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{sync::Arc, time::Duration};
+
+use common::{Recorder, TestEngine, TestStore, open, rpc, run, usual_store};
+use querent_core::{
+    AgentAccess, Cell, ErrorKind, Profile, TransactionState, catalog::ObjectKind,
+    catalog::ObjectPath, demo,
+};
+use querent_engine::Outcome;
+use querent_protocol::{Client, ClientError, ClientKind, FrameReader, code, encode, methods::*};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::Semaphore,
+    time::{Instant, sleep, timeout},
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_can_be_read_in_parts_until_it_is_released() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Cli).await;
+    let session = open(&client, "demo").await.unwrap();
+    let result = run(&client, session, "select rows(1000)").await.unwrap();
+    assert_eq!((result.rows.len(), result.row_count), (200, 1000));
+    assert!(!result.truncated);
+    assert_eq!(result.columns.unwrap().len(), 2);
+
+    let result = result.result.unwrap();
+    let rows = |offset, limit| {
+        client.request::<Rows>(RowsParams {
+            result,
+            offset,
+            limit,
+        })
+    };
+    let page = rows(990, 50).unwrap().await.unwrap().rows;
+    assert_eq!(page.len(), 10);
+    assert_eq!(page[9][0], Cell::Text("1000".to_owned()));
+
+    let release = || client.request::<Release>(ReleaseParams { result }).unwrap();
+    release().await.unwrap();
+    assert_eq!(rpc(rows(0, 1).unwrap().await).code, code::NOT_FOUND);
+    assert_eq!(rpc(release().await).code, code::NOT_FOUND);
+
+    // Not even an empty result: there is nothing to keep.
+    let written = run(&client, session, "delete from orders").await.unwrap();
+    assert_eq!((written.result, written.columns), (None, None));
+    assert_eq!(written.affected, Some(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_apply_to_rows_cells_and_memory() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Cli).await;
+    let session = open(&client, "demo").await.unwrap();
+    let result = run(&client, session, "select rows(5001)").await.unwrap();
+    assert_eq!((result.row_count, result.truncated), (5000, true));
+
+    let result = run(&client, session, "select text(10001)").await.unwrap();
+    let Cell::Cut { start, length } = &result.rows[0][0] else {
+        panic!("not cut");
+    };
+    assert_eq!((start.len(), *length), (10_000, 10_001));
+
+    // About 100 bytes for each row, so all of them wouldn't fit into 64 MB.
+    let params = RunParams {
+        max_rows: Some(usize::MAX),
+        ..RunParams::new(session, "select rows(1000000)")
+    };
+    let result = client.request::<Run>(params).unwrap().await.unwrap();
+    assert!(result.truncated);
+    assert!((400_000..900_000).contains(&result.row_count));
+
+    // A cell that doesn't fit at all.
+    let params = RunParams {
+        max_cell: Some(usize::MAX),
+        ..RunParams::new(session, "select text(70000000)")
+    };
+    let result = client.request::<Run>(params).unwrap().await.unwrap();
+    assert_eq!((result.row_count, result.truncated), (0, true));
+
+    // It fits into the engine, but not into a message.
+    let params = RunParams {
+        max_cell: Some(usize::MAX),
+        ..RunParams::new(session, "select text(67108750)")
+    };
+    let error = rpc(client.request::<Run>(params).unwrap().await);
+    assert_eq!(error.code, code::INTERNAL_ERROR);
+    assert!(error.message.contains("64 MB"), "{error}");
+    run(&client, session, "select 1").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clients_work_side_by_side_and_apart() {
+    let engine = TestEngine::start();
+    let first = engine.client(ClientKind::Editor).await;
+    let second = engine.client(ClientKind::Cli).await;
+    let session = open(&first, "demo").await.unwrap();
+    let kept = run(&first, session, "select 1")
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let slow = first
+        .request::<Run>(RunParams::new(session, "select sleep(20)"))
+        .unwrap();
+
+    // The second isn't held up, and can't touch what belongs to the first.
+    let started = Instant::now();
+    let own = open(&second, "demo").await.unwrap();
+    run(&second, own, "select 1").await.unwrap();
+    assert_eq!(
+        rpc(run(&second, session, "select 1").await).code,
+        code::NOT_FOUND
+    );
+    let rows = RowsParams {
+        result: kept,
+        offset: 0,
+        limit: 1,
+    };
+    let stolen = second.request::<Rows>(rows).unwrap().await;
+    assert_eq!(rpc(stolen).code, code::NOT_FOUND);
+    let status = second.request::<Status>(Empty {}).unwrap().await.unwrap();
+    assert_eq!((status.clients, status.sessions), (2, 2));
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    drop(slow);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_requests_are_answered_while_a_statement_runs() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "other").await.unwrap();
+    let slow = client
+        .request::<Run>(RunParams::new(session, "select sleep(20)"))
+        .unwrap();
+    engine.recorder.wait_for("run select sleep(20)").await;
+
+    let started = Instant::now();
+    let catalog = client
+        .request::<GetCatalog>(CatalogParams {
+            connection: "other".to_owned(),
+            refresh: false,
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(catalog, demo::catalog());
+    let definition = client
+        .request::<Definition>(DefinitionParams {
+            connection: "other".to_owned(),
+            object: ObjectPath::new(ObjectKind::Relation, "shop", "orders"),
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(definition.sql.starts_with("CREATE TABLE shop.orders"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(slow);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_of_one_session_run_in_the_order_they_came() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "other").await.unwrap();
+    let mut expected = Vec::new();
+    let pending: Vec<_> = (0..50)
+        .map(|i| {
+            // The first ones take longer, so that any disorder would show.
+            let sql = format!("select sleep(0.0{:02})", 50 - i);
+            expected.extend([format!("run {sql}"), format!("end {sql}")]);
+            client.request::<Run>(RunParams::new(session, sql)).unwrap()
+        })
+        .collect();
+    let close = client.request::<Close>(CloseParams { session }).unwrap();
+    for answer in pending {
+        answer.await.unwrap();
+    }
+    close.await.unwrap();
+    let events = engine.recorder.events();
+    assert_eq!(events[1..101], expected);
+    assert_eq!(events[101], "close Idle");
+    assert_eq!(
+        rpc(run(&client, session, "select 1").await).code,
+        code::NOT_FOUND
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_statement_stops_in_the_database_and_the_session_lives_on() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "other").await.unwrap();
+    run(&client, session, "begin").await.unwrap();
+    let slow = client
+        .request::<Run>(RunParams::new(session, "select sleep(20)"))
+        .unwrap();
+    let queued = client
+        .request::<Run>(RunParams::new(session, "select sleep(21)"))
+        .unwrap();
+    engine.recorder.wait_for("run select sleep(20)").await;
+    let started = Instant::now();
+    queued.cancel();
+    slow.cancel();
+    let error = rpc(slow.await);
+    assert_eq!(error.database_error().unwrap().kind, ErrorKind::Cancelled);
+    assert_eq!(error.data.unwrap()["transaction"], "failed");
+    let error = rpc(queued.await).database_error().unwrap();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let result = run(&client, session, "rollback").await.unwrap();
+    assert_eq!(result.transaction, TransactionState::Idle);
+    let events = engine.recorder.events();
+    assert!(!events.contains(&"run select sleep(21)".to_owned()));
+
+    // An error carries what the database said.
+    let error = rpc(run(&client, session, "select fail('no')").await);
+    let error = error.database_error().unwrap();
+    assert_eq!(
+        (error.kind, error.position),
+        (ErrorKind::Statement, Some(12))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_disappears_leaves_nothing_behind() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "other").await.unwrap();
+    run(&client, session, "begin").await.unwrap();
+    run(&client, session, "delete from orders").await.unwrap();
+    let slow = client
+        .request::<Run>(RunParams::new(session, "select sleep(20)"))
+        .unwrap();
+    let _queued = client
+        .request::<Run>(RunParams::new(session, "select 2"))
+        .unwrap();
+    engine.recorder.wait_for("run select sleep(20)").await;
+    // Not a polite goodbye and no request to cancel: the connection just ends.
+    drop(client);
+    std::mem::forget(slow);
+
+    engine.recorder.wait_for("close Failed").await;
+    let events = engine.recorder.events();
+    assert!(events.contains(&"cancel".to_owned()), "{events:?}");
+    assert!(!events.contains(&"run select 2".to_owned()), "{events:?}");
+    let other = engine.client(ClientKind::Cli).await;
+    let status = other.request::<Status>(Empty {}).unwrap().await.unwrap();
+    assert_eq!((status.clients, status.sessions), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_ends_the_session_but_not_its_results() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "demo").await.unwrap();
+    let kept = run(&client, session, "select 1")
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let error = rpc(run(&client, session, "select disconnect()").await);
+    assert_eq!(error.database_error().unwrap().kind, ErrorKind::Lost);
+    let error = rpc(run(&client, session, "select 1").await);
+    assert_eq!(error.code, code::NOT_FOUND);
+    assert!(error.message.contains("lost its connection"), "{error}");
+    let rows = RowsParams {
+        result: kept,
+        offset: 0,
+        limit: 1,
+    };
+    client.request::<Rows>(rows).unwrap().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_in_a_driver_costs_only_its_session() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let broken = open(&client, "other").await.unwrap();
+    let healthy = open(&client, "other").await.unwrap();
+    assert_eq!(
+        rpc(run(&client, broken, "panic").await).code,
+        code::NOT_FOUND
+    );
+    run(&client, healthy, "select 1").await.unwrap();
+    let status = client.request::<Status>(Empty {}).unwrap().await.unwrap();
+    assert_eq!(status.sessions, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalog_is_loaded_once_until_something_changes() {
+    let permits = Arc::new(Semaphore::new(1));
+    let recorder = Recorder {
+        catalogs: Some(Arc::clone(&permits)),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(usual_store(), recorder, Duration::from_secs(60));
+    let client = engine.client(ClientKind::Editor).await;
+    let catalog = |refresh| {
+        let connection = "other".to_owned();
+        let params = CatalogParams {
+            connection,
+            refresh,
+        };
+        client.request::<GetCatalog>(params).unwrap()
+    };
+    let loads = || {
+        let events = engine.recorder.events();
+        events.iter().filter(|event| *event == "catalog").count()
+    };
+    catalog(false).await.unwrap();
+    catalog(false).await.unwrap();
+    assert_eq!(loads(), 1);
+
+    // While a new one is loading, the old one is still there.
+    let fresh = catalog(true);
+    while loads() < 2 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    timeout(Duration::from_secs(5), catalog(false))
+        .await
+        .unwrap()
+        .unwrap();
+    // A client that loses patience doesn't stop the loading.
+    fresh.cancel();
+    assert_eq!(rpc(fresh.await).code, code::CANCELLED);
+    permits.add_permits(1);
+    catalog(false).await.unwrap();
+    assert_eq!(loads(), 2);
+    let connects = engine.recorder.events();
+    let connects = connects.iter().filter(|event| event.starts_with("connect"));
+    assert_eq!(connects.count(), 1, "all over the same session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_key_is_opened_by_its_passphrase() {
+    let store = usual_store();
+    store
+        .locked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
+    let client = engine.client(ClientKind::Cli).await;
+    let agent = engine.client(ClientKind::Agent).await;
+    assert_eq!(rpc(open(&client, "other").await).code, code::LOCKED);
+    let list = |client: &Client| client.request::<Connections>(Empty {}).unwrap();
+    let found = list(&client).await.unwrap();
+    assert!(found.locked);
+    assert_eq!(found.connections.len(), 2);
+    assert_eq!(found.connections[1].rules, None);
+    // Whether an agent may know a name is not known yet.
+    let found = list(&agent).await.unwrap();
+    assert!(found.locked && found.connections.is_empty());
+
+    let unlock = |client: &Client, text: &str| {
+        let passphrase = querent_core::Secret::new(text.to_owned());
+        client
+            .request::<Unlock>(UnlockParams { passphrase })
+            .unwrap()
+    };
+    assert_eq!(rpc(unlock(&client, "wrong").await).code, code::REFUSED);
+    let error = rpc(unlock(&agent, common::PASSPHRASE).await);
+    assert_eq!(error.code, code::REFUSED);
+    unlock(&client, common::PASSPHRASE).await.unwrap();
+    open(&client, "other").await.unwrap();
+    let found = list(&client).await.unwrap();
+    assert!(!found.locked && found.connections[1].rules.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_gets_what_the_profile_allows() {
+    let with = |agents| Profile {
+        agents,
+        ..demo::profile()
+    };
+    let store = TestStore::new([
+        ("hidden", with(AgentAccess::None)),
+        ("rows", with(AgentAccess::Rows)),
+        ("schema", with(AgentAccess::Schema)),
+    ]);
+    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
+    let agent = engine.client(ClientKind::Agent).await;
+    let found = agent
+        .request::<Connections>(Empty {})
+        .unwrap()
+        .await
+        .unwrap();
+    let names: Vec<_> = found.connections.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["rows", "schema"]);
+    assert_eq!(
+        rpc(open(&agent, "hidden").await)
+            .message
+            .replace("hidden", "x"),
+        rpc(open(&agent, "missing").await)
+            .message
+            .replace("missing", "x"),
+    );
+    assert_eq!(rpc(open(&agent, "schema").await).code, code::REFUSED);
+    let session = open(&agent, "rows").await.unwrap();
+    run(&agent, session, "select * from orders").await.unwrap();
+    let error = rpc(run(&agent, session, "delete from orders").await);
+    assert_eq!(error.database_error().unwrap().kind, ErrorKind::ReadOnly);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn production_asks_for_a_confirmation() {
+    let profile = Profile {
+        production: true,
+        ..demo::profile()
+    };
+    let store = TestStore::new([("shop", profile)]);
+    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "shop").await.unwrap();
+    let error = rpc(run(&client, session, "delete from orders").await);
+    assert_eq!(error.code, code::NEEDS_CONFIRMATION);
+    let params = RunParams {
+        confirmed: true,
+        ..RunParams::new(session, "delete from orders")
+    };
+    client.request::<Run>(params).unwrap().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_ends_when_nobody_has_used_it_for_a_while() {
+    let idle = Duration::from_millis(300);
+    let engine = TestEngine::with(usual_store(), Recorder::default(), idle);
+    let client = engine.client(ClientKind::Cli).await;
+    sleep(idle * 3).await;
+    // A client keeps it alive, whether it does something or not.
+    client.request::<Status>(Empty {}).unwrap().await.unwrap();
+    let left = Instant::now();
+    drop(client);
+    let socket = engine.socket();
+    let outcome = timeout(Duration::from_secs(10), engine.task).await;
+    assert_eq!(outcome.unwrap().unwrap().unwrap(), Outcome::Finished);
+    assert!(left.elapsed() >= idle);
+    assert!(!socket.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_rolls_back_first() {
+    let engine = TestEngine::start();
+    let editor = engine.client(ClientKind::Editor).await;
+    let session = open(&editor, "other").await.unwrap();
+    run(&editor, session, "begin").await.unwrap();
+    // As `querent stop` does it, so that it works with an engine of any version.
+    let client = Client::raw(engine.stream().await);
+    client.request::<Shutdown>(Empty {}).unwrap().await.unwrap();
+    client.closed().await;
+    let outcome = timeout(Duration::from_secs(10), engine.task).await;
+    assert_eq!(outcome.unwrap().unwrap().unwrap(), Outcome::Finished);
+    assert!(engine.recorder.events().contains(&"close Open".to_owned()));
+    assert!(matches!(
+        run(&editor, session, "select 1").await,
+        Err(ClientError::Closed)
+    ));
+}
+
+/// Sends one message by hand and returns the answer.
+async fn talk(stream: &mut UnixStream, message: Value) -> Value {
+    stream.write_all(&encode(&message).unwrap()).await.unwrap();
+    read(stream).await
+}
+
+async fn read(stream: &mut UnixStream) -> Value {
+    let mut messages = FrameReader::new(stream);
+    let frame = timeout(Duration::from_secs(10), messages.next()).await;
+    let frame = frame.expect("an answer in time").unwrap().unwrap();
+    serde_json::from_slice(&frame).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_language_client_is_welcome() {
+    let engine = TestEngine::start();
+    let mut stream = engine.stream().await;
+    let first = json!({"jsonrpc": "2.0", "id": "a", "method": "querent/status"});
+    let answer = talk(&mut stream, first).await;
+    assert_eq!(answer["error"]["code"], code::INVALID_REQUEST);
+    // One byte at a time.
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"processId": null, "rootUri": null, "capabilities": {}}});
+    for byte in encode(&hello).unwrap().iter() {
+        stream.write_all(&[*byte]).await.unwrap();
+    }
+    let answer = read(&mut stream).await;
+    assert_eq!(answer["id"], 1);
+    assert!(answer["result"]["capabilities"].is_object(), "{answer}");
+    assert_eq!(answer["result"]["experimental"]["querent"]["protocol"], 1);
+    let unknown = json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/nothing"});
+    let answer = talk(&mut stream, unknown).await;
+    assert_eq!(answer["error"]["code"], code::METHOD_NOT_FOUND);
+    let wrong = json!({"jsonrpc": "2.0", "id": 3, "method": "querent/open", "params": {}});
+    let answer = talk(&mut stream, wrong).await;
+    assert_eq!(answer["error"]["code"], code::INVALID_PARAMS);
+    let shutdown = json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"});
+    let answer = talk(&mut stream, shutdown).await;
+    assert!(answer["error"].is_null() && answer.get("result").is_some());
+    let exit = encode(&json!({"jsonrpc": "2.0", "method": "exit"})).unwrap();
+    stream.write_all(&exit).await.unwrap();
+    assert_eq!(stream.read(&mut [0; 10]).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_protocol_version_is_told_to_stop_the_engine() {
+    let engine = TestEngine::start();
+    let mut stream = engine.stream().await;
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"initializationOptions": {"client": "editor", "protocol": 99}}});
+    let answer = talk(&mut stream, hello).await;
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("querent stop"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn garbage_ends_one_connection_and_nothing_else() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    for garbage in [
+        &b"GET / HTTP/1.1\r\n\r\n"[..],
+        b"Content-Length: 99999999999\r\n\r\n",
+        &[0xff; 100],
+    ] {
+        let mut stream = engine.stream().await;
+        stream.write_all(garbage).await.unwrap();
+        let answer = read(&mut stream).await;
+        assert_eq!(answer["error"]["code"], code::PARSE_ERROR);
+        let mut rest = Vec::new();
+        // The engine may have hung up before it had read everything.
+        let _ = stream.read_to_end(&mut rest).await;
+        assert!(rest.is_empty());
+    }
+    // A well-framed message that makes no sense is answered, and the connection goes on.
+    let mut stream = engine.stream().await;
+    for (text, expected) in [
+        ("{", code::PARSE_ERROR),
+        ("[]", code::INVALID_REQUEST),
+        ("{}", code::INVALID_REQUEST),
+        ("3", code::PARSE_ERROR),
+        (r#"{"id": {}, "method": "x"}"#, code::PARSE_ERROR),
+    ] {
+        let frame = format!("Content-Length: {}\r\n\r\n{text}", text.len());
+        stream.write_all(frame.as_bytes()).await.unwrap();
+        let answer = read(&mut stream).await;
+        assert_eq!(answer["error"]["code"], expected, "{text}");
+    }
+    client.request::<Status>(Empty {}).unwrap().await.unwrap();
+}

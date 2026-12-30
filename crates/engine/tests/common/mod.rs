@@ -1,0 +1,286 @@
+//! An engine inside the test, with connections that the test controls.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "each test file uses a part of this"
+)]
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use querent_core::{
+    Cancel, DatabaseKind, Driver, Error, ErrorKind, Limits, Output, Profile, ProfileStore, Purpose,
+    Secret, Session, StoreError, Summary, TransactionState,
+    catalog::{Catalog, ObjectPath},
+    demo::{self, DemoDriver},
+};
+use querent_engine::{Options, Outcome, StartError};
+use querent_protocol::{
+    Client, ClientError, ClientKind, Connector, RpcError, SOCKET_NAME,
+    methods::{Open, OpenParams, Run, RunParams, RunResult},
+};
+use tempfile::TempDir;
+use tokio::{net::UnixStream, sync::Semaphore, task::JoinHandle};
+
+pub const PASSWORD: &str = "pw-hunter2";
+pub const PASSPHRASE: &str = "phrase-hunter3";
+
+/// Fixed profiles behind a passphrase.
+pub struct TestStore {
+    pub profiles: BTreeMap<String, Profile>,
+    pub locked: AtomicBool,
+}
+
+impl TestStore {
+    pub fn new(profiles: impl IntoIterator<Item = (&'static str, Profile)>) -> Self {
+        let profiles = profiles.into_iter();
+        Self {
+            profiles: profiles.map(|(name, p)| (name.to_owned(), p)).collect(),
+            locked: AtomicBool::new(false),
+        }
+    }
+}
+
+impl ProfileStore for TestStore {
+    fn names(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self.profiles.keys().cloned().collect())
+    }
+
+    fn load(&self, name: &str) -> Result<Profile, StoreError> {
+        match self.profiles.get(name) {
+            None => Err(StoreError::NotFound(name.to_owned())),
+            Some(_) if self.is_locked() => Err(StoreError::Locked),
+            Some(profile) => Ok(profile.clone()),
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
+    }
+
+    fn unlock(&self, passphrase: &Secret) -> Result<(), StoreError> {
+        if passphrase.expose() != PASSPHRASE {
+            return Err(StoreError::WrongPassphrase);
+        }
+        self.locked.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Passes everything on to the demo driver and writes down what happens. It calls itself the
+/// driver for SQLite, so that both can be used side by side.
+#[derive(Default)]
+pub struct Recorder {
+    pub events: Arc<Mutex<Vec<String>>>,
+    /// Without permits, `catalog` waits.
+    pub catalogs: Option<Arc<Semaphore>>,
+}
+
+impl Recorder {
+    pub fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub async fn wait_for(&self, event: &str) {
+        let wait = async {
+            while !self.events().iter().any(|found| found == event) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .is_err()
+        {
+            panic!("no `{event}` in {:?}", self.events());
+        }
+    }
+}
+
+struct Recorded {
+    inner: Box<dyn Session>,
+    events: Arc<Mutex<Vec<String>>>,
+    catalogs: Option<Arc<Semaphore>>,
+}
+
+struct RecordedCancel(Arc<dyn Cancel>, Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl Driver for Recorder {
+    fn kind(&self) -> DatabaseKind {
+        DatabaseKind::Sqlite
+    }
+
+    async fn connect(
+        &self,
+        profile: &Profile,
+        purpose: Purpose,
+    ) -> Result<Box<dyn Session>, Error> {
+        if profile.database.as_deref() == Some("unreachable") {
+            // As a driver should do it: with the host, without the password.
+            let host = profile.host.clone().unwrap_or_default();
+            return Err(Error::new(
+                ErrorKind::Unreachable,
+                format!("no answer from {host}"),
+            ));
+        }
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("connect {purpose:?}"));
+        Ok(Box::new(Recorded {
+            inner: DemoDriver.connect(profile, purpose).await?,
+            events: Arc::clone(&self.events),
+            catalogs: self.catalogs.clone(),
+        }))
+    }
+}
+
+#[async_trait]
+impl Cancel for RecordedCancel {
+    async fn cancel(&self) -> Result<(), Error> {
+        self.1.lock().unwrap().push("cancel".to_owned());
+        self.0.cancel().await
+    }
+}
+
+#[async_trait]
+impl Session for Recorded {
+    async fn run(
+        &mut self,
+        statement: &str,
+        limits: Limits,
+        output: tokio::sync::mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        self.events.lock().unwrap().push(format!("run {statement}"));
+        let result = if statement == "panic" {
+            panic!("{PASSWORD} in a panic")
+        } else {
+            self.inner.run(statement, limits, output).await
+        };
+        self.events.lock().unwrap().push(format!("end {statement}"));
+        result
+    }
+
+    fn canceler(&self) -> Arc<dyn Cancel> {
+        let events = Arc::clone(&self.events);
+        Arc::new(RecordedCancel(self.inner.canceler(), events))
+    }
+
+    fn transaction(&self) -> TransactionState {
+        self.inner.transaction()
+    }
+
+    fn is_lost(&self) -> bool {
+        self.inner.is_lost()
+    }
+
+    async fn catalog(&mut self) -> Result<Catalog, Error> {
+        self.events.lock().unwrap().push("catalog".to_owned());
+        if let Some(catalogs) = &self.catalogs {
+            catalogs.acquire().await.unwrap().forget();
+        }
+        self.inner.catalog().await
+    }
+
+    async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
+        self.inner.definition(object).await
+    }
+
+    async fn close(self: Box<Self>) {
+        let state = self.transaction();
+        self.inner.close().await;
+        self.events.lock().unwrap().push(format!("close {state:?}"));
+    }
+}
+
+pub struct TestEngine {
+    pub folder: TempDir,
+    pub recorder: Arc<Recorder>,
+    pub task: JoinHandle<Result<Outcome, StartError>>,
+}
+
+/// The connections `demo` and `other`, which the recorder watches.
+pub fn usual_store() -> TestStore {
+    let other = Profile {
+        host: Some("db.example.com".to_owned()),
+        password: Some(Secret::new(PASSWORD.to_owned())),
+        ..Profile::new(DatabaseKind::Sqlite)
+    };
+    TestStore::new([("demo", demo::profile()), ("other", other)])
+}
+
+impl TestEngine {
+    pub fn start() -> Self {
+        Self::with(usual_store(), Recorder::default(), Duration::from_secs(60))
+    }
+
+    pub fn with(store: TestStore, recorder: Recorder, idle_exit: Duration) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(recorder);
+        let options = Options {
+            state_dir: folder.path().to_owned(),
+            store: Arc::new(store),
+            drivers: vec![
+                Arc::new(DemoDriver),
+                Arc::clone(&recorder) as Arc<dyn Driver>,
+            ],
+            idle_exit,
+        };
+        Self {
+            folder,
+            recorder,
+            task: tokio::spawn(querent_engine::run(options)),
+        }
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.folder.path().join(SOCKET_NAME)
+    }
+
+    pub async fn stream(&self) -> UnixStream {
+        for _ in 0..1000 {
+            if let Ok(stream) = UnixStream::connect(self.socket()).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the engine did not start");
+    }
+
+    pub async fn client(&self, kind: ClientKind) -> Client {
+        self.stream().await;
+        let connector = Connector {
+            socket: self.socket(),
+            program: None,
+            foreign: false,
+        };
+        connector.connect(kind).await.unwrap()
+    }
+}
+
+pub async fn open(client: &Client, connection: &str) -> Result<u64, ClientError> {
+    let connection = connection.to_owned();
+    let opened = client.request::<Open>(OpenParams { connection })?.await?;
+    Ok(opened.session)
+}
+
+pub async fn run(client: &Client, session: u64, sql: &str) -> Result<RunResult, ClientError> {
+    client.request::<Run>(RunParams::new(session, sql))?.await
+}
+
+/// The error that the engine answered with.
+pub fn rpc<T>(result: Result<T, ClientError>) -> RpcError {
+    match result {
+        Err(ClientError::Rpc(error)) => error,
+        Err(error) => panic!("expected an error from the engine, got {error:?}"),
+        Ok(_) => panic!("expected an error from the engine, but it worked"),
+    }
+}

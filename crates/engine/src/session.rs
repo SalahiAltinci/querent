@@ -1,0 +1,456 @@
+//! One session of a client. A task of its own holds the connection and runs the statements,
+//! one after the other in the order they came.
+
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use querent_core::{
+    Cancel, Error, ErrorKind, Limits, Notice, Session as Database, TransactionState,
+};
+use querent_protocol::{
+    RpcError, code,
+    methods::{ConnectionRules, RunParams, RunResult},
+};
+use querent_sql::StatementClass;
+use serde_json::json;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+use crate::{
+    Engine, policy,
+    results::{Collector, FIRST_ROWS, Results},
+};
+
+/// Batches between the driver and the engine.
+const BATCHES: usize = 4;
+/// Time between two requests to cancel the same statement.
+const CANCEL_AGAIN: Duration = Duration::from_millis(500);
+/// After this long without an effect the connection is given up.
+const CANCEL_PATIENCE: Duration = Duration::from_secs(30);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct Session {
+    pub connection: String,
+    /// As they were when the session was opened.
+    pub rules: ConnectionRules,
+    jobs: mpsc::UnboundedSender<Job>,
+    results: Arc<Mutex<Results>>,
+}
+
+enum Job {
+    Run {
+        params: RunParams,
+        limits: Limits,
+        cancel: CancellationToken,
+        answer: oneshot::Sender<Result<RunResult, RpcError>>,
+    },
+    Close(oneshot::Sender<()>),
+}
+
+struct Worker {
+    engine: Arc<Engine>,
+    session: u64,
+    connection: String,
+    rules: ConnectionRules,
+    results: Arc<Mutex<Results>>,
+}
+
+impl Session {
+    /// The session ends, with a rollback, when the value is dropped.
+    pub fn start(
+        engine: &Arc<Engine>,
+        session: u64,
+        connection: String,
+        rules: ConnectionRules,
+        database: Box<dyn Database>,
+    ) -> Self {
+        let (jobs, receiver) = mpsc::unbounded_channel();
+        let results = Arc::<Mutex<Results>>::default();
+        info!(session, connection, kind = %rules.kind, "session opened");
+        let worker = Worker {
+            engine: Arc::clone(engine),
+            session,
+            connection: connection.clone(),
+            rules,
+            results: Arc::clone(&results),
+        };
+        engine.workers.spawn(worker.work(database, receiver));
+        Self {
+            connection,
+            rules,
+            jobs,
+            results,
+        }
+    }
+
+    /// Puts the statement in the queue right away. The future only waits for the answer.
+    pub fn run(
+        &self,
+        params: RunParams,
+        limits: Limits,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = Result<RunResult, RpcError>> + use<> {
+        let (answer, receiver) = oneshot::channel();
+        let lost = lost(&self.connection);
+        let sent = self.jobs.send(Job::Run {
+            params,
+            limits,
+            cancel,
+            answer,
+        });
+        async move {
+            if sent.is_err() {
+                return Err(lost);
+            }
+            receiver.await.unwrap_or(Err(lost))
+        }
+    }
+
+    /// Ends the session after the statements that are already in the queue.
+    pub fn close(self: Arc<Self>) -> impl Future<Output = ()> {
+        let (answer, receiver) = oneshot::channel();
+        // An error, here or below, means that the session is already gone.
+        let _ = self.jobs.send(Job::Close(answer));
+        async move {
+            let _ = receiver.await;
+        }
+    }
+
+    pub fn results(&self) -> MutexGuard<'_, Results> {
+        lock(&self.results)
+    }
+}
+
+fn lock(results: &Mutex<Results>) -> MutexGuard<'_, Results> {
+    results.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lost(connection: &str) -> RpcError {
+    RpcError::new(
+        code::NOT_FOUND,
+        format!("this session of `{connection}` has lost its connection. Open a new one"),
+    )
+}
+
+/// Counts for as long as it lives, also when a driver panics.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How a statement ended, apart from its rows.
+enum Ended {
+    Normally(Result<querent_core::Summary, Error>),
+    /// It ignored all requests to stop.
+    GivenUp,
+}
+
+impl Worker {
+    async fn work(self, mut database: Box<dyn Database>, mut jobs: mpsc::UnboundedReceiver<Job>) {
+        let _counted = Counted::new(&self.engine.sessions);
+        let mut schema_changed = false;
+        let mut closing = None;
+        let mut usable = true;
+        while let Some(job) = jobs.recv().await {
+            let (params, limits, cancel, answer) = match job {
+                Job::Close(answer) => {
+                    closing = Some(answer);
+                    break;
+                }
+                Job::Run {
+                    params,
+                    limits,
+                    cancel,
+                    answer,
+                } => (params, limits, cancel, answer),
+            };
+            if cancel.is_cancelled() {
+                let error = Error::new(ErrorKind::Cancelled, "cancelled before it started");
+                let error = failure(error, database.transaction(), &[]);
+                let _ = answer.send(Err(error));
+                continue;
+            }
+            let result;
+            (result, usable) = self
+                .execute(&mut *database, &params.sql, limits, &cancel)
+                .await;
+            schema_changed |= result.is_ok()
+                && querent_sql::classify(&params.sql, self.rules.kind) == StatementClass::Schema;
+            // Nobody else sees the change before the transaction ends.
+            if schema_changed && database.transaction() == TransactionState::Idle {
+                schema_changed = false;
+                self.engine.catalogs.mark_changed(&self.connection);
+            }
+            // The client may be gone.
+            let _ = answer.send(result);
+            if !usable {
+                info!(session = self.session, "session lost its connection");
+                break;
+            }
+        }
+        // Whoever still waits in the queue learns that the session is gone.
+        drop(jobs);
+        if usable && timeout(CLOSE_TIMEOUT, database.close()).await.is_err() {
+            info!(session = self.session, "session did not close in time");
+        }
+        info!(session = self.session, "session closed");
+        if let Some(answer) = closing {
+            let _ = answer.send(());
+        }
+    }
+
+    /// The answer for the client, and whether the connection is still usable.
+    async fn execute(
+        &self,
+        database: &mut dyn Database,
+        sql: &str,
+        limits: Limits,
+        cancel: &CancellationToken,
+    ) -> (Result<RunResult, RpcError>, bool) {
+        let started = Instant::now();
+        let mut collector = Collector::default();
+        let ended = run(database, sql, limits, cancel, &mut collector).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let rows = collector.rows.len();
+        let usable = !matches!(ended, Ended::GivenUp) && !database.is_lost();
+        let transaction = database.transaction();
+        let error = match ended {
+            Ended::Normally(Ok(summary)) => {
+                info!(session = self.session, elapsed_ms, rows, "statement done");
+                let columns = collector.columns.take();
+                let notices = std::mem::take(&mut collector.notices);
+                let truncated = summary.truncated || collector.full;
+                let stored = Arc::new(collector.into_result());
+                let result = columns.is_some().then(|| {
+                    let id = self.engine.next_id();
+                    lock(&self.results).add(id, Arc::clone(&stored));
+                    id
+                });
+                let result = RunResult {
+                    result,
+                    columns,
+                    rows: stored.page(0, FIRST_ROWS),
+                    row_count: stored.len(),
+                    truncated,
+                    affected: summary.affected,
+                    elapsed_ms,
+                    notices,
+                    transaction,
+                };
+                return (Ok(result), usable);
+            }
+            Ended::Normally(Err(error)) => error,
+            Ended::GivenUp => Error::new(
+                ErrorKind::Lost,
+                "the statement did not react to cancelling, so its connection was dropped",
+            ),
+        };
+        info!(
+            session = self.session,
+            elapsed_ms,
+            rows,
+            kind = ?error.kind,
+            code = error.code,
+            "statement failed"
+        );
+        (Err(failure(error, transaction, &collector.notices)), usable)
+    }
+}
+
+/// Adds to the error what the client would have learned from a result. A cancelled statement
+/// gets no `code::CANCELLED`: Neovim drops such an answer silently, and then nobody would know
+/// that the statement is over and its transaction has failed.
+fn failure(error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
+    let mut error = RpcError::from(error);
+    if let Some(data) = &mut error.data {
+        data["transaction"] = json!(transaction);
+        if !notices.is_empty() {
+            data["notices"] = json!(notices);
+        }
+    }
+    error
+}
+
+async fn run(
+    database: &mut dyn Database,
+    sql: &str,
+    limits: Limits,
+    cancel: &CancellationToken,
+    collector: &mut Collector,
+) -> Ended {
+    let (sender, mut receiver) = mpsc::channel(BATCHES);
+    let done = CancellationToken::new();
+    let mut stopping = stop_when_cancelled(database.canceler(), cancel.clone(), done.clone());
+    let mut running = database.run(sql, limits, sender);
+    let ended = loop {
+        tokio::select! {
+            result = &mut running => break Ended::Normally(result),
+            Some(output) = receiver.recv() => {
+                collector.add(output);
+                if collector.full {
+                    // Tells the driver to stop, see the contract of `run`.
+                    receiver.close();
+                }
+            }
+            // It returns before `done` only when it has given up.
+            _ = &mut stopping => return Ended::GivenUp,
+        }
+    };
+    drop(running);
+    while let Ok(output) = receiver.try_recv() {
+        collector.add(output);
+    }
+    // A request to cancel that is still on its way must not hit the next statement.
+    done.cancel();
+    let _ = stopping.await;
+    ended
+}
+
+/// Once `cancel` fires, asks the database to stop until `done` fires. A single request can come
+/// before the statement has even reached the database, where it has no effect.
+fn stop_when_cancelled(
+    canceler: Arc<dyn Cancel>,
+    cancel: CancellationToken,
+    done: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::select! {
+            () = cancel.cancelled() => {}
+            () = done.cancelled() => return,
+        }
+        let asked = Instant::now();
+        while asked.elapsed() < CANCEL_PATIENCE {
+            // It may fail because the statement is already over. If not, the next one follows.
+            let _ = timeout(CANCEL_TIMEOUT, canceler.cancel()).await;
+            if timeout(CANCEL_AGAIN, done.cancelled()).await.is_ok() {
+                return;
+            }
+        }
+    })
+}
+
+/// What a client asks for, within what it may have.
+pub fn limits(role: policy::Role, params: &RunParams) -> Limits {
+    let usual = Limits::default();
+    Limits {
+        rows: params.max_rows.unwrap_or(usual.rows),
+        cell: params.max_cell.unwrap_or(usual.cell),
+        time: policy::time_limit(role),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use querent_core::{
+        Output, Summary,
+        catalog::{Catalog, ObjectPath},
+    };
+    use tokio::time::sleep;
+
+    use super::*;
+
+    /// Reacts only to the request to cancel with this number.
+    struct Stubborn {
+        reacts_to: usize,
+        requests: Arc<Requests>,
+    }
+
+    #[derive(Default)]
+    struct Requests(AtomicUsize);
+
+    #[async_trait]
+    impl Cancel for Requests {
+        async fn cancel(&self) -> Result<(), Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Database for Stubborn {
+        async fn run(
+            &mut self,
+            _: &str,
+            _: Limits,
+            _: mpsc::Sender<Output>,
+        ) -> Result<Summary, Error> {
+            while self.requests.0.load(Ordering::SeqCst) < self.reacts_to {
+                sleep(Duration::from_millis(10)).await;
+            }
+            Err(Error::new(ErrorKind::Cancelled, "cancelled"))
+        }
+
+        fn canceler(&self) -> Arc<dyn Cancel> {
+            Arc::clone(&self.requests) as Arc<dyn Cancel>
+        }
+
+        fn transaction(&self) -> TransactionState {
+            TransactionState::Idle
+        }
+
+        fn is_lost(&self) -> bool {
+            false
+        }
+
+        async fn catalog(&mut self) -> Result<Catalog, Error> {
+            Ok(Catalog::default())
+        }
+
+        async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {
+            Ok(String::new())
+        }
+
+        async fn close(self: Box<Self>) {}
+    }
+
+    async fn cancel_at_once(reacts_to: usize) -> (Ended, usize) {
+        let requests = Arc::<Requests>::default();
+        let mut database = Stubborn {
+            reacts_to,
+            requests: Arc::clone(&requests),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut collector = Collector::default();
+        let limits = Limits::default();
+        let ended = run(&mut database, "x", limits, &cancel, &mut collector).await;
+        (ended, requests.0.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_to_cancel_that_comes_too_early_is_repeated() {
+        let (ended, requests) = cancel_at_once(3).await;
+        assert!(matches!(ended, Ended::Normally(Err(_))));
+        assert_eq!(requests, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_that_cannot_be_cancelled_is_given_up() {
+        let started = Instant::now();
+        let (ended, _) = cancel_at_once(usize::MAX).await;
+        assert!(matches!(ended, Ended::GivenUp));
+        assert!(started.elapsed() < CANCEL_PATIENCE * 2);
+    }
+}

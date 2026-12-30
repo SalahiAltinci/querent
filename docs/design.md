@@ -21,7 +21,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 
 | Folder | Crate | Holds |
 |---|---|---|
-| `crates/core` | `querent-core` | Shared types, the `Driver` and `Session` traits, the demo driver. No I/O apart from the demo driver. |
+| `crates/core` | `querent-core` | Shared types, the `Driver` and `Session` traits, the demo driver. No I/O. |
 | `crates/protocol` | `querent-protocol` | Message types, framing, and the client side of the socket. |
 | `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
@@ -35,22 +35,25 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 
 ## Connection profiles
 
-A profile is everything needed to reach one database: name, kind, host, port, database, user, password, TLS mode, SSH tunnel, options, and these rules:
+A profile is everything needed to reach one database: kind, host, port, database, user, password, TLS mode, SSH tunnel, options, and the rules below. Its name is the name of its file and isn't repeated inside.
 
 - `access`: `read-write` (default) or `read-only`, for the user's own sessions.
 - `agents`: `none`, `schema` (default) or `rows`. What agents may see. An optional second user and password for agents lets the database limit them too.
 - `production`: when true, a statement that may write needs a confirmation from the user.
 
+A profile with a tunnel is refused until task 9 builds tunnels. Connecting directly instead could send the password to another host.
+
 Host, user and password always travel together. No code path combines a password from one place with a host from another, because an edited host would then receive the password.
 
-`core` defines a `ProfileStore` trait: list the names, load one profile, unlock. The vault implements it. The engine only knows the trait.
+`core` defines a `ProfileStore` trait: list the names, load one profile, tell whether the key is locked, unlock. The vault implements it. The engine only knows the trait, and calls it on threads where it may block.
 
 ## Connection files
 
 - One file per connection: `~/.config/querent/connections/<name>.age`. Names match `[A-Za-z0-9][A-Za-z0-9._-]*`.
 - The format is standard age, armored, encrypted to one or more SSH public keys. The `age` command line tool can open it: `age -d -i ~/.ssh/id_ed25519 <file>`.
-- The content is TOML: the profile, plus `readers`, the full public keys the file is encrypted for. Editing encrypts to exactly these keys again. They are inside the file, because a readable list next to it could be changed to add a stranger's key.
+- The content is TOML: the profile with keys in kebab-case, plus `readers`, the full public keys the file is encrypted for. Editing encrypts to exactly these keys again. They are inside the file, because a readable list next to it could be changed to add a stranger's key.
 - Nothing about a connection except its name is readable without the key.
+- A mistake in the TOML is reported with the line and key, never with the text that the `toml` crate adds to its errors: it quotes the line, which can be the one with the password.
 - Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames.
 - The private key defaults to `~/.ssh/id_ed25519`, `QUERENT_SSH_KEY` overrides it. ssh-agent can't decrypt, so the key file itself is needed. ECDSA and hardware keys don't work with age and get a clear error.
 - The `age` crate marks SSH recipients as deprecated, because they are not safe against future quantum computers. This was decided on purpose: these are passwords that can be changed, and the SSH key is what the user already has everywhere. Allow the deprecation in one module only.
@@ -60,29 +63,31 @@ Host, user and password always travel together. No code path combines a password
 - State folder: `$QUERENT_STATE_DIR`, else `$XDG_STATE_HOME/querent`, else `~/.local/state/querent`, mode 0700. It holds `engine.sock` (0600), a lock file and the log.
 - Config folder: `$QUERENT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/querent`, else `~/.config/querent`.
 - `QUERENT_SOCKET` points clients at another socket and turns off starting an engine. Forwarding over SSH uses this.
-- A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides.
+- These variables hold absolute paths, because the engine runs in another folder than its clients. An engine keeps the environment it was started with.
+- A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides. The lock file stays when the engine ends.
 - macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
-- The log holds no SQL and no rows, because both can contain secrets.
+- The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates: `tokio-postgres`, for one, logs every statement.
 - The engine accepts only peers with its own user id.
 - Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
+- A statement that ignores cancelling for 30 seconds loses its connection.
 - The engine exits after 30 minutes without clients.
 
 ## Protocol
 
 JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
 
-A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`.
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
 
 Requests, all with camelCase fields:
 
 | Method | Parameters | Result |
 |---|---|---|
-| `querent/status` | | version, pid, uptime, number of clients and sessions |
+| `querent/status` | | `version`, `pid`, `uptimeSeconds`, `clients`, `sessions`, `locked` |
 | `querent/unlock` | `passphrase` | |
-| `querent/connections` | | name of each connection, and its kind and rules once unlocked |
+| `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, or the `problem` with its file |
 | `querent/open` | `connection` | `session` |
 | `querent/close` | `session` | |
-| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `confirmed?` | see below |
+| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `confirmed?` | see below |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
 | `querent/release` | `result` | |
 | `querent/catalog` | `connection`, `refresh?` | the catalog |
@@ -90,17 +95,17 @@ Requests, all with camelCase fields:
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/shutdown` | | |
 
-`querent/run` returns `result`, `columns`, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session.
+`querent/run` returns `result`, `columns`, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`.
 
-`$/cancelRequest` for a running `querent/run` cancels the statement in the database.
+`$/cancelRequest` for a running `querent/run` cancels the statement in the database. The request then ends with `-32001` and the kind `cancelled`, not with `-32800`: Neovim silently drops an answer with that code, and the plugin would never learn that the statement is over.
 
-Requests of one client run side by side, so completion works while a statement runs. Only requests for the same session wait for each other, in the order they came. A notification takes effect before anything that was sent after it.
+Requests of one client run side by side, so completion works while a statement runs. Only `querent/run` and `querent/close` for the same session wait for each other, in the order they came. A notification takes effect before anything that was sent after it.
 
 While the SSH key is locked, requests that need a connection file fail with `-32002`. `querent unlock` asks for the passphrase in the terminal and sends `querent/unlock`, the only message that ever carries a secret. Other terminal commands do the same and then try again. The plugin opens `querent unlock` in a small terminal window, because a passphrase typed into Neovim itself could end up in the log of its language server client. Agents can't unlock; their tools say that the user has to.
 
-Error codes, next to the standard ones: `-32001` database error, with the `core` error as data. `-32002` locked. `-32003` refused by a rule. `-32004` needs confirmation. `-32005` no such connection, session or result. `-32800` cancelled.
+Error codes, next to the standard ones: `-32001` database error, with the `core` error as data. For `querent/run`, the data also has `transaction`, and `notices` if there were any. `-32002` locked. `-32003` refused by a rule. `-32004` needs confirmation. `-32005` no such connection, session or result, also for a session that has lost its connection. `-32800` cancelled.
 
-A cell is `null`, a string, or `{"cut": "first part", "length": 123456}` when it was longer than the cell limit (default 10,000 characters).
+A cell is `null`, a string, or `{"cut": "first part", "length": 123456}` when it was longer than the cell limit (`maxCell`, default 10,000 characters). `length` counts characters too.
 
 ## Drivers
 
@@ -120,11 +125,21 @@ pub trait Session: Send {
     /// Stops the running statement from another task.
     fn canceler(&self) -> Arc<dyn Cancel>;
     fn transaction(&self) -> TransactionState;
+    /// The connection is unusable.
+    fn is_lost(&self) -> bool;
     async fn catalog(&mut self) -> Result<Catalog, Error>;
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error>;
+    /// Rolls back and disconnects.
     async fn close(self: Box<Self>);
 }
 
+#[async_trait]
+pub trait Cancel: Send + Sync {
+    async fn cancel(&self) -> Result<(), Error>;
+}
+
+pub struct Limits { rows: usize, cell: usize, time: Option<Duration> }
+pub struct Summary { affected: Option<u64>, truncated: bool }
 pub enum Purpose { User, Agent }
 pub enum Output { Columns(Vec<Column>), Rows(Vec<Row>), Notice(Notice) }
 ```
@@ -133,17 +148,17 @@ Rules for every driver:
 
 1. `run` gets exactly one statement and must refuse more than one, also when the text hides the second one.
 2. Rows go out in batches through the bounded channel. A driver never collects the whole result.
-3. At `limits.rows` the driver stops. If the statement only reads, it cancels the rest. If it may write, it lets it finish and drops the extra rows, because cancelling would undo the write.
-4. A cancelled or timed out statement leaves the session usable, or marks it as lost.
-5. Values are text, written the way the database's own command line client writes them. NULL is not a text. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
-6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement.
+3. At `limits.rows` the driver stops. If the statement only reads, it cancels the rest. If it may write, it lets it finish and drops the extra rows, because cancelling would undo the write. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
+4. A cancelled or timed out statement leaves the session usable, or marks it as lost. The driver enforces `limits.time`. The engine repeats a request to cancel until `run` returns, because the first one can arrive before the statement does. It starts nothing else on the session before the last request is through.
+5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
+6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user.
 
 ## Catalog
 
 The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables.
 
-The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed.
+The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed. It remembers the catalog of each connection, separately for the user and for agents, who may sign in as somebody else. It loads the catalog again when a client asks for a fresh one, when the profile has changed, or after a statement that `querent-sql` classifies as changing the schema, once its transaction has ended.
 
 ## Rules for agents
 
@@ -155,5 +170,5 @@ The engine loads catalogs and definitions over a session of its own, so they als
 
 ## Testing
 
-- The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker.
-- Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, Redis 63799, Oracle 15219. The user, password and database are all `querent`.
+- The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker. An engine that runs with `QUERENT_DEMO=1` has the connection `demo`. With `QUERENT_DEMO=test` it also has `test-postgres`, and later one for each of the other test databases.
+- Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, Redis 63799, Oracle 15219. The user, password and database are all `querent`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.

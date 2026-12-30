@@ -1,0 +1,228 @@
+//! The engine: the one process that holds connections and passwords. Editors, agents and the
+//! shell are clients of its socket. See "Engine lifecycle" and "Protocol" in `docs/design.md`.
+
+mod catalogs;
+mod client;
+mod host;
+mod language;
+pub mod log;
+mod policy;
+mod results;
+mod session;
+mod startup;
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use querent_core::{
+    Driver, Error, ErrorKind, Profile, ProfileStore, Purpose, Session, StoreError, is_valid_name,
+};
+use querent_protocol::{RpcError, code};
+use tokio::{
+    net::UnixStream,
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::{info, warn};
+
+use self::{catalogs::Catalogs, startup::Listening};
+
+pub use startup::StartError;
+
+pub const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
+
+/// How long sessions get to roll back when the engine ends.
+const GOODBYE: Duration = Duration::from_secs(10);
+
+pub struct Options {
+    /// Holds the socket, the lock file and the log.
+    pub state_dir: PathBuf,
+    pub store: Arc<dyn ProfileStore>,
+    pub drivers: Vec<Arc<dyn Driver>>,
+    /// Exit after this long without clients.
+    pub idle_exit: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// It ran and was stopped, or nobody needed it any more.
+    Finished,
+    /// Another engine is running in the same state folder.
+    AlreadyRunning,
+}
+
+/// What all clients share.
+struct Engine {
+    store: Arc<dyn ProfileStore>,
+    drivers: Vec<Arc<dyn Driver>>,
+    catalogs: Catalogs,
+    language: Arc<language::Shared>,
+    started: Instant,
+    clients: AtomicUsize,
+    sessions: AtomicUsize,
+    next_id: AtomicU64,
+    /// Tasks that must finish before the process ends, because they roll back transactions.
+    workers: TaskTracker,
+    stop: CancellationToken,
+}
+
+/// Runs until somebody stops the engine or nobody has used it for a while.
+pub async fn run(options: Options) -> Result<Outcome, StartError> {
+    let Some(mut listening) = Listening::start(&options.state_dir)? else {
+        return Ok(Outcome::AlreadyRunning);
+    };
+    let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
+    let engine = Arc::new(Engine {
+        store: options.store,
+        drivers: options.drivers,
+        catalogs: Catalogs::default(),
+        language: Arc::default(),
+        started: Instant::now(),
+        clients: AtomicUsize::new(0),
+        sessions: AtomicUsize::new(0),
+        next_id: AtomicU64::new(1),
+        workers: TaskTracker::new(),
+        stop: CancellationToken::new(),
+    });
+    info!(pid = std::process::id(), "engine started");
+
+    let mut clients = JoinSet::new();
+    let mut unused_since = Instant::now();
+    let reason = loop {
+        tokio::select! {
+            accepted = listening.accept() => match accepted {
+                Ok(stream) => admit(&engine, &mut clients, stream),
+                Err(error) => {
+                    // Usually too many open files. Trying again at once would only burn time.
+                    warn!(%error, "cannot accept a client");
+                    sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Some(_) = clients.join_next() => {
+                if clients.is_empty() {
+                    unused_since = Instant::now();
+                }
+            }
+            () = sleep_until(unused_since + options.idle_exit), if clients.is_empty() => {
+                match listening.stop_if_unused() {
+                    Ok(late) if late.is_empty() => break "unused",
+                    Ok(late) => {
+                        for stream in late {
+                            admit(&engine, &mut clients, stream);
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "cannot listen again");
+                        break "broken socket";
+                    }
+                }
+            }
+            () = engine.stop.cancelled() => break "stopped by a client",
+            _ = terminate.recv() => break "SIGTERM",
+            _ = interrupt.recv() => break "SIGINT",
+        }
+    };
+    info!(reason, "engine ends");
+    listening.stop();
+    engine.stop.cancel();
+    let goodbye = async {
+        while clients.join_next().await.is_some() {}
+        engine.workers.close();
+        engine.workers.wait().await;
+    };
+    if timeout(GOODBYE, goodbye).await.is_err() {
+        warn!("some sessions did not end in time");
+    }
+    Ok(Outcome::Finished)
+}
+
+fn admit(engine: &Arc<Engine>, clients: &mut JoinSet<()>, stream: UnixStream) {
+    let peer = match stream.peer_cred() {
+        Ok(peer) => peer,
+        Err(error) => {
+            warn!(%error, "cannot tell who connects");
+            return;
+        }
+    };
+    // SAFETY: `geteuid` has no preconditions.
+    if peer.uid() != unsafe { libc::geteuid() } {
+        warn!(uid = peer.uid(), "refused a client of another user");
+        return;
+    }
+    clients.spawn(client::serve(Arc::clone(engine), stream, peer.pid()));
+}
+
+impl Engine {
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Reads a profile. The rules for agents are up to the caller.
+    async fn profile(&self, name: &str) -> Result<Profile, RpcError> {
+        if !is_valid_name(name) {
+            return Err(policy::no_such_connection(name));
+        }
+        let owned = name.to_owned();
+        let loaded = self.with_store(move |store| store.load(&owned)).await?;
+        loaded.map_err(|error| store_error(error, name))
+    }
+
+    /// Runs something slow with the store, without holding up anybody else.
+    async fn with_store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&dyn ProfileStore) -> T + Send + 'static,
+    ) -> Result<T, RpcError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || work(&*store))
+            .await
+            .map_err(|_| internal("reading the connection files failed"))
+    }
+
+    async fn connect(
+        &self,
+        profile: &Profile,
+        purpose: Purpose,
+    ) -> Result<Box<dyn Session>, Error> {
+        let kind = profile.kind;
+        let driver = self.drivers.iter().find(|driver| driver.kind() == kind);
+        let Some(driver) = driver else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("this version of Querent can't connect to {kind} databases yet"),
+            ));
+        };
+        // Leaving the tunnel out silently would send the password somewhere else.
+        if profile.ssh.is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "this version of Querent can't connect through SSH yet",
+            ));
+        }
+        driver.connect(profile, purpose).await
+    }
+}
+
+fn store_error(error: StoreError, name: &str) -> RpcError {
+    match error {
+        StoreError::Locked => RpcError::new(
+            code::LOCKED,
+            "the SSH key is locked. Run `querent unlock` in a terminal",
+        ),
+        StoreError::NotFound(_) => policy::no_such_connection(name),
+        StoreError::WrongPassphrase => RpcError::new(code::REFUSED, error.to_string()),
+        StoreError::Other(message) => RpcError::new(code::INTERNAL_ERROR, message),
+    }
+}
+
+fn internal(message: &str) -> RpcError {
+    RpcError::new(code::INTERNAL_ERROR, message)
+}
