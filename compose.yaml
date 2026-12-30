@@ -1,0 +1,112 @@
+# Databases for the live tests. Use scripts/test-db.sh, which sets the project name, so that all
+# worktrees share the containers.
+#
+# User, password and database are `querent` everywhere. The data lives in memory and is gone when
+# a container stops.
+name: querent
+
+services:
+  postgres:
+    image: postgres:18
+    pull_policy: missing
+    # Accepts connections with and without TLS. A new certificate for `localhost`, and only for
+    # that name, is made at every start. The user is a superuser, so a test can read the
+    # certificate to trust with `select pg_read_file('/tls/ca.pem')`.
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        mkdir -p /tls && cd /tls
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=Querent test CA" \
+          -keyout ca.key -out ca.pem 2>/dev/null
+        openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+          -keyout server.key -out server.csr 2>/dev/null
+        printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' > server.ext
+        openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 3650 \
+          -extfile server.ext -out server.pem 2>/dev/null
+        chown postgres server.key ca.pem server.pem
+        chmod 600 server.key
+        exec docker-entrypoint.sh "$$@"
+      - postgres-with-tls
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/tls/server.pem
+      - -c
+      - ssl_key_file=/tls/server.key
+      # Several test runs at once.
+      - -c
+      - max_connections=300
+      # Nobody needs this data after a crash.
+      - -c
+      - fsync=off
+    environment:
+      POSTGRES_USER: querent
+      POSTGRES_PASSWORD: querent
+      POSTGRES_DB: querent
+    ports: ["127.0.0.1:54329:5432"]
+    tmpfs: [/var/lib/postgresql]
+    shm_size: 256mb
+    healthcheck:
+      # Over TCP, because the server that sets up the database listens only on its socket.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, querent, -d, querent]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  mysql:
+    image: mysql:8.4
+    pull_policy: missing
+    profiles: [mysql]
+    environment:
+      MYSQL_ROOT_PASSWORD: querent
+      MYSQL_USER: querent
+      MYSQL_PASSWORD: querent
+      MYSQL_DATABASE: querent
+    ports: ["127.0.0.1:33069:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      # Over TCP for the same reason as above.
+      test: [CMD, mysqladmin, ping, -h, 127.0.0.1, -uquerent, -pquerent, --silent]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  redis:
+    image: redis:8
+    pull_policy: missing
+    profiles: [redis]
+    # Signing in with the password alone works too.
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --requirepass
+      - querent
+      - --user
+      - querent on >querent ~* &* +@all
+    ports: ["127.0.0.1:63799:6379"]
+    healthcheck:
+      test: [CMD-SHELL, "redis-cli --user querent --pass querent --no-auth-warning ping | grep -q PONG"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  oracle:
+    image: gvenzl/oracle-free:slim-faststart
+    pull_policy: missing
+    profiles: [oracle]
+    environment:
+      ORACLE_PASSWORD: querent
+      ORACLE_DATABASE: querent
+      APP_USER: querent
+      APP_USER_PASSWORD: querent
+    ports: ["127.0.0.1:15219:1521"]
+    healthcheck:
+      # Part of the image.
+      test: [CMD, healthcheck.sh, querent]
+      interval: 5s
+      timeout: 10s
+      retries: 60
