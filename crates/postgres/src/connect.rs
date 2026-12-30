@@ -9,11 +9,13 @@ use fallible_iterator::FallibleIterator;
 use postgres_protocol::{
     authentication::{
         md5_hash,
-        sasl::{ChannelBinding, SCRAM_SHA_256, ScramSha256},
+        sasl::{ChannelBinding, SCRAM_SHA_256, SCRAM_SHA_256_PLUS, ScramSha256},
     },
     message::{backend::Message, frontend},
 };
-use querent_core::{Cancel, DatabaseKind, Error, ErrorKind, Profile, Purpose, Secret, TlsMode};
+use querent_core::{
+    Cancel, DatabaseKind, Error, ErrorKind, Notice, Profile, Purpose, Secret, TlsMode,
+};
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -30,6 +32,9 @@ use crate::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What `postgres-protocol` accepts from a server, so that nobody can keep the engine busy.
+const MOST_ITERATIONS: u32 = 100_000;
 
 /// How `application_name` shows up in the list of sessions of the server.
 const NAME: &str = "querent";
@@ -85,7 +90,7 @@ impl Cancel for Canceler {
             ));
         };
         let request = async {
-            let (mut stream, _) = open(&self.address, self.tls.as_ref()).await?;
+            let mut stream = open(&self.address, self.tls.as_ref()).await?.stream;
             let mut message = BytesMut::new();
             frontend::cancel_request(process, key, &mut message);
             let sent = async {
@@ -235,23 +240,67 @@ async fn sign_in(
     mode: TlsMode,
     login: &Login<'_>,
 ) -> Result<(Wire, Canceler), Error> {
-    let first = attempt(address, tls, mode != TlsMode::Prefer, login).await;
-    match first {
+    let prefer = tls.is_some() && mode == TlsMode::Prefer;
+    let (mut signed_in, reason) = match attempt(address, tls, !prefer, login).await {
+        Ok(signed_in) => (signed_in, "the server offers no TLS".to_owned()),
         // With `prefer`, `psql` goes on without encryption when TLS doesn't work, or when the
         // server lets nobody in who uses it. It would also send a wrong password twice, which
         // locks accounts, so that is left out.
-        Err(error)
-            if tls.is_some()
-                && mode == TlsMode::Prefer
-                && (error.kind == ErrorKind::Tls || error.code.as_deref() == Some("28000")) =>
-        {
+        Err(refusal) if prefer && refusal.may_be_about_tls() => {
             match attempt(address, None, false, login).await {
+                Ok(signed_in) => (signed_in, refusal.error.message),
                 // Neither way is allowed, or it was never about TLS.
-                Err(second) if second.kind == ErrorKind::Authentication => Err(error),
-                second => second,
+                Err(second) if second.error.kind == ErrorKind::Authentication => {
+                    return Err(*refusal.error);
+                }
+                Err(second) => return Err(*second.error),
             }
         }
-        first => first,
+        Err(refusal) => return Err(*refusal.error),
+    };
+    if prefer && signed_in.1.tls.is_none() {
+        signed_in.0.notices.extend(unencrypted(address, &reason));
+    }
+    Ok(signed_in)
+}
+
+/// What the user has to know about a connection that anybody on the way can read.
+fn unencrypted(address: &Address, reason: &str) -> Option<Notice> {
+    match address {
+        Address::Tcp(address) if !address.ip().to_canonical().is_loopback() => Some(Notice {
+            severity: "WARNING".to_owned(),
+            code: None,
+            message: format!("this connection is not encrypted: {reason}"),
+            detail: None,
+            hint: Some("With `tls = \"require\"`, it fails instead.".to_owned()),
+        }),
+        _ => None,
+    }
+}
+
+/// Why an attempt to sign in failed.
+struct Refusal {
+    error: Box<Error>,
+    /// The server had begun to ask for the password.
+    asked: bool,
+}
+
+impl Refusal {
+    /// The configuration of the server can demand a connection without TLS. It says so before
+    /// it asks for a password. Afterwards the same code can mean that somebody has put
+    /// themselves in between, and to go on without TLS would only help them.
+    fn may_be_about_tls(&self) -> bool {
+        let demanded = self.error.code.as_deref() == Some("28000");
+        !self.asked && (demanded || self.error.kind == ErrorKind::Tls)
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self {
+            error: Box::new(error),
+            asked: false,
+        }
     }
 }
 
@@ -260,37 +309,61 @@ async fn attempt(
     tls: Option<&Tls>,
     required: bool,
     login: &Login<'_>,
-) -> Result<(Wire, Canceler), Error> {
-    let (stream, encrypted) = open(address, tls).await?;
-    if tls.is_some() && required && !encrypted {
-        return Err(Error::new(
+) -> Result<(Wire, Canceler), Refusal> {
+    let opened = open(address, tls).await?;
+    if tls.is_some() && required && !opened.encrypted {
+        let error = Error::new(
             ErrorKind::Tls,
             "the server offers no TLS, but the connection requires it",
-        )
-        .hint("If the network is safe, `tls = \"prefer\"` or `\"disable\"` connects without."));
+        );
+        let hint = "If the network is safe, `tls = \"prefer\"` or `\"disable\"` connects without.";
+        return Err(error.hint(hint).into());
     }
-    let mut wire = Wire::new(stream);
-    let key = start(&mut wire, login).await?;
+    let mut wire = Wire::new(opened.stream);
+    let mut asked = false;
+    let started = start(&mut wire, login, opened.end_point, &mut asked).await;
+    let key = started.map_err(|error| Refusal {
+        error: Box::new(error),
+        asked,
+    })?;
     let canceler = Canceler {
         address: address.clone(),
-        tls: tls.filter(|_| encrypted).cloned(),
+        tls: tls.filter(|_| opened.encrypted).cloned(),
         key,
     };
     Ok((wire, canceler))
 }
 
-/// Connects and asks for TLS. The second value tells whether the server agreed.
-async fn open(address: &Address, tls: Option<&Tls>) -> Result<(Box<dyn Stream>, bool), Error> {
+struct Opened {
+    stream: Box<dyn Stream>,
+    encrypted: bool,
+    /// What the password exchange can be tied to, so that nobody can pass it on to the server
+    /// from the middle.
+    end_point: Option<Vec<u8>>,
+}
+
+impl Opened {
+    fn plain(stream: impl Stream + 'static) -> Self {
+        Self {
+            stream: Box::new(stream),
+            encrypted: false,
+            end_point: None,
+        }
+    }
+}
+
+/// Connects and asks for TLS.
+async fn open(address: &Address, tls: Option<&Tls>) -> Result<Opened, Error> {
     let mut stream = match address {
         Address::Tcp(address) => tcp(*address).await,
         Address::Unix(path) => match UnixStream::connect(path).await {
-            Ok(stream) => return Ok((Box::new(stream), false)),
+            Ok(stream) => return Ok(Opened::plain(stream)),
             Err(error) => Err(error),
         },
     }
     .map_err(|error| no_answer(address, &error))?;
     let Some(tls) = tls else {
-        return Ok((Box::new(stream), false));
+        return Ok(Opened::plain(stream));
     };
     let mut request = BytesMut::new();
     frontend::ssl_request(&mut request);
@@ -307,9 +380,17 @@ async fn open(address: &Address, tls: Option<&Tls>) -> Result<(Box<dyn Stream>, 
                 .connect(tls.name.clone(), stream)
                 .await
                 .map_err(|error| tls::handshake_error(&error, &tls.host))?;
-            Ok((Box::new(stream), true))
+            let certificates = stream.get_ref().1.peer_certificates();
+            let end_point = certificates
+                .and_then(|certificates| certificates.first())
+                .and_then(|certificate| tls::end_point(certificate));
+            Ok(Opened {
+                stream: Box::new(stream),
+                encrypted: true,
+                end_point,
+            })
         }
-        b'N' => Ok((Box::new(stream), false)),
+        b'N' => Ok(Opened::plain(stream)),
         b'E' => Err(Error::new(
             ErrorKind::Unreachable,
             format!("{address} refused the connection before it began. It may have too many"),
@@ -334,7 +415,12 @@ async fn tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
 }
 
 /// Signs in, and returns what a request to cancel needs.
-async fn start(wire: &mut Wire, login: &Login<'_>) -> Result<Option<(i32, i32)>, Error> {
+async fn start(
+    wire: &mut Wire,
+    login: &Login<'_>,
+    end_point: Option<Vec<u8>>,
+    asked: &mut bool,
+) -> Result<Option<(i32, i32)>, Error> {
     let parameters = [
         ("user", login.user),
         ("database", login.database),
@@ -346,7 +432,7 @@ async fn start(wire: &mut Wire, login: &Login<'_>) -> Result<Option<(i32, i32)>,
     frontend::startup_message(parameters, &mut wire.output)
         .map_err(|_| wrong_profile("the user or database has a character that can't be sent"))?;
     wire.send().await.map_err(refused)?;
-    authenticate(wire, login).await?;
+    authenticate(wire, login, end_point, asked).await?;
     let mut key = None;
     loop {
         match wire.receive().await.map_err(refused)? {
@@ -363,7 +449,12 @@ async fn start(wire: &mut Wire, login: &Login<'_>) -> Result<Option<(i32, i32)>,
     }
 }
 
-async fn authenticate(wire: &mut Wire, login: &Login<'_>) -> Result<(), Error> {
+async fn authenticate(
+    wire: &mut Wire,
+    login: &Login<'_>,
+    mut end_point: Option<Vec<u8>>,
+    asked: &mut bool,
+) -> Result<(), Error> {
     let password = || {
         login.password.map(Secret::expose).ok_or_else(|| {
             wrong_profile(format!(
@@ -392,19 +483,33 @@ async fn authenticate(wire: &mut Wire, login: &Login<'_>) -> Result<(), Error> {
                     .map_err(|error| unsendable_password(&error))?;
             }
             Message::AuthenticationSasl(body) => {
-                let known = body.mechanisms().any(|name| Ok(name == SCRAM_SHA_256));
-                if !known.unwrap_or(false) {
+                let offers = |wanted: &str| {
+                    let mut names = body.mechanisms();
+                    names.any(|name| Ok(name == wanted)).unwrap_or(false)
+                };
+                let (mechanism, binding) = match end_point.take() {
+                    Some(end_point) if offers(SCRAM_SHA_256_PLUS) => (
+                        SCRAM_SHA_256_PLUS,
+                        ChannelBinding::tls_server_end_point(end_point),
+                    ),
+                    // Says that it would have been possible. The server ends the exchange if
+                    // it had offered it, because then somebody has removed the offer.
+                    Some(_) => (SCRAM_SHA_256, ChannelBinding::unrequested()),
+                    None => (SCRAM_SHA_256, ChannelBinding::unsupported()),
+                };
+                if !offers(mechanism) {
                     return Err(unknown_method());
                 }
-                let exchange =
-                    ScramSha256::new(password()?.as_bytes(), ChannelBinding::unsupported());
-                let message = exchange.message();
-                frontend::sasl_initial_response(SCRAM_SHA_256, message, &mut wire.output)
+                let exchange = ScramSha256::new(password()?.as_bytes(), binding);
+                frontend::sasl_initial_response(mechanism, exchange.message(), &mut wire.output)
                     .map_err(|error| unsendable_password(&error))?;
                 scram = Some(exchange);
             }
             Message::AuthenticationSaslContinue(body) => {
                 let exchange = scram.as_mut().ok_or_else(unknown_method)?;
+                if iterations(body.data()).is_some_and(|count| count > MOST_ITERATIONS) {
+                    return Err(too_many_iterations(login.user));
+                }
                 exchange.update(body.data()).map_err(|_| impostor())?;
                 frontend::sasl_response(exchange.message(), &mut wire.output)
                     .map_err(|error| unsendable_password(&error))?;
@@ -420,9 +525,29 @@ async fn authenticate(wire: &mut Wire, login: &Login<'_>) -> Result<(), Error> {
             _ => return Err(unknown_method()),
         }
         if !wire.output.is_empty() {
+            *asked = true;
             wire.send().await.map_err(refused)?;
         }
     }
+}
+
+/// How often the password was hashed, from a message such as `r=...,s=...,i=4096`.
+fn iterations(message: &[u8]) -> Option<u32> {
+    let message = std::str::from_utf8(message).ok()?;
+    let count = message.split(',').find_map(|part| part.strip_prefix("i="));
+    // Digits that don't fit are too many in any case.
+    Some(count?.parse().unwrap_or(u32::MAX))
+}
+
+fn too_many_iterations(user: &str) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "the password of {user} is stored with more than {MOST_ITERATIONS} rounds of hashing \
+             (`scram_iterations`), which Querent doesn't accept"
+        ),
+    )
+    .hint("Lower the setting `scram_iterations` and set the password again.")
 }
 
 fn impostor() -> Error {
@@ -449,5 +574,36 @@ fn refused(error: Error) -> Error {
     Error {
         kind: ErrorKind::Unreachable,
         ..error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_connection_over_a_network_warns_that_it_is_not_encrypted() {
+        let notice = |address: &str| {
+            let address = Address::Tcp(address.parse().unwrap());
+            unencrypted(&address, "the server offers no TLS")
+        };
+        assert!(notice("192.0.2.1:5432").unwrap().message.contains("no TLS"));
+        assert!(notice("[2001:db8::1]:5432").is_some());
+        for near in [
+            "127.0.0.1:1",
+            "127.1.2.3:1",
+            "[::1]:1",
+            "[::ffff:127.0.0.1]:1",
+        ] {
+            assert_eq!(notice(near), None);
+        }
+        assert_eq!(unencrypted(&Address::Unix("/run".into()), ""), None);
+    }
+
+    #[test]
+    fn the_rounds_of_hashing_are_read_from_the_message_of_the_server() {
+        assert_eq!(iterations(b"r=abc,s=i=,i=4096"), Some(4096));
+        assert_eq!(iterations(b"r=abc,s=x,i=99999999999"), Some(u32::MAX));
+        assert_eq!(iterations(b"r=abc"), None);
     }
 }

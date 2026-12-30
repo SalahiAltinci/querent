@@ -22,6 +22,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::Report;
 
+/// Nothing that a server says before it lets somebody in is longer.
+const MOST_BYTES_BEFORE: usize = 64 * 1024;
+/// The server itself can't build longer ones.
+const MOST_BYTES: usize = 1 << 30;
+
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Stream for T {}
@@ -106,6 +111,20 @@ impl Wire {
     /// The next message, if all of it has already arrived.
     pub fn received(&mut self) -> Result<Option<Message>, Error> {
         loop {
+            // The parser reserves memory for the whole message as soon as it knows the length.
+            if let Some(length) = self.input.get(1..5) {
+                let length = length
+                    .iter()
+                    .fold(0, |sum, byte| sum << 8 | usize::from(*byte));
+                let most = if self.signed_in {
+                    MOST_BYTES
+                } else {
+                    MOST_BYTES_BEFORE
+                };
+                if length > most {
+                    return Err(self.broken("a message from the server is too long"));
+                }
+            }
             let message = match Message::parse(&mut self.input) {
                 Ok(message) => message,
                 Err(error) => return Err(self.broken(&error.to_string())),

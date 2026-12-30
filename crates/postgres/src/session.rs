@@ -68,7 +68,11 @@ pub struct PostgresSession {
 }
 
 impl PostgresSession {
-    pub fn new(wire: Wire, canceler: Canceler, purpose: Purpose, access: Access) -> Self {
+    pub fn new(mut wire: Wire, canceler: Canceler, purpose: Purpose, access: Access) -> Self {
+        if purpose == Purpose::Agent {
+            // It could do nothing about a connection without encryption.
+            wire.notices.clear();
+        }
         Self {
             wire,
             canceler: Arc::new(canceler),

@@ -215,6 +215,29 @@ async fn something_else_than_postgres_is_told_apart() {
     }
 }
 
+/// Before anybody has signed in, the engine must not reserve memory because a stranger says so.
+#[tokio::test]
+async fn a_message_that_claims_to_be_huge_ends_the_connection_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut client, _)) = listener.accept().await {
+            let _ = client.write_all(b"R\x7f\xff\xff\xff\0\0\0\x0a").await;
+            // It stays open, so only the length can be the reason.
+            open.push(client);
+        }
+    });
+    let stranger = Profile {
+        port: Some(port),
+        tls: TlsMode::Disable,
+        ..profile()
+    };
+    let refused = refusal(&stranger, Purpose::User);
+    let error = timeout(Duration::from_secs(5), refused).await.unwrap();
+    assert!(error.message.contains("too long"), "{error}");
+}
+
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn agents_sign_in_as_their_own_user_and_never_with_the_password_of_the_user() {
