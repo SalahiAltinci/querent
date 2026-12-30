@@ -54,7 +54,7 @@ async fn run_all(session: &mut dyn Session, statements: &[&str]) {
 }
 
 /// Something of everything. The order matters, because definitions run in the same one.
-const OBJECTS: [&str; 62] = [
+const OBJECTS: &[&str] = &[
     "create type mood as enum ('sad', 'it''s ok')",
     "comment on type mood is 'How it''s going'",
     "create type pair as (a int, \"B b\" text collate \"C\", m mood)",
@@ -62,6 +62,7 @@ const OBJECTS: [&str; 62] = [
     "create domain positive as numeric(10,2) default 1 not null
         constraint above_zero check (value > 0) check (value < 1000)",
     "alter domain positive add constraint later check (value <> 13) not valid",
+    "comment on constraint above_zero on domain positive is 'more than nothing'",
     "create type span as range (subtype = float8, subtype_diff = float8mi)",
     "create sequence counter as smallint increment by -2 maxvalue 100 start 50 cache 3 cycle",
     "comment on sequence counter is 'counts down'",
@@ -92,6 +93,8 @@ const OBJECTS: [&str; 62] = [
         constraint \"Odd name\" check (length(email) > 3),
         constraint both_ways unique (number, email) include (name) deferrable)",
     "alter table customers alter column name set storage external",
+    "alter table customers alter column name set compression pglz",
+    "alter table customers set (fillfactor = 90, toast.autovacuum_enabled = false)",
     "comment on table customers is 'People; who buy'",
     "comment on column customers.email is 'unique'",
     "comment on constraint \"Odd name\" on customers is 'short'",
@@ -119,11 +122,24 @@ const OBJECTS: [&str; 62] = [
     "alter table orders disable trigger touch",
     "comment on trigger touch on orders is 'nothing'",
     "create rule no_delete as on delete to orders do instead nothing",
+    "comment on rule no_delete on orders is 'keep them'",
+    "alter table orders disable rule no_delete",
+    "create rule never as on update to orders where old.id = 0 do instead nothing",
+    "alter table orders enable always rule never",
+    "alter table orders alter column parent set statistics 500",
+    "alter table orders alter column customer set (n_distinct = -0.5)",
+    "alter index orders_expr alter column 1 set statistics 300",
+    "alter statistics orders_stats set statistics 50",
+    "comment on statistics orders_stats is 'both'",
+    "alter table orders cluster on orders_pkey",
     "alter table orders enable row level security",
     "alter table orders force row level security",
     "create policy own on orders as restrictive for update to public
         using (customer = 1) with check (customer = 1)",
+    "comment on policy own on orders is 'only one'",
     "alter table orders replica identity full",
+    "create table typed of pair (primary key (a), m default 'sad')",
+    "create unlogged table quick (id serial, big bigserial)",
     "create unlogged table fast (i int) with (fillfactor = 50, autovacuum_enabled = false)",
     "create table nothing ()",
     "create table measures (at date not null, place int, value float8 default 0,
@@ -140,6 +156,8 @@ const OBJECTS: [&str; 62] = [
     "create table animals (id int not null, name text default 'x', check (id > 0))",
     "create table dogs (breed text, check (breed <> '')) inherits (animals)",
     "alter table dogs alter column name set default 'dog'",
+    "create table cats (claws int) inherits (animals)",
+    "alter table cats alter column name set not null",
     "create view happy (id, feeling) with (security_barrier) as
         select id, mood from customers where mood = 'sad' with local check option",
     "alter view happy alter column id set default 7",
@@ -147,6 +165,7 @@ const OBJECTS: [&str; 62] = [
     "create trigger instead instead of insert on happy for each row execute function touch()",
     "create materialized view summary as select mood, count(*) as n from customers group by mood",
     "create unique index summary_mood on summary (mood)",
+    "alter materialized view summary cluster on summary_mood",
     "comment on materialized view summary is 'counted'",
     "create materialized view empty as select 1 as x with no data",
 ];
@@ -155,7 +174,7 @@ const OBJECTS: [&str; 62] = [
 #[ignore = "needs scripts/test-db.sh up"]
 async fn the_catalog_holds_everything_that_the_shared_type_has_room_for() {
     in_schema(async |session, name| {
-        run_all(session, &OBJECTS).await;
+        run_all(session, OBJECTS).await;
         run(session, "insert into fast select generate_series(1, 500)").await;
         run(session, "analyze fast").await;
         let catalog = session.catalog().await.unwrap();
@@ -503,6 +522,28 @@ async fn describing_leaves_an_open_transaction_as_it_was() {
     .await;
 }
 
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_foreign_key_to_a_partitioned_table_is_there_once() {
+    in_schema(async |session, name| {
+        let objects = [
+            "create table years (y int primary key) partition by list (y)",
+            "create table years_1 partition of years for values in (1)",
+            "create table years_2 partition of years for values in (2)",
+            "create table events (y int references years) partition by list (y)",
+            "create table events_1 partition of events for values in (1)",
+        ];
+        run_all(session, &objects).await;
+        let catalog = session.catalog().await.unwrap();
+        for table in ["events", "events_1"] {
+            let keys = &relation(schema_of(&catalog, name), table).foreign_keys;
+            let targets: Vec<_> = keys.iter().map(|key| &key.target_relation).collect();
+            assert_eq!(targets, ["years"], "{table}");
+        }
+    })
+    .await;
+}
+
 /// Every object that has a definition, in an order in which they can be created.
 fn objects(schema: &Schema) -> Vec<ObjectPath> {
     let path = |kind, name: &str| ObjectPath::new(kind, &schema.name, name);
@@ -529,6 +570,9 @@ fn objects(schema: &Schema) -> Vec<ObjectPath> {
         "measures_rest",
         "animals",
         "dogs",
+        "cats",
+        "typed",
+        "quick",
         "happy",
         "summary",
         "empty",
@@ -566,7 +610,7 @@ async fn comparable(session: &mut dyn Session, name: &str) -> String {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn definitions_create_the_same_objects_again() {
     in_schema(async |session, first| {
-        run_all(session, &OBJECTS).await;
+        run_all(session, OBJECTS).await;
         in_schema(async |other, second| {
             let original = definitions(session, first).await;
             for definition in &original {
@@ -597,7 +641,7 @@ async fn definitions_create_the_same_objects_again() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn single_objects_have_definitions_too() {
     in_schema(async |session, schema| {
-        run_all(session, &OBJECTS).await;
+        run_all(session, OBJECTS).await;
         let table = |kind, name: &str, table: &str| ObjectPath {
             relation: some(table),
             ..ObjectPath::new(kind, schema, name)
@@ -652,6 +696,35 @@ async fn single_objects_have_definitions_too() {
                     "CREATE TABLE {schema}.news (\n    a integer CONSTRAINT must NOT NULL NO \
                      INHERIT,\n    b integer GENERATED ALWAYS AS ((a * 2)) VIRTUAL\n);\n"
                 )
+            );
+            // The names of these constraints, and one that nobody has checked for old rows.
+            let later = [
+                "create table mice (a int, b int)",
+                "alter table mice add constraint later not null a not valid",
+                "create table rats (c int, constraint own not null b) inherits (mice)",
+                "create domain needed as int constraint always not null",
+            ];
+            run_all(session, &later).await;
+            let mice = ObjectPath::new(ObjectKind::Relation, schema, "mice");
+            assert_eq!(
+                session.definition(&mice).await.unwrap(),
+                format!(
+                    "CREATE TABLE {schema}.mice (\n    a integer,\n    b integer\n);\n\nALTER \
+                     TABLE {schema}.mice ADD CONSTRAINT later NOT NULL a NOT VALID;\n"
+                )
+            );
+            let rats = ObjectPath::new(ObjectKind::Relation, schema, "rats");
+            assert_eq!(
+                session.definition(&rats).await.unwrap(),
+                format!(
+                    "CREATE TABLE {schema}.rats (\n    c integer,\n    CONSTRAINT own NOT NULL \
+                     b\n)\nINHERITS ({schema}.mice);\n"
+                )
+            );
+            let needed = ObjectPath::new(ObjectKind::Type, schema, "needed");
+            assert_eq!(
+                session.definition(&needed).await.unwrap(),
+                format!("CREATE DOMAIN {schema}.needed AS integer CONSTRAINT always NOT NULL;\n")
             );
         }
         // For agents too.

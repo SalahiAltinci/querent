@@ -78,6 +78,9 @@ from pg_catalog.pg_constraint k
 left join pg_catalog.pg_class tc on tc.oid = k.confrelid
 left join pg_catalog.pg_namespace tn on tn.oid = tc.relnamespace
 where k.conrelid <> 0 and k.contype in ('p', 'u', 'f', 'c')
+    -- A foreign key to a partitioned table has a copy for each of its partitions.
+    and not exists (select 1 from pg_catalog.pg_constraint o
+        where o.oid = k.conparentid and o.conrelid = k.conrelid)
 order by k.conrelid, k.conname";
 
 const INDEXES: &str = "\

@@ -86,10 +86,15 @@ async fn one<const N: usize>(
 const RELATION: &str = "\
 select c.oid, c.oid::regclass, c.relkind,
     case c.relpersistence when 'u' then 'UNLOGGED ' when 't' then 'TEMPORARY ' else '' end,
-    (select pg_catalog.string_agg(
-            pg_catalog.quote_ident(o.option_name) || '='
-                || pg_catalog.quote_literal(o.option_value), ', ')
-        from pg_catalog.pg_options_to_table(c.reloptions) o),
+    (select pg_catalog.string_agg(o.prefix || pg_catalog.quote_ident(o.name) || '='
+            || pg_catalog.quote_literal(o.value), ', ' order by o.prefix, o.i)
+        from (
+            select '', * from pg_catalog.pg_options_to_table(c.reloptions) with ordinality
+            union all
+            select 'toast.', t.* from pg_catalog.pg_class tc
+            cross join lateral pg_catalog.pg_options_to_table(tc.reloptions) with ordinality t
+            where tc.oid = c.reltoastrelid
+        ) o (prefix, name, value, i)),
     pg_catalog.pg_get_partkeydef(c.oid),
     case when c.relispartition then pg_catalog.pg_get_expr(c.relpartbound, c.oid) end,
     (select pg_catalog.json_agg(i.inhparent::regclass::text order by i.inhseqno)
@@ -151,7 +156,14 @@ async fn relation(wire: &mut Wire, object: &ObjectPath) -> Result<Script, Error>
         }
     }
     for sql in [
-        INDEXES, STATISTICS, RULES, TRIGGERS, POLICIES, SETTINGS, COMMENTS,
+        INDEXES,
+        INDEX_TARGETS,
+        STATISTICS,
+        RULES,
+        TRIGGERS,
+        POLICIES,
+        SETTINGS,
+        COMMENTS,
     ] {
         script.add_rows(wire.query(sql, &[&id]).await?);
     }
@@ -177,19 +189,42 @@ where i.indrelid = $1::oid and not c.relispartition
             and k.contype in ('p', 'u', 'x'))
 order by c.relname";
 
+/// How exactly the server counts the values of expressions in indexes. The usual value was -1
+/// before version 17.
+const INDEX_TARGETS: &str = "\
+select pg_catalog.format('ALTER INDEX %s ALTER COLUMN %s SET STATISTICS %s',
+    i.indexrelid::regclass, a.attnum, a.attstattarget)
+from pg_catalog.pg_index i
+join pg_catalog.pg_attribute a on a.attrelid = i.indexrelid
+where i.indrelid = $1::oid and a.attstattarget >= 0
+order by i.indexrelid::regclass::text, a.attnum";
+
 const STATISTICS: &str = "\
-select pg_catalog.pg_get_statisticsobjdef(s.oid)
-from pg_catalog.pg_statistic_ext s
-where s.stxrelid = $1::oid
-order by s.stxname";
+select s.sql
+from pg_catalog.pg_statistic_ext e
+join pg_catalog.pg_namespace n on n.oid = e.stxnamespace
+cross join lateral (values
+    (1, pg_catalog.pg_get_statisticsobjdef(e.oid)),
+    (2, case when e.stxstattarget >= 0 then pg_catalog.format(
+        'ALTER STATISTICS %I.%I SET STATISTICS %s', n.nspname, e.stxname, e.stxstattarget) end)
+) s (i, sql)
+where e.stxrelid = $1::oid and s.sql is not null
+order by e.stxname, s.i";
 
+/// Each with the statement that says when it applies, if that is unusual. The same for triggers.
 const RULES: &str = "\
-select pg_catalog.pg_get_ruledef(r.oid)
+select s.sql
 from pg_catalog.pg_rewrite r
-where r.ev_class = $1::oid and r.rulename <> '_RETURN'
-order by r.rulename";
+cross join lateral (values
+    (1, pg_catalog.pg_get_ruledef(r.oid)),
+    (2, case when r.ev_enabled <> 'O' then pg_catalog.format('ALTER TABLE %s %s RULE %I',
+        r.ev_class::regclass,
+        case r.ev_enabled when 'D' then 'DISABLE' when 'R' then 'ENABLE REPLICA'
+            else 'ENABLE ALWAYS' end,
+        r.rulename) end)) s (i, sql)
+where r.ev_class = $1::oid and r.rulename <> '_RETURN' and s.sql is not null
+order by r.rulename, s.i";
 
-/// Each with the statement that turns it off, if it is.
 const TRIGGERS: &str = "\
 select s.sql
 from pg_catalog.pg_trigger t
@@ -230,13 +265,17 @@ cross join lateral (values
         when 'n' then 'REPLICA IDENTITY NOTHING'
         when 'i' then (select 'REPLICA IDENTITY USING INDEX ' || pg_catalog.quote_ident(ic.relname)
             from pg_catalog.pg_index i join pg_catalog.pg_class ic on ic.oid = i.indexrelid
-            where i.indrelid = c.oid and i.indisreplident) end)) s (i, setting)
-where c.oid = $1::oid and c.relkind in ('r', 'p') and s.setting is not null
+            where i.indrelid = c.oid and i.indisreplident) end),
+    (4, (select 'CLUSTER ON ' || pg_catalog.quote_ident(ic.relname)
+        from pg_catalog.pg_index i join pg_catalog.pg_class ic on ic.oid = i.indexrelid
+        where i.indrelid = c.oid and i.indisclustered)),
+    (5, 'OF ' || nullif(c.reloftype, 0)::regtype)) s (i, setting)
+where c.oid = $1::oid and c.relkind in ('r', 'p', 'm') and s.setting is not null
     -- Those of the server itself say `nothing`, which is not a decision.
     and c.relnamespace <> 'pg_catalog'::regnamespace
 order by s.i";
 
-/// Comments on a relation, its columns, constraints, indexes and triggers.
+/// Comments on a relation and on everything that belongs to it.
 const COMMENTS: &str = "\
 select pg_catalog.format('COMMENT ON %s IS %L', s.object, s.comment)
 from (
@@ -268,6 +307,25 @@ from (
     from pg_catalog.pg_description d
     join pg_catalog.pg_trigger t on t.oid = d.objoid
     where d.classoid = 'pg_catalog.pg_trigger'::regclass and t.tgrelid = $1::oid
+    union all
+    select 5, 0, p.polname, pg_catalog.format('POLICY %I ON %s', p.polname, p.polrelid::regclass),
+        d.description
+    from pg_catalog.pg_description d
+    join pg_catalog.pg_policy p on p.oid = d.objoid
+    where d.classoid = 'pg_catalog.pg_policy'::regclass and p.polrelid = $1::oid
+    union all
+    select 6, 0, r.rulename, pg_catalog.format('RULE %I ON %s', r.rulename, r.ev_class::regclass),
+        d.description
+    from pg_catalog.pg_description d
+    join pg_catalog.pg_rewrite r on r.oid = d.objoid
+    where d.classoid = 'pg_catalog.pg_rewrite'::regclass and r.ev_class = $1::oid
+    union all
+    select 7, 0, e.stxname, pg_catalog.format('STATISTICS %I.%I', n.nspname, e.stxname),
+        d.description
+    from pg_catalog.pg_description d
+    join pg_catalog.pg_statistic_ext e on e.oid = d.objoid
+    join pg_catalog.pg_namespace n on n.oid = e.stxnamespace
+    where d.classoid = 'pg_catalog.pg_statistic_ext'::regclass and e.stxrelid = $1::oid
 ) s (kind, number, name, object, comment)
 order by s.kind, s.number nulls first, s.name";
 
@@ -285,12 +343,21 @@ struct Table<'a> {
     parents: Vec<String>,
 }
 
+/// `not null` of an inherited column only counts if no parent has it, except in a partition, which
+/// is created on its own. `to_jsonb` because
+/// compression is only there since version 14. The server keeps `pg_attver` itself and ignores
+/// attempts to set it, and `pg_dump` leaves it out too.
 const COLUMNS: &str = "\
 select pg_catalog.quote_ident(a.attname),
     pg_catalog.format_type(a.atttypid, a.atttypmod),
     a.attislocal,
     case when a.attcollation <> t.typcollation then a.attcollation::regcollation::text end,
-    a.attnotnull,
+    a.attnotnull and (a.attislocal
+        or (select c.relispartition from pg_catalog.pg_class c where c.oid = a.attrelid)
+        or not exists (
+        select 1 from pg_catalog.pg_inherits i
+        join pg_catalog.pg_attribute pa on pa.attrelid = i.inhparent and pa.attname = a.attname
+        where i.inhrelid = a.attrelid and pa.attnotnull)),
     pg_catalog.pg_get_expr(d.adbin, d.adrelid),
     a.attgenerated,
     a.attidentity,
@@ -299,23 +366,41 @@ select pg_catalog.quote_ident(a.attname),
     (select pg_catalog.string_agg(pg_catalog.quote_ident(o.option_name) || ' '
             || pg_catalog.quote_literal(o.option_value), ', ')
         from pg_catalog.pg_options_to_table(a.attfdwoptions) o),
-    a.attnum
+    a.attnum,
+    case when a.attstattarget >= 0 then a.attstattarget end,
+    case pg_catalog.to_jsonb(a) ->> 'attcompression' when 'p' then 'pglz' when 'l' then 'lz4' end,
+    (select pg_catalog.string_agg(pg_catalog.quote_ident(o.option_name) || '='
+            || pg_catalog.quote_literal(o.option_value), ', ')
+        from pg_catalog.pg_options_to_table(a.attoptions) o
+        where o.option_name <> 'pg_attver')
 from pg_catalog.pg_attribute a
 join pg_catalog.pg_type t on t.oid = a.atttypid
 left join pg_catalog.pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
 where a.attrelid = $1::oid and a.attnum > 0 and not a.attisdropped
 order by a.attnum";
 
-/// Since version 18, `not null` is a constraint with a name. The usual names say nothing.
+/// Since version 18, `not null` is a constraint with a name. The usual names say nothing. A
+/// constraint that only comes from a parent isn't local.
 const NOT_NULL: &str = "\
 select k.conkey[1],
     case when k.conname <> c.relname || '_' || a.attname || '_not_null'
-        then 'CONSTRAINT ' || pg_catalog.quote_ident(k.conname) || ' ' else '' end
-    || 'NOT NULL' || case when k.connoinherit then ' NO INHERIT' else '' end
+        then 'CONSTRAINT ' || pg_catalog.quote_ident(k.conname) || ' ' else '' end,
+    pg_catalog.pg_get_constraintdef(k.oid), k.connoinherit, k.convalidated, k.conislocal
 from pg_catalog.pg_constraint k
 join pg_catalog.pg_class c on c.oid = k.conrelid
 join pg_catalog.pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
 where k.conrelid = $1::oid and k.contype = 'n'";
+
+struct NotNull {
+    column: String,
+    /// `CONSTRAINT` and the name, or empty.
+    name: String,
+    /// As it is written on its own, behind the columns.
+    definition: String,
+    inherits: bool,
+    valid: bool,
+    local: bool,
+}
 
 /// A partition gets keys from its partitioned table, but must already have the checks.
 const CONSTRAINTS: &str = "\
@@ -329,7 +414,8 @@ order by pg_catalog.strpos('puxcf', k.contype::text), k.conname";
 
 /// The sequences of `serial` columns.
 const OWNED_SEQUENCES: &str = "\
-select d.objid, d.objid::regclass, pg_catalog.format('%s.%I', d.refobjid::regclass, a.attname)
+select d.objid, d.objid::regclass, pg_catalog.format('%s.%I', d.refobjid::regclass, a.attname),
+    case when c.relpersistence = 'u' then 'UNLOGGED ' else '' end
 from pg_catalog.pg_depend d
 join pg_catalog.pg_class c on c.oid = d.objid and c.relkind = 'S'
 join pg_catalog.pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
@@ -354,20 +440,31 @@ impl Table<'_> {
         let partition = self.bound.is_some();
         let mut owned = Vec::new();
         for row in wire.query(OWNED_SEQUENCES, &[self.id]).await? {
-            let [sequence, name, column] = row_of(row)?;
+            let [sequence, name, column, persistence] = row_of(row)?;
             let name = text(name);
             let options = sequence_options(wire, &text(sequence), false).await?;
-            script.add(format!("CREATE SEQUENCE {name} {options}"));
+            script.add(format!(
+                "CREATE {}SEQUENCE {name} {options}",
+                text(persistence)
+            ));
             owned.push(format!("ALTER SEQUENCE {name} OWNED BY {}", text(column)));
         }
 
         let mut not_null = Vec::new();
         for row in wire.query(NOT_NULL, &[self.id]).await? {
-            let [column, constraint] = row_of(row)?;
-            not_null.push((text(column), text(constraint)));
+            let [column, name, definition, no_inherit, valid, local] = row_of(row)?;
+            not_null.push(NotNull {
+                column: text(column),
+                name: text(name),
+                definition: text(definition),
+                inherits: !flag(no_inherit),
+                valid: flag(valid),
+                local: flag(local) || partition,
+            });
         }
         let mut lines = Vec::new();
         let mut later = Vec::new();
+        let mut not_null_lines = Vec::new();
         for row in wire.query(COLUMNS, &[self.id]).await? {
             let [
                 column,
@@ -381,6 +478,9 @@ impl Table<'_> {
                 storage,
                 options,
                 number,
+                target,
+                compression,
+                attributes,
             ] = row_of(row)?;
             let (column, number) = (text(column), text(number));
             let generated = text(generated);
@@ -394,7 +494,36 @@ impl Table<'_> {
             if let Some(storage) = storage {
                 later.push(alter(format!("SET STORAGE {storage}")));
             }
-            if !flag(local) && !partition {
+            if let Some(compression) = compression {
+                later.push(alter(format!("SET COMPRESSION {compression}")));
+            }
+            if let Some(target) = target {
+                later.push(alter(format!("SET STATISTICS {target}")));
+            }
+            if let Some(attributes) = attributes {
+                later.push(alter(format!("SET ({attributes})")));
+            }
+            let inherited = !flag(local) && !partition;
+            // What to write behind the column.
+            let mut required = flag(required).then(|| "NOT NULL".to_owned());
+            if let Some(named) = not_null.iter().find(|named| named.column == number) {
+                required = None;
+                let NotNull {
+                    name, definition, ..
+                } = named;
+                if !named.valid {
+                    later.push(format!("ALTER TABLE {} ADD {name}{definition}", self.name));
+                } else if named.local && inherited {
+                    not_null_lines.push(format!("{name}{definition}"));
+                } else if named.local {
+                    let end = if named.inherits { "" } else { " NO INHERIT" };
+                    required = Some(format!("{name}NOT NULL{end}"));
+                }
+            }
+            if inherited {
+                if required.is_some() {
+                    later.push(alter("SET NOT NULL".to_owned()));
+                }
                 // The column comes from the parent, but can have a default of its own.
                 if let Some(default) = expression.filter(|_| generated.is_empty()) {
                     later.push(alter(format!("SET DEFAULT {default}")));
@@ -426,13 +555,13 @@ impl Table<'_> {
                 let options = identity_options(wire, self.id, &number).await?;
                 line += &format!(" GENERATED {when} AS IDENTITY{options}");
             }
-            if flag(required) {
-                let named = not_null.iter().find(|(column, _)| *column == number);
-                line += " ";
-                line += named.map_or("NOT NULL", |(_, constraint)| constraint);
+            if let Some(required) = required {
+                line += &format!(" {required}");
             }
             lines.push(line);
         }
+
+        lines.append(&mut not_null_lines);
 
         let all = if partition { "true" } else { "false" };
         for row in wire.query(CONSTRAINTS, &[self.id, all]).await? {
@@ -607,7 +736,8 @@ select pg_catalog.pg_get_indexdef(c.oid),
         where k.conindid = c.oid and k.contype in ('p', 'u', 'x')),
     pg_catalog.obj_description(c.oid, 'pg_class') is not null,
     pg_catalog.format('COMMENT ON INDEX %s IS %L', c.oid::regclass,
-        pg_catalog.obj_description(c.oid, 'pg_class'))
+        pg_catalog.obj_description(c.oid, 'pg_class')),
+    c.oid
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 where n.nspname = $1 and c.relname = $2 and c.relkind in ('i', 'I')";
@@ -615,10 +745,13 @@ where n.nspname = $1 and c.relname = $2 and c.relkind in ('i', 'I')";
 async fn index(wire: &mut Wire, object: &ObjectPath) -> Result<Script, Error> {
     let names = [object.schema.as_str(), object.name.as_str()];
     let found = one(wire, INDEX, &names).await?;
-    let [definition, constraint, commented, comment] = found.ok_or_else(|| not_found(object))?;
+    let [definition, constraint, commented, comment, id] =
+        found.ok_or_else(|| not_found(object))?;
     let mut script = Script::default();
     // An index behind a constraint is only created again by the constraint.
     script.add(text(constraint.or(definition)));
+    let targets = INDEX_TARGETS.replace("i.indrelid = $1::oid", "i.indexrelid = $1::oid");
+    script.add_rows(wire.query(&targets, &[&text(id)]).await?);
     if flag(commented) {
         script.add(text(comment));
     }
@@ -799,7 +932,13 @@ select ' AS ' || pg_catalog.format_type(t.typbasetype, t.typtypmod)
         then ' COLLATE ' || t.typcollation::regcollation else '' end
     || coalesce(' DEFAULT ' || pg_catalog.pg_get_expr(t.typdefaultbin, 0),
         ' DEFAULT ' || pg_catalog.quote_literal(t.typdefault), '')
-    || case when t.typnotnull then ' NOT NULL' else '' end
+    || case when t.typnotnull then
+        -- With a name since version 17.
+        coalesce((select pg_catalog.format(' CONSTRAINT %I', k.conname)
+            from pg_catalog.pg_constraint k
+            where k.contypid = t.oid and k.contype = 'n'
+                and k.conname <> t.typname || '_not_null'), '')
+        || ' NOT NULL' else '' end
     || coalesce((select pg_catalog.string_agg(pg_catalog.format(E'\\n    CONSTRAINT %I %s',
             k.conname, pg_catalog.pg_get_constraintdef(k.oid)), '' order by k.conname)
         from pg_catalog.pg_constraint k
@@ -814,6 +953,14 @@ select pg_catalog.format('ALTER DOMAIN %s ADD CONSTRAINT %I %s', k.contypid::reg
     pg_catalog.pg_get_constraintdef(k.oid))
 from pg_catalog.pg_constraint k
 where k.contypid = $1::oid and k.contype = 'c' and not k.convalidated
+order by k.conname";
+
+const DOMAIN_COMMENTS: &str = "\
+select pg_catalog.format('COMMENT ON CONSTRAINT %I ON DOMAIN %s IS %L', k.conname,
+    k.contypid::regtype, d.description)
+from pg_catalog.pg_description d
+join pg_catalog.pg_constraint k on k.oid = d.objoid
+where d.classoid = 'pg_catalog.pg_constraint'::regclass and k.contypid = $1::oid
 order by k.conname";
 
 /// `to_jsonb` because the name of the multirange is only there since version 14.
@@ -861,6 +1008,7 @@ async fn a_type(wire: &mut Wire, object: &ObjectPath) -> Result<Script, Error> {
             let rest = list(wire.query(DOMAIN, &[&id]).await?, "");
             script.add(format!("CREATE DOMAIN {name}{rest}"));
             script.add_rows(wire.query(DOMAIN_LATER, &[&id]).await?);
+            script.add_rows(wire.query(DOMAIN_COMMENTS, &[&id]).await?);
         }
         "r" => {
             let options = list(wire.query(RANGE, &[&id]).await?, "");

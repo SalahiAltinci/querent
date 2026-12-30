@@ -170,6 +170,7 @@ Rules for every driver:
 - A user who may not read one of the server's own tables gets the rest of the catalog, and a notice with the next statement on that session. The engine loads catalogs over sessions of its own, so today nobody sees this notice there.
 - Texts are UTF-8. When a statement changes `client_encoding`, as old dump files do, the driver sets it back at once and says so in a notice. If that fails, the session is lost.
 - Notifications that arrive between two statements come with the next one.
+- Definitions leave out owners, privileges, security labels, tablespaces, access methods of tables, publications, what an extension owns, and identity sequences that are logged differently from their table. Everything else in the tests is the same as in the output of `pg_dump`.
 
 Each statement of an agent runs as `begin transaction read only`, a query, the statement, `rollback`, `discard all`. The query matters: after it, nothing can make the transaction read-write again. It also looks for the rights that a read-only transaction doesn't stop, and nothing runs if the login is a superuser, has `REPLICATION`, or is a member of `pg_execute_server_program`, `pg_write_server_files` or `pg_read_server_files`, also through other roles. Agents then need a login of their own, which goes into `[agent-login]` of the connection:
 
