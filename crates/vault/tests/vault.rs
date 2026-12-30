@@ -742,8 +742,10 @@ fn removing_and_changes_through_a_link_wait_for_each_other() {
             scope.spawn(|| drop(vault.rename("old", &old, "new").unwrap())),
         ];
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(changes.iter().all(|change| !change.is_finished()));
+        let waiting = changes.each_ref().map(|change| !change.is_finished());
+        // Before the check, or a failure would leave them waiting.
         lock.unlock().unwrap();
+        assert_eq!(waiting, [true; 3]);
     });
     assert_eq!(vault.names().unwrap(), ["linked", "new"]);
 }
