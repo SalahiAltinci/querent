@@ -25,6 +25,7 @@ Every worktree builds into its own `target` folder. Leave `CARGO_TARGET_DIR` uns
 - Give every engine you start, in tests and by hand, its own `QUERENT_STATE_DIR` and `QUERENT_CONFIG_DIR` in a temporary folder. Otherwise all worktrees, and the user, share one engine. Keep these paths short: a socket path has at most 104 bytes on macOS.
 - Docker also holds containers, images and volumes of other projects. Touch only those of the compose project `querent`, and never prune.
 - Stop the programs you started, by process id. Never kill by name.
+- Read only the repository, the folders your brief names, your own temporary folder, `~/.cargo/registry` and the Rust toolchain. Never start `find`, `grep -r`, `rg`, `du` or `mdfind` at `/`, `/Users` or the home folder: macOS then asks the user for access to their private folders, also when the results leave these out.
 - Don't install anything outside the repository.
 - Don't download anything over 200 MB, such as database images, unless your brief allows it. Leave that part out and name it in your report.
 - Neovim 0.13 is installed. Start it with `--clean` and with `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` in a temporary folder, so that you never touch the user's own files.
