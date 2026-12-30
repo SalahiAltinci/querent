@@ -66,7 +66,7 @@ Host, user and password always travel together. No code path combines a password
 - These variables hold absolute paths, because the engine runs in another folder than its clients. An engine keeps the environment it was started with.
 - A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides. The lock file stays when the engine ends.
 - macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
-- The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates: `tokio-postgres`, for one, logs every statement.
+- The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates, because some database libraries log every statement.
 - The engine accepts only peers with its own user id, and clients refuse an engine of another user.
 - Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
 - A statement that ignores cancelling for 30 seconds loses its connection.
@@ -151,11 +151,28 @@ Rules for every driver:
 
 1. `run` gets exactly one statement and must refuse more than one, also when the text hides the second one.
 2. Rows go out in batches through the bounded channel. A driver never collects the whole result.
-3. At `limits.rows` the driver stops sending. With `limits.may_write` it lets the statement finish and drops the extra rows, because cancelling would undo the write. Otherwise it cancels the rest. Drivers don't look at the SQL for this: the engine asks `querent-sql`, where an unknown statement counts as a write, and says false for sessions that can't write anyway. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
+3. At `limits.rows` the driver stops sending. With `limits.may_write` it lets the statement finish and drops the extra rows, because cancelling would undo the write. Otherwise it cancels the rest, but never in a way that makes the user's open transaction fail. Drivers don't look at the SQL for this: the engine asks `querent-sql`, where an unknown statement counts as a write, and says false for sessions that can't write anyway. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
 4. A cancelled or timed out statement leaves the session usable, or marks it as lost. The driver enforces `limits.time`. The engine repeats a request to cancel until `run` returns, because the first one can arrive before the statement does. It starts nothing else on the session before the last request is through.
 5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
 6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user.
+
+### PostgreSQL
+
+- The driver speaks the protocol itself, with the messages and the password exchange of the `postgres-protocol` crate. `tokio-postgres` hides the transaction state and the tag of a finished command, and has no text results together with their types.
+- The server parses each statement on its own before it runs, and refuses a text with several. Nothing of the caller is ever sent as a simple query, which could hold more than one. Only unnamed statements are used, so PgBouncer works in transaction mode.
+- A read in the user's open transaction gets its rows in portions, so that it can end at the limit without an error. Everywhere else the rest is cancelled.
+- `commit` in a failed transaction rolls back, and the server reports that as a success. The driver makes it an error.
+- `copy ... from stdin` and `copy ... to stdout` are refused as `unsupported`.
+- Each statement of an agent runs as `begin transaction read only`, a query, the statement, `rollback`, `discard all`. The query matters: after it, nothing can make the transaction read-write again. A second time limit in the server ends the statement if the engine dies.
+- With `access = "read-only"`, a statement of the user outside of a transaction runs the same way, but ends with `commit`, so that `set` lasts. Transactions of the user are made read-only again before each statement.
+
+What an agent can still do, because a rollback doesn't undo it or it isn't a write for PostgreSQL:
+
+- As any user: end or cancel other sessions of the same database user, also the user's own. Lock tables that it could write to, and take advisory locks, until its statement ends. Write through `dblink`, where that is installed and the agent knows a password or has a user mapping. Functions in other languages than SQL and PL/pgSQL can do whatever they were written for. What a foreign table does on the other server depends on its wrapper; `postgres_fdw` rolls back there too.
+- As a superuser also: run programs and write files on the server (`copy ... to program`, `copy ... to '/file'`), read files and password hashes, end every session, drop replication slots and move them forward, reset statistics, reload the configuration. The read-only transaction only stops a superuser from changing tables, sequences and other objects.
+
+So agents should have a user of their own (`agent-login`) that is no superuser and may only read. It also keeps them away from the user's sessions.
 
 ## Catalog
 

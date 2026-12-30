@@ -1,0 +1,344 @@
+//! A session: what surrounds a statement so that it obeys the time limit and can't write where
+//! it must not.
+//!
+//! In a session for an agent, every statement runs between `begin transaction read only` and
+//! `rollback`. A transaction that is read-only can be made read-write again as long as no query
+//! has run in it, so a query always runs first. After the rollback, `discard all` removes what a
+//! rollback leaves behind, such as advisory locks.
+//!
+//! In a session of the user with `access = "read-only"`, a statement outside of a transaction
+//! runs in the same way, but with a commit, so that `set` lasts. Before each statement in a
+//! transaction of the user, that transaction is made read-only.
+
+use std::{pin::pin, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use querent_core::{
+    Access, Cancel, Error, ErrorKind, Limits, Notice, Output, Purpose, Session, Summary,
+    TransactionState,
+    catalog::{Catalog, ObjectPath},
+};
+use tokio::{
+    runtime::Handle,
+    sync::mpsc,
+    time::{Instant, sleep, timeout},
+};
+
+use crate::{
+    connect::Canceler,
+    error::{CANCELLED, not_run},
+    statement::{self, Ending},
+    wire::Wire,
+    words::{first_word, first_words},
+};
+
+/// Time between two requests to cancel a statement that has taken too long.
+const CANCEL_AGAIN: Duration = Duration::from_millis(500);
+/// After this long without an effect the connection is given up.
+const CANCEL_PATIENCE: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A request to cancel can hit what the driver does after a statement. Then it tries again.
+const ATTEMPTS: usize = 5;
+
+/// Returns `on` if the transaction is read-only. That it is a query matters too: after it, the
+/// transaction can't become read-write any more.
+const LOCK_READ_ONLY: &str = "select pg_catalog.current_setting('transaction_read_only')";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ReadWrite,
+    /// The user's own session with a profile that only allows reading.
+    ReadOnly,
+    Agent,
+}
+
+pub struct PostgresSession {
+    wire: Wire,
+    canceler: Arc<Canceler>,
+    mode: Mode,
+    /// Stays true when a call is dropped before it has ended.
+    busy: bool,
+}
+
+impl PostgresSession {
+    pub fn new(wire: Wire, canceler: Canceler, purpose: Purpose, access: Access) -> Self {
+        Self {
+            wire,
+            canceler: Arc::new(canceler),
+            mode: match (purpose, access) {
+                (Purpose::Agent, _) => Mode::Agent,
+                (Purpose::User, Access::ReadOnly) => Mode::ReadOnly,
+                (Purpose::User, Access::ReadWrite) => Mode::ReadWrite,
+            },
+            busy: false,
+        }
+    }
+
+    async fn guarded(
+        &mut self,
+        text: &str,
+        limits: Limits,
+        output: &mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        match (self.mode, self.wire.state) {
+            (Mode::ReadWrite, state) => {
+                let ending = Ending::outside(state);
+                self.statement(text, limits, ending, output).await
+            }
+            (Mode::Agent, _) => {
+                refuse_transaction_control(text)?;
+                self.begin_read_only(limits.time).await?;
+                let result = self.statement(text, limits, Ending::Cancel, output).await;
+                self.clean_up(&["rollback", "discard all"]).await;
+                if result.is_ok() && first_word(text) == "set" {
+                    let _ = output.send(Output::Notice(set_has_no_effect())).await;
+                }
+                result
+            }
+            (Mode::ReadOnly, TransactionState::Failed) => {
+                self.statement(text, limits, Ending::Suspend, output).await
+            }
+            // It can't write by itself, and has to stay open.
+            (Mode::ReadOnly, TransactionState::Idle)
+                if matches!(first_word(text).as_str(), "begin" | "start") =>
+            {
+                self.statement(text, limits, Ending::Cancel, output).await
+            }
+            (Mode::ReadOnly, TransactionState::Idle) => {
+                self.begin_read_only(None).await?;
+                let mut result = self.statement(text, limits, Ending::Cancel, output).await;
+                if result.is_ok() && self.wire.state == TransactionState::Open {
+                    let committed = self.wire.simple(&["commit"]).await;
+                    result = committed.and(result);
+                }
+                if self.wire.state != TransactionState::Idle {
+                    self.clean_up(&["rollback"]).await;
+                }
+                result
+            }
+            (Mode::ReadOnly, TransactionState::Open) => {
+                self.wire
+                    .simple(&["set transaction read only"])
+                    .await
+                    .map_err(not_run)?;
+                // The settings of a transaction can only change before its first query.
+                if first_word(text) != "set" {
+                    self.lock_read_only(&[LOCK_READ_ONLY]).await?;
+                }
+                self.statement(text, limits, Ending::Suspend, output).await
+            }
+        }
+    }
+
+    async fn begin_read_only(&mut self, time: Option<Duration>) -> Result<(), Error> {
+        // The driver watches the time itself. This is for the case that the engine dies, because
+        // the server would go on without anybody to stop it.
+        let backstop = time.map(|time| {
+            let time = time.saturating_add(Duration::from_secs(5)).as_millis();
+            // The server accepts no more, which is 24 days.
+            format!(
+                "set local statement_timeout = {}",
+                time.min(i32::MAX as u128)
+            )
+        });
+        let mut statements = vec!["begin transaction read only"];
+        statements.extend(backstop.as_deref());
+        statements.push(LOCK_READ_ONLY);
+        let begun = self.lock_read_only(&statements).await;
+        if begun.is_err() {
+            self.clean_up(&["rollback"]).await;
+        }
+        begun
+    }
+
+    /// Runs the statements, of which the last one is `LOCK_READ_ONLY`, and believes only the
+    /// server that nothing can be written now.
+    async fn lock_read_only(&mut self, statements: &[&str]) -> Result<(), Error> {
+        let rows = self.wire.simple(statements).await.map_err(not_run)?;
+        let read_only = rows
+            .last()
+            .and_then(|row| row.first())
+            .is_some_and(|value| value.as_deref() == Some("on"));
+        if read_only && self.wire.state == TransactionState::Open {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::Internal,
+                "the transaction could not be made read-only, so the statement was not run",
+            ))
+        }
+    }
+
+    async fn statement(
+        &mut self,
+        text: &str,
+        limits: Limits,
+        ending: Ending,
+        output: &mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        statement::run(&mut self.wire, &self.canceler, text, limits, ending, output).await
+    }
+
+    /// Ends the transaction of the driver. If that is impossible the session is lost, because
+    /// the next statement would run in the wrong state.
+    async fn clean_up(&mut self, statements: &[&str]) {
+        for _ in 0..ATTEMPTS {
+            if self.wire.lost {
+                return;
+            }
+            let done = self.wire.simple(statements).await.is_ok();
+            if done && self.wire.state == TransactionState::Idle {
+                return;
+            }
+        }
+        self.wire.lost = true;
+    }
+}
+
+/// These would only confuse an agent, whose transactions the driver controls. The exception is
+/// `prepare transaction`, which would even outlive the rollback and keep its locks.
+fn refuse_transaction_control(text: &str) -> Result<(), Error> {
+    let words = first_words(text, 2);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words[..] {
+        [
+            "begin" | "start" | "commit" | "end" | "rollback" | "abort" | "savepoint" | "release",
+            ..,
+        ]
+        | ["prepare", "transaction"] => Err(Error::new(
+            ErrorKind::ReadOnly,
+            "sessions of agents have no transactions of their own: every statement runs in a \
+             read-only transaction that is rolled back",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn set_has_no_effect() -> Notice {
+    Notice {
+        severity: "WARNING".to_owned(),
+        code: None,
+        message: "in sessions of agents, settings end with the statement that makes them"
+            .to_owned(),
+        detail: None,
+        hint: None,
+    }
+}
+
+/// Waits for the end of a statement and cancels it when the time is up. Nothing comes back when
+/// the statement ignores that.
+async fn in_time(
+    work: impl Future<Output = Result<Summary, Error>>,
+    time: Option<Duration>,
+    canceler: &Canceler,
+) -> Option<Result<Summary, Error>> {
+    let mut work = pin!(work);
+    let Some(time) = time else {
+        return Some(work.await);
+    };
+    if let Ok(result) = timeout(time, &mut work).await {
+        return Some(result);
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < CANCEL_PATIENCE {
+        // The first request can come before the statement. Waiting for the end of each one
+        // makes sure that none of them hits the next statement.
+        let _ = canceler.cancel().await;
+        if let Ok(result) = timeout(CANCEL_AGAIN, &mut work).await {
+            return Some(result.map_err(|error| too_long(error, time)));
+        }
+    }
+    None
+}
+
+fn too_long(error: Error, time: Duration) -> Error {
+    if error.code.as_deref() != Some(CANCELLED) {
+        return error;
+    }
+    Error {
+        kind: ErrorKind::Timeout,
+        message: format!(
+            "the statement was cancelled because it took longer than {} seconds",
+            time.as_secs_f64()
+        ),
+        ..error
+    }
+}
+
+#[async_trait]
+impl Session for PostgresSession {
+    async fn run(
+        &mut self,
+        statement: &str,
+        limits: Limits,
+        output: mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        self.busy = true;
+        let canceler = Arc::clone(&self.canceler);
+        let work = self.guarded(statement, limits, &output);
+        let result = in_time(work, limits.time, &canceler).await;
+        let Some(result) = result else {
+            // Still busy, so dropping the session asks once more.
+            self.wire.lost = true;
+            return Err(Error::new(
+                ErrorKind::Lost,
+                "the statement took too long and did not react to cancelling, so its connection \
+                 was given up. Whether it took effect is unknown",
+            ));
+        };
+        self.busy = false;
+        result
+    }
+
+    fn canceler(&self) -> Arc<dyn Cancel> {
+        Arc::clone(&self.canceler) as Arc<dyn Cancel>
+    }
+
+    fn transaction(&self) -> TransactionState {
+        if self.wire.lost {
+            // The server rolls back what was open.
+            return TransactionState::Idle;
+        }
+        self.wire.state
+    }
+
+    fn is_lost(&self) -> bool {
+        self.wire.lost
+    }
+
+    async fn catalog(&mut self) -> Result<Catalog, Error> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "the PostgreSQL driver can't list objects yet",
+        ))
+    }
+
+    async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "the PostgreSQL driver can't show definitions yet",
+        ))
+    }
+
+    async fn close(mut self: Box<Self>) {
+        let _ = timeout(CLOSE_TIMEOUT, self.wire.close()).await;
+    }
+}
+
+impl Drop for PostgresSession {
+    /// The server notices the end of the connection only when it wants to send something. Until
+    /// then a long statement would go on and keep its locks.
+    fn drop(&mut self) {
+        if !self.busy {
+            return;
+        }
+        if let Ok(runtime) = Handle::try_current() {
+            let canceler = Arc::clone(&self.canceler);
+            runtime.spawn(async move {
+                let _ = canceler.cancel().await;
+                sleep(CANCEL_AGAIN).await;
+                let _ = canceler.cancel().await;
+            });
+        }
+    }
+}

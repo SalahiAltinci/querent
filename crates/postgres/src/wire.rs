@@ -1,0 +1,233 @@
+//! One connection, message by message. It speaks the protocol of PostgreSQL itself, because
+//! `tokio-postgres` hides what the rules for drivers need: text for every value together with
+//! its type, the transaction state that the server reports, and the tag of a finished command.
+//!
+//! Every statement uses the unnamed prepared statement and portal, from parsing to running in one
+//! go. So nothing is left behind in the server, and a pooler such as PgBouncer can hand the next
+//! statement to another server connection.
+
+use bytes::BytesMut;
+use fallible_iterator::FallibleIterator;
+use postgres_protocol::{
+    IsNull,
+    message::{
+        backend::{DataRowBody, Message},
+        frontend,
+    },
+};
+use querent_core::{Error, ErrorKind, TransactionState};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::error::Report;
+
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Stream for T {}
+
+pub type TextRow = Vec<Option<String>>;
+
+pub struct Wire {
+    stream: Box<dyn Stream>,
+    input: BytesMut,
+    pub output: BytesMut,
+    pub state: TransactionState,
+    pub lost: bool,
+    /// Before that, errors that end the connection explain why nobody was let in.
+    pub signed_in: bool,
+}
+
+impl Wire {
+    pub fn new(stream: Box<dyn Stream>) -> Self {
+        Self {
+            stream,
+            input: BytesMut::with_capacity(16 * 1024),
+            output: BytesMut::new(),
+            state: TransactionState::Idle,
+            lost: false,
+            signed_in: false,
+        }
+    }
+
+    /// Sends what has been written to `output`.
+    pub async fn send(&mut self) -> Result<(), Error> {
+        let written = match self.stream.write_all(&self.output).await {
+            Ok(()) => self.stream.flush().await,
+            error => error,
+        };
+        self.output.clear();
+        let Err(error) = written else {
+            return Ok(());
+        };
+        // The server may have said goodbye before, which explains more than a broken pipe.
+        loop {
+            match self.receive().await {
+                Ok(_) => {}
+                Err(goodbye) if goodbye.code.is_some() => return Err(goodbye),
+                Err(_) => return Err(self.broken(&error.to_string())),
+            }
+        }
+    }
+
+    /// The next message. An error means that the connection is lost. Nothing is lost when the
+    /// future is dropped.
+    pub async fn receive(&mut self) -> Result<Message, Error> {
+        loop {
+            if let Some(message) = self.received()? {
+                return Ok(message);
+            }
+            match self.stream.read_buf(&mut self.input).await {
+                Ok(0) => return Err(self.broken("the server has closed it")),
+                Ok(_) => {}
+                Err(error) => return Err(self.broken(&error.to_string())),
+            }
+        }
+    }
+
+    /// The next message, if all of it has already arrived.
+    pub fn received(&mut self) -> Result<Option<Message>, Error> {
+        loop {
+            let message = match Message::parse(&mut self.input) {
+                Ok(message) => message,
+                Err(error) => return Err(self.broken(&error.to_string())),
+            };
+            match message {
+                Some(Message::ParameterStatus(_)) => {}
+                Some(Message::ReadyForQuery(body)) => {
+                    self.state = match body.status() {
+                        b'T' => TransactionState::Open,
+                        b'E' => TransactionState::Failed,
+                        _ => TransactionState::Idle,
+                    };
+                    return Ok(Some(Message::ReadyForQuery(body)));
+                }
+                Some(Message::ErrorResponse(body)) => {
+                    let report = Report::read(body.fields());
+                    if self.signed_in && report.is_fatal() {
+                        self.lost = true;
+                        let error = report.into_error();
+                        return Err(Error {
+                            kind: ErrorKind::Lost,
+                            message: format!(
+                                "the database ended the connection: {}",
+                                error.message
+                            ),
+                            position: None,
+                            ..error
+                        });
+                    }
+                    return Ok(Some(Message::ErrorResponse(body)));
+                }
+                message => return Ok(message),
+            }
+        }
+    }
+
+    fn broken(&mut self, reason: &str) -> Error {
+        self.lost = true;
+        Error::new(
+            ErrorKind::Lost,
+            format!("the connection to the database broke: {reason}"),
+        )
+    }
+
+    /// Runs statements of the driver one after the other, without waiting in between. Each is a
+    /// message of its own, so an error in one doesn't keep the next from running. Returns the
+    /// rows of all, or the first error.
+    pub async fn simple(&mut self, statements: &[&str]) -> Result<Vec<TextRow>, Error> {
+        for statement in statements {
+            frontend::query(statement, &mut self.output).map_err(|error| unsendable(&error))?;
+        }
+        self.send().await?;
+        self.answers(statements.len()).await
+    }
+
+    /// Runs one query of the driver with texts for `$1` and so on.
+    pub async fn query(&mut self, sql: &str, values: &[&str]) -> Result<Vec<TextRow>, Error> {
+        self.write_statement(sql, values)?;
+        frontend::execute("", 0, &mut self.output).map_err(|error| unsendable(&error))?;
+        frontend::sync(&mut self.output);
+        self.send().await?;
+        self.answers(1).await
+    }
+
+    /// Writes the messages that parse a statement and make it ready to run, with text results.
+    pub fn write_statement(&mut self, sql: &str, values: &[&str]) -> Result<(), Error> {
+        let written = frontend::parse("", sql, [], &mut self.output).and_then(|()| {
+            frontend::bind(
+                "",
+                "",
+                [],
+                values,
+                |value, buffer| {
+                    buffer.extend_from_slice(value.as_bytes());
+                    Ok(IsNull::No)
+                },
+                [],
+                &mut self.output,
+            )
+            .map_err(|_| std::io::Error::other("a value is too long"))
+        });
+        written.map_err(|error| {
+            self.output.clear();
+            unsendable(&error)
+        })
+    }
+
+    async fn answers(&mut self, mut count: usize) -> Result<Vec<TextRow>, Error> {
+        let mut rows = Vec::new();
+        let mut failure = None;
+        while count > 0 {
+            match self.receive().await? {
+                Message::DataRow(row) => {
+                    rows.push(text_row(&row).inspect_err(|_| self.lost = true)?);
+                }
+                Message::ErrorResponse(body) if failure.is_none() => {
+                    failure = Some(Error {
+                        // It would point into a text that nobody else knows.
+                        position: None,
+                        ..Report::read(body.fields()).into_error()
+                    });
+                }
+                Message::ReadyForQuery(_) => count -= 1,
+                _ => {}
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(rows),
+        }
+    }
+
+    /// Says goodbye and waits until the server has ended its side, and with it the transaction.
+    pub async fn close(&mut self) {
+        self.output.clear();
+        frontend::terminate(&mut self.output);
+        if self.send().await.is_ok() {
+            while self.receive().await.is_ok() {}
+        }
+    }
+}
+
+/// A text that doesn't fit into a message.
+pub fn unsendable(error: &std::io::Error) -> Error {
+    Error::new(
+        ErrorKind::Statement,
+        format!("the statement can't be sent, so nothing was run: {error}"),
+    )
+}
+
+pub fn unreadable(error: &std::io::Error) -> Error {
+    Error::new(
+        ErrorKind::Internal,
+        format!("an answer of the database can't be read: {error}"),
+    )
+}
+
+fn text_row(row: &DataRowBody) -> Result<TextRow, Error> {
+    row.ranges()
+        .map(|range| {
+            Ok(range.map(|range| String::from_utf8_lossy(&row.buffer()[range]).into_owned()))
+        })
+        .collect()
+        .map_err(|error| unreadable(&error))
+}

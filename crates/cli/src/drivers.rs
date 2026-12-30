@@ -3,12 +3,8 @@
 use std::sync::Arc;
 
 use querent_core::{Driver, demo::DemoDriver};
-// Until the list below names its driver.
-use querent_postgres as _;
+use querent_postgres::PostgresDriver;
 
 pub fn all() -> Vec<Arc<dyn Driver>> {
-    vec![
-        Arc::new(DemoDriver),
-        // One line for each driver, for example `Arc::new(querent_postgres::PostgresDriver),`.
-    ]
+    vec![Arc::new(DemoDriver), Arc::new(PostgresDriver)]
 }
