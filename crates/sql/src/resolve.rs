@@ -35,7 +35,7 @@ impl Columns {
     }
 
     /// Whether a name that isn't in the list certainly doesn't exist.
-    fn is_known(&self) -> bool {
+    pub fn is_known(&self) -> bool {
         self.complete && self.list.iter().all(|column| !column.key.is_empty())
     }
 }

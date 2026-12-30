@@ -53,6 +53,10 @@ pub(crate) struct Lexer<'a> {
     pub reach: usize,
     /// Whether `\'` in an ordinary string is a quote. Servers can be set to the other way.
     pub backslash: bool,
+    /// Whether `"` surrounds a name. In MySQL it is a string, unless the server is set to this.
+    pub quoted_names: bool,
+    /// Nothing behind here ends a `$$`, so nobody has to look again.
+    no_dollars: bool,
 }
 
 pub(crate) fn is_word_start(byte: u8) -> bool {
@@ -81,6 +85,8 @@ impl<'a> Lexer<'a> {
             pos: start,
             reach: start,
             backslash: dialect == Dialect::Mysql,
+            quoted_names: dialect != Dialect::Mysql,
+            no_dollars: false,
         }
     }
 
@@ -133,7 +139,7 @@ impl<'a> Lexer<'a> {
             b'#' if dialect == Dialect::Mysql => (Kind::LineComment, self.line_comment()),
             b'/' if self.rest_starts_with(b"/*") => self.block_comment(),
             b'\'' => (Kind::String, self.string(self.backslash)),
-            b'"' if dialect == Dialect::Mysql => (Kind::String, self.quoted(b'"', self.backslash)),
+            b'"' if !self.quoted_names => (Kind::String, self.quoted(b'"', self.backslash)),
             b'"' => (Kind::Quoted, self.quoted(b'"', false)),
             b'`' if matches!(dialect, Dialect::Mysql | Dialect::Sqlite) => {
                 (Kind::Quoted, self.quoted(b'`', false))
@@ -143,6 +149,11 @@ impl<'a> Lexer<'a> {
                 (Kind::Quoted, closed)
             }
             b'$' if dialect == Dialect::Postgres => self.dollar(),
+            // The body of a function in another language, since version 9.
+            b'$' if dialect == Dialect::Mysql && self.dollar_quote_ends() => {
+                self.pos += 2;
+                (Kind::String, self.until(b"$$"))
+            }
             b'$' if self.peek(1).is_some_and(|b| b == b'$' || is_word_start(b)) => {
                 // `$if` in Oracle, a parameter in SQLite, a name in MySQL.
                 self.pos += 1;
@@ -166,7 +177,9 @@ impl<'a> Lexer<'a> {
                 }
                 match self.peek(0) {
                     Some(mark @ (b'\'' | b'"' | b'`')) => {
-                        return (Kind::Param, self.quoted(mark, false));
+                        // The part behind `@` follows the rules of what it looks like.
+                        let string = mark == b'\'' || (mark == b'"' && !self.quoted_names);
+                        return (Kind::Param, self.quoted(mark, string && self.backslash));
                     }
                     _ => {
                         while self
@@ -328,6 +341,19 @@ impl<'a> Lexer<'a> {
         (Kind::String, self.until(tag))
     }
 
+    /// Whether here is a `$$` with a partner. In MySQL it is a name otherwise.
+    fn dollar_quote_ends(&mut self) -> bool {
+        if self.no_dollars || !self.rest_starts_with(b"$$") {
+            return false;
+        }
+        let mut ahead = self.clone();
+        ahead.pos += 2;
+        let found = ahead.until(b"$$");
+        self.reach = self.reach.max(ahead.reach);
+        self.no_dollars = !found;
+        found
+    }
+
     fn is_parameter(&mut self) -> bool {
         let before = self.pos.checked_sub(1).map(|at| self.bytes[at]);
         // `a[1:n]` and `x::text`, and the label in `again:loop`.
@@ -374,7 +400,17 @@ impl<'a> Lexer<'a> {
             && self.peek(2).is_some_and(|byte| byte.is_ascii_hexdigit())
         {
             self.word_rest();
-            return Kind::Number;
+            // `0x1g` is a name in MySQL.
+            let digits = &self.bytes[start + 2..self.pos];
+            let number = match self.bytes[start + 1] {
+                b'x' => digits.iter().all(u8::is_ascii_hexdigit),
+                b'b' => digits.iter().all(|digit| matches!(digit, b'0' | b'1')),
+                _ => false,
+            };
+            return match self.dialect {
+                Dialect::Mysql if !number => Kind::Word,
+                _ => Kind::Number,
+            };
         }
         let digits = |lexer: &mut Self| {
             while lexer
@@ -529,6 +565,9 @@ mod tests {
             (Postgres, "1--1\n2", "n<1> c<--1> n<2>"),
             (Postgres, "--a\rb", "c<--a> w<b>"),
             (Mysql, "1--1", "n<1> - - n<1>"),
+            (Mysql, "0x1f 0b1 0x1g 0b2", "n<0x1f> n<0b1> w<0x1g> w<0b2>"),
+            (Mysql, r"@'a\'b' @`a\`", r"p<@'a\'b'> p<@`a\`>"),
+            (Sqlite, r"@'a\'", r"p<@'a\'>"),
             (Mysql, "1-- 1", "n<1> c<-- 1>"),
             (Mysql, "a#b\nc", "w<a> c<#b> w<c>"),
             (Oracle, "a#b", "w<a#b>"),
@@ -550,6 +589,7 @@ mod tests {
             ),
             (Postgres, "$$a;$b$c$$ x", "s<$$a;$b$c$$> w<x>"),
             (Postgres, "$a1$ $$ $a1$", "s<$a1$ $$ $a1$>"),
+            (Mysql, "$$a;b$$ $a $$", "s<$$a;b$$> w<$a> w<$$>"),
             (Postgres, "$1a $1 $ a$b$c", "p<$1> w<a> p<$1> $ w<a$b$c>"),
             (Postgres, "$a$ $A$", "s<$a$ $A$>…"),
             (

@@ -14,7 +14,7 @@ use querent_core::{DatabaseKind, StatementClass};
 
 use crate::{
     Dialect,
-    parse::{From, parse},
+    parse::{From, Name, Parsed, parse},
     resolve::Resolver,
     split,
     token::{Kind, Lexer, Token},
@@ -36,21 +36,66 @@ pub fn classify(statement: &str, kind: DatabaseKind) -> StatementClass {
     if statements.len() != 1 {
         return Unknown;
     }
-    let text = statement;
     let demo = kind == DatabaseKind::Demo;
-    let class = Words::new(text, dialect, demo, false).map_or(Unknown, |words| words.statement());
-    if class == Read && dialect == Dialect::Oracle && has_hidden_call(text) {
-        return Unknown;
-    }
-    if class != Read || !text.contains('\\') {
+    let mut readings = readings(dialect).into_iter();
+    let words = |reading| Words::new(statement, dialect, demo, reading);
+    let class = match readings.next().map(words) {
+        Some(Ok(words)) => words.statement(),
+        _ => return Unknown,
+    };
+    if class != Read {
         return class;
     }
-    // Servers can be set to the other meaning of `\'` in a string. Then the text has to be
-    // harmless too, or it is nothing that the server would run.
-    match Words::new(text, dialect, demo, true) {
-        Some(other) if other.statement() != Read => Unknown,
-        _ => Read,
+    if dialect == Dialect::Oracle && has_hidden_call(statement) {
+        return Unknown;
     }
+    // They differ in nothing else.
+    if !statement.contains('\\') {
+        return Read;
+    }
+    let harmless = readings.all(|reading| match words(reading) {
+        Ok(words) => words.statement() == Read,
+        // The server refuses it as a whole.
+        Err(Oddity::OpenQuote) => true,
+        Err(Oddity::Other) => false,
+    });
+    if harmless { Read } else { Unknown }
+}
+
+/// How a server reads quotes, which its settings decide.
+#[derive(Clone, Copy)]
+struct Reading {
+    backslash: bool,
+    quoted_names: bool,
+}
+
+/// All that a server can be set to, the usual one first. A statement has to be harmless in each,
+/// because the text doesn't show which one it meets.
+fn readings(dialect: Dialect) -> Vec<Reading> {
+    let all = |backslashes: &[bool], quoted_names: &[bool]| {
+        let pairs = backslashes.iter().flat_map(|&backslash| {
+            quoted_names.iter().map(move |&quoted_names| Reading {
+                backslash,
+                quoted_names,
+            })
+        });
+        pairs.collect()
+    };
+    match dialect {
+        // `sql_mode` with `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`.
+        Dialect::Mysql => all(&[true, false], &[false, true]),
+        // `standard_conforming_strings`
+        Dialect::Postgres => all(&[false, true], &[true]),
+        Dialect::Oracle | Dialect::Sqlite => all(&[false], &[true]),
+    }
+}
+
+/// Why a text can't be read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Oddity {
+    /// A quote without an end, in a text with a single statement.
+    OpenQuote,
+    Other,
 }
 
 /// Whether a name can only be a function: `select wipe from dual` calls one in Oracle.
@@ -58,25 +103,56 @@ fn has_hidden_call(text: &str) -> bool {
     let mut lexer = Lexer::new(text, 0, Dialect::Oracle);
     let tokens = std::iter::from_fn(|| lexer.next()).filter(|token| !token.is_comment());
     let parsed = parse(text, tokens.collect(), Dialect::Oracle);
+    // Whatever the parser stepped over could be one.
+    if parsed.unread {
+        return true;
+    }
     let resolver = Resolver::new(&parsed, None, Dialect::Oracle);
-    parsed
-        .columns
-        .iter()
-        .any(|column| match column.path.as_slice() {
+    // Whether a source could have the column. Tables can have any.
+    let has = |scope: usize, number: usize, name: &Name| {
+        if is_dual(&parsed.scopes[scope].sources[number].from) {
+            return name.key == "DUMMY";
+        }
+        let columns = resolver.columns(scope, number);
+        !columns.is_known() || columns.find(&name.key).is_some()
+    };
+    parsed.columns.iter().any(|column| {
+        const HARMLESS: [&str; 3] = ["DBTIMEZONE", "SESSIONTIMEZONE", "UID"];
+        match column.path.as_slice() {
+            [] => false,
             [name] => {
-                // Without a table that could have it.
-                let mut sources = resolver
-                    .scopes(column.scope)
-                    .flat_map(|scope| &parsed.scopes[scope].sources);
-                const HARMLESS: [&str; 4] = ["DUMMY", "DBTIMEZONE", "SESSIONTIMEZONE", "UID"];
-                let is_column = HARMLESS.contains(&name.key.as_str()) || resolver.is_hidden(name);
-                !is_column && sources.all(|source| is_dual(&source.from))
+                let is_column = HARMLESS.contains(&name.key.as_str())
+                    || resolver.is_hidden(name)
+                    || visible_scopes(&parsed, column.scope).any(|scope| {
+                        (0..parsed.scopes[scope].sources.len())
+                            .filter(|number| {
+                                scope != column.scope || column.visible.contains(number)
+                            })
+                            .any(|number| has(scope, number, name))
+                    });
+                !is_column
             }
             // `t.a`, `s.t.a`, or `t.a.b` for a part of an object.
-            path => path[..path.len() - 1]
+            path => !path[..path.len() - 1]
                 .iter()
-                .all(|name| resolver.source(column.scope, None, name).is_none()),
-        })
+                .enumerate()
+                .any(|(at, qualifier)| {
+                    resolver
+                        .source(column.scope, None, qualifier)
+                        .is_some_and(|(scope, number)| {
+                            resolver.is_hidden(&path[at + 1]) || has(scope, number, &path[at + 1])
+                        })
+                }),
+        }
+    })
+}
+
+/// The scopes whose tables a column can belong to. A subquery in `from` sees no others.
+fn visible_scopes(parsed: &Parsed, scope: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(scope), |&scope| {
+        let parent = parsed.scopes[scope].parent?;
+        (!parsed.scopes[parent].apart).then_some(parent)
+    })
 }
 
 fn is_dual(from: &From) -> bool {
@@ -97,8 +173,11 @@ const WRITES: [&str; 7] = [
     "insert", "update", "delete", "merge", "upsert", "truncate", "call",
 ];
 
-/// Words that can stand before a parenthesis and that no function can have as its name.
-const NEVER_FUNCTIONS: [&str; 25] = [
+/// Words of the grammar that a parenthesis can follow. Where the database reserves them, no
+/// function has such a name. Where it doesn't, only their place tells.
+const STRUCTURE: [&str; 43] = [
+    "for",
+    "partition",
     "select",
     "as",
     "distinct",
@@ -119,21 +198,48 @@ const NEVER_FUNCTIONS: [&str; 25] = [
     "union",
     "intersect",
     "except",
+    "minus",
     "when",
     "then",
     "else",
     "case",
     "lateral",
+    "join",
+    "is",
+    "like",
+    "between",
+    "escape",
+    "xor",
+    "div",
+    "regexp",
+    "rlike",
+    "offset",
+    "limit",
+    "array",
+    "only",
+    "row",
+    "prior",
 ];
 
-/// Words that connect two values. Without a value in front they are functions: pgTAP has `is()`.
-const INFIX: [&str; 15] = [
-    "join", "is", "like", "ilike", "between", "escape", "xor", "div", "regexp", "rlike", "minus",
-    "offset", "limit", "glob", "overlaps",
-];
+/// Words of the grammar that a function can have as its name. They stand behind a value, where
+/// no function can: pgTAP has a function `is()`.
+fn connects(word: &str, dialect: Dialect) -> bool {
+    use Dialect::{Mysql, Oracle, Postgres, Sqlite};
+    match word {
+        "join" | "overlaps" => matches!(dialect, Postgres | Oracle),
+        "is" | "ilike" => dialect == Postgres,
+        "like" => matches!(dialect, Postgres | Sqlite),
+        "glob" | "regexp" | "match" => dialect == Sqlite,
+        "escape" => matches!(dialect, Postgres | Oracle | Mysql),
+        "offset" => matches!(dialect, Oracle | Mysql | Sqlite),
+        "using" | "when" | "partition" | "subpartition" | "sample" => dialect == Oracle,
+        _ => false,
+    }
+}
 
-/// Not reserved everywhere, but no value either.
-const NO_VALUE: [&str; 13] = [
+/// Not reserved, and all the same more likely to come before a value than to be one. A column of
+/// this name in front of `like (` makes a statement `Unknown`, which does no harm.
+const NO_VALUE: [&str; 34] = [
     "by",
     "sets",
     "set",
@@ -147,20 +253,58 @@ const NO_VALUE: [&str; 13] = [
     "materialized",
     "distinctrow",
     "connect_by_root",
+    "rows",
+    "range",
+    "groups",
+    "when",
+    "then",
+    "else",
+    "case",
+    "using",
+    "escape",
+    "offset",
+    "document",
+    "content",
+    "key",
+    "version",
+    "first",
+    "next",
+    "ref",
+    "scn",
+    "timestamp",
+    "nocycle",
+    "passing",
 ];
 
 impl<'a> Words<'a> {
-    /// `None` when a quote or comment has no end or is something to run.
-    fn new(text: &'a str, dialect: Dialect, demo: bool, other_strings: bool) -> Option<Self> {
+    fn new(text: &'a str, dialect: Dialect, demo: bool, reading: Reading) -> Result<Self, Oddity> {
         let mut lexer = Lexer::new(text, 0, dialect);
-        lexer.backslash ^= other_strings;
-        let mut tokens = Vec::new();
+        lexer.backslash = reading.backslash;
+        lexer.quoted_names = reading.quoted_names;
+        let mut tokens: Vec<Token> = Vec::new();
         while let Some(token) = lexer.next() {
             // `/*!` runs in MySQL, and is a habit nowhere else.
             let executable =
                 token.kind == Kind::Executable || text[token.start..].starts_with("/*!");
-            if !token.closed || executable {
-                return None;
+            // Old servers see a name in `$a$`, new ones the beginning of a string.
+            let dollar = dialect == Dialect::Mysql && text[token.start..].starts_with('$');
+            if executable || dollar {
+                return Err(Oddity::Other);
+            }
+            if !token.closed {
+                // In front of a `;`, the server could already have run something.
+                let alone = !token.is_comment() && !tokens.iter().any(|token| token.is(b';'));
+                return Err(if alone {
+                    Oddity::OpenQuote
+                } else {
+                    Oddity::Other
+                });
+            }
+            // Space that only looks like it, or can't be seen: a part of a name for one database
+            // and the end of it for another.
+            let quoted = matches!(token.kind, Kind::String | Kind::Quoted) || token.is_comment();
+            if !quoted && text[token.start..token.end].contains(is_odd_space) {
+                return Err(Oddity::Other);
             }
             // What ends a line for one database can be a part of the comment for another.
             if token.kind == Kind::LineComment
@@ -168,7 +312,7 @@ impl<'a> Words<'a> {
                 && dialect != Dialect::Postgres
                 && lone_return(&text[token.start..token.end])
             {
-                return None;
+                return Err(Oddity::Other);
             }
             if !token.is_comment() {
                 tokens.push(token);
@@ -184,7 +328,7 @@ impl<'a> Words<'a> {
                 _ => String::new(),
             })
             .collect();
-        Some(Self {
+        Ok(Self {
             text,
             tokens,
             words,
@@ -268,39 +412,45 @@ impl<'a> Words<'a> {
         if self.dialect == Dialect::Oracle {
             return Write;
         }
-        const STATEMENTS: [&str; 8] = [
-            "select", "with", "values", "insert", "update", "delete", "replace", "merge",
+        const STATEMENTS: [&str; 9] = [
+            "select", "with", "values", "table", "insert", "update", "delete", "replace", "merge",
         ];
         let mut runs = false;
         let mut next = at + 1;
-        // Options in front of the statement, also `(analyze, format json)`.
-        while next < self.tokens.len() {
-            let word = self.word(next);
-            if self.is(next, b'(') {
-                let first = self.word(next + 1);
-                if first.is_empty() || matches!(first, "select" | "with" | "values" | "table") {
-                    break;
+        let is_query = |at| {
+            self.is(at, b'(') || matches!(self.word(at), "select" | "with" | "values" | "table")
+        };
+        // `(analyze, format json)`
+        if self.dialect == Dialect::Postgres && self.is(next, b'(') && !is_query(next + 1) {
+            while next < self.tokens.len() && !self.is(next, b')') {
+                match self.word(next) {
+                    // `(analyze false)` counts as well, which is on the safe side.
+                    "analyze" | "analyse" => runs = true,
+                    // `"analyze"` is the option too.
+                    _ if self.tokens[next].kind == Kind::Quoted => return Unknown,
+                    _ => {}
                 }
-            }
-            if STATEMENTS.contains(&word) || (word == "table" && self.dialect != Dialect::Sqlite) {
-                break;
-            }
-            match word {
-                // `(analyze false)` counts as well, which is on the safe side.
-                "analyze" | "analyse" => runs = true,
-                // `into @variable` in MySQL.
-                "create" if runs => return Schema,
-                "into" | "execute" | "create" | "declare" => return Unknown,
-                _ => {}
+                next += 1;
             }
             next += 1;
         }
-        if next >= self.tokens.len() {
-            // `describe orders`, `explain for connection 5`.
-            return match self.dialect {
-                Dialect::Mysql => self.only_reads(at + 1),
-                _ => Unknown,
-            };
+        // Whatever isn't expected in front of the statement could be one of its own.
+        while !is_query(next) && !STATEMENTS.contains(&self.word(next)) {
+            match (self.word(next), self.dialect) {
+                ("analyze", Dialect::Postgres | Dialect::Mysql)
+                | ("analyse", Dialect::Postgres) => runs = true,
+                ("verbose", Dialect::Postgres)
+                | ("query" | "plan", Dialect::Sqlite)
+                | ("extended" | "partitions", Dialect::Mysql) => {}
+                ("format", Dialect::Mysql) if self.is(next + 1, b'=') => next += 2,
+                ("for", Dialect::Mysql) if matches!(self.word(next + 1), "schema" | "database") => {
+                    next += 2;
+                }
+                ("create", Dialect::Postgres) if runs => return Schema,
+                (_, Dialect::Mysql) => return self.describe(next),
+                _ => return Unknown,
+            }
+            next += 1;
         }
         if runs {
             return self.class(next);
@@ -310,6 +460,22 @@ impl<'a> Words<'a> {
             Unknown
         } else {
             Read
+        }
+    }
+
+    /// `describe orders`, `explain for connection 5`
+    fn describe(&self, at: usize) -> StatementClass {
+        let plain = self.tokens[at..].iter().all(|token| {
+            matches!(
+                token.kind,
+                Kind::Word | Kind::Quoted | Kind::String | Kind::Number
+            ) || token.is(b'.')
+        });
+        let into = (at..self.tokens.len()).any(|at| self.word(at) == "into");
+        if plain && !into && at < self.tokens.len() {
+            Read
+        } else {
+            Unknown
         }
     }
 
@@ -390,6 +556,8 @@ impl<'a> Words<'a> {
                     matches!(next, "update" | "share" | "no" | "key")
                 }
                 "lock" => self.word(index + 1) == "in",
+                // `listagg(a, ',' on overflow truncate)`
+                "truncate" if index > 0 && self.word(index - 1) == "overflow" => false,
                 word => !after_dot && WRITES.contains(&word) && !self.is_known_call(index),
             };
             if writes {
@@ -420,10 +588,8 @@ impl<'a> Words<'a> {
 
     fn unknown_call(&self, at: usize) -> bool {
         (at..self.tokens.len()).any(|index| {
-            let name = matches!(self.tokens[index].kind, Kind::Word | Kind::Quoted | Kind::Param)
-                // A string can be a name in MySQL and SQLite.
-                || (self.tokens[index].kind == Kind::String && self.dialect == Dialect::Mysql
-                    && self.text[self.tokens[index].start..].starts_with('"'));
+            // Also a string or a number, which can be a name for some server.
+            let name = !matches!(self.tokens[index].kind, Kind::Symbol(_));
             // Functions can be defined in the statement itself, with any body.
             let defines = self.dialect == Dialect::Oracle
                 && matches!(
@@ -454,9 +620,10 @@ impl<'a> Words<'a> {
         let name = match token.kind {
             Kind::Word => self.word(index),
             // `"count"(*)`, but only in this spelling.
-            Kind::Quoted if self.dialect == Postgres => {
-                self.text[token.start..token.end].trim_matches('"')
-            }
+            Kind::Quoted if self.dialect == Postgres => self.text[token.start..token.end]
+                .strip_prefix('"')
+                .and_then(|name| name.strip_suffix('"'))
+                .unwrap_or_default(),
             _ => "",
         };
         // `t.a = u.a (+)`
@@ -471,11 +638,12 @@ impl<'a> Words<'a> {
             return true;
         }
         if token.kind == Kind::Word {
-            if NEVER_FUNCTIONS.contains(&name)
-                || (INFIX.contains(&name) && self.follows_a_value(index))
+            if self.is_structure(name)
+                || (connects(name, self.dialect) && self.follows_a_value(index))
             {
                 return true;
             }
+            let begins_query = matches!(self.word(index + 2), "select" | "with");
             // Words that only mean something in their place.
             let in_place = match (name, self.dialect) {
                 ("over", _) | ("filter", Postgres | Sqlite) | ("keep", Oracle) => {
@@ -489,11 +657,23 @@ impl<'a> Words<'a> {
                     "group" | "order" | "partition" | "siblings" | "connect"
                 ),
                 ("to", _) => before == "similar",
-                ("materialized", _) => before == "not",
-                ("row" | "array" | "only", Postgres) | ("row" | "match", Mysql) => true,
-                ("table" | "prior", Oracle) => true,
-                ("unique", Oracle) => before == "select",
-                ("index" | "key", Mysql) => matches!(before, "use" | "force" | "ignore"),
+                ("materialized", _) => before == "not" && index > 1 && self.word(index - 2) == "as",
+                ("when", Oracle) => before == "case",
+                ("any" | "some", Oracle | Mysql) => {
+                    let compares = index > 0
+                        && matches!(
+                            self.tokens[index - 1].kind,
+                            Kind::Symbol(b'=' | b'<' | b'>')
+                        );
+                    compares && (self.dialect == Oracle || begins_query)
+                }
+                // As functions they would need two parentheses around the query.
+                ("lateral" | "except", Oracle) => begins_query,
+                ("apply", Oracle) => matches!(before, "cross" | "outer"),
+                ("block", Oracle) => before == "sample",
+                ("seed", Oracle) => self.follows_a_call(index),
+                ("match" | "index" | "key", Mysql) => true,
+                ("table" | "unique", Oracle) => true,
                 ("of", Mysql) => before == "member",
                 ("against", Mysql) => self.follows_a_call(index),
                 ("bernoulli" | "system", Postgres) => before == "tablesample",
@@ -513,6 +693,16 @@ impl<'a> Words<'a> {
         // MySQL looks for a function of the user when there is a space.
         let adjacent = self.tokens[index + 1].start == token.end;
         self.dialect.only_computes(name) && (adjacent || self.dialect != Mysql)
+    }
+
+    /// Whether no function can have this name, because the database reserves it.
+    fn is_structure(&self, word: &str) -> bool {
+        STRUCTURE.contains(&word)
+            && match (self.dialect, word) {
+                (Dialect::Postgres, "is" | "like" | "join") => false,
+                (Dialect::Postgres, "values" | "exists" | "row" | "between") => true,
+                _ => self.dialect.is_reserved(word),
+            }
     }
 
     /// Built-in functions with the name of their schema or package.
@@ -578,17 +768,34 @@ impl<'a> Words<'a> {
         };
         match self.tokens[before].kind {
             Kind::Quoted | Kind::String | Kind::Number | Kind::Param => true,
-            Kind::Symbol(symbol) => symbol == b')' && self.follows_a_call(index) || symbol == b']',
+            Kind::Symbol(b')') => self.follows_a_call(index),
+            Kind::Symbol(symbol) => symbol == b']',
             Kind::Word => {
                 let word = self.word(before);
-                matches!(word, "end" | "null" | "true" | "false")
-                    || matches!(
-                        word,
-                        "left" | "right" | "inner" | "outer" | "full" | "cross" | "natural"
-                    ) && self.word(index) == "join"
+                let joins = matches!(
+                    word,
+                    "left" | "right" | "inner" | "outer" | "full" | "cross" | "natural"
+                );
+                CONSTANTS.contains(&word)
+                    || joins && self.word(index) == "join"
                     || !self.dialect.is_reserved(word)
                         && !NO_VALUE.contains(&word)
-                        && !INFIX.contains(&word)
+                        && (!self.dialect.is_keyword(word) || self.wants_value(before))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a value has to begin at this token, so that a keyword there is a column.
+    fn wants_value(&self, index: usize) -> bool {
+        let Some(before) = index.checked_sub(1) else {
+            return false;
+        };
+        match self.tokens[before].kind {
+            Kind::Symbol(symbol) => !matches!(symbol, b')' | b']'),
+            Kind::Word => {
+                let word = self.word(before);
+                self.dialect.is_reserved(word) && !CONSTANTS.contains(&word)
             }
             _ => false,
         }
@@ -597,31 +804,100 @@ impl<'a> Words<'a> {
     /// Behind a closing parenthesis, but not the one of `distinct on (...)`, where a new
     /// expression begins.
     fn follows_a_call(&self, index: usize) -> bool {
+        let closing = index.checked_sub(1).filter(|&at| self.is(at, b')'));
+        let Some(open) = closing.and_then(|closing| self.opening(closing)) else {
+            return false;
+        };
+        let distinct = open > 1 && self.word(open - 1) == "on" && self.word(open - 2) == "distinct";
+        open > 0 && !distinct
+    }
+
+    /// Directly in a `group by` or `grouping sets (...)`, where `rollup (a)` is no function.
+    fn is_grouped(&self, index: usize) -> bool {
+        let mut at = index;
+        const OTHER_CLAUSES: [&str; 9] = [
+            "select", "from", "where", "having", "order", "by", "window", "limit", "union",
+        ];
+        // Over the expressions in front of it, from comma to comma.
+        while let Some(before) = at.checked_sub(1) {
+            let begins = match self.word(before) {
+                "by" => before > 0 && self.word(before - 1) == "group",
+                "all" | "distinct" => {
+                    before > 1 && self.word(before - 1) == "by" && self.word(before - 2) == "group"
+                }
+                _ => false,
+            };
+            if begins {
+                return true;
+            }
+            if OTHER_CLAUSES.contains(&self.word(before)) {
+                return false;
+            }
+            if self.is(before, b'(') {
+                if before < 2 || self.word(before - 1) != "sets" {
+                    return false;
+                }
+                at = before - 2;
+                if self.word(at) != "grouping" {
+                    return false;
+                }
+                continue;
+            }
+            // The name has to begin an expression.
+            if at == index && !self.is(before, b',') {
+                return false;
+            }
+            at = if self.is(before, b')') {
+                match self.opening(before) {
+                    Some(open) => open,
+                    None => return false,
+                }
+            } else {
+                before
+            };
+        }
+        false
+    }
+
+    /// The partner of a closing parenthesis.
+    fn opening(&self, closing: usize) -> Option<usize> {
         let mut depth = 0;
-        for at in (0..index).rev() {
+        for at in (0..=closing).rev() {
             if self.is(at, b')') {
                 depth += 1;
             } else if self.is(at, b'(') {
                 depth -= 1;
             }
             if depth == 0 {
-                return at + 1 < index
-                    && at > 0
-                    && !(self.word(at - 1) == "on" && at > 1 && self.word(at - 2) == "distinct");
+                return Some(at);
             }
         }
-        false
+        None
     }
+}
 
-    /// In a `group by`, where `rollup (a)` is no function.
-    fn is_grouped(&self, index: usize) -> bool {
-        const CLAUSES: [&str; 7] = ["select", "from", "where", "group", "having", "order", "by"];
-        let clause = |at: &usize| CLAUSES.contains(&self.word(*at));
-        let Some(by) = (0..index).rev().find(clause) else {
-            return false;
-        };
-        by > 0 && self.word(by) == "by" && self.word(by - 1) == "group"
-    }
+/// Values that are words.
+const CONSTANTS: [&str; 12] = [
+    "end",
+    "null",
+    "true",
+    "false",
+    "sysdate",
+    "rownum",
+    "level",
+    "user",
+    "uid",
+    "current_date",
+    "current_timestamp",
+    "current_user",
+];
+
+fn is_odd_space(letter: char) -> bool {
+    !letter.is_ascii()
+        && (letter.is_whitespace()
+            || letter.is_control()
+            || matches!(letter, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
 }
 
 /// A carriage return that isn't a part of the end of the line.
@@ -746,6 +1022,14 @@ mod tests {
                 "show search_path",
                 "explain delete from t",
                 "explain (costs off) select 1",
+                "explain ((select 1))",
+                "explain (select 1)",
+                "explain (verbose, format 'json') select 1",
+                "select a from t where type like ('x') and b is not distinct from ('y')",
+                "select sum(a) over (order by b rows between 1 preceding and 1 following) from t",
+                "select a from t group by grouping sets (rollup (a, b), cube (c)), f, cube (d)",
+                "select a from t group by distinct rollup (a)",
+                "select a from b full join (select 1) c on true",
                 "explain analyze select 1",
                 "select distinct on (a) a, b from t",
                 "select substring(a from 1 for 2), 'x' similar to 'y' from t",
@@ -833,7 +1117,38 @@ mod tests {
                 // With the old meaning of backslashes, the string ends elsewhere.
                 "select '\\'', wipe(), '\\''",
                 "select 1 /* /* */",
+                "select '\\'; delete from t; select '",
+                // The options of `explain` can have quotes.
+                "explain (\"analyze\") delete from t",
+                "explain (costs off, \"analyze\") select 1",
+                "explain (\"analyze\" true, costs off) delete from t",
+                "explain (u&\"analyze\") delete from t",
+                "explain analyze refresh materialized view v with data",
+                "explain (analyze) refresh materialized view v with no data",
+                // Functions with the name of a word that means something elsewhere.
+                "select now() at time zone minus(1)",
+                "select now() at time zone escape('x')",
+                "select sum(1) over (order by a range minus(1) preceding) from t",
+                "select a from t group by abs(rollup(a))",
+                "select a from t group by (cube(a)) + 1",
+                "select a from t group by a + rollup(b)",
+                "select a from t group by a order by 1, rollup(b)",
+                "select xmlparse(document is(1))",
+                "select not materialized(1)",
+                "select a from t limit is(1)",
+                "select a, join(1) from t",
+                "select \"\"\"count\"\"\"(1)",
+                "select \"count\"\"\"(1)",
+                // Not the space it looks like.
+                "select a from t\u{3000}for\u{3000}update",
+                "select a\u{a0}from t",
+                "select a\u{200b} from t",
             ],
+        );
+        check(
+            kind,
+            Read,
+            &["select '\u{3000}' as \"a\u{a0}b\" /* \u{3000} */"],
         );
     }
 
@@ -859,6 +1174,11 @@ mod tests {
                 "select 5--1",
                 "select * from t limit 5 offset 2",
                 "select a xor (b), a div (b), a regexp ('x') from t",
+                "select a from t where a like 'x' escape ('y') and a = any (select 1)",
+                "select a from t partition (p1) where a = 'it\\'s' and b = \"\\\"\"",
+                "explain analyze format=json select 1",
+                "explain for connection 5",
+                "select 0x1f, 0b01",
             ],
         );
         check(
@@ -901,6 +1221,23 @@ mod tests {
                 "select 1 -- \r, wipe()",
                 "explain format=json into @a select 1",
                 "select '\\', wipe(), \\''",
+                // The part behind `@` is a string like any other.
+                "select @'\\'', wipe(), 'a' -- '",
+                "select @\"\\\"\", wipe(), \"a\" -- \"",
+                // With `NO_BACKSLASH_ESCAPES`, with `ANSI_QUOTES`, and with both.
+                "select '\\' /*! into outfile \"x\" */ -- '",
+                "select '\\' --\rwipe() -- '",
+                "select \"\\\", wipe(), '\\'\"' -- '",
+                "select \"\\\", wipe(), \"\\\"",
+                "select '\\'; delete from t; select '",
+                "select 0x1g()",
+                "select 0x1gwipe(1)",
+                "select any(1)",
+                "select a = any(1) from t",
+                "select minus(1), offset(1)",
+                "select $$ ' $$, wipe(), $$ ' $$",
+                "explain a with b as (select 1) delete from t",
+                "describe",
             ],
         );
     }
@@ -918,11 +1255,29 @@ mod tests {
                 "select level from dual connect by level < 5",
                 "select dummy, sysdate, rownum, user, d.dummy from dual d",
                 "select x.a, t.b.c, s.t.d from t, s.t, (select 1 a from dual) x",
-                "with q as (select a from t) select q.a, b from q",
+                "with q as (select a from t) select q.a, a from q",
                 "select o.a from o where exists (select 1 from l where l.x = o.y)",
                 "select dbms_lob.getlength(a) from t",
                 "select max(a) keep (dense_rank first order by b) from t",
                 "select * from t where a = :a fetch first 5 rows only",
+                "select x.a from t, json_table(t.doc, '$[*]' columns (a number path '$.a', \
+                 b varchar2(10) path '$.b')) x",
+                "select x.a from t, xmltable('/a' passing t.doc columns a varchar2(10) path '.', \
+                 n for ordinality) x",
+                "select t.a from t, table(t.items) i",
+                "select a from t as of scn 100 x where x.a = 1",
+                "select a from t as of timestamp (systimestamp - interval '10' minute)",
+                "select a from t versions between scn minvalue and maxvalue",
+                "select a from t partition (p1), t sample block (10) seed (1)",
+                "select sum(a) over (partition by b order by c rows between 1 preceding and \
+                 current row) from t",
+                "select a from t cross apply (select b from u where u.x = t.y)",
+                "select case when (a = 1) then 1 when (b = 2) then 2 else 3 end from t",
+                "select a from t join u using (a) where b = some (1, 2)",
+                "select cast(a as varchar2(10)), cast(b as my.type) from t",
+                "select listagg(a, ',' on overflow truncate) within group (order by a) from t",
+                "select a from t where a like ('x') escape ('y')",
+                "select a from (select t.*, u.b from t, u) where b = 1",
             ],
         );
         check(
@@ -958,6 +1313,41 @@ mod tests {
                 "exec wipe",
                 "alter_it",
                 "lock table t in exclusive mode",
+                // Names that the parser has to look for, or that it steps over.
+                "select a from table(pkg.wipe)",
+                "select a from table(wipe)",
+                "select a from t cross apply table(pkg.wipe)",
+                "select x.a from json_table(pkg.wipe, '$' columns (a number path 'a')) x",
+                "select x.a from t, json_table(t.a, '$' columns (a number default wipe on error)) x",
+                "select x.a from xmltable('a' passing pkg.wipe columns a number path 'a') x",
+                "select max(a) keep (dense_rank first order by pkg.wipe) from t",
+                "select sum(a) over (order by a rows pkg.wipe preceding) from t",
+                "select sum(a) over (order by a rows between 1 preceding and pkg.wipe following) \
+                 from t",
+                "select a from t as of scn pkg.wipe",
+                "select a from t as of timestamp wipe",
+                "select a from t versions between scn minvalue and pkg.wipe",
+                "select a from t sample (pkg.wipe)",
+                "select a from t partition for (pkg.wipe)",
+                "select a from t pivot (max(a) for b in (pkg.wipe))",
+                "select a from t model dimension by (a) measures (b) rules (b[1] = pkg.wipe)",
+                "select cast(a as number(pkg.wipe)) from t",
+                "select interval '1' day(pkg.wipe) from t",
+                "select a from t where a is of type (pkg.wipe)",
+                "select current_timestamp(pkg.wipe), utc_date from t",
+                // No table has the column.
+                "select b from (select a from t)",
+                "with q as (select a from t) select q.b from q",
+                "select w from t, (select wipe w from dual)",
+                // Functions with the name of a word that means something elsewhere.
+                "select case(1) from dual",
+                "select when(1) from dual",
+                "select using(1) from dual",
+                "select some(1) from dual",
+                "select lateral(1) from dual",
+                "select lateral((select 1 from dual)) from dual",
+                "select except(1) from dual",
+                "select a from t where a = join(1)",
             ],
         );
     }
@@ -975,6 +1365,9 @@ mod tests {
                 "pragma user_version",
                 "explain query plan delete from t",
                 "select * from pragma_table_info('t')",
+                "select a from t where a like ('x') or a glob ('y')",
+                // Backslashes mean nothing here, whatever the settings.
+                "select '\\', a from t -- '",
                 "select datetime('now'), json_extract(a, '$.b') from t",
             ],
         );
@@ -1005,6 +1398,8 @@ mod tests {
                 "select load_extension('x')",
                 "select [wipe](1)",
                 "select writefile('a', 'b')",
+                "select any(1), lateral(1)",
+                "select 'wipe'(1)",
             ],
         );
     }
