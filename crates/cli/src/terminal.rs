@@ -94,6 +94,21 @@ impl Read for Hidden {
     }
 }
 
+/// Asks a question. Ctrl-D is an error, because an empty answer often means "as it is".
+pub fn ask(question: &str) -> io::Result<String> {
+    eprint!("{question}");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    if io::stdin().lock().read_line(&mut answer)? == 0 {
+        eprintln!();
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the input has ended, nothing was changed",
+        ));
+    }
+    Ok(answer.trim().to_owned())
+}
+
 /// Asks a question whose answer is no, unless the person says yes.
 pub fn confirm(question: &str) -> io::Result<bool> {
     eprint!("{question} [y/N] ");

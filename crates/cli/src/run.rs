@@ -174,7 +174,7 @@ fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 /// Everything the database says about an error, with the place in the statement.
-fn describe(error: ClientError, sql: &str) -> Failure {
+pub fn describe(error: ClientError, sql: &str) -> Failure {
     let ClientError::Rpc(rpc) = error else {
         return error.into();
     };

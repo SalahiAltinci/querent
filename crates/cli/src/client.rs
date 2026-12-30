@@ -7,6 +7,8 @@ use querent_protocol::{
 
 use crate::{Failure, terminal};
 
+pub const ASK_PASSPHRASE: &str = "Passphrase of the SSH key: ";
+
 /// Runs the asynchronous part of a command.
 pub fn block_on<F: Future>(work: F) -> std::io::Result<F::Output> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -44,7 +46,7 @@ pub async fn unlock(client: &Client) -> Result<(), Failure> {
     let mut attempts = 3;
     loop {
         attempts -= 1;
-        let passphrase = terminal::ask_secret("Passphrase of the SSH key: ")?;
+        let passphrase = terminal::ask_secret(ASK_PASSPHRASE)?;
         match client.request::<Unlock>(UnlockParams { passphrase })?.await {
             Err(ClientError::Rpc(error)) if error.code == code::REFUSED && attempts > 0 => {
                 eprintln!("{error}, try again");

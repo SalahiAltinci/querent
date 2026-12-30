@@ -55,7 +55,7 @@ pub fn unlock() -> Result<(), Failure> {
     block_on(async {
         let client = client::connect().await?;
         if !client.request::<Status>(Empty {})?.await?.locked {
-            println!("The SSH key is already open.");
+            println!("There is nothing to unlock.");
             return Ok(());
         }
         if !terminal::can_ask() {
