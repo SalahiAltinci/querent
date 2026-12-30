@@ -6,7 +6,7 @@ use fallible_iterator::FallibleIterator;
 use postgres_protocol::message::backend::RowDescriptionBody;
 use querent_core::{Column, ColumnSource, Error, ValueKind};
 
-use crate::wire::{Wire, unreadable};
+use crate::wire::{TextRow, Wire, unreadable};
 
 /// A column as the server describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,18 +45,36 @@ const KNOWN: [(u32, &str, ValueKind); 22] = [
     (3802, "jsonb", ValueKind::Json),
 ];
 
+/// The names of types as this session would write them: with the schema only if it isn't in the
+/// search path. So this query, and all others here, run with the search path of the user, see
+/// `Wire::query_on_any_path`.
 const TYPES: &str = "\
-select t.oid, m.modifier, pg_catalog.format_type(t.oid, m.modifier), t.typcategory
-from rows from (pg_catalog.unnest($1::oid[]), pg_catalog.unnest($2::int4[])) m (id, modifier)
-join pg_catalog.pg_type t on t.oid = m.id";
+select m.id, m.modifier, pg_catalog.format_type(m.id, m.modifier),
+    (select t.typcategory from pg_catalog.pg_type t where t.oid operator(pg_catalog.=) m.id)
+from rows from (
+    pg_catalog.unnest($1::pg_catalog.oid[]), pg_catalog.unnest($2::pg_catalog.int4[])
+) m (id, modifier)";
 
 const SOURCES: &str = "\
 select a.attrelid, a.attnum, n.nspname, c.relname, a.attname
-from rows from (pg_catalog.unnest($1::oid[]), pg_catalog.unnest($2::int2[])) s (id, number)
-join pg_catalog.pg_attribute a on a.attrelid = s.id
-    and a.attnum = s.number
-join pg_catalog.pg_class c on c.oid = a.attrelid
-join pg_catalog.pg_namespace n on n.oid = c.relnamespace";
+from rows from (
+    pg_catalog.unnest($1::pg_catalog.oid[]), pg_catalog.unnest($2::pg_catalog.int2[])
+) s (id, number)
+join pg_catalog.pg_attribute a on a.attrelid operator(pg_catalog.=) s.id
+    and a.attnum operator(pg_catalog.=) s.number
+join pg_catalog.pg_class c on c.oid operator(pg_catalog.=) a.attrelid
+join pg_catalog.pg_namespace n on n.oid operator(pg_catalog.=) c.relnamespace";
+
+/// What the functions return, which `psql` writes in the same way as the types.
+pub const RESULTS: &str = "\
+select p.oid, pg_catalog.pg_get_function_result(p.oid) from pg_catalog.pg_proc p";
+
+/// About the server and the session.
+pub const SESSION: &str = "\
+select pg_catalog.current_setting('server_version'), pg_catalog.current_setting('search_path'),
+    pg_catalog.array_to_json(pg_catalog.current_schemas(true))";
+
+pub const SET_PATH: &str = "select pg_catalog.set_config('search_path', $1, true)";
 
 /// Returns `on` if the transaction is read-only. That it is a query matters too: after it, the
 /// transaction can't become read-write any more.
@@ -96,7 +114,7 @@ pub async fn columns(wire: &mut Wire, fields: &[Field]) -> Result<Vec<Column>, E
         .collect();
     let mut names = HashMap::new();
     if !types.is_empty() {
-        for row in ask(wire, TYPES, &types).await? {
+        for row in ask(wire, TYPES, &types).await?.unwrap_or_default() {
             if let [Some(id), Some(modifier), Some(name), Some(category)] = &row[..] {
                 let kind = kind(id, category);
                 names.insert((id.clone(), modifier.clone()), (name.clone(), kind));
@@ -110,7 +128,7 @@ pub async fn columns(wire: &mut Wire, fields: &[Field]) -> Result<Vec<Column>, E
         .collect();
     let mut tables = HashMap::new();
     if !sources.is_empty() {
-        for row in ask(wire, SOURCES, &sources).await? {
+        for row in ask(wire, SOURCES, &sources).await?.unwrap_or_default() {
             if let [
                 Some(id),
                 Some(number),
@@ -187,13 +205,80 @@ fn kind(id: &str, category: &str) -> ValueKind {
     }
 }
 
+/// Types by number and modifier, where an empty modifier means that there is none.
+pub async fn type_names(
+    wire: &mut Wire,
+    types: &[(String, String)],
+) -> Result<HashMap<(String, String), String>, Error> {
+    let nulls = |modifier: &String| match modifier.as_str() {
+        "" => "NULL".to_owned(),
+        modifier => modifier.to_owned(),
+    };
+    let types: Vec<_> = types.iter().map(|(id, m)| (id, nulls(m))).collect();
+    let mut names = HashMap::new();
+    for row in ask(wire, TYPES, &types).await?.unwrap_or_default() {
+        if let [Some(id), modifier, Some(name), _] = &row[..] {
+            let modifier = modifier.clone().unwrap_or_default();
+            names.insert((id.clone(), modifier), name.clone());
+        }
+    }
+    Ok(names)
+}
+
+/// Nothing when this user may not read the catalog of the server.
 async fn ask<A: ToString, B: ToString>(
     wire: &mut Wire,
     sql: &str,
     pairs: &[(A, B)],
-) -> Result<Vec<Vec<Option<String>>>, Error> {
+) -> Result<Option<Vec<TextRow>>, Error> {
     let list = |items: Vec<String>| format!("{{{}}}", items.join(","));
     let first = list(pairs.iter().map(|(first, _)| first.to_string()).collect());
     let second = list(pairs.iter().map(|(_, second)| second.to_string()).collect());
-    wire.query(sql, &[&first, &second]).await
+    wire.query_if_allowed_on_any_path(sql, &[&first, &second])
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The live tests plant objects with the names of all that the server has. This finds what
+    /// nobody has planted yet, and needs no server.
+    #[test]
+    fn queries_on_the_path_of_the_user_name_every_schema() {
+        let queries = [
+            TYPES,
+            SOURCES,
+            RESULTS,
+            SESSION,
+            SET_PATH,
+            LOCK_READ_ONLY,
+            POWERS,
+        ];
+        for sql in queries {
+            let rest = sql
+                .replace("operator(pg_catalog.=)", "")
+                .replace("operator(pg_catalog.<>)", "");
+            for operator in ["=", "<", ">", "~", "||", " + ", " - ", "->"] {
+                assert!(!rest.contains(operator), "{operator} in {sql}");
+            }
+            for (start, _) in rest.match_indices('(') {
+                let word = rest[..start].rsplit([' ', '\n', '(', ',']).next().unwrap();
+                let safe = word.is_empty() || word.starts_with("pg_catalog.") || word == "any";
+                assert!(safe, "{word}( in {sql}");
+            }
+            for (start, _) in rest.match_indices("::") {
+                assert!(
+                    rest[start + 2..].starts_with("pg_catalog."),
+                    "a cast in {sql}"
+                );
+            }
+            for word in rest.split_whitespace() {
+                let hidden = [
+                    "in", "case", "nullif", "between", "like", "using", "distinct",
+                ];
+                assert!(!hidden.contains(&word), "{word} in {sql}");
+            }
+        }
+    }
 }

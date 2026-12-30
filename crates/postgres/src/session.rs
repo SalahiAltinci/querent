@@ -304,6 +304,7 @@ impl PostgresSession {
     }
 
     async fn end_describing(&mut self, describing: Describing) {
+        self.wire.leave_safe_path();
         match describing {
             Describing::Transaction => self.clean_up(&["rollback"]).await,
             Describing::Savepoint => {

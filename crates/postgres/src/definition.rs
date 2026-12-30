@@ -15,9 +15,8 @@ use crate::{
 };
 
 pub async fn load(wire: &mut Wire, object: &ObjectPath) -> Result<String, Error> {
-    // Makes the server write every name with its schema. The caller restores the setting.
-    wire.query("select pg_catalog.set_config('search_path', '', true)", &[])
-        .await?;
+    // This also makes the server write names with their schema, except its own.
+    wire.use_safe_path().await?;
     let mut script = match object.kind {
         ObjectKind::Relation => relation(wire, object).await?,
         ObjectKind::Routine => routine(wire, object).await?,

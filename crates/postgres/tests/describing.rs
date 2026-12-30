@@ -190,7 +190,8 @@ async fn the_catalog_holds_everything_that_the_shared_type_has_room_for() {
                 ..column("name", "text")
             },
             RelationColumn {
-                default: some("'sad'::mood"),
+                // In expressions, everything outside of `pg_catalog` has its schema.
+                default: Some(format!("'sad'::{name}.mood")),
                 ..column("mood", "mood")
             },
             column("pairs", "pair[]"),
@@ -291,10 +292,10 @@ async fn the_catalog_holds_everything_that_the_shared_type_has_room_for() {
             orders.triggers[1],
             Trigger {
                 name: "touch".to_owned(),
-                action:
+                action: format!(
                     "BEFORE INSERT OR UPDATE OF parent FOR EACH ROW WHEN ((new.id > 1)) EXECUTE \
-                     FUNCTION touch()"
-                        .to_owned(),
+                     FUNCTION {name}.touch()"
+                ),
                 ..Trigger::default()
             }
         );

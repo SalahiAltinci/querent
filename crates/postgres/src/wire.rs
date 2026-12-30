@@ -46,6 +46,8 @@ pub struct Wire {
     pub was_not_utf8: bool,
     /// Something could not be read, and replacement characters took its place.
     pub garbled: bool,
+    /// Only objects of the server itself are found without the name of their schema.
+    safe_path: bool,
 }
 
 impl Wire {
@@ -62,6 +64,7 @@ impl Wire {
             is_utf8: true,
             was_not_utf8: false,
             garbled: false,
+            safe_path: false,
         }
     }
 
@@ -179,13 +182,109 @@ impl Wire {
         self.answers(statements.len()).await
     }
 
-    /// Runs one query of the driver with texts for `$1` and so on.
+    /// From here to the end of the transaction, names without a schema mean objects of the
+    /// server. Otherwise anybody who may create a function or operator could have it run by
+    /// whoever loads the catalog: one that fits better, or whose schema comes first in the
+    /// search path, is taken instead of the one that was meant.
+    pub async fn use_safe_path(&mut self) -> Result<(), Error> {
+        self.simple(&["set local search_path = pg_catalog, pg_temp"])
+            .await?;
+        self.safe_path = true;
+        Ok(())
+    }
+
+    /// The path of the user counts again.
+    pub fn leave_safe_path(&mut self) {
+        self.safe_path = false;
+    }
+
+    /// Runs one query of the driver with texts for `$1` and so on. Only after `use_safe_path`.
     pub async fn query(&mut self, sql: &str, values: &[&str]) -> Result<Vec<TextRow>, Error> {
+        self.check_path()?;
+        self.query_on_any_path(sql, values).await
+    }
+
+    /// The same, but nothing when this user may not read something that the query needs. The
+    /// transaction goes on in any case.
+    pub async fn query_if_allowed(
+        &mut self,
+        sql: &str,
+        values: &[&str],
+    ) -> Result<Option<Vec<TextRow>>, Error> {
+        self.check_path()?;
+        self.query_if_allowed_on_any_path(sql, values).await
+    }
+
+    fn check_path(&self) -> Result<(), Error> {
+        if self.safe_path {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::Internal,
+            "a query of the driver would have run with the search path of the user",
+        ))
+    }
+
+    /// Every name in the query has to come with its schema: functions, types and also
+    /// operators, as `operator(pg_catalog.=)`. `in`, `case x when`, `nullif` and `between` use
+    /// operators too, so they must not occur. Such queries belong into `names.rs`, where a test
+    /// looks for mistakes.
+    pub async fn query_on_any_path(
+        &mut self,
+        sql: &str,
+        values: &[&str],
+    ) -> Result<Vec<TextRow>, Error> {
+        self.write_query(sql, values)?;
+        self.send().await?;
+        self.answers(1).await
+    }
+
+    /// See `query_if_allowed` and `query_on_any_path`.
+    pub async fn query_if_allowed_on_any_path(
+        &mut self,
+        sql: &str,
+        values: &[&str],
+    ) -> Result<Option<Vec<TextRow>>, Error> {
+        let forbidden = |error: &Error| error.code.as_deref() == Some("42501");
+        if self.state != TransactionState::Open {
+            return match self.query_on_any_path(sql, values).await {
+                Err(error) if forbidden(&error) => Ok(None),
+                result => result.map(Some),
+            };
+        }
+        let simple = |sql, output: &mut BytesMut| {
+            frontend::query(sql, output).map_err(|error| unsendable(&error))
+        };
+        simple("savepoint querent_part", &mut self.output)?;
+        self.write_query(sql, values)?;
+        simple("release savepoint querent_part", &mut self.output)?;
+        self.send().await?;
+        let begun = self.answers(1).await;
+        let rows = self.answers(1).await;
+        let released = self.answers(1).await;
+        begun?;
+        match rows {
+            Err(error) if forbidden(&error) => {
+                self.simple(&[
+                    "rollback to savepoint querent_part",
+                    "release savepoint querent_part",
+                ])
+                .await?;
+                Ok(None)
+            }
+            rows => {
+                let rows = rows?;
+                released?;
+                Ok(Some(rows))
+            }
+        }
+    }
+
+    fn write_query(&mut self, sql: &str, values: &[&str]) -> Result<(), Error> {
         self.write_statement(sql, values)?;
         frontend::execute("", 0, &mut self.output).map_err(|error| unsendable(&error))?;
         frontend::sync(&mut self.output);
-        self.send().await?;
-        self.answers(1).await
+        Ok(())
     }
 
     /// Writes the messages that parse a statement and make it ready to run, with text results.

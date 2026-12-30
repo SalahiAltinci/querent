@@ -156,6 +156,7 @@ Rules for every driver:
 5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
 6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
+8. The driver's own queries can't be made to run code that another user of the database has planted, for example through the search path.
 
 ### PostgreSQL
 
@@ -164,6 +165,9 @@ Rules for every driver:
 - A read in the user's open transaction gets its rows in portions, so that it can end at the limit without an error. Everywhere else the rest is cancelled.
 - `commit` in a failed transaction rolls back, and the server reports that as a success. The driver makes it an error.
 - `copy ... from stdin` and `copy ... to stdout` are refused as `unsupported`.
+- The driver's own queries run with the rights of whoever is signed in, so they must not find a function, operator or type that somebody else has put into the search path. Queries for the catalog and for definitions only run after `set local search_path = pg_catalog, pg_temp`; `Wire::query` refuses to run them otherwise. The few that depend on the user's path, for example to write types as `psql` does, are all in `names.rs` and name the schema of everything, also of operators. A test plants doubles of all functions, operators and types of the server.
+- Types in the catalog are written as `psql` shows them in this session. In defaults, checks and other expressions, everything has its schema that isn't part of the server.
+- A user who may not read one of the server's own tables gets the rest of the catalog, and a notice with the next statement on that session. The engine loads catalogs over sessions of its own, so today nobody sees this notice there.
 - Texts are UTF-8. When a statement changes `client_encoding`, as old dump files do, the driver sets it back at once and says so in a notice. If that fails, the session is lost.
 - Notifications that arrive between two statements come with the next one.
 

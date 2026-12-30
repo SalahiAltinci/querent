@@ -1,13 +1,14 @@
 //! Loads the catalog with a fixed number of queries.
 //!
 //! Types are spelled as `psql` would show them in this session, so a type outside of the search
-//! path comes with its schema.
+//! path comes with its schema. In expressions, such as defaults and checks, everything has its
+//! schema that isn't part of the server.
 #![allow(
     clippy::needless_update,
     reason = "another task can add a field to a type of the catalog"
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use querent_core::{
     Error, ErrorKind,
@@ -18,13 +19,10 @@ use querent_core::{
     },
 };
 
-use crate::wire::{TextRow, Wire};
-
-const SERVER: &str = "\
-select pg_catalog.current_setting('server_version'),
-    pg_catalog.array_to_json(array(
-        select s from pg_catalog.unnest(pg_catalog.current_schemas(true)) with ordinality p (s, i)
-        where s::text !~ '^pg_temp_' order by i))";
+use crate::{
+    names,
+    wire::{TextRow, Wire, notice},
+};
 
 /// Leaves out what only the server itself uses, and the temporary tables of other sessions.
 const SCHEMAS: &str = "\
@@ -53,7 +51,7 @@ order by c.relname";
 
 /// Also the fields of composite types.
 const COLUMNS: &str = "\
-select a.attrelid, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
+select a.attrelid, a.attname, a.atttypid, a.atttypmod,
     a.attnotnull or (t.typtype = 'd' and t.typnotnull),
     pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), a.attgenerated, a.attidentity, d.description
 from pg_catalog.pg_attribute a
@@ -126,10 +124,10 @@ select t.oid, t.typnamespace, t.typname, t.typtype, t.typrelid, d.description,
     (select pg_catalog.json_agg(e.enumlabel order by e.enumsortorder)
         from pg_catalog.pg_enum e where e.enumtypid = t.oid),
     case t.typtype
-        when 'd' then pg_catalog.format_type(t.typbasetype, t.typtypmod)
-        when 'r' then (select pg_catalog.format_type(r.rngsubtype, null)
-            from pg_catalog.pg_range r where r.rngtypid = t.oid)
-    end
+        when 'd' then t.typbasetype
+        when 'r' then (select r.rngsubtype from pg_catalog.pg_range r where r.rngtypid = t.oid)
+    end,
+    case t.typtype when 'd' then t.typtypmod end
 from pg_catalog.pg_type t
 left join pg_catalog.pg_class c on c.oid = t.typrelid
 left join pg_catalog.pg_description d
@@ -142,7 +140,7 @@ where t.typtype in ('b', 'c', 'd', 'e', 'r')
 order by t.typname";
 
 const SEQUENCES: &str = "\
-select c.relnamespace, c.relname, pg_catalog.format_type(s.seqtypid, null),
+select c.relnamespace, c.relname, s.seqtypid,
     pg_catalog.obj_description(c.oid, 'pg_class'), oc.relname, oa.attname
 from pg_catalog.pg_sequence s
 join pg_catalog.pg_class c on c.oid = s.seqrelid
@@ -160,11 +158,11 @@ fn routines() -> String {
 select p.pronamespace, p.proname, p.prokind,
     pg_catalog.array_to_json(p.proargnames),
     pg_catalog.array_to_json(p.proargmodes),
-    (select pg_catalog.json_agg(pg_catalog.format_type(a.t, null) order by a.i)
+    (select pg_catalog.json_agg(a.t::text order by a.i)
         from pg_catalog.unnest(coalesce(p.proallargtypes, p.proargtypes::oid[]))
             with ordinality a (t, i)),
     p.pronargdefaults,
-    pg_catalog.pg_get_function_result(p.oid),
+    p.oid,
     {SIGNATURE},
     d.description
 from pg_catalog.pg_proc p
@@ -174,19 +172,103 @@ order by p.proname, p.oid"
     )
 }
 
+/// What a query returned. A user who may not read one table of the server gets the rest.
+async fn part(
+    wire: &mut Wire,
+    missing: &mut Vec<&str>,
+    what: &'static str,
+    sql: &str,
+) -> Result<Vec<TextRow>, Error> {
+    let rows = wire.query_if_allowed(sql, &[]).await?;
+    if rows.is_none() {
+        missing.push(what);
+    }
+    Ok(rows.unwrap_or_default())
+}
+
+/// The caller ends the transaction, or goes back to a savepoint, which restores the search path.
 pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
     let mut catalog = Catalog::default();
-    for row in wire.query(SERVER, &[]).await? {
-        let [version, path] = row_of(row)?;
+    let session = wire.query_on_any_path(names::SESSION, &[]).await?;
+    let mut user_path = String::new();
+    for row in session {
+        let [version, path, schemas] = row_of(row)?;
         // Behind the first word, the packager may have added something.
         let version = text(version);
         let version = version.split(' ').next().unwrap_or_default();
         catalog.server = format!("PostgreSQL {version}");
-        catalog.default_schemas = json(path)?;
+        user_path = text(path);
+        catalog.default_schemas = json(schemas)?;
+        let schemas = &mut catalog.default_schemas;
+        schemas.retain(|schema| !schema.starts_with("pg_temp_"));
+    }
+
+    wire.use_safe_path().await?;
+    let mut missing = Vec::new();
+    let lost = &mut missing;
+    let schema_rows = part(wire, lost, "schemas", SCHEMAS).await?;
+    let relation_rows = part(wire, lost, "tables", RELATIONS).await?;
+    let column_rows = part(wire, lost, "columns", COLUMNS).await?;
+    let constraint_rows = part(wire, lost, "constraints", CONSTRAINTS).await?;
+    let index_rows = part(wire, lost, "indexes", INDEXES).await?;
+    let trigger_rows = part(wire, lost, "triggers", TRIGGERS).await?;
+    let routine_rows = part(wire, lost, "routines", &routines()).await?;
+    let type_rows = part(wire, lost, "types", TYPES).await?;
+    let sequence_rows = part(wire, lost, "sequences", SEQUENCES).await?;
+    if !missing.is_empty() {
+        let mut notice = notice(
+            "WARNING",
+            format!(
+                "this database user may not read everything about the database, so the catalog \
+                 has no {}",
+                missing.join(", ")
+            ),
+        );
+        notice.code = Some("42501".to_owned());
+        wire.notices.push(notice);
+    }
+
+    // How types are written depends on the search path of the user.
+    let mut types = HashSet::new();
+    let mut used = |id: &Option<String>, modifier: &Option<String>| {
+        if let Some(id) = id {
+            types.insert((id.clone(), modifier.clone().unwrap_or_default()));
+        }
+    };
+    for row in &column_rows {
+        used(&row[2], &row[3]);
+    }
+    for row in &type_rows {
+        used(&row[7], &row[8]);
+    }
+    for row in &sequence_rows {
+        used(&row[2], &None);
+    }
+    for row in &routine_rows {
+        for id in json::<Vec<String>>(row[5].clone())? {
+            used(&Some(id), &None);
+        }
+    }
+    let types: Vec<_> = types.into_iter().collect();
+    wire.query_on_any_path(names::SET_PATH, &[&user_path])
+        .await?;
+    wire.leave_safe_path();
+    let names = names::type_names(wire, &types).await?;
+    let spelled = |id: Option<String>, modifier: Option<String>| {
+        let id = id?;
+        let unnamed = format!("type {id}");
+        let name = names.get(&(id, text(modifier)));
+        Some(name.cloned().unwrap_or(unnamed))
+    };
+    let mut results = HashMap::new();
+    let result_rows = wire.query_if_allowed_on_any_path(names::RESULTS, &[]);
+    for row in result_rows.await?.unwrap_or_default() {
+        let [id, result] = row_of(row)?;
+        results.insert(text(id), result);
     }
 
     let mut schemas = HashMap::new();
-    for row in wire.query(SCHEMAS, &[]).await? {
+    for row in schema_rows {
         let [id, name, comment] = row_of(row)?;
         let name = text(name);
         schemas.insert(text(id), catalog.schemas.len());
@@ -201,7 +283,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
     // Where each relation goes in the end, and what is known about it.
     let mut order = Vec::new();
     let mut relations: HashMap<String, Relation> = HashMap::new();
-    for row in wire.query(RELATIONS, &[]).await? {
+    for row in relation_rows {
         let [id, schema, name, kind, comment, parent_schema, parent, rows] = row_of(row)?;
         let id = text(id);
         order.push((id.clone(), text(schema)));
@@ -223,11 +305,12 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
     }
 
     let mut fields: HashMap<String, Vec<RelationColumn>> = HashMap::new();
-    for row in wire.query(COLUMNS, &[]).await? {
+    for row in column_rows {
         let [
             relation,
             name,
-            type_name,
+            type_id,
+            modifier,
             not_null,
             expression,
             generated,
@@ -240,7 +323,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
         };
         let column = RelationColumn {
             name: text(name),
-            type_name: text(type_name),
+            type_name: text(spelled(type_id, modifier)),
             nullable: !flag(not_null),
             default,
             generated,
@@ -259,7 +342,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
         }
     }
 
-    for row in wire.query(CONSTRAINTS, &[]).await? {
+    for row in constraint_rows {
         let [
             relation,
             name,
@@ -307,7 +390,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
         }
     }
 
-    for row in wire.query(INDEXES, &[]).await? {
+    for row in index_rows {
         let [relation, name, unique, method, condition, parts] = row_of(row)?;
         let Some(relation) = relations.get_mut(&text(relation)) else {
             continue;
@@ -327,7 +410,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
         });
     }
 
-    for row in wire.query(TRIGGERS, &[]).await? {
+    for row in trigger_rows {
         let [relation, name, definition, quoted, table] = row_of(row)?;
         if let Some(relation) = relations.get_mut(&text(relation)) {
             relation.triggers.push(Trigger {
@@ -345,7 +428,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
         }
     }
 
-    for row in wire.query(&routines(), &[]).await? {
+    for row in routine_rows {
         let [
             schema,
             name,
@@ -354,7 +437,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
             modes,
             types,
             defaults,
-            returns,
+            id,
             signature,
             comment,
         ] = row_of(row)?;
@@ -362,6 +445,11 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
             continue;
         };
         let defaults = text(defaults).parse().unwrap_or(0);
+        let types: Vec<String> = json(types)?;
+        let types = types
+            .into_iter()
+            .map(|id| text(spelled(Some(id), None)))
+            .collect();
         catalog.schemas[schema].routines.push(Routine {
             name: text(name),
             kind: match text(kind).as_str() {
@@ -370,16 +458,26 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
                 "w" => RoutineKind::Window,
                 _ => RoutineKind::Function,
             },
-            arguments: arguments(json(names)?, json(modes)?, json(types)?, defaults),
-            returns,
+            arguments: arguments(json(names)?, json(modes)?, types, defaults),
+            returns: results.remove(&text(id)).flatten(),
             signature: text(signature),
             comment,
             ..Routine::default()
         });
     }
 
-    for row in wire.query(TYPES, &[]).await? {
-        let [_, schema, name, kind, relation, comment, values, base] = row_of(row)?;
+    for row in type_rows {
+        let [
+            _,
+            schema,
+            name,
+            kind,
+            relation,
+            comment,
+            values,
+            base,
+            modifier,
+        ] = row_of(row)?;
         let Some(schema) = place(&text(schema)) else {
             continue;
         };
@@ -394,18 +492,18 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
             },
             values: json(values)?,
             fields: fields.remove(&text(relation)).unwrap_or_default(),
-            base,
+            base: spelled(base, modifier),
             comment,
             ..Type::default()
         });
     }
 
-    for row in wire.query(SEQUENCES, &[]).await? {
-        let [schema, name, type_name, comment, relation, column] = row_of(row)?;
+    for row in sequence_rows {
+        let [schema, name, type_id, comment, relation, column] = row_of(row)?;
         if let Some(schema) = place(&text(schema)) {
             catalog.schemas[schema].sequences.push(Sequence {
                 name: text(name),
-                type_name,
+                type_name: spelled(type_id, None),
                 owned_by: relation.zip(column),
                 comment,
                 ..Sequence::default()
