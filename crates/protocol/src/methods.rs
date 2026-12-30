@@ -173,7 +173,8 @@ pub struct RunResult {
     pub result: Option<u64>,
     /// `None` together with `result`.
     pub columns: Option<Vec<Column>>,
-    /// The first rows, at most 200. Get the others with `querent/rows`.
+    /// The first rows, at most 200, and fewer when they are large, even none. Get the others
+    /// with `querent/rows`.
     pub rows: Vec<Row>,
     /// How many rows the engine keeps.
     pub row_count: usize,

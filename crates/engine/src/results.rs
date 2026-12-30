@@ -4,6 +4,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use querent_core::{Cell, Column, Notice, Output, Row};
+use serde::Serialize;
 
 /// Of one result. When it is full, the statement is stopped.
 const MAX_RESULT: usize = 64 * 1024 * 1024;
@@ -11,6 +12,8 @@ const MAX_RESULT: usize = 64 * 1024 * 1024;
 const MAX_SESSION: usize = 256 * 1024 * 1024;
 const MAX_RESULTS: usize = 20;
 const MAX_NOTICES: usize = 1000;
+/// Of all notices of one statement. They come with its answer, which has to fit into a message.
+const MAX_NOTICES_SIZE: usize = 1024 * 1024;
 /// Of one answer with rows. JSON can need six bytes for one, and a message must stay below 64 MB.
 const MAX_PAGE: usize = 8 * 1024 * 1024;
 /// Rows that come with the result itself.
@@ -22,10 +25,12 @@ pub struct Collector {
     /// `None` when the statement returns no rows.
     pub columns: Option<Vec<Column>>,
     pub rows: Vec<Row>,
-    pub notices: Vec<Notice>,
     /// There was no room for a row.
     pub full: bool,
     size: usize,
+    notices: Vec<Notice>,
+    pub notices_size: usize,
+    notices_left_out: usize,
 }
 
 impl Collector {
@@ -44,11 +49,35 @@ impl Collector {
                 }
             }
             Output::Notice(notice) => {
-                if self.notices.len() < MAX_NOTICES {
+                let more = [&notice.detail, &notice.hint].into_iter().flatten();
+                let size = notice.message.len() + more.map(String::len).sum::<usize>();
+                if self.notices.len() < MAX_NOTICES && self.notices_size + size <= MAX_NOTICES_SIZE
+                {
+                    self.notices_size += size;
                     self.notices.push(notice);
+                } else {
+                    self.notices_left_out += 1;
                 }
             }
         }
+    }
+
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        let mut notices = std::mem::take(&mut self.notices);
+        if self.notices_left_out > 0 {
+            notices.push(Notice {
+                severity: "WARNING".to_owned(),
+                code: None,
+                message: format!(
+                    "Querent left out {} notices, because there were too many or they were too \
+                     long",
+                    self.notices_left_out
+                ),
+                detail: None,
+                hint: None,
+            });
+        }
+        notices
     }
 
     pub fn into_result(self) -> StoredResult {
@@ -70,20 +99,32 @@ impl StoredResult {
     }
 
     /// Up to `limit` rows, fewer when they are large, but at least one if there is one.
-    pub fn page(&self, offset: usize, limit: usize) -> Vec<Row> {
+    pub fn page(&self, offset: usize, limit: usize) -> Page<'_> {
+        let rest = self.rows.get(offset..).unwrap_or_default();
         let mut size = 0;
-        self.rows
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .enumerate()
-            .take_while(|(index, row)| {
-                size += memory(row);
-                *index == 0 || size <= MAX_PAGE
-            })
-            .map(|(_, row)| row.clone())
-            .collect()
+        let mut count = 0;
+        for row in rest.iter().take(limit) {
+            let larger = size + memory(row);
+            if count > 0 && larger > MAX_PAGE {
+                break;
+            }
+            size = larger;
+            count += 1;
+        }
+        Page {
+            rows: &rest[..count],
+            size,
+        }
     }
+}
+
+/// Rows for one answer. Serializes like `RowsResult`.
+#[derive(Serialize)]
+pub struct Page<'a> {
+    pub rows: &'a [Row],
+    /// Roughly, in bytes.
+    #[serde(skip)]
+    pub size: usize,
 }
 
 /// The last results of one session.
@@ -143,12 +184,36 @@ mod tests {
     }
 
     #[test]
+    fn notices_stop_growing_and_say_so() {
+        let notice = |length| {
+            Output::Notice(Notice {
+                severity: "NOTICE".to_owned(),
+                code: None,
+                message: "x".repeat(length),
+                detail: None,
+                hint: None,
+            })
+        };
+        for (count, length, kept) in [(1100, 1, 1000), (100, 1 << 19, 2), (2, 2 << 20, 0)] {
+            let mut collector = Collector::default();
+            for _ in 0..count {
+                collector.add(notice(length));
+            }
+            let notices = collector.take_notices();
+            assert_eq!(notices.len(), kept + 1);
+            let left_out = format!("left out {} notices", count - kept);
+            assert!(notices[kept].message.contains(&left_out));
+        }
+    }
+
+    #[test]
     fn a_page_has_few_large_rows_but_always_one() {
         let result = |rows| StoredResult { rows, size: 0 };
-        assert_eq!(result(rows(10, 3 << 20)).page(0, 10).len(), 2);
-        assert_eq!(result(rows(2, 9 << 20)).page(1, 10).len(), 1);
-        assert_eq!(result(rows(10, 1)).page(8, 10).len(), 2);
-        assert_eq!(result(rows(10, 1)).page(10, 10).len(), 0);
+        assert_eq!(result(rows(10, 3 << 20)).page(0, 10).rows.len(), 2);
+        assert_eq!(result(rows(2, 9 << 20)).page(1, 10).rows.len(), 1);
+        assert_eq!(result(rows(10, 1)).page(8, 10).rows.len(), 2);
+        assert_eq!(result(rows(10, 1)).page(10, 10).rows.len(), 0);
+        assert_eq!(result(rows(10, 1)).page(11, 10).rows.len(), 0);
     }
 
     #[test]

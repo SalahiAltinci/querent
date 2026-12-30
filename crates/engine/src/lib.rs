@@ -8,6 +8,7 @@ mod language;
 mod log;
 mod policy;
 mod results;
+mod room;
 mod session;
 mod startup;
 

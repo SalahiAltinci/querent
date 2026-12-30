@@ -92,15 +92,74 @@ async fn limits_apply_to_rows_cells_and_memory() {
     let result = client.request::<Run>(params).unwrap().await.unwrap();
     assert_eq!((result.row_count, result.truncated), (0, true));
 
-    // It fits into the engine, but not into a message.
+    // It fits into the engine, but not into a message. The outcome arrives all the same.
     let params = RunParams {
         max_cell: Some(usize::MAX),
         ..RunParams::new(session, "select text(67108750)")
     };
-    let error = rpc(client.request::<Run>(params).unwrap().await);
+    let result = client.request::<Run>(params).unwrap().await.unwrap();
+    assert_eq!((result.row_count, result.rows.len()), (1, 0));
+    let rows = RowsParams {
+        result: result.result.unwrap(),
+        offset: 0,
+        limit: 1,
+    };
+    let error = rpc(client.request::<Rows>(rows).unwrap().await);
     assert_eq!(error.code, code::INTERNAL_ERROR);
     assert!(error.message.contains("64 MB"), "{error}");
     run(&client, session, "select 1").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_says_a_lot_still_tells_its_outcome() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Cli).await;
+    let session = open(&client, "other").await.unwrap();
+    run(&client, session, "begin").await.unwrap();
+    let result = run(&client, session, "talk").await.unwrap();
+    assert_eq!(result.affected, Some(5));
+    assert_eq!(result.transaction, TransactionState::Open);
+    let last = result.notices.last().unwrap();
+    assert!(last.message.contains("left out 99 notices"), "{last:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_only_sends_is_limited_and_then_dropped() {
+    let engine = TestEngine::start();
+    let mut stream = engine.stream().await;
+    talk(&mut stream, json!({"id": 1, "method": "initialize"})).await;
+    let open = json!({"id": 2, "method": "querent/open", "params": {"connection": "other"}});
+    let session = talk(&mut stream, open).await["result"]["session"].clone();
+    let run = |id: usize| {
+        let params = json!({"session": session, "sql": "select sleep(20)"});
+        encode(&json!({"id": id, "method": "querent/run", "params": params})).unwrap()
+    };
+    for id in 0..1000 {
+        stream.write_all(&run(id)).await.unwrap();
+    }
+    stream.write_all(&run(1000)).await.unwrap();
+    let answer = read(&mut stream).await;
+    assert_eq!(answer["id"], 1000);
+    assert_eq!(answer["error"]["code"], code::INVALID_REQUEST);
+    // It is still being listened to, and an answer makes room for a request.
+    let cancel = json!({"method": "$/cancelRequest", "params": {"id": 0}});
+    let answer = talk(&mut stream, cancel).await;
+    assert_eq!(answer["id"], 0);
+    let status = json!({"id": 0, "method": "querent/status"});
+    assert_eq!(talk(&mut stream, status).await["result"]["clients"], 1);
+
+    let flood = async {
+        // The buffers of the kernel hold some of the refusals, but not that many.
+        for id in 1000..100_000 {
+            if stream.write_all(&run(id)).await.is_err() {
+                return true;
+            }
+        }
+        false
+    };
+    let dropped = timeout(Duration::from_secs(30), flood).await;
+    assert!(dropped.expect("the engine stopped reading"));
+    engine.recorder.wait_for("close Idle").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -294,10 +353,11 @@ async fn a_crash_in_a_driver_costs_only_its_session() {
     let client = engine.client(ClientKind::Editor).await;
     let broken = open(&client, "other").await.unwrap();
     let healthy = open(&client, "other").await.unwrap();
-    assert_eq!(
-        rpc(run(&client, broken, "panic").await).code,
-        code::NOT_FOUND
-    );
+    // Nobody knows whether the statement took effect, so it isn't a plain failure.
+    let error = rpc(run(&client, broken, "panic").await);
+    let error = error.database_error().unwrap();
+    assert_eq!(error.kind, ErrorKind::Lost);
+    assert!(error.message.contains("unknown"), "{error:?}");
     run(&client, healthy, "select 1").await.unwrap();
     let status = client.request::<Status>(Empty {}).unwrap().await.unwrap();
     assert_eq!(status.sessions, 1);

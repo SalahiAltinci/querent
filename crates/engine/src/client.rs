@@ -11,12 +11,12 @@ use std::{
 
 use futures_util::FutureExt;
 use querent_protocol::{
-    ClientKind, Frame, FrameError, FrameReader, Incoming, Method, PROTOCOL, RequestId, Response,
-    RpcError, VERSION, code, encode,
+    ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, RequestId,
+    Response, RpcError, VERSION, code, encode,
     methods::{
         Close, ConnectionInfo, Connections, ConnectionsResult, Definition, DefinitionResult, Empty,
-        GetCatalog, InitializationOptions, Open, OpenResult, Release, Rows, RowsResult, Run,
-        Shutdown, Status, StatusResult, Unlock,
+        GetCatalog, InitializationOptions, Open, OpenResult, Release, Rows, Run, Shutdown, Status,
+        StatusResult, Unlock,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,15 @@ use serde_json::{
     Value, json,
     value::{RawValue, to_raw_value},
 };
-use tokio::{io::AsyncWriteExt, net::UnixStream, sync::mpsc, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    net::UnixStream,
+    sync::{
+        Mutex as AsyncMutex,
+        mpsc::{self, error::TrySendError},
+    },
+    time::timeout,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
@@ -35,26 +43,109 @@ use crate::{
     internal,
     language::{Answer, Language},
     policy::{self, Need, Role},
+    room::{Room, Taken},
     session::{Session, limits},
 };
 
-/// Messages that wait for a client that is slow to read. Work for it stops when they are full.
+/// Messages that wait for a client that is slow to read. Large answers also need [`Room`],
+/// so work for it stops when either is full.
 const QUEUE: usize = 64;
+/// Requests of one client whose answers it hasn't got yet. A client that asks for more gets an
+/// error, and loses its connection if it doesn't even read that.
+const MAX_REQUESTS: usize = 1000;
+/// The same for the text of these requests. One message of any size always fits.
+const MAX_REQUESTS_SIZE: usize = 2 * MAX_MESSAGE;
+/// Smaller answers need no room: there can't be enough of them to matter.
+const SMALL: usize = 64 * 1024;
+/// Definitions are rarely larger. How large one is shows only when it is there.
+const DEFINITION: usize = 1024 * 1024;
+/// Leaves space for the rest of the message.
+const MAX_ANSWER: usize = MAX_MESSAGE - 4096;
 /// How long a client gets to read the last messages.
 const FLUSH: Duration = Duration::from_secs(1);
 
-type Work = Pin<Box<dyn Future<Output = Answer> + Send>>;
+type Work = Pin<Box<dyn Future<Output = Reply> + Send>>;
+
+/// An answer, and the room that it takes.
+struct Reply {
+    answer: Answer,
+    room: Option<Taken>,
+}
+
+impl From<Answer> for Reply {
+    fn from(answer: Answer) -> Self {
+        Self { answer, room: None }
+    }
+}
+
+/// A message for the client.
+pub struct Outgoing {
+    frame: Frame,
+    /// The request that it answers.
+    answers: Option<RequestId>,
+    _room: Option<Taken>,
+}
+
+impl Outgoing {
+    pub fn notification(frame: Frame) -> Self {
+        Self {
+            frame,
+            answers: None,
+            _room: None,
+        }
+    }
+}
+
+/// Requests whose answers the client hasn't got yet.
+#[derive(Default)]
+struct Running {
+    requests: HashMap<RequestId, (CancellationToken, usize)>,
+    /// Of all their messages.
+    size: usize,
+}
+
+impl Running {
+    /// `Err` tells the client why it can't have this one.
+    fn add(
+        &mut self,
+        id: &RequestId,
+        cancel: &CancellationToken,
+        size: usize,
+    ) -> Result<(), &'static str> {
+        if self.requests.contains_key(id) {
+            return Err("another request with this id is still running");
+        }
+        if self.requests.len() >= MAX_REQUESTS || self.size + size > MAX_REQUESTS_SIZE {
+            return Err("too many requests are waiting for an answer. Read the answers first");
+        }
+        self.size += size;
+        self.requests.insert(id.clone(), (cancel.clone(), size));
+        Ok(())
+    }
+
+    fn remove(&mut self, id: &RequestId) {
+        if let Some((_, size)) = self.requests.remove(id) {
+            self.size -= size;
+        }
+    }
+}
+
+/// Too many messages wait for the client.
+struct NotReading;
 
 struct Client {
     engine: Arc<Engine>,
     process: Option<i32>,
-    output: mpsc::Sender<Frame>,
+    output: mpsc::Sender<Outgoing>,
+    room: Room,
+    /// Held while an answer is written whose size nobody knows before, so that there is only
+    /// one at a time that has no room yet.
+    writing: AsyncMutex<()>,
     tasks: TaskTracker,
     gone: CancellationToken,
     /// Set by `initialize`.
     hello: OnceLock<Hello>,
-    /// Requests without an answer so far.
-    running: Mutex<HashMap<RequestId, CancellationToken>>,
+    running: Arc<Mutex<Running>>,
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
 }
 
@@ -69,22 +160,33 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
     let number = engine.next_id();
     info!(client = number, process, "client connected");
     let (input, mut socket) = stream.into_split();
-    let (output, mut frames) = mpsc::channel::<Frame>(QUEUE);
-    let mut writer = tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            if socket.write_all(&frame).await.is_err() {
-                break;
+    let (output, mut queue) = mpsc::channel::<Outgoing>(QUEUE);
+    let running = Arc::<Mutex<Running>>::default();
+    let mut writer = tokio::spawn({
+        let running = Arc::clone(&running);
+        async move {
+            while let Some(message) = queue.recv().await {
+                // Before the client sees the answer, because it may then use the id again.
+                if let Some(id) = &message.answers {
+                    lock(&running).remove(id);
+                }
+                if socket.write_all(&message.frame).await.is_err() {
+                    break;
+                }
             }
         }
     });
+    let gone = engine.stop.child_token();
     let client = Arc::new(Client {
-        gone: engine.stop.child_token(),
+        room: Room::new(gone.clone()),
+        writing: AsyncMutex::default(),
+        gone,
         engine: Arc::clone(&engine),
         process,
         output,
         tasks: TaskTracker::new(),
         hello: OnceLock::new(),
-        running: Mutex::default(),
+        running,
         sessions: Mutex::default(),
     });
 
@@ -96,7 +198,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         };
         match message {
             Ok(Some(frame)) => {
-                if client.receive(&frame).is_break() {
+                if client.receive(number, &frame).is_break() {
                     break;
                 }
             }
@@ -105,10 +207,9 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
             Err(error) => {
                 // What follows can't be read either.
                 warn!(client = number, %error, "client sends garbage");
-                client.send_soon(
-                    None,
-                    Err(RpcError::new(code::PARSE_ERROR, error.to_string())),
-                );
+                let error = RpcError::new(code::PARSE_ERROR, error.to_string());
+                // It is about to lose its connection anyway.
+                let _ = client.refuse(None, error);
                 break;
             }
         }
@@ -133,28 +234,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Client {
     /// Handles one message. It never waits, because the next message may be the one that
     /// cancels the slow work.
-    fn receive(self: &Arc<Self>, frame: &[u8]) -> ControlFlow<()> {
+    fn receive(self: &Arc<Self>, number: u64, frame: &[u8]) -> ControlFlow<()> {
+        self.handle(frame).unwrap_or_else(|NotReading| {
+            warn!(client = number, "client does not read its answers");
+            ControlFlow::Break(())
+        })
+    }
+
+    fn handle(self: &Arc<Self>, frame: &[u8]) -> Result<ControlFlow<()>, NotReading> {
         let message: Incoming = match serde_json::from_slice(frame) {
             Ok(message) => message,
             Err(error) => {
                 // Only the kind of mistake: the text could quote the message.
                 let error = format!("this is not a JSON-RPC message ({:?})", error.classify());
-                self.send_soon(None, Err(RpcError::new(code::PARSE_ERROR, error)));
-                return ControlFlow::Continue(());
+                self.refuse(None, RpcError::new(code::PARSE_ERROR, error))?;
+                return Ok(ControlFlow::Continue(()));
             }
         };
         match (message.method, message.id) {
-            (Some(method), Some(id)) => self.request(id, &method, message.params),
-            (Some(method), None) => return self.notification(&method, message.params),
+            (Some(method), Some(id)) => {
+                self.request(id, &method, message.params, frame.len())?;
+            }
+            (Some(method), None) => return Ok(self.notification(&method, message.params)),
             (None, None) if message.error.is_none() => {
                 // Also a batch of requests, which the Language Server Protocol doesn't have.
                 let error = "this is neither a request nor an answer";
-                self.send_soon(None, Err(RpcError::new(code::INVALID_REQUEST, error)));
+                self.refuse(None, RpcError::new(code::INVALID_REQUEST, error))?;
             }
             // An answer. The engine doesn't ask its clients anything so far.
             (None, _) => {}
         }
-        ControlFlow::Continue(())
+        Ok(ControlFlow::Continue(()))
     }
 
     fn notification(&self, method: &str, params: Option<&RawValue>) -> ControlFlow<()> {
@@ -168,7 +278,7 @@ impl Client {
                 }
                 let params = params.and_then(|params| serde_json::from_str(params.get()).ok());
                 if let Some(Params { id }) = params
-                    && let Some(cancel) = lock(&self.running).get(&id)
+                    && let Some((cancel, _)) = lock(&self.running).requests.get(&id)
                 {
                     cancel.cancel();
                 }
@@ -185,57 +295,63 @@ impl Client {
         ControlFlow::Continue(())
     }
 
-    fn request(self: &Arc<Self>, id: RequestId, method: &str, params: Option<&RawValue>) {
+    fn request(
+        self: &Arc<Self>,
+        id: RequestId,
+        method: &str,
+        params: Option<&RawValue>,
+        size: usize,
+    ) -> Result<(), NotReading> {
         // Not a child of `gone`, which fires first: a running statement has to be cancelled in
         // the database, while other work can just be dropped.
         let cancel = self.gone.child_token();
-        {
-            let mut running = lock(&self.running);
-            if running.contains_key(&id) {
-                drop(running);
-                let error = "another request with this id is still running";
-                self.send_soon(Some(id), Err(RpcError::new(code::INVALID_REQUEST, error)));
-                return;
-            }
-            running.insert(id.clone(), cancel.clone());
+        let added = lock(&self.running).add(&id, &cancel, size);
+        if let Err(error) = added {
+            return self.refuse(Some(id), RpcError::new(code::INVALID_REQUEST, error));
         }
         let started =
             std::panic::catch_unwind(AssertUnwindSafe(|| self.start(method, params, &cancel)));
         let work = match started {
             Ok(Ok(work)) => work,
-            Ok(Err(error)) => Box::pin(std::future::ready(Err(error))),
-            Err(_) => Box::pin(std::future::ready(Err(crashed()))),
+            Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
+            Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
         let waits_for_database = method == Run::NAME;
         let ends_engine = method == Shutdown::NAME;
         let client = Arc::clone(self);
         self.tasks.spawn(async move {
             let work = AssertUnwindSafe(work).catch_unwind();
-            let answer = if waits_for_database {
+            let reply = if waits_for_database {
                 work.await
             } else {
                 match cancel.run_until_cancelled(work).await {
-                    Some(answer) => answer,
+                    Some(reply) => reply,
                     // The engine is being stopped, or nobody listens. A client that is only just
                     // connecting sees the end of the connection and tries again.
                     None if client.gone.is_cancelled() => return,
-                    None => Ok(Err(RpcError::new(code::CANCELLED, "cancelled"))),
+                    None => Ok(Err(RpcError::new(code::CANCELLED, "cancelled")).into()),
                 }
             };
-            let answer = answer.unwrap_or_else(|_| Err(crashed()));
-            let done = ends_engine && answer.is_ok();
-            lock(&client.running).remove(&id);
-            let frame = client.encode(Some(id), answer);
+            let mut reply = reply.unwrap_or_else(|_| Err(crashed()).into());
+            if let Ok(json) = &reply.answer
+                && reply.room.is_none()
+                && json.get().len() > SMALL
+            {
+                reply.room = client.room.take(json.get().len()).await;
+            }
+            let done = ends_engine && reply.answer.is_ok();
+            let message = client.message(Some(id), reply);
             // An error means that the client is gone. The queue empties itself or breaks, so
             // this can't wait forever once the client goes away.
             tokio::select! {
-                _ = client.output.send(frame) => {}
+                _ = client.output.send(message) => {}
                 () = client.gone.cancelled() => {}
             }
             if done {
                 client.engine.stop.cancel();
             }
         });
+        Ok(())
     }
 
     /// Checks a request and starts it. Whatever has to happen in the order of the messages
@@ -309,7 +425,21 @@ impl Client {
                     params.confirmed,
                 )?;
                 let limits = limits(role, &session.rules, &params);
-                work(session.run(params, limits, cancel.clone()))
+                let answer = session.run(params, limits, cancel.clone(), self.room.clone());
+                Box::pin(async move {
+                    let (result, room) = answer.await;
+                    let answer = result.and_then(|mut result| {
+                        let json = raw(&result)?;
+                        if json.get().len() <= MAX_ANSWER {
+                            return Ok(json);
+                        }
+                        // The statement has run, and the client has to know. It can still ask
+                        // for the rows on their own.
+                        result.rows.clear();
+                        raw(&result)
+                    });
+                    Reply { answer, room }
+                })
             }
             Rows::NAME => {
                 let params = read::<Rows>(params)?;
@@ -317,10 +447,20 @@ impl Client {
                     .values()
                     .find_map(|session| session.results().get(params.result))
                     .ok_or_else(|| no_result(params.result))?;
-                work(async move {
-                    Ok(RowsResult {
-                        rows: result.page(params.offset, params.limit),
-                    })
+                Box::pin(async move {
+                    let page = result.page(params.offset, params.limit);
+                    let room = client.room.take(page.size).await;
+                    let answer = raw(&page).and_then(|json| {
+                        if json.get().len() <= MAX_ANSWER {
+                            return Ok(json);
+                        }
+                        // A page has more than one row only when it is far smaller.
+                        Err(internal(
+                            "this row is over the limit of 64 MB for one message. Select less of \
+                             it, or run the statement with a smaller `maxCell`",
+                        ))
+                    });
+                    Reply { answer, room }
                 })
             }
             Release::NAME => {
@@ -335,16 +475,25 @@ impl Client {
                 let params = read::<GetCatalog>(params)?;
                 let host = self.host()?;
                 Box::pin(async move {
-                    let catalog = host.catalog(&params.connection, params.refresh).await?;
-                    raw(&*catalog)
+                    let catalog = match host.catalog(&params.connection, params.refresh).await {
+                        Ok(catalog) => catalog,
+                        Err(error) => return Err(error).into(),
+                    };
+                    let _alone = client.writing.lock().await;
+                    let answer = raw(&*catalog);
+                    let size = answer.as_ref().map_or(0, |json| json.get().len());
+                    let room = client.room.take(size).await;
+                    Reply { answer, room }
                 })
             }
             Definition::NAME => {
                 let params = read::<Definition>(params)?;
                 let host = self.host()?;
-                work(async move {
-                    let sql = host.definition(&params.connection, params.object).await?;
-                    Ok(DefinitionResult { sql })
+                Box::pin(async move {
+                    let room = client.room.take(DEFINITION).await;
+                    let sql = host.definition(&params.connection, params.object).await;
+                    let answer = sql.and_then(|sql| raw(&DefinitionResult { sql }));
+                    Reply { answer, room }
                 })
             }
             _ => {
@@ -353,7 +502,7 @@ impl Client {
                     .get()
                     .and_then(|hello| hello.language.request(method, params));
                 match answer {
-                    Some(answer) => Box::pin(answer),
+                    Some(answer) => Box::pin(async move { answer.await.into() }),
                     None => {
                         return Err(RpcError::new(
                             code::METHOD_NOT_FOUND,
@@ -488,27 +637,35 @@ impl Client {
         Ok(OpenResult { session })
     }
 
-    fn encode(&self, id: Option<RequestId>, answer: Answer) -> Frame {
-        let answer = answer.map_err(|error| match self.hello.get() {
+    fn message(&self, id: Option<RequestId>, reply: Reply) -> Outgoing {
+        let answer = reply.answer.map_err(|error| match self.hello.get() {
             Some(hello) => policy::censor(hello.host.role, error),
             None => error,
         });
-        encode(&Response::new(id.clone(), answer)).unwrap_or_else(|_| {
+        let frame = encode(&Response::new(id.clone(), answer)).unwrap_or_else(|_| {
             let error = internal("the answer is over the limit of 64 MB. Ask for less at once");
             // A short text always fits.
-            encode(&Response::<()>::new(id, Err(error))).unwrap_or_default()
-        })
+            encode(&Response::<()>::new(id.clone(), Err(error))).unwrap_or_default()
+        });
+        Outgoing {
+            frame,
+            answers: id,
+            _room: reply.room,
+        }
     }
 
-    /// Sends an answer from a place that must not wait.
-    fn send_soon(&self, id: Option<RequestId>, answer: Answer) {
-        let frame = self.encode(id, answer);
-        if let Err(mpsc::error::TrySendError::Full(frame)) = self.output.try_send(frame) {
-            let output = self.output.clone();
-            let gone = self.gone.clone();
-            self.tasks.spawn(async move {
-                gone.run_until_cancelled(output.send(frame)).await;
-            });
+    /// Refuses a message, from a place that must not wait. Refusals don't count as requests,
+    /// so a client that lets them pile up has to go.
+    fn refuse(&self, id: Option<RequestId>, error: RpcError) -> Result<(), NotReading> {
+        let message = Outgoing {
+            // The request that really has this id may still be running.
+            answers: None,
+            ..self.message(id, Err(error).into())
+        };
+        match self.output.try_send(message) {
+            Err(TrySendError::Full(_)) => Err(NotReading),
+            // Closed means that the connection has just ended, which the reader notices too.
+            Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
         }
     }
 }
@@ -531,11 +688,11 @@ fn raw(result: &impl Serialize) -> Answer {
 }
 
 fn ready(result: &impl Serialize) -> Work {
-    Box::pin(std::future::ready(raw(result)))
+    Box::pin(std::future::ready(raw(result).into()))
 }
 
 fn work<R: Serialize>(work: impl Future<Output = Result<R, RpcError>> + Send + 'static) -> Work {
-    Box::pin(async move { raw(&work.await?) })
+    Box::pin(async move { work.await.and_then(|result| raw(&result)).into() })
 }
 
 fn crashed() -> RpcError {
@@ -551,4 +708,26 @@ fn no_result(result: u64) -> RpcError {
         code::NOT_FOUND,
         format!("result {result} is gone. The engine keeps the last 20 of a session"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_limited_by_number_and_by_size() {
+        let cancel = CancellationToken::new();
+        let id = |number: usize| serde_json::from_value::<RequestId>(json!(number)).unwrap();
+        for (size, fits) in [(1, MAX_REQUESTS), (MAX_MESSAGE, 2), (MAX_MESSAGE / 2, 4)] {
+            let mut running = Running::default();
+            for number in 0..fits {
+                running.add(&id(number), &cancel, size).unwrap();
+            }
+            assert!(running.add(&id(fits), &cancel, size).is_err());
+            running.remove(&id(0));
+            running.remove(&id(0));
+            assert!(running.add(&id(1), &cancel, size).is_err(), "still in use");
+            running.add(&id(fits), &cancel, size).unwrap();
+        }
+    }
 }

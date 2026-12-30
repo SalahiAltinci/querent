@@ -3,6 +3,7 @@
 
 use std::{
     io::{Read, Write},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread::sleep,
@@ -248,6 +249,89 @@ fn a_million_rows_need_no_more_memory_than_the_limit() {
     assert!(peak < before + 250_000, "{before} KB became {peak} KB");
 }
 
+/// A message for the engine, the way it goes over the socket.
+fn send(stream: &mut impl Write, message: &Value) {
+    let body = message.to_string();
+    write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+}
+
+fn receive(stream: &mut impl Read) -> Value {
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        header.push(byte[0]);
+    }
+    let header = text(&header);
+    let length = header.trim().strip_prefix("Content-Length: ").unwrap();
+    let mut body = vec![0; length.parse().unwrap()];
+    stream.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[test]
+fn a_client_that_does_not_read_cannot_fill_the_memory() {
+    const REQUESTS: usize = 30;
+    let home = Home::new();
+    home.run(&["run", "demo", "select 1"]);
+    let engine = home.engine();
+    let mut stream = UnixStream::connect(home.state().join("engine.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut request = |id: usize, method: &str, params: Value| {
+        send(
+            &mut stream,
+            &json!({"id": id, "method": method, "params": params}),
+        );
+        receive(&mut stream)["result"].take()
+    };
+    request(1000, "initialize", json!({}));
+    let session = request(1001, "querent/open", json!({"connection": "demo"}))["session"].take();
+    let params = json!({"session": session, "sql": "select text(8000000)", "maxCell": 8000000});
+    let result = request(1002, "querent/run", params)["result"].take();
+
+    let before = memory(engine);
+    let params = json!({"result": result, "offset": 0, "limit": 1});
+    for id in 0..REQUESTS {
+        let rows = json!({"id": id, "method": "querent/rows", "params": params});
+        send(&mut stream, &rows);
+    }
+    // The engine still listens, although nobody reads what it says.
+    let params = json!({"session": session, "sql": "select sleep(50)"});
+    send(
+        &mut stream,
+        &json!({"id": 2000, "method": "querent/run", "params": params}),
+    );
+    send(
+        &mut stream,
+        &json!({"method": "$/cancelRequest", "params": {"id": 2000}}),
+    );
+    let (mut peak, start) = (0, Instant::now());
+    while start.elapsed() < Duration::from_secs(2) {
+        peak = peak.max(memory(engine));
+        sleep(Duration::from_millis(20));
+    }
+    // Each answer exists up to three times while it is written, and 64 MB of them have room.
+    // Without a limit it was more than 600 MB.
+    assert!(peak < before + 400_000, "{before} KB became {peak} KB");
+
+    // Nothing is lost once the client reads.
+    let (mut rows, mut cancelled) = (0, 0);
+    for _ in 0..=REQUESTS {
+        let answer = receive(&mut stream);
+        if answer["id"] == 2000 {
+            assert_eq!(answer["error"]["data"]["kind"], "cancelled");
+            cancelled += 1;
+        } else {
+            let cell = answer["result"]["rows"][0][0].as_str();
+            assert_eq!(cell.map(str::len), Some(8_000_000));
+            rows += 1;
+        }
+    }
+    assert_eq!((rows, cancelled), (REQUESTS, 1));
+}
+
 #[test]
 fn an_editor_talks_to_the_engine_through_lsp() {
     let home = Home::new();
@@ -259,19 +343,8 @@ fn an_editor_talks_to_the_engine_through_lsp() {
     let mut input = editor.stdin.take().unwrap();
     let mut output = editor.stdout.take().unwrap();
     let mut talk = |message: Value| -> Value {
-        let body = message.to_string();
-        write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        let mut header = Vec::new();
-        while !header.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            output.read_exact(&mut byte).unwrap();
-            header.push(byte[0]);
-        }
-        let header = text(&header);
-        let length = header.trim().strip_prefix("Content-Length: ").unwrap();
-        let mut body = vec![0; length.parse().unwrap()];
-        output.read_exact(&mut body).unwrap();
-        serde_json::from_slice(&body).unwrap()
+        send(&mut input, &message);
+        receive(&mut output)
     };
     let answer = talk(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}));
     assert_eq!(answer["result"]["serverInfo"]["name"], "querent");

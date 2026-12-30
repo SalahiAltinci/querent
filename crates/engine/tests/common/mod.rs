@@ -17,8 +17,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Cancel, DatabaseKind, Driver, Error, ErrorKind, Limits, Output, Profile, ProfileStore, Purpose,
-    Secret, Session, StoreError, Summary, TransactionState,
+    Cancel, DatabaseKind, Driver, Error, ErrorKind, Limits, Notice, Output, Profile, ProfileStore,
+    Purpose, Secret, Session, StoreError, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
     demo::{self, DemoDriver},
 };
@@ -180,6 +180,19 @@ impl Session for Recorded {
         self.events.lock().unwrap().push(format!("run {statement}"));
         let result = if statement == "panic" {
             panic!("{PASSWORD} in a panic")
+        } else if statement == "talk" {
+            // A write that has a lot to say.
+            for _ in 0..100 {
+                let notice = Notice {
+                    severity: "NOTICE".to_owned(),
+                    code: None,
+                    message: "x".repeat(1 << 20),
+                    detail: None,
+                    hint: None,
+                };
+                let _ = output.send(Output::Notice(notice)).await;
+            }
+            self.inner.run("delete from orders", limits, output).await
         } else {
             self.inner.run(statement, limits, output).await
         };

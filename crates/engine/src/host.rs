@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use querent_core::catalog::{Catalog, ObjectPath};
-use querent_protocol::{Frame, Notification, RpcError, encode, methods::ConnectionRules};
+use querent_protocol::{Notification, RpcError, encode, methods::ConnectionRules};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -12,6 +12,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     Engine,
     catalogs::Change,
+    client::Outgoing,
     policy::{Need, Role},
 };
 
@@ -20,7 +21,7 @@ use crate::{
 pub struct Host {
     pub(crate) engine: Arc<Engine>,
     pub(crate) role: Role,
-    pub(crate) output: mpsc::Sender<Frame>,
+    pub(crate) output: mpsc::Sender<Outgoing>,
     /// Everything that runs for this client. The client isn't gone before they have ended.
     pub(crate) tasks: TaskTracker,
     /// Fires when the client goes away.
@@ -76,7 +77,7 @@ impl Host {
     pub async fn notify(&self, method: &str, params: impl Serialize) {
         if let Ok(frame) = encode(&Notification::new(method, params)) {
             // An error means that the client is gone.
-            let _ = self.output.send(frame).await;
+            let _ = self.output.send(Outgoing::notification(frame)).await;
         }
     }
 

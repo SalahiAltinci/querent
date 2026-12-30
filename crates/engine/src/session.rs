@@ -2,6 +2,7 @@
 //! one after the other in the order they came.
 
 use std::{
+    panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -9,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use querent_core::{
     Access, Cancel, Error, ErrorKind, Limits, Notice, Session as Database, TransactionState,
 };
@@ -29,6 +31,7 @@ use tracing::info;
 use crate::{
     Engine, policy,
     results::{Collector, FIRST_ROWS, Results},
+    room::{Room, Taken},
 };
 
 /// Batches between the driver and the engine.
@@ -39,6 +42,8 @@ const CANCEL_AGAIN: Duration = Duration::from_millis(500);
 const CANCEL_PATIENCE: Duration = Duration::from_secs(30);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Of each text in an error, in bytes.
+const MAX_ERROR_TEXT: usize = 100_000;
 
 pub struct Session {
     pub connection: String,
@@ -48,12 +53,16 @@ pub struct Session {
     results: Arc<Mutex<Results>>,
 }
 
+/// With the memory that it takes until the client has read it.
+pub type RunAnswer = (Result<RunResult, RpcError>, Option<Taken>);
+
 enum Job {
     Run {
         params: RunParams,
         limits: Limits,
         cancel: CancellationToken,
-        answer: oneshot::Sender<Result<RunResult, RpcError>>,
+        room: Room,
+        answer: oneshot::Sender<RunAnswer>,
     },
     Close(oneshot::Sender<()>),
 }
@@ -100,20 +109,22 @@ impl Session {
         params: RunParams,
         limits: Limits,
         cancel: CancellationToken,
-    ) -> impl Future<Output = Result<RunResult, RpcError>> + use<> {
+        room: Room,
+    ) -> impl Future<Output = RunAnswer> + use<> {
         let (answer, receiver) = oneshot::channel();
         let lost = lost(&self.connection);
         let sent = self.jobs.send(Job::Run {
             params,
             limits,
             cancel,
+            room,
             answer,
         });
         async move {
             if sent.is_err() {
-                return Err(lost);
+                return (Err(lost), None);
             }
-            receiver.await.unwrap_or(Err(lost))
+            receiver.await.unwrap_or((Err(lost), None))
         }
     }
 
@@ -173,7 +184,7 @@ impl Worker {
         let mut closing = None;
         let mut usable = true;
         while let Some(job) = jobs.recv().await {
-            let (params, limits, cancel, answer) = match job {
+            let (params, limits, cancel, room, answer) = match job {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
@@ -182,20 +193,31 @@ impl Worker {
                     params,
                     limits,
                     cancel,
+                    room,
                     answer,
-                } => (params, limits, cancel, answer),
+                } => (params, limits, cancel, room, answer),
             };
             if cancel.is_cancelled() {
                 let error = Error::new(ErrorKind::Cancelled, "cancelled before it started");
                 let error = failure(error, database.transaction(), &[]);
-                let _ = answer.send(Err(error));
+                let _ = answer.send((Err(error), None));
                 continue;
             }
+            let executed = self.execute(&mut *database, &params.sql, limits, &cancel, &room);
             let result;
-            (result, usable) = self
-                .execute(&mut *database, &params.sql, limits, &cancel)
-                .await;
-            schema_changed |= result.is_ok()
+            (result, usable) = AssertUnwindSafe(executed)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    let error = Error::new(
+                        ErrorKind::Lost,
+                        "a part of the engine crashed, and the connection is gone. Whether the \
+                         statement took effect is unknown",
+                    );
+                    let error = failure(error, TransactionState::Idle, &[]);
+                    ((Err(error), None), false)
+                });
+            schema_changed |= result.0.is_ok()
                 && querent_sql::classify(&params.sql, self.rules.kind) == StatementClass::Schema;
             // Nobody else sees the change before the transaction ends.
             if schema_changed && database.transaction() == TransactionState::Idle {
@@ -227,7 +249,8 @@ impl Worker {
         sql: &str,
         limits: Limits,
         cancel: &CancellationToken,
-    ) -> (Result<RunResult, RpcError>, bool) {
+        room: &Room,
+    ) -> (RunAnswer, bool) {
         let started = Instant::now();
         let mut collector = Collector::default();
         let ended = run(database, sql, limits, cancel, &mut collector).await;
@@ -239,7 +262,8 @@ impl Worker {
             Ended::Normally(Ok(summary)) => {
                 info!(session = self.session, elapsed_ms, rows, "statement done");
                 let columns = collector.columns.take();
-                let notices = std::mem::take(&mut collector.notices);
+                let notices_size = collector.notices_size;
+                let notices = collector.take_notices();
                 let truncated = summary.truncated || collector.full;
                 let stored = Arc::new(collector.into_result());
                 let result = columns.is_some().then(|| {
@@ -247,10 +271,14 @@ impl Worker {
                     lock(&self.results).add(id, Arc::clone(&stored));
                     id
                 });
+                let page = stored.page(0, FIRST_ROWS);
+                // The next statement has to wait too. Otherwise a client that doesn't read
+                // could pile up any number of answers.
+                let taken = room.take(page.size + notices_size).await;
                 let result = RunResult {
                     result,
                     columns,
-                    rows: stored.page(0, FIRST_ROWS),
+                    rows: page.rows.to_vec(),
                     row_count: stored.len(),
                     truncated,
                     affected: summary.affected,
@@ -258,12 +286,13 @@ impl Worker {
                     notices,
                     transaction,
                 };
-                return (Ok(result), usable);
+                return ((Ok(result), taken), usable);
             }
             Ended::Normally(Err(error)) => error,
             Ended::GivenUp => Error::new(
                 ErrorKind::Lost,
-                "the statement did not react to cancelling, so its connection was dropped",
+                "the statement did not react to cancelling, so its connection was dropped. Whether \
+                 it took effect is unknown",
             ),
         };
         info!(
@@ -274,14 +303,24 @@ impl Worker {
             code = error.code,
             "statement failed"
         );
-        (Err(failure(error, transaction, &collector.notices)), usable)
+        let taken = room.take(collector.notices_size).await;
+        let error = failure(error, transaction, &collector.take_notices());
+        ((Err(error), taken), usable)
     }
 }
 
 /// Adds to the error what the client would have learned from a result. A cancelled statement
 /// gets no `code::CANCELLED`: Neovim drops such an answer silently, and then nobody would know
 /// that the statement is over and its transaction has failed.
-fn failure(error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
+fn failure(mut error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
+    // A statement can put any amount of data into its error, but the answer has to arrive.
+    let more = [&mut error.detail, &mut error.hint].into_iter().flatten();
+    for text in more.chain([&mut error.message]) {
+        if text.len() > MAX_ERROR_TEXT {
+            text.truncate(text.floor_char_boundary(MAX_ERROR_TEXT));
+            text.push('…');
+        }
+    }
     let mut error = RpcError::from(error);
     if let Some(data) = &mut error.data {
         data["transaction"] = json!(transaction);
@@ -446,6 +485,16 @@ mod tests {
         let (ended, requests) = cancel_at_once(3).await;
         assert!(matches!(ended, Ended::Normally(Err(_))));
         assert_eq!(requests, 3);
+    }
+
+    #[test]
+    fn an_error_of_any_size_becomes_a_small_answer() {
+        let error = Error::new(ErrorKind::Statement, "ü".repeat(1 << 20)).detail("x");
+        let error = failure(error, TransactionState::Failed, &[]);
+        assert!(serde_json::to_string(&error).unwrap().len() < 3 * MAX_ERROR_TEXT);
+        let error = error.database_error().unwrap();
+        assert!(error.message.starts_with("üü") && error.message.ends_with("ü…"));
+        assert_eq!(error.detail.unwrap(), "x");
     }
 
     #[test]
