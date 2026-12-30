@@ -375,7 +375,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// Columns that every table has, although no catalog lists them.
-    fn is_hidden(&self, name: &Name) -> bool {
+    pub fn is_hidden(&self, name: &Name) -> bool {
         let key = name.key.to_ascii_lowercase();
         let hidden: &[&str] = match self.dialect {
             Dialect::Postgres => &["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", "oid"],

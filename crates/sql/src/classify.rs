@@ -5,14 +5,18 @@
 //! list of those that only compute. Whatever is unusual is `Unknown`, which counts as a write.
 //!
 //! What the text can't show stays unseen: a view, an operator, a cast, a policy or an overload of
-//! a built-in function can run a function of the user, and in Oracle and with
-//! `row.function` in PostgreSQL a call can look like a column. Databases forbid most of these to
+//! a built-in function can run a function of the user, and a call can look like a column: with
+//! `row.function` in PostgreSQL, and in Oracle without parentheses. In Oracle, names that can't
+//! be a column of any table in the statement count as calls. Databases forbid most of these to
 //! write, and nobody can tell from the statement.
 
 use querent_core::{DatabaseKind, StatementClass};
 
 use crate::{
-    Dialect, split,
+    Dialect,
+    parse::{From, parse},
+    resolve::Resolver,
+    split,
     token::{Kind, Lexer, Token},
 };
 
@@ -35,6 +39,9 @@ pub fn classify(statement: &str, kind: DatabaseKind) -> StatementClass {
     let text = statement;
     let demo = kind == DatabaseKind::Demo;
     let class = Words::new(text, dialect, demo, false).map_or(Unknown, |words| words.statement());
+    if class == Read && dialect == Dialect::Oracle && has_hidden_call(text) {
+        return Unknown;
+    }
     if class != Read || !text.contains('\\') {
         return class;
     }
@@ -44,6 +51,36 @@ pub fn classify(statement: &str, kind: DatabaseKind) -> StatementClass {
         Some(other) if other.statement() != Read => Unknown,
         _ => Read,
     }
+}
+
+/// Whether a name can only be a function: `select wipe from dual` calls one in Oracle.
+fn has_hidden_call(text: &str) -> bool {
+    let mut lexer = Lexer::new(text, 0, Dialect::Oracle);
+    let tokens = std::iter::from_fn(|| lexer.next()).filter(|token| !token.is_comment());
+    let parsed = parse(text, tokens.collect(), Dialect::Oracle);
+    let resolver = Resolver::new(&parsed, None, Dialect::Oracle);
+    parsed
+        .columns
+        .iter()
+        .any(|column| match column.path.as_slice() {
+            [name] => {
+                // Without a table that could have it.
+                let mut sources = resolver
+                    .scopes(column.scope)
+                    .flat_map(|scope| &parsed.scopes[scope].sources);
+                const HARMLESS: [&str; 4] = ["DUMMY", "DBTIMEZONE", "SESSIONTIMEZONE", "UID"];
+                let is_column = HARMLESS.contains(&name.key.as_str()) || resolver.is_hidden(name);
+                !is_column && sources.all(|source| is_dual(&source.from))
+            }
+            // `t.a`, `s.t.a`, or `t.a.b` for a part of an object.
+            path => path[..path.len() - 1]
+                .iter()
+                .all(|name| resolver.source(column.scope, None, name).is_none()),
+        })
+}
+
+fn is_dual(from: &From) -> bool {
+    matches!(from, From::Relation(path) if path.last().is_some_and(|name| name.key == "DUAL"))
 }
 
 struct Words<'a> {
@@ -875,10 +912,14 @@ mod tests {
             kind,
             Read,
             &[
-                "select nvl(a, 0), sysdate, q'[it's; delete]' from dual",
+                "select nvl(a, 0), sysdate, q'[it's; delete]' from t",
                 "select a from t, u where t.a = u.a (+)",
                 "select listagg(a, ',') within group (order by a) from t",
                 "select level from dual connect by level < 5",
+                "select dummy, sysdate, rownum, user, d.dummy from dual d",
+                "select x.a, t.b.c, s.t.d from t, s.t, (select 1 a from dual) x",
+                "with q as (select a from t) select q.a, b from q",
+                "select o.a from o where exists (select 1 from l where l.x = o.y)",
                 "select dbms_lob.getlength(a) from t",
                 "select max(a) keep (dense_rank first order by b) from t",
                 "select * from t where a = :a fetch first 5 rows only",
@@ -909,6 +950,10 @@ mod tests {
                 "declare a number; begin null; end;",
                 "with function f return number is begin wipe; return 1; end; select f from dual",
                 "select pkg.wipe(1) from dual",
+                "select pkg.wipe from dual",
+                "select wipe from dual",
+                "select a, pkg.wipe from t",
+                "select (select wipe from dual) from dual",
                 "select * from table(wipe(1))",
                 "exec wipe",
                 "alter_it",
