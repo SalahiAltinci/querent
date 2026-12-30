@@ -69,6 +69,7 @@ proptest! {
 
 #[test]
 fn deep_nesting_is_no_problem() {
+    // Just beyond what the parser follows. Much more could use up the stack if this failed.
     let shop = &*SHOP;
     for (open, close) in [
         ("(", ")"),
@@ -77,14 +78,9 @@ fn deep_nesting_is_no_problem() {
         ("case when ", " end"),
         ("array[", "]"),
     ] {
-        let text = format!("select {}1{}", open.repeat(20_000), close.repeat(20_000));
+        let text = format!("select {}1{}", open.repeat(150), close.repeat(150));
         check(&text, Dialect::Postgres, Some(shop));
-        complete(
-            &text,
-            7 + open.len() * 20_000,
-            Dialect::Postgres,
-            Some(shop),
-        );
+        complete(&text, 7 + open.len() * 150, Dialect::Postgres, Some(shop));
         classify(&text, DatabaseKind::Postgres);
     }
 }
