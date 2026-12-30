@@ -2,7 +2,7 @@
 
 A Neovim plugin and a background engine that give Neovim and AI agents safe access to databases. Written in Rust, the plugin in Lua.
 
-Read `docs/design.md` before you change anything. It holds the decisions that all tasks share. Your own task is in `docs/tasks/`.
+Read `docs/design.md` before you change anything. It holds the decisions that all tasks share. Your own task has a brief that isn't part of the repository; whoever gave you the task says where it is.
 
 ## Commands
 
