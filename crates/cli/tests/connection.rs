@@ -6,7 +6,7 @@ mod common;
 use std::{
     fs,
     io::Write,
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::PathBuf,
     process::{Command, Output, Stdio},
 };
@@ -156,7 +156,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
         ca_file.display()
     );
     assert!(seen.contains(&expected), "{seen}");
-    assert!(seen.trim_end().ends_with(" key (your own)"), "{seen}");
+    assert!(seen.trim_end().ends_with(" \"key\""), "{seen}");
 
     // The password stays, but a new user for agents doesn't get the one of the old user.
     let mut terminal = home.terminal(&["connection", "edit", "shop"]);
@@ -226,6 +226,74 @@ fn ctrl_c_at_a_hidden_question_leaves_the_terminal_usable() {
 }
 
 #[test]
+fn a_signal_at_a_hidden_question_leaves_the_terminal_usable() {
+    let home = Home::new(PASSPHRASE);
+    good(&home.add("shop", "kind = \"demo\""));
+    for arguments in [&["connection", "show", "shop"][..], &["unlock"]] {
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGINT] {
+            let mut terminal = home.terminal(arguments);
+            terminal.wait_for("Passphrase");
+            assert!(!terminal.is_normal());
+            terminal.send_signal(signal);
+            assert_eq!(terminal.wait().signal(), Some(signal));
+            assert!(terminal.is_normal(), "{arguments:?} {signal}");
+        }
+    }
+    // Stopping the program with a key would show the terminal again.
+    let mut terminal = home.terminal(&["connection", "show", "shop"]);
+    terminal.wait_for("Passphrase");
+    terminal.press(b"\x1a\x1c");
+    terminal.answer("Passphrase", PASSPHRASE);
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+}
+
+#[test]
+fn a_passphrase_that_is_typed_while_another_is_checked_stays_hidden() {
+    let home = Home::new(PASSPHRASE);
+    good(&home.add("shop", "kind = \"demo\""));
+    for command in ["show", "test"] {
+        for pause in [0, 5, 20, 50, 100] {
+            home.run(&["stop"]);
+            let mut terminal = home.terminal(&["connection", command, "shop"]);
+            terminal.answer("Passphrase", "wrong");
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+            terminal.press(format!("{PASSPHRASE}\n").as_bytes());
+            let (status, seen) = terminal.end();
+            assert!(status.success(), "{command} {pause}: {seen}");
+            assert!(!seen.contains("horse"), "{command} {pause}: {seen}");
+        }
+    }
+}
+
+#[test]
+fn output_that_nobody_reads_to_the_end_is_no_error() {
+    let home = Home::new("");
+    good(&home.add("shop", "kind = \"demo\""));
+    home.run(&["connection", "list"]);
+    for arguments in [
+        &["connection", "show", "shop"][..],
+        &["connection", "list"],
+        &["status"],
+    ] {
+        for errors_too in [false, true] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut command = home.command(arguments);
+            if errors_too {
+                command.stderr(writer.try_clone().unwrap());
+            }
+            let output = command
+                .stdout(writer)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{arguments:?}: {output:?}");
+        }
+    }
+}
+
+#[test]
 fn the_engine_uses_the_files_once_the_key_is_open() {
     let home = Home::new(PASSPHRASE);
     good(&home.add(
@@ -291,11 +359,11 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
 
     let share = |key: &str| home.run(&["connection", "share", "shop", "--key", key]);
     let unshare = |key: &str| home.run(&["connection", "unshare", "shop", "--key", key]);
-    assert!(good(&share(&server)).contains(" server too."));
+    assert!(good(&share(&server)).contains(" \"server\" too."));
     assert!(good(&share(&server)).contains("already"));
     let shown = good(&as_server(&show));
     assert!(
-        shown.contains(" key\n") && shown.contains(" server (your own)\n"),
+        shown.contains(" \"key\"\n") && shown.contains(" \"server\"\n"),
         "{shown}"
     );
 
@@ -303,7 +371,7 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
     let fingerprint = shown
         .lines()
         .find(|line| line.contains("(your own)"))
-        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|line| line.split_whitespace().nth(3))
         .unwrap();
     for key in [&*server, line.trim(), fingerprint] {
         good(&share(&server));
@@ -369,7 +437,7 @@ fn a_file_made_by_hand_gets_a_complete_list_of_readers() {
     for name in ["none", "other"] {
         let shown = good(&home.run(&["connection", "show", name]));
         assert!(
-            shown.contains(" key (your own)") && shown.contains(" server\n"),
+            shown.contains("(your own) SHA256:") && shown.contains(" \"server\"\n"),
             "{shown}"
         );
     }
@@ -393,7 +461,7 @@ fn editing_shows_first_who_else_would_read_the_new_password() {
     let (_, seen) = terminal.end();
     let warned = seen.find(warning).unwrap();
     assert!(warned < seen.find("Database").unwrap(), "{seen}");
-    assert!(seen.contains("stranger \\u{1b}[2Jme"), "{seen}");
+    assert!(seen.contains("\"stranger \\u{1b}[2Jme\""), "{seen}");
 }
 
 #[test]

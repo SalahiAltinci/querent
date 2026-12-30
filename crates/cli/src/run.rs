@@ -14,7 +14,7 @@ use crate::{
     Failure,
     client::{self, block_on},
     interrupt::Caught,
-    terminal::{self, printable},
+    terminal::{self, note, printable},
 };
 
 /// Longer cells are shortened in a table, to keep it readable.
@@ -131,7 +131,7 @@ async fn print(client: &Client, result: &RunResult, as_table: bool) -> Result<()
         output.flush()?;
     }
     if result.truncated {
-        eprintln!(
+        note!(
             "Only the first {}, there are more. --max-rows changes the limit, up to 64 MB.",
             count(result.row_count as u64)
         );
@@ -142,7 +142,7 @@ async fn print(client: &Client, result: &RunResult, as_table: bool) -> Result<()
             (Some(_), None) => count(result.row_count as u64),
             (None, None) => "Done".to_owned(),
         };
-        eprintln!("{what}, {} ms", result.elapsed_ms);
+        note!("{what}, {} ms", result.elapsed_ms);
     }
     Ok(())
 }
@@ -155,14 +155,14 @@ fn count(rows: u64) -> String {
 }
 
 fn print_notice(notice: &Notice) {
-    eprintln!(
+    note!(
         "{}: {}",
         printable(&notice.severity),
         terminal::printable_lines(&notice.message)
     );
     for (name, text) in [("Detail", &notice.detail), ("Hint", &notice.hint)] {
         if let Some(text) = text {
-            eprintln!("  {name}: {}", terminal::printable_lines(text));
+            note!("  {name}: {}", terminal::printable_lines(text));
         }
     }
 }

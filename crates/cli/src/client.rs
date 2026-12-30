@@ -5,7 +5,7 @@ use querent_protocol::{
     methods::UnlockParams,
 };
 
-use crate::{Failure, terminal};
+use crate::{Failure, hidden::Hidden, terminal};
 
 pub const ASK_PASSPHRASE: &str = "Passphrase of the SSH key: ";
 
@@ -43,13 +43,15 @@ where
 
 /// Asks for the passphrase up to three times.
 pub async fn unlock(client: &Client) -> Result<(), Failure> {
+    // Hidden until the last answer is checked: the next one may be typed already.
+    let mut terminal = Hidden::new()?;
     let mut attempts = 3;
     loop {
         attempts -= 1;
-        let passphrase = terminal::ask_secret(ASK_PASSPHRASE)?;
+        let passphrase = terminal.ask(ASK_PASSPHRASE)?;
         match client.request::<Unlock>(UnlockParams { passphrase })?.await {
             Err(ClientError::Rpc(error)) if error.code == code::REFUSED && attempts > 0 => {
-                eprintln!("{error}, try again");
+                terminal.say(&format!("{error}, try again"))?;
             }
             result => return Ok(result.map(|_| ())?),
         }

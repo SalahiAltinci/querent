@@ -70,6 +70,29 @@ impl Terminal {
         }
     }
 
+    pub fn send_signal(&self, signal: i32) {
+        // SAFETY: the test has started this program itself.
+        assert_eq!(unsafe { libc::kill(self.program.id() as i32, signal) }, 0);
+    }
+
+    /// Whether the terminal behaves as usual: it shows what is typed, reads whole lines and
+    /// sends the signals of its keys.
+    pub fn is_normal(&self) -> bool {
+        let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let file = std::os::fd::AsRawFd::as_raw_fd(&self.keyboard_and_screen);
+        // SAFETY: the pointer is valid for writing, and is read only when the call has worked.
+        let modes = unsafe {
+            assert_eq!(libc::tcgetattr(file, modes.as_mut_ptr()), 0);
+            modes.assume_init()
+        };
+        let normal = libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN;
+        modes.c_lflag & normal == normal
+    }
+
+    pub fn wait(&mut self) -> ExitStatus {
+        self.program.wait().unwrap()
+    }
+
     pub fn press(&mut self, keys: &[u8]) {
         // It may have ended already.
         let _ = self.keyboard_and_screen.write_all(keys);

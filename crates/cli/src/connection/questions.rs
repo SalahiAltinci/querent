@@ -7,7 +7,7 @@ use querent_vault::check_host;
 use super::absolute;
 use crate::{
     Failure,
-    terminal::{self, printable},
+    terminal::{self, note, printable},
 };
 
 const KINDS: [(&str, DatabaseKind); 6] = [
@@ -46,7 +46,7 @@ pub fn name_of<T: PartialEq>(names: &[(&'static str, T)], value: T) -> &'static 
 /// Asks for a new connection, or for what to change in an old one. Values that have no
 /// question, such as `options`, stay as they are.
 pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
-    eprintln!("Enter takes the value in brackets, `-` leaves it empty, Ctrl-C ends this.");
+    note!("Enter takes the value in brackets, `-` leaves it empty, Ctrl-C ends this.");
     let mut new = old.cloned().unwrap_or_else(|| Profile {
         host: Some("localhost".to_owned()),
         ..Profile::new(DatabaseKind::Postgres)
@@ -146,7 +146,7 @@ fn ask_text(
             "-" => return Ok(None),
             answer => match check(answer) {
                 Ok(()) => return Ok(Some(answer.to_owned())),
-                Err(problem) => eprintln!("  {problem}"),
+                Err(problem) => note!("  {problem}"),
             },
         }
     }
@@ -191,7 +191,7 @@ fn choose<T: Copy + PartialEq>(
             .filter(|(name, _)| name.starts_with(&*answer));
         match (found.next(), found.next()) {
             (Some((_, value)), None) => return Ok(*value),
-            _ => eprintln!("  please answer with one of: {names}"),
+            _ => note!("  please answer with one of: {names}"),
         }
     }
 }

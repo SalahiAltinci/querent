@@ -5,6 +5,7 @@ mod connection;
 mod control;
 mod drivers;
 mod engine;
+mod hidden;
 mod interrupt;
 mod lsp;
 mod mcp;
@@ -61,7 +62,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // The text can quote a database, which may contain anything.
-            eprintln!("querent: {}", terminal::printable_lines(&error.to_string()));
+            terminal::note!("querent: {}", terminal::printable_lines(&error.to_string()));
             ExitCode::FAILURE
         }
     }

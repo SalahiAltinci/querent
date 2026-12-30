@@ -23,8 +23,9 @@ use querent_vault::{ConnectionFile, PublicKey, Vault};
 use crate::{
     Failure,
     client::{self, block_on},
+    hidden::Hidden,
     run::describe,
-    terminal::{self, printable, printable_lines},
+    terminal::{self, note, out, printable, printable_lines, quoted},
 };
 
 #[derive(clap::Args)]
@@ -96,7 +97,7 @@ fn list() -> Result<(), Failure> {
         Ok::<_, Failure>(client.request::<Connections>(Empty {})?.await?)
     })??;
     if answer.connections.is_empty() {
-        eprintln!("There are no connections. `querent connection add <name>` adds one.");
+        note!("There are no connections. `querent connection add <name>` adds one.");
         return Ok(());
     }
     let header = ["NAME", "KIND", "ACCESS", "AGENTS SEE", "PRODUCTION"];
@@ -134,13 +135,13 @@ fn list() -> Result<(), Failure> {
             .zip(widths)
             .map(|(cell, width)| format!("{cell:width$}"))
             .collect();
-        println!("{}", cells.join("  ").trim_end());
+        out!("{}", cells.join("  ").trim_end())?;
     }
     for problem in problems {
-        eprintln!("{}", printable_lines(&problem));
+        note!("{}", printable_lines(&problem));
     }
     if answer.locked {
-        eprintln!("The SSH key is locked. After `querent unlock` this shows more than names.");
+        note!("The SSH key is locked. After `querent unlock` this shows more than names.");
     }
     Ok(())
 }
@@ -166,11 +167,11 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     };
     questions::check(&profile)?;
     let readers = vault.create(name, &profile, readers)?;
-    println!("Added `{name}`.");
+    out!("Added `{name}`.")?;
     print_others(&readers, &own.public);
     if !own.has_passphrase {
         let key = paths::ssh_key()?;
-        eprintln!(
+        note!(
             "\nThe SSH key has no passphrase, so every program that you run can open this file. \
              This adds one:\n  ssh-keygen -p -f {}",
             for_shell(&key)
@@ -191,12 +192,12 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
     let profile = questions::ask(Some(&file.profile))?;
     questions::check(&profile)?;
     if profile == file.profile {
-        println!("Nothing has changed.");
+        out!("Nothing has changed.")?;
         return Ok(());
     }
     file.profile = profile;
     vault.update(name, &file)?;
-    println!("Changed `{name}`. Open sessions go on as before.");
+    out!("Changed `{name}`. Open sessions go on as before.")?;
     Ok(())
 }
 
@@ -209,8 +210,7 @@ fn show(vault: &Vault, name: &str) -> Result<(), Failure> {
     }
     // It has no password in it any more, but an error should still not quote the rest.
     let text = toml::to_string(&shown.expose()).map_err(|_| "cannot show this connection")?;
-    print!("{}", printable_lines(&text));
-    println!();
+    out!("{}", printable_lines(&text))?;
     let set = |is_set| {
         if is_set {
             "set, but not shown"
@@ -218,18 +218,17 @@ fn show(vault: &Vault, name: &str) -> Result<(), Failure> {
             "not set"
         }
     };
-    println!("# password: {}", set(file.profile.password.is_some()));
+    out!("# password: {}", set(file.profile.password.is_some()))?;
     if let Some(login) = &file.profile.agent_login {
-        println!("# password for agents: {}", set(login.password.is_some()));
+        out!("# password for agents: {}", set(login.password.is_some()))?;
     }
     if file.readers.is_empty() {
-        println!("# The file doesn't say which SSH keys open it.");
+        out!("# The file doesn't say which SSH keys open it.")?;
     } else {
-        println!("# SSH keys that open the file:");
+        out!("# SSH keys that open the file:")?;
         let own = vault.own_key()?.public;
         for reader in &file.readers {
-            let mark = if *reader == own { " (your own)" } else { "" };
-            println!("#   {}{mark}", describe_key(reader));
+            out!("#   {}", describe_key(reader, &own))?;
         }
     }
     Ok(())
@@ -241,7 +240,7 @@ fn rename(vault: &Vault, old: &str, new: &str) -> Result<(), Failure> {
     }
     let file = read_for_writing(vault, old)?;
     let target = vault.rename(old, &file, new)?;
-    println!("`{old}` is now `{new}`.");
+    out!("`{old}` is now `{new}`.")?;
     print_target(target);
     Ok(())
 }
@@ -249,7 +248,7 @@ fn rename(vault: &Vault, old: &str, new: &str) -> Result<(), Failure> {
 /// Tells that something is left when a link was deleted.
 fn print_target(target: Option<PathBuf>) {
     if let Some(target) = target {
-        eprintln!(
+        note!(
             "It was a link. The file that it pointed to is still there: {}",
             printable(&target.display().to_string())
         );
@@ -270,7 +269,7 @@ fn remove(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
         }
     }
     let target = vault.remove(name)?;
-    println!("Removed `{name}`.");
+    out!("Removed `{name}`.")?;
     print_target(target);
     Ok(())
 }
@@ -279,13 +278,13 @@ fn share(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
     let key = public_key(key)?;
     let mut file = read_for_writing(vault, name)?;
     if file.readers.contains(&key) {
-        println!("This key opens `{name}` already.");
+        out!("This key opens `{name}` already.")?;
         return Ok(());
     }
-    let added = describe_key(&key);
+    let added = describe_key(&key, &vault.own_key()?.public);
     file.readers.push(key);
     vault.update(name, &file)?;
-    println!("`{name}` now opens with {added} too.");
+    out!("`{name}` now opens with {added} too.")?;
     Ok(())
 }
 
@@ -313,8 +312,11 @@ fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
     };
     let removed = file.readers.remove(at);
     vault.update(name, &file)?;
-    println!("`{name}` no longer opens with {}.", describe_key(&removed));
-    eprintln!(
+    out!(
+        "`{name}` no longer opens with {}.",
+        describe_key(&removed, &own)
+    )?;
+    note!(
         "\nOld copies of the file still open with that key, for example in a backup or a Git \
          history.\nChange the password in the database, then tell Querent with `querent \
          connection edit {name}`."
@@ -340,7 +342,7 @@ fn test(name: String) -> Result<(), Failure> {
         let elapsed = started.elapsed().as_millis();
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
-        println!("Connected to `{name}` in {elapsed} ms.");
+        out!("Connected to `{name}` in {elapsed} ms.")?;
         Ok(())
     })?
 }
@@ -349,7 +351,7 @@ fn test(name: String) -> Result<(), Failure> {
 fn read_for_writing(vault: &Vault, name: &str) -> Result<ConnectionFile, Failure> {
     let mut file = with_key(vault, || vault.read(name))?;
     if file.readers.is_empty() {
-        eprintln!(
+        note!(
             "The file doesn't say which SSH keys open it. If others than yours do, they lose \
              it now, until you share it with them again."
         );
@@ -370,17 +372,22 @@ fn with_key<T>(vault: &Vault, work: impl Fn() -> Result<T, StoreError>) -> Resul
         }
         result => return Ok(result?),
     }
+    unlock(vault)?;
+    Ok(work()?)
+}
+
+/// Asks for the passphrase up to three times.
+fn unlock(vault: &Vault) -> Result<(), Failure> {
+    // Hidden until the last answer is checked: the next one may be typed already.
+    let mut terminal = Hidden::new()?;
     let mut attempts = 3;
     loop {
         attempts -= 1;
-        match vault.unlock(&terminal::ask_secret(client::ASK_PASSPHRASE)?) {
+        match vault.unlock(&terminal.ask(client::ASK_PASSPHRASE)?) {
             Err(error @ StoreError::WrongPassphrase) if attempts > 0 => {
-                eprintln!("{error}, try again");
+                terminal.say(&format!("{error}, try again"))?;
             }
-            result => {
-                result?;
-                return Ok(work()?);
-            }
+            result => return Ok(result?),
         }
     }
 }
@@ -391,19 +398,22 @@ fn print_others(readers: &[PublicKey], own: &PublicKey) {
     if others.is_empty() {
         return;
     }
-    eprintln!("These SSH keys open the file too, and read the passwords in it:");
+    note!("These SSH keys open the file too, and read the passwords in it:");
     for other in others {
-        eprintln!("  {}", describe_key(other));
+        note!("  {}", describe_key(other, own));
     }
-    eprintln!("`querent connection unshare` takes it away from one of them.\n");
+    note!("`querent connection unshare` takes it away from one of them.\n");
 }
 
-/// The comment comes last, because whoever made the key can write anything there.
-fn describe_key(key: &PublicKey) -> String {
-    let comment = printable(key.comment());
-    format!("{} {comment}", key.fingerprint())
-        .trim_end()
-        .to_owned()
+/// Whoever made the key has chosen its comment. So the comment comes last and in quotes, where it
+/// can't pose as the mark of the user's own key.
+fn describe_key(key: &PublicKey, own: &PublicKey) -> String {
+    let mark = if key == own { "(your own) " } else { "" };
+    let comment = match key.comment() {
+        "" => String::new(),
+        comment => format!(" {}", quoted(comment)),
+    };
+    format!("{mark}{}{comment}", key.fingerprint())
 }
 
 fn public_key(key_or_file: &str) -> Result<PublicKey, Failure> {
