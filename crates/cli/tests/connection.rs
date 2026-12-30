@@ -21,6 +21,9 @@ struct Home(TempDir);
 
 impl Home {
     fn new(passphrase: &str) -> Self {
+        // Some systems let the group write to new files, and Querent refuses such files.
+        // SAFETY: this only changes a number of the process, to the same value in every test.
+        unsafe { libc::umask(0o022) };
         let home = Self(tempfile::tempdir().unwrap());
         home.key("key", passphrase);
         home

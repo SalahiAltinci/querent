@@ -36,7 +36,7 @@ The code refers to these numbers, for example as "task 4".
 
 ## Try the demo
 
-You need [Rust](https://rustup.rs). It has only been built and tested on macOS so far.
+You need [Rust](https://rustup.rs). It is built and tested on macOS and on Linux, both on ARM processors.
 
 ```sh
 git clone https://github.com/SalahiAltinci/querent
