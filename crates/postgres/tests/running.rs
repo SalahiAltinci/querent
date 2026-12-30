@@ -5,7 +5,7 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    Proxy, Tls, agent, connect, fail, in_database, in_schema, run, run_with, user, value,
+    Proxy, Tls, connect, fail, in_database, in_schema, run, run_with, user, value, with_agent,
 };
 use querent_core::{
     Cell, ColumnSource, ErrorKind, Limits, Output, Profile, Purpose, Session, TransactionState,
@@ -458,18 +458,20 @@ async fn a_cancelled_statement_ends_soon_and_leaves_the_session_usable() {
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_statement_that_takes_too_long_is_ended_by_the_driver() {
-    for mut session in [user().await, agent().await] {
+    async fn check(session: &mut dyn Session) {
         let limits = Limits {
             time: Some(Duration::from_millis(400)),
             ..READ
         };
         let started = Instant::now();
-        let (result, _) = run_with(&mut *session, "select pg_sleep(60)", limits).await;
+        let (result, _) = run_with(session, "select pg_sleep(60)", limits).await;
         assert_eq!(result.unwrap_err().kind, ErrorKind::Timeout);
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(session.transaction(), TransactionState::Idle);
-        assert_eq!(value(&mut *session, "select 1").await, "1");
+        assert_eq!(value(session, "select 1").await, "1");
     }
+    check(&mut *user().await).await;
+    with_agent(check).await;
     // A limit that the user has set in the server.
     let mut session = user().await;
     run(&mut *session, "set statement_timeout = 200").await;
@@ -791,12 +793,14 @@ async fn another_client_encoding_is_set_back_before_it_can_change_a_text() {
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn an_agent_learns_that_its_texts_came_in_another_encoding() {
-    let mut agent = agent().await;
-    let sql = "select set_config('client_encoding', 'LATIN1', false)";
-    let (_, ran) = run(&mut *agent, sql).await;
-    let notice = &ran.notices[0];
-    assert!(notice.message.contains("client_encoding"), "{notice:?}");
-    assert_eq!(value(&mut *agent, "select 'ä' || length('ä')").await, "ä1");
+    with_agent(async |agent| {
+        let sql = "select set_config('client_encoding', 'LATIN1', false)";
+        let (_, ran) = run(agent, sql).await;
+        let notice = &ran.notices[0];
+        assert!(notice.message.contains("client_encoding"), "{notice:?}");
+        assert_eq!(value(agent, "select 'ä' || length('ä')").await, "ä1");
+    })
+    .await;
 }
 
 #[tokio::test]

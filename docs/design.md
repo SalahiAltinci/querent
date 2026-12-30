@@ -155,7 +155,7 @@ Rules for every driver:
 4. A cancelled or timed out statement leaves the session usable, or marks it as lost. The driver enforces `limits.time`. The engine repeats a request to cancel until `run` returns, because the first one can arrive before the statement does. It starts nothing else on the session before the last request is through.
 5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
 6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.
-7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user.
+7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
 
 ### PostgreSQL
 
@@ -166,15 +166,29 @@ Rules for every driver:
 - `copy ... from stdin` and `copy ... to stdout` are refused as `unsupported`.
 - Texts are UTF-8. When a statement changes `client_encoding`, as old dump files do, the driver sets it back at once and says so in a notice. If that fails, the session is lost.
 - Notifications that arrive between two statements come with the next one.
-- Each statement of an agent runs as `begin transaction read only`, a query, the statement, `rollback`, `discard all`. The query matters: after it, nothing can make the transaction read-write again. A second time limit in the server ends the statement if the engine dies.
-- With `access = "read-only"`, a statement of the user outside of a transaction runs the same way, but ends with `commit`, so that `set` lasts. Transactions of the user are made read-only again before each statement.
+
+Each statement of an agent runs as `begin transaction read only`, a query, the statement, `rollback`, `discard all`. The query matters: after it, nothing can make the transaction read-write again. It also looks for the rights that a read-only transaction doesn't stop, and nothing runs if the login is a superuser, has `REPLICATION`, or is a member of `pg_execute_server_program`, `pg_write_server_files` or `pg_read_server_files`, also through other roles. Agents then need a login of their own, which goes into `[agent-login]` of the connection:
+
+```sql
+create role querent_agent login password '...';
+grant pg_read_all_data to querent_agent;  -- before version 14: usage on schemas and select on tables
+```
+
+A second time limit in the server ends the statement if the engine dies. A `do` block can catch that, and also requests to cancel, and go on. So the server looks every two seconds whether the agent is still connected (`client_connection_check_interval`), and the engine closes the connection of a statement that doesn't react to cancelling. Version 13 can't look, nor can servers on Windows, or version 14 outside of Linux. There, such a block runs until somebody ends it with `pg_terminate_backend`. The block can also turn the check off by itself.
+
+With `access = "read-only"`, a statement of the user outside of a transaction runs in the same way, but without the check of the login, and ends with `commit`, so that `set` lasts. Transactions of the user are made read-only again before each statement.
 
 What an agent can still do, because a rollback doesn't undo it or it isn't a write for PostgreSQL:
 
-- As any user: end or cancel other sessions of the same database user, also the user's own. Lock tables that it could write to, and take advisory locks, until its statement ends. Write through `dblink`, where that is installed and the agent knows a password or has a user mapping. Functions in other languages than SQL and PL/pgSQL can do whatever they were written for. What a foreign table does on the other server depends on its wrapper; `postgres_fdw` rolls back there too.
-- As a superuser also: run programs and write files on the server (`copy ... to program`, `copy ... to '/file'`), read files and password hashes, end every session, drop replication slots and move them forward, reset statistics, reload the configuration. The read-only transaction only stops a superuser from changing tables, sequences and other objects.
+- End or cancel other sessions of the same database user, also the user's own if there is no login for agents.
+- Lock tables that it could write to, and take advisory locks, until its statement ends.
+- Write to the WAL with `pg_logical_emit_message(false, ...)`, which reaches those who read the changes of the database.
+- Run `analyze`, which changes the statistics of its own tables for good, and `reindex` or `cluster`, which lock them. The driver refuses them by their first word, and also `vacuum`, `checkpoint` and `load`. That prevents accidents only, because `do` can run most of them.
+- Leave something in its own session that `discard all` doesn't reset: libraries from `load`, named connections of `dblink`, the seed of `random()`. It reaches only later statements of agents, as every session of an agent belongs to one.
+- Write through `dblink`, where that is installed and the agent knows a password or has a user mapping. What a foreign table does on the other server depends on its wrapper; `postgres_fdw` rolls back there too.
+- Whatever functions were written for that are in other languages than SQL and PL/pgSQL, or that run with the rights of their owner (`security definer`). Such a function of a superuser can also write files and run programs.
 
-So agents should have a user of their own (`agent-login`) that is no superuser and may only read. It also keeps them away from the user's sessions.
+So the login of agents should only be able to read. That also keeps them away from the user's sessions.
 
 ## Catalog
 

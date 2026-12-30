@@ -38,6 +38,8 @@ pub struct Wire {
     pub signed_in: bool,
     /// Messages that belong to no statement, for the next one that can deliver them.
     pub notices: Vec<Notice>,
+    /// The number in front of the version of the server, such as 18.
+    pub version: u32,
     /// The server uses the encoding in which texts are read and written here.
     pub is_utf8: bool,
     /// It has used another one in between.
@@ -56,6 +58,7 @@ impl Wire {
             lost: false,
             signed_in: false,
             notices: Vec::new(),
+            version: 0,
             is_utf8: true,
             was_not_utf8: false,
             garbled: false,
@@ -105,13 +108,19 @@ impl Wire {
                 Err(error) => return Err(self.broken(&error.to_string())),
             };
             match message {
-                Some(Message::ParameterStatus(body)) => {
-                    if body.name().is_ok_and(|name| name == "client_encoding") {
+                Some(Message::ParameterStatus(body)) => match body.name() {
+                    Ok("client_encoding") => {
                         let encoding = body.value().unwrap_or_default();
                         self.is_utf8 = matches!(encoding, "UTF8" | "UNICODE");
                         self.was_not_utf8 |= !self.is_utf8;
                     }
-                }
+                    Ok("server_version") => {
+                        let version = body.value().unwrap_or_default();
+                        let digits = version.split(|c: char| !c.is_ascii_digit()).next();
+                        self.version = digits.unwrap_or_default().parse().unwrap_or(0);
+                    }
+                    _ => {}
+                },
                 // They can come at any time, also between two statements.
                 Some(Message::NotificationResponse(body)) => {
                     let channel = body.channel().unwrap_or_default();

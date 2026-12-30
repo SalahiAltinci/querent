@@ -58,6 +58,19 @@ join pg_catalog.pg_attribute a on a.attrelid = s.id
 join pg_catalog.pg_class c on c.oid = a.attrelid
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace";
 
+/// Returns `on` if the transaction is read-only. That it is a query matters too: after it, the
+/// transaction can't become read-write any more.
+pub const LOCK_READ_ONLY: &str = "select pg_catalog.current_setting('transaction_read_only')";
+
+/// Roles that a read-only transaction doesn't stop, and that this login is or can become.
+pub const POWERS: &str = "\
+select session_user, r.rolname, r.rolsuper, r.rolreplication from pg_catalog.pg_roles r
+where (r.rolsuper or r.rolreplication or r.rolname operator(pg_catalog.=) any (array[
+        'pg_execute_server_program', 'pg_write_server_files', 'pg_read_server_files'
+    ]::pg_catalog.name[]))
+    and pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
+order by r.rolname operator(pg_catalog.<>) session_user, r.rolname";
+
 pub fn fields(description: &RowDescriptionBody) -> Result<Vec<Field>, Error> {
     description
         .fields()

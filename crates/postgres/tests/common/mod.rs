@@ -17,8 +17,8 @@ use std::{
 
 use futures_util::FutureExt;
 use querent_core::{
-    Cell, Column, DatabaseKind, Driver, Error, Limits, Notice, Output, Profile, Purpose, Row,
-    Session, Summary, TlsMode, demo::test_database,
+    Cell, Column, DatabaseKind, Driver, Error, Limits, Login, Notice, Output, Profile, Purpose,
+    Row, Secret, Session, Summary, TlsMode, demo::test_database,
 };
 use querent_postgres::PostgresDriver;
 use tokio::{
@@ -46,8 +46,56 @@ pub async fn user() -> Box<dyn Session> {
     connect(&profile(), Purpose::User).await
 }
 
-pub async fn agent() -> Box<dyn Session> {
+/// Signs an agent in as the user of the test database, who is a superuser. So it may look at the
+/// catalog, but run nothing.
+pub async fn powerful_agent() -> Box<dyn Session> {
     connect(&profile(), Purpose::Agent).await
+}
+
+/// Gives the test a role that can sign in and has nothing special but these attributes. Drops it
+/// at the end with all that it owns in `database`, also when the test fails.
+pub async fn with_role(
+    database: &Profile,
+    attributes: &str,
+    test: impl AsyncFnOnce(&mut dyn Session, Login),
+) {
+    let role = unique_name();
+    let mut admin = connect(database, Purpose::User).await;
+    let create = format!("create role {role} login {attributes} password 'only-a-test'");
+    run(&mut *admin, &create).await;
+    let login = Login {
+        user: role.clone(),
+        password: Some(Secret::new("only-a-test".to_owned())),
+    };
+    let result = AssertUnwindSafe(test(&mut *admin, login))
+        .catch_unwind()
+        .await;
+    drop(admin);
+    let mut admin = connect(database, Purpose::User).await;
+    run(&mut *admin, &format!("drop owned by {role} cascade")).await;
+    run(&mut *admin, &format!("drop role {role}")).await;
+    admin.close().await;
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+}
+
+pub async fn agent_as(database: &Profile, login: Login) -> Box<dyn Session> {
+    let profile = Profile {
+        agent_login: Some(login),
+        ..database.clone()
+    };
+    connect(&profile, Purpose::Agent).await
+}
+
+/// An agent with a normal role of its own.
+pub async fn with_agent(test: impl AsyncFnOnce(&mut dyn Session)) {
+    with_role(&profile(), "", async |_, login| {
+        let mut agent = agent_as(&profile(), login).await;
+        test(&mut *agent).await;
+        agent.close().await;
+    })
+    .await;
 }
 
 /// Why there is no connection.

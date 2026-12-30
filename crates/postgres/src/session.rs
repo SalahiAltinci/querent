@@ -6,6 +6,9 @@
 //! has run in it, so a query always runs first. After the rollback, `discard all` removes what a
 //! rollback leaves behind, such as advisory locks.
 //!
+//! A read-only transaction doesn't stop a login that may write files or run programs on the
+//! server, so statements of agents don't run at all with one.
+//!
 //! In a session of the user with `access = "read-only"`, a statement outside of a transaction
 //! runs in the same way, but with a commit, so that `set` lasts. Before each statement in a
 //! transaction of the user, that transaction is made read-only.
@@ -29,8 +32,9 @@ use crate::{
     connect::Canceler,
     definition,
     error::{CANCELLED, not_run},
+    names::{LOCK_READ_ONLY, POWERS},
     statement::{self, Ending},
-    wire::{Wire, notice},
+    wire::{TextRow, Wire, notice},
     words::{first_word, first_words},
 };
 
@@ -42,9 +46,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A request to cancel can hit what the driver does after a statement. Then it tries again.
 const ATTEMPTS: usize = 5;
 
-/// Returns `on` if the transaction is read-only. That it is a query matters too: after it, the
-/// transaction can't become read-write any more.
-const LOCK_READ_ONLY: &str = "select pg_catalog.current_setting('transaction_read_only')";
+/// How often the server looks whether an agent is still there, in milliseconds.
+const CHECK_CLIENT: &str = "set local client_connection_check_interval = 2000";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -60,6 +63,8 @@ pub struct PostgresSession {
     mode: Mode,
     /// Stays true when a call is dropped before it has ended.
     busy: bool,
+    /// Whether the server can do that, once it is known.
+    checks_client: Option<bool>,
 }
 
 impl PostgresSession {
@@ -73,6 +78,7 @@ impl PostgresSession {
                 (Purpose::User, Access::ReadWrite) => Mode::ReadWrite,
             },
             busy: false,
+            checks_client: None,
         }
     }
 
@@ -88,7 +94,8 @@ impl PostgresSession {
                 self.statement(text, limits, ending, output).await
             }
             (Mode::Agent, _) => {
-                refuse_transaction_control(text)?;
+                refuse_for_agents(text)?;
+                self.probe_check_client().await?;
                 self.begin_read_only(limits.time).await?;
                 let result = self.statement(text, limits, Ending::Cancel, output).await;
                 self.clean_up(&["rollback", "discard all"]).await;
@@ -145,6 +152,12 @@ impl PostgresSession {
         });
         let mut statements = vec!["begin transaction read only"];
         statements.extend(backstop.as_deref());
+        if self.mode == Mode::Agent {
+            if self.checks_client == Some(true) {
+                statements.push(CHECK_CLIENT);
+            }
+            statements.push(POWERS);
+        }
         statements.push(LOCK_READ_ONLY);
         let begun = self.lock_read_only(&statements).await;
         if begun.is_err() {
@@ -156,11 +169,15 @@ impl PostgresSession {
     /// Runs the statements, of which the last one is `LOCK_READ_ONLY`, and believes only the
     /// server that nothing can be written now.
     async fn lock_read_only(&mut self, statements: &[&str]) -> Result<(), Error> {
-        let rows = self.wire.simple(statements).await.map_err(not_run)?;
+        let mut rows = self.wire.simple(statements).await.map_err(not_run)?;
         let read_only = rows
-            .last()
-            .and_then(|row| row.first())
-            .is_some_and(|value| value.as_deref() == Some("on"));
+            .pop()
+            .and_then(|row| row.into_iter().next().flatten())
+            .is_some_and(|value| value == "on");
+        // All other rows come from `POWERS`.
+        if let Some(role) = rows.first() {
+            return Err(too_powerful(role, self.wire.version));
+        }
         if read_only && self.wire.state == TransactionState::Open {
             Ok(())
         } else {
@@ -169,6 +186,28 @@ impl PostgresSession {
                 "the transaction could not be made read-only, so the statement was not run",
             ))
         }
+    }
+
+    /// A statement can catch the error that comes from cancelling and go on. It ends when the
+    /// server notices that nobody is there any more, which it doesn't do by itself. Servers
+    /// before version 14 can't look, and neither can those on some systems.
+    async fn probe_check_client(&mut self) -> Result<(), Error> {
+        if self.checks_client.is_some() {
+            return Ok(());
+        }
+        let mut works = false;
+        if self.wire.version >= 14 {
+            let result = self.wire.simple(&["begin", CHECK_CLIENT]).await;
+            self.clean_up(&["rollback"]).await;
+            works = match result {
+                Ok(_) => true,
+                // Not a value that this setting can have, or no such setting.
+                Err(error) if matches!(error.code.as_deref(), Some("22023" | "42704")) => false,
+                Err(error) => return Err(not_run(error)),
+            };
+        }
+        self.checks_client = Some(works);
+        Ok(())
     }
 
     /// Tells the caller what came in since the last statement, or has no other place.
@@ -315,23 +354,67 @@ fn is_race(error: &Error) -> bool {
     )
 }
 
-/// These would only confuse an agent, whose transactions the driver controls. The exception is
-/// `prepare transaction`, which would even outlive the rollback and keep its locks.
-fn refuse_transaction_control(text: &str) -> Result<(), Error> {
+/// The first statements would only confuse an agent, whose transactions the driver controls. The
+/// exception is `prepare transaction`, which would even outlive the rollback and keep its locks.
+///
+/// The others are allowed in a read-only transaction, but leave something behind or lock tables.
+/// To refuse them prevents accidents and is no protection, because `do` can run most of them.
+fn refuse_for_agents(text: &str) -> Result<(), Error> {
     let words = first_words(text, 2);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    match words[..] {
+    let message = match words[..] {
         [
             "begin" | "start" | "commit" | "end" | "rollback" | "abort" | "savepoint" | "release",
             ..,
         ]
-        | ["prepare", "transaction"] => Err(Error::new(
-            ErrorKind::ReadOnly,
+        | ["prepare", "transaction"] => {
             "sessions of agents have no transactions of their own: every statement runs in a \
-             read-only transaction that is rolled back",
-        )),
-        _ => Ok(()),
-    }
+             read-only transaction that is rolled back"
+                .to_owned()
+        }
+        [
+            word @ ("analyze" | "analyse" | "vacuum" | "reindex" | "cluster" | "repack"
+            | "checkpoint" | "load"),
+            ..,
+        ] => format!("agents can only read, and `{word}` changes something in the server"),
+        _ => return Ok(()),
+    };
+    Err(Error::new(ErrorKind::ReadOnly, message))
+}
+
+/// For the first row of `POWERS`.
+fn too_powerful(role: &TextRow, version: u32) -> Error {
+    let value = |index: usize| role.get(index).cloned().flatten().unwrap_or_default();
+    let (login, name) = (value(0), value(1));
+    let power = if value(2) == "t" {
+        "is a superuser"
+    } else if value(3) == "t" {
+        "may replicate"
+    } else {
+        "may use files or programs of the server"
+    };
+    let reason = if login == name {
+        format!("{login} {power}")
+    } else {
+        format!("{login} can become {name}, which {power}")
+    };
+    let grants = if version >= 14 {
+        "grant pg_read_all_data to querent_agent;"
+    } else {
+        "grant usage on schema public to querent_agent;\n\
+         grant select on all tables in schema public to querent_agent;"
+    };
+    Error::new(
+        ErrorKind::Profile,
+        format!(
+            "agents can't run statements with this login, because the database can't keep it \
+             from changing things: {reason}"
+        ),
+    )
+    .hint(format!(
+        "Create a login that can only read, and name it in `agent-login` of the connection:\n\
+         create role querent_agent login password '...';\n{grants}"
+    ))
 }
 
 fn set_has_no_effect() -> Notice {

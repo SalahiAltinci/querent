@@ -9,7 +9,7 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
-use common::{Proxy, Tls, agent, connect, fail, in_database, in_schema, run, user, value};
+use common::{Proxy, Tls, connect, fail, in_database, in_schema, powerful_agent, run, user, value};
 use querent_core::{
     ErrorKind, Profile, Purpose, Session, TransactionState,
     catalog::{
@@ -418,7 +418,7 @@ async fn the_catalog_holds_everything_that_the_shared_type_has_room_for() {
 async fn system_schemas_are_marked_and_those_of_other_sessions_left_out() {
     let mut other = user().await;
     run(&mut *other, "create temp table x (i int)").await;
-    let mut agent = agent().await;
+    let mut agent = powerful_agent().await;
     let catalog = agent.catalog().await.unwrap();
     let system = |name: &str| schema_of(&catalog, name).system;
     assert!(system("pg_catalog") && system("information_schema") && !system("public"));
@@ -654,7 +654,7 @@ async fn single_objects_have_definitions_too() {
             );
         }
         // For agents too.
-        let mut agent = agent().await;
+        let mut agent = powerful_agent().await;
         let customers = ObjectPath::new(ObjectKind::Relation, schema, "customers");
         let definition = agent.definition(&customers).await.unwrap();
         assert_eq!(definition, session.definition(&customers).await.unwrap());
