@@ -110,7 +110,7 @@ fn listen(socket: &Path) -> io::Result<UnixListener> {
 }
 
 /// Creates the folder, or closes an existing one to other users.
-pub fn private_folder(folder: &Path) -> Result<(), StartError> {
+fn private_folder(folder: &Path) -> Result<(), StartError> {
     let error = |error| file_error(folder, error);
     DirBuilder::new()
         .recursive(true)

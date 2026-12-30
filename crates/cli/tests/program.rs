@@ -136,6 +136,42 @@ fn the_engine_starts_when_needed_and_stops_on_request() {
 }
 
 #[test]
+fn a_second_engine_leaves_the_log_of_the_first_alone() {
+    let home = Home::new();
+    home.run(&["run", "demo", "select 1"]);
+    let log = home.state().join("engine.log");
+    // Large enough that the next engine starts a new one.
+    let filling = vec![b'\n'; 2 << 20];
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    file.write_all(&filling).unwrap();
+    let output = home.run(&["engine"]);
+    assert!(text(&output.stderr).contains("already running"));
+    let old = home.state().join("engine.log.old");
+    assert!(!old.exists());
+    let found = std::fs::read_to_string(&log).unwrap();
+    assert!(found.contains("engine started"));
+
+    home.run(&["stop"]);
+    home.run(&["run", "demo", "select 1"]);
+    assert!(old.exists());
+    assert!(std::fs::metadata(&log).unwrap().len() < 10_000);
+}
+
+#[test]
+fn an_engine_can_be_told_to_stay_forever() {
+    let home = Home::new();
+    let forever = u64::MAX.to_string();
+    let mut engine = home
+        .command(&["engine", "--idle-exit", &forever])
+        .spawn()
+        .unwrap();
+    wait_until("the start", || home.state().join("engine.sock").exists());
+    assert_eq!(home.engine(), engine.id() as i32);
+    assert!(home.run(&["stop"]).status.success());
+    assert!(engine.wait().unwrap().success());
+}
+
+#[test]
 fn clients_that_start_together_share_one_engine() {
     for _ in 0..5 {
         let home = Home::new();

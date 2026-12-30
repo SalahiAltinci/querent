@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io,
+    io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -13,16 +13,16 @@ use tracing_subscriber::{
     Layer, filter::filter_fn, fmt::layer, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
-use crate::startup::{StartError, private_folder};
+use crate::startup::StartError;
 
 const NAME: &str = "engine.log";
 const OLD_NAME: &str = "engine.log.old";
 /// A log that is larger when the engine starts makes room for a new one.
 const MAX_SIZE: u64 = 1024 * 1024;
 
-/// Sends what this process logs to a file in the state folder.
+/// Sends what this process logs to a file in the state folder. Only for the holder of the
+/// lock, because it can rename the file.
 pub fn start(folder: &Path) -> Result<(), StartError> {
-    private_folder(folder)?;
     open(folder).map_err(|error| StartError::File {
         path: folder.join(NAME),
         error,
@@ -49,6 +49,9 @@ fn open(folder: &Path) -> io::Result<()> {
     std::panic::set_hook(Box::new(|panic| {
         let place = panic.location().map(ToString::to_string);
         error!(place, "a part of the engine crashed");
+        // For whoever runs the engine in a terminal. It may be closed by now.
+        let place = place.unwrap_or_default();
+        let _ = writeln!(io::stderr(), "a part of the engine crashed at {place}");
     }));
     Ok(())
 }

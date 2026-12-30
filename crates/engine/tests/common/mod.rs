@@ -234,6 +234,11 @@ impl TestEngine {
     }
 
     pub fn with(store: TestStore, recorder: Recorder, idle_exit: Duration) -> Self {
+        Self::with_log(store, recorder, idle_exit, false)
+    }
+
+    /// The log belongs to the whole process, so only a test with a file of its own can have it.
+    pub fn with_log(store: TestStore, recorder: Recorder, idle_exit: Duration, log: bool) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let recorder = Arc::new(recorder);
         let options = Options {
@@ -244,6 +249,7 @@ impl TestEngine {
                 Arc::clone(&recorder) as Arc<dyn Driver>,
             ],
             idle_exit,
+            log,
         };
         Self {
             folder,

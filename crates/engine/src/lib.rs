@@ -5,7 +5,7 @@ mod catalogs;
 mod client;
 mod host;
 mod language;
-pub mod log;
+mod log;
 mod policy;
 mod results;
 mod session;
@@ -43,6 +43,9 @@ pub use startup::StartError;
 
 pub const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
 
+/// The clock can't count further than some centuries.
+const LONGEST_IDLE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
 /// How long sessions get to roll back when the engine ends.
 const GOODBYE: Duration = Duration::from_secs(10);
 
@@ -53,6 +56,9 @@ pub struct Options {
     pub drivers: Vec<Arc<dyn Driver>>,
     /// Exit after this long without clients.
     pub idle_exit: Duration,
+    /// Send what this process logs to a file in the state folder, and nothing about a crash to
+    /// the terminal but its place. This is for the whole process.
+    pub log: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +89,11 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     let Some(mut listening) = Listening::start(&options.state_dir)? else {
         return Ok(Outcome::AlreadyRunning);
     };
+    // Only now, because the log could belong to an engine that is running.
+    if options.log {
+        log::start(&options.state_dir)?;
+    }
+    let idle_exit = options.idle_exit.min(LONGEST_IDLE);
     let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
     let engine = Arc::new(Engine {
@@ -116,7 +127,7 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
                     unused_since = Instant::now();
                 }
             }
-            () = sleep_until(unused_since + options.idle_exit), if clients.is_empty() => {
+            () = sleep_until(unused_since + idle_exit), if clients.is_empty() => {
                 match listening.stop_if_unused() {
                     Ok(late) if late.is_empty() => break "unused",
                     Ok(late) => {

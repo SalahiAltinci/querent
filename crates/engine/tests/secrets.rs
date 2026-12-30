@@ -23,8 +23,7 @@ async fn no_answer_and_no_log_contains_a_secret() {
     store
         .locked
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
-    querent_engine::log::start(engine.folder.path()).unwrap();
+    let engine = TestEngine::with_log(store, Recorder::default(), Duration::from_secs(60), true);
 
     let mut stream = engine.stream().await;
     let wrong = format!("wrong {PASSPHRASE}");
