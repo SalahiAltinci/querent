@@ -1672,6 +1672,8 @@ dependencies = [
  "querent-core",
  "rustls",
  "rustls-native-certs",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",

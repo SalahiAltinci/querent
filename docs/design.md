@@ -176,7 +176,7 @@ So agents should have a user of their own (`agent-login`) that is no superuser a
 
 ## Catalog
 
-The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables.
+The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables. The default schemas include those that the database searches without being told, such as `pg_catalog`, which PostgreSQL searches first. The first one is therefore not always where a new table goes.
 
 The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed. It remembers the catalog of each connection, separately for the user and for agents, who may sign in as somebody else. It loads the catalog again when a client asks for a fresh one, when the profile has changed, or after a statement that `querent-sql` classifies as changing the schema, once its transaction has ended.
 

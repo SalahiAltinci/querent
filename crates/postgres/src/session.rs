@@ -25,6 +25,7 @@ use tokio::{
 };
 
 use crate::{
+    catalog,
     connect::Canceler,
     error::{CANCELLED, not_run},
     statement::{self, Ending},
@@ -193,6 +194,75 @@ impl PostgresSession {
         }
         self.wire.lost = true;
     }
+
+    /// A consistent view of the catalog that leaves no trace: in a transaction of its own, or
+    /// behind a savepoint in the user's.
+    async fn begin_describing(&mut self) -> Result<Describing, Error> {
+        match self.wire.state {
+            TransactionState::Idle => {
+                let begin = "begin transaction isolation level repeatable read read only";
+                let begun = self.wire.simple(&[begin]).await;
+                if begun.is_err() {
+                    self.clean_up(&["rollback"]).await;
+                }
+                begun?;
+                Ok(Describing::Transaction)
+            }
+            TransactionState::Open => {
+                self.wire.simple(&["savepoint querent"]).await?;
+                Ok(Describing::Savepoint)
+            }
+            TransactionState::Failed => Err(Error::new(
+                ErrorKind::Statement,
+                "the transaction has failed, and the database accepts nothing before it is \
+                 rolled back",
+            )
+            .code("25P02")),
+        }
+    }
+
+    async fn end_describing(&mut self, describing: Describing) {
+        match describing {
+            Describing::Transaction => self.clean_up(&["rollback"]).await,
+            Describing::Savepoint => {
+                for _ in 0..ATTEMPTS {
+                    let back = ["rollback to savepoint querent", "release savepoint querent"];
+                    if self.wire.lost || self.wire.simple(&back).await.is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn describe_all(&mut self) -> Result<Catalog, Error> {
+        let mut attempt = 1;
+        loop {
+            let describing = self.begin_describing().await?;
+            let result = catalog::load(&mut self.wire).await;
+            self.end_describing(describing).await;
+            match result {
+                // The functions that print definitions look at the present, not at the
+                // transaction, and fail when somebody drops an object at that moment.
+                Err(error) if attempt < ATTEMPTS && is_race(&error) => attempt += 1,
+                result => return result,
+            }
+        }
+    }
+}
+
+enum Describing {
+    Transaction,
+    Savepoint,
+}
+
+fn is_race(error: &Error) -> bool {
+    matches!(
+        error.code.as_deref(),
+        // Internal error ("cache lookup failed"), and tables, schemas, functions and objects
+        // that don't exist.
+        Some("XX000" | "42P01" | "3F000" | "42883" | "42704")
+    )
 }
 
 /// These would only confuse an agent, whose transactions the driver controls. The exception is
@@ -307,10 +377,10 @@ impl Session for PostgresSession {
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            "the PostgreSQL driver can't list objects yet",
-        ))
+        self.busy = true;
+        let result = self.describe_all().await;
+        self.busy = false;
+        result
     }
 
     async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {

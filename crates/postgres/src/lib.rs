@@ -1,5 +1,6 @@
 //! The PostgreSQL driver, for version 13 and later.
 
+mod catalog;
 mod connect;
 mod error;
 mod names;
