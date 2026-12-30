@@ -1,0 +1,159 @@
+# Design
+
+Querent gives Neovim and AI agents access to databases. A background program, the engine, holds the connections and passwords. Everything else is a thin client of it.
+
+```
+Neovim       -> querent lsp  (stdio) -+
+Claude Code  -> querent mcp  (stdio) -+-> engine.sock -> querent engine -> databases
+shell        -> querent ...          -+
+```
+
+There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or other client libraries, and does not depend on any terminal.
+
+## Why an engine
+
+- Passwords are unlocked once and stay in one process.
+- The rules for agents are enforced in one place that the agent does not control.
+- Neovim, agents and the shell see the same connections.
+- A server can use the engine on another machine by forwarding one socket over SSH.
+
+## Crates
+
+| Folder | Crate | Holds |
+|---|---|---|
+| `crates/core` | `querent-core` | Shared types, the `Driver` and `Session` traits, the demo driver. No I/O apart from the demo driver. |
+| `crates/protocol` | `querent-protocol` | Message types, framing, and the client side of the socket. |
+| `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
+| `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
+| `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
+| `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
+| `crates/mcp` | `querent-mcp` | Tools for agents. A client of the engine. |
+| `crates/cli` | `querent` | The binary. One module per subcommand. |
+| `nvim` | | The Neovim plugin. |
+
+`core` depends on no other crate here. Drivers, `vault` and `sql` depend only on `core`. `mcp` depends on `core` and `protocol`, never on `engine`.
+
+## Connection profiles
+
+A profile is everything needed to reach one database: name, kind, host, port, database, user, password, TLS mode, SSH tunnel, options, and these rules:
+
+- `access`: `read-write` (default) or `read-only`, for the user's own sessions.
+- `agents`: `none`, `schema` (default) or `rows`. What agents may see. An optional second user and password for agents lets the database limit them too.
+- `production`: when true, a statement that may write needs a confirmation from the user.
+
+Host, user and password always travel together. No code path combines a password from one place with a host from another, because an edited host would then receive the password.
+
+`core` defines a `ProfileStore` trait: list the names, load one profile, unlock. The vault implements it. The engine only knows the trait.
+
+## Connection files
+
+- One file per connection: `~/.config/querent/connections/<name>.age`. Names match `[A-Za-z0-9][A-Za-z0-9._-]*`.
+- The format is standard age, armored, encrypted to one or more SSH public keys. The `age` command line tool can open it: `age -d -i ~/.ssh/id_ed25519 <file>`.
+- The content is TOML: the profile, plus `readers`, the full public keys the file is encrypted for. Editing encrypts to exactly these keys again. They are inside the file, because a readable list next to it could be changed to add a stranger's key.
+- Nothing about a connection except its name is readable without the key.
+- Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames.
+- The private key defaults to `~/.ssh/id_ed25519`, `QUERENT_SSH_KEY` overrides it. ssh-agent can't decrypt, so the key file itself is needed. ECDSA and hardware keys don't work with age and get a clear error.
+- The `age` crate marks SSH recipients as deprecated, because they are not safe against future quantum computers. This was decided on purpose: these are passwords that can be changed, and the SSH key is what the user already has everywhere. Allow the deprecation in one module only.
+
+## Engine lifecycle
+
+- State folder: `$QUERENT_STATE_DIR`, else `$XDG_STATE_HOME/querent`, else `~/.local/state/querent`, mode 0700. It holds `engine.sock` (0600), a lock file and the log.
+- Config folder: `$QUERENT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/querent`, else `~/.config/querent`.
+- `QUERENT_SOCKET` points clients at another socket and turns off starting an engine. Forwarding over SSH uses this.
+- A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides.
+- macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
+- The log holds no SQL and no rows, because both can contain secrets.
+- The engine accepts only peers with its own user id.
+- Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
+- The engine exits after 30 minutes without clients.
+
+## Protocol
+
+JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
+
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`.
+
+Requests, all with camelCase fields:
+
+| Method | Parameters | Result |
+|---|---|---|
+| `querent/status` | | version, pid, uptime, number of clients and sessions |
+| `querent/unlock` | `passphrase` | |
+| `querent/connections` | | name of each connection, and its kind and rules once unlocked |
+| `querent/open` | `connection` | `session` |
+| `querent/close` | `session` | |
+| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `confirmed?` | see below |
+| `querent/rows` | `result`, `offset`, `limit` | `rows` |
+| `querent/release` | `result` | |
+| `querent/catalog` | `connection`, `refresh?` | the catalog |
+| `querent/definition` | `connection`, `object` | `sql` |
+| `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
+| `querent/shutdown` | | |
+
+`querent/run` returns `result`, `columns`, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session.
+
+`$/cancelRequest` for a running `querent/run` cancels the statement in the database.
+
+Requests of one client run side by side, so completion works while a statement runs. Only requests for the same session wait for each other, in the order they came. A notification takes effect before anything that was sent after it.
+
+While the SSH key is locked, requests that need a connection file fail with `-32002`. `querent unlock` asks for the passphrase in the terminal and sends `querent/unlock`, the only message that ever carries a secret. Other terminal commands do the same and then try again. The plugin opens `querent unlock` in a small terminal window, because a passphrase typed into Neovim itself could end up in the log of its language server client. Agents can't unlock; their tools say that the user has to.
+
+Error codes, next to the standard ones: `-32001` database error, with the `core` error as data. `-32002` locked. `-32003` refused by a rule. `-32004` needs confirmation. `-32005` no such connection, session or result. `-32800` cancelled.
+
+A cell is `null`, a string, or `{"cut": "first part", "length": 123456}` when it was longer than the cell limit (default 10,000 characters).
+
+## Drivers
+
+```rust
+#[async_trait]
+pub trait Driver: Send + Sync {
+    fn kind(&self) -> DatabaseKind;
+    async fn connect(&self, profile: &Profile, purpose: Purpose) -> Result<Box<dyn Session>, Error>;
+}
+
+/// One connection to a database.
+#[async_trait]
+pub trait Session: Send {
+    /// Runs one statement and sends its output in batches.
+    async fn run(&mut self, statement: &str, limits: Limits, output: mpsc::Sender<Output>)
+        -> Result<Summary, Error>;
+    /// Stops the running statement from another task.
+    fn canceler(&self) -> Arc<dyn Cancel>;
+    fn transaction(&self) -> TransactionState;
+    async fn catalog(&mut self) -> Result<Catalog, Error>;
+    async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error>;
+    async fn close(self: Box<Self>);
+}
+
+pub enum Purpose { User, Agent }
+pub enum Output { Columns(Vec<Column>), Rows(Vec<Row>), Notice(Notice) }
+```
+
+Rules for every driver:
+
+1. `run` gets exactly one statement and must refuse more than one, also when the text hides the second one.
+2. Rows go out in batches through the bounded channel. A driver never collects the whole result.
+3. At `limits.rows` the driver stops. If the statement only reads, it cancels the rest. If it may write, it lets it finish and drops the extra rows, because cancelling would undo the write.
+4. A cancelled or timed out statement leaves the session usable, or marks it as lost.
+5. Values are text, written the way the database's own command line client writes them. NULL is not a text. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
+6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement.
+7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user.
+
+## Catalog
+
+The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables.
+
+The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed.
+
+## Rules for agents
+
+- What an agent sees depends on `agents` in the profile. With `none` the connection doesn't exist for it.
+- Agents can only read. Approving writes comes with the Neovim plugin.
+- Rows from a database are data written by others. Tools hand them over marked as data, so that text in a cell isn't mistaken for an instruction.
+- An agent with a shell can start `querent` itself. The engine therefore looks at the process on the other end of the socket. If it was started by a known agent, it counts as an agent, whatever it says about itself. This stops accidents and well-behaved agents. It does not stop a program that sets out to hide, which could read the user's files anyway. The README must say so.
+- Over a socket that was forwarded with SSH, the process at the other end is `ssh`, and the engine can't know who uses it. Such a client counts as an agent until task 9 finds something better.
+
+## Testing
+
+- The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker.
+- Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, Redis 63799, Oracle 15219. The user, password and database are all `querent`.

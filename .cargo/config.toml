@@ -1,0 +1,5 @@
+# A target folder of its own for every worktree, also when the user's global settings share
+# one between projects. Builds in different worktrees would otherwise wait for each other.
+[build]
+target-dir = "target"
+jobs = 6
