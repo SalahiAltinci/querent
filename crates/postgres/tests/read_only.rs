@@ -256,11 +256,17 @@ async fn a_notification_of_an_agent_is_never_sent() {
     let mut listener = user().await;
     let channel = unique_name();
     run(&mut *listener, &format!("listen {channel}")).await;
-    let mut agent = agent().await;
-    run(&mut *agent, &format!("select pg_notify('{channel}', 'x')")).await;
+    let notify = |text: &str| format!("select pg_notify('{channel}', '{text}')");
+    run(&mut *agent().await, &notify("from the agent")).await;
+    // Comes after the other one, and shows that the listener would get it.
+    run(&mut *user().await, &notify("from the user")).await;
     sleep(Duration::from_millis(200)).await;
     let (_, ran) = run(&mut *listener, "select 1").await;
-    assert_eq!(ran.notices, []);
+    let messages: Vec<_> = ran.notices.iter().map(|notice| &notice.message).collect();
+    assert_eq!(
+        messages,
+        [&format!("notification on channel {channel}: from the user")]
+    );
 }
 
 #[tokio::test]

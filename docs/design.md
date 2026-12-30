@@ -164,6 +164,8 @@ Rules for every driver:
 - A read in the user's open transaction gets its rows in portions, so that it can end at the limit without an error. Everywhere else the rest is cancelled.
 - `commit` in a failed transaction rolls back, and the server reports that as a success. The driver makes it an error.
 - `copy ... from stdin` and `copy ... to stdout` are refused as `unsupported`.
+- Texts are UTF-8. When a statement changes `client_encoding`, as old dump files do, the driver sets it back at once and says so in a notice. If that fails, the session is lost.
+- Notifications that arrive between two statements come with the next one.
 - Each statement of an agent runs as `begin transaction read only`, a query, the statement, `rollback`, `discard all`. The query matters: after it, nothing can make the transaction read-write again. A second time limit in the server ends the statement if the engine dies.
 - With `access = "read-only"`, a statement of the user outside of a transaction runs the same way, but ends with `commit`, so that `set` lasts. Transactions of the user are made read-only again before each statement.
 

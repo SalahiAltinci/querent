@@ -4,6 +4,8 @@ use fallible_iterator::FallibleIterator;
 use postgres_protocol::message::backend::ErrorFields;
 use querent_core::{Error, ErrorKind, Notice};
 
+use crate::wire::decode;
+
 pub const CANCELLED: &str = "57014";
 
 /// An error or notice as the server sent it.
@@ -26,9 +28,10 @@ impl Report {
     pub fn read(mut fields: ErrorFields<'_>) -> Self {
         let mut report = Self::default();
         // A field that can't be read ends the list. What came before is still worth showing.
+        let mut garbled = false;
         while let Ok(Some(field)) = fields.next() {
             // Before the session has begun, the server writes in an encoding of its own.
-            let text = String::from_utf8_lossy(field.value_bytes()).into_owned();
+            let text = decode(field.value_bytes(), &mut garbled).into_owned();
             match field.type_() {
                 b'S' => report.severity = text,
                 b'V' => report.severity_code = text,
@@ -40,6 +43,11 @@ impl Report {
                 b'R' => report.routine = text,
                 _ => {}
             }
+        }
+        if garbled {
+            let note = "Characters in this message that are not UTF-8 are shown as \u{fffd}.";
+            let detail = report.detail.take();
+            report.detail = Some(detail.map_or(note.to_owned(), |text| format!("{text}\n{note}")));
         }
         report
     }

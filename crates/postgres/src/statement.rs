@@ -21,7 +21,7 @@ use crate::{
     connect::Canceler,
     error::{CANCELLED, Report, not_run},
     names::{self, Field},
-    wire::{Wire, unreadable, unsendable},
+    wire::{Wire, decode, notice, unreadable, unsendable},
     words::first_word,
 };
 
@@ -212,12 +212,6 @@ impl Running<'_> {
                 Message::NoticeResponse(body) => {
                     self.notice(Report::read(body.fields()).into_notice()).await;
                 }
-                Message::NotificationResponse(body) => {
-                    let channel = body.channel().unwrap_or_default();
-                    let message = body.message().unwrap_or_default();
-                    let text = format!("notification on channel {channel}: {message}");
-                    self.notice(notice("NOTIFY", text)).await;
-                }
                 Message::CopyInResponse(_) => {
                     copy = Some(Copy::In);
                     wait_for_close = true;
@@ -327,8 +321,7 @@ impl Running<'_> {
             .ranges()
             .map(|range| {
                 Ok(range.map_or(Cell::Null, |range| {
-                    // Databases with the encoding SQL_ASCII can contain anything.
-                    let text = String::from_utf8_lossy(&row.buffer()[range]);
+                    let text = decode(&row.buffer()[range], &mut self.wire.garbled);
                     Cell::text(&text, self.limits.cell)
                 }))
             })
@@ -426,16 +419,6 @@ impl Running<'_> {
             "nothing was saved: a statement in this transaction had failed, so the database has \
              rolled it back",
         ))
-    }
-}
-
-fn notice(severity: &str, message: String) -> Notice {
-    Notice {
-        severity: severity.to_owned(),
-        code: None,
-        message,
-        detail: None,
-        hint: None,
     }
 }
 

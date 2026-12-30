@@ -8,7 +8,8 @@ use common::{
     Proxy, Tls, agent, connect, fail, in_database, in_schema, run, run_with, user, value,
 };
 use querent_core::{
-    Cell, ColumnSource, ErrorKind, Limits, Output, Purpose, Session, TransactionState, ValueKind,
+    Cell, ColumnSource, ErrorKind, Limits, Output, Profile, Purpose, Session, TransactionState,
+    ValueKind,
 };
 use tokio::{
     sync::mpsc,
@@ -748,4 +749,104 @@ async fn statements_of_every_kind_run() {
         run(session, "commit").await;
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn another_client_encoding_is_set_back_before_it_can_change_a_text() {
+    in_schema(async |session, _| {
+        run(session, "create table t (id int, name text)").await;
+        // As in the files of old versions of pg_dump, and in other ways.
+        for (id, change) in [
+            "set client_encoding = 'LATIN1'",
+            "select set_config('client_encoding', 'LATIN1', false)",
+            "do $$ begin set client_encoding = 'WIN1252'; end $$",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (_, ran) = run(session, change).await;
+            let notice = ran.notices.last().unwrap();
+            assert!(notice.message.contains("client_encoding"), "{change}");
+            assert_eq!(value(session, "show client_encoding").await, "UTF8");
+            run(session, &format!("insert into t values ({id}, 'Zoë ä €')")).await;
+            let sql = format!("select name || length(name) from t where id = {id}");
+            assert_eq!(value(session, &sql).await, "Zoë ä €7", "{change}");
+        }
+        // Inside of a transaction, and after going back in it.
+        run(session, "begin").await;
+        run(session, "savepoint a").await;
+        run(session, "set local client_encoding = 'LATIN1'").await;
+        assert_eq!(value(session, "select 'ä' || length('ä')").await, "ä1");
+        run(session, "rollback to a").await;
+        assert_eq!(value(session, "select 'ä' || length('ä')").await, "ä1");
+        run(session, "commit").await;
+        assert_eq!(value(session, "select 'ä' || length('ä')").await, "ä1");
+        let (_, ran) = run(session, "set client_encoding = 'UTF8'").await;
+        assert_eq!(ran.notices, []);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn an_agent_learns_that_its_texts_came_in_another_encoding() {
+    let mut agent = agent().await;
+    let sql = "select set_config('client_encoding', 'LATIN1', false)";
+    let (_, ran) = run(&mut *agent, sql).await;
+    let notice = &ran.notices[0];
+    assert!(notice.message.contains("client_encoding"), "{notice:?}");
+    assert_eq!(value(&mut *agent, "select 'ä' || length('ä')").await, "ä1");
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn bytes_that_are_no_text_are_never_replaced_in_silence() {
+    let name = common::unique_name();
+    let mut admin = user().await;
+    let create =
+        format!("create database {name} encoding 'SQL_ASCII' locale 'C' template template0");
+    run(&mut *admin, &create).await;
+    let profile = Profile {
+        database: Some(name.clone()),
+        ..common::profile()
+    };
+    let mut session = connect(&profile, Purpose::User).await;
+    // The server refuses to send them.
+    let error = fail(&mut *session, "select e'\\344'").await;
+    let clean = value(&mut *session, "select 'ä'").await;
+    session.close().await;
+    run(&mut *admin, &format!("drop database {name} with (force)")).await;
+    assert_eq!(error.code.as_deref(), Some("22021"));
+    assert_eq!(clean, "ä");
+
+    // Unless the statement itself asks for another encoding.
+    let sql = "select set_config('client_encoding', 'LATIN1', false), 'ä'";
+    let (_, ran) = run(&mut *admin, sql).await;
+    assert_eq!(ran.texts(), [["LATIN1", "\u{fffd}"]]);
+    assert!(ran.notices[0].message.contains("not UTF-8"));
+    let (_, ran) = run(&mut *admin, "select 'ä'").await;
+    assert_eq!((ran.texts(), ran.notices.len()), (vec![vec!["ä"]], 0));
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_notification_that_arrives_between_statements_comes_with_the_next_one() {
+    let channel = common::unique_name();
+    let mut listener = user().await;
+    let mut sender = user().await;
+    run(&mut *listener, &format!("listen {channel}")).await;
+    for text in ["one", "two"] {
+        run(&mut *sender, &format!("notify {channel}, '{text}'")).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, ran) = run(&mut *listener, "select 1").await;
+    let messages: Vec<_> = ran.notices.iter().map(|notice| &notice.message).collect();
+    let expected = ["one", "two"].map(|text| format!("notification on channel {channel}: {text}"));
+    assert_eq!(messages, expected.iter().collect::<Vec<_>>());
+    // Its own arrive with the statement itself.
+    let (_, ran) = run(&mut *listener, &format!("notify {channel}, 'own'")).await;
+    assert_eq!(ran.notices.len(), 1);
+    let (_, ran) = run(&mut *listener, "select 1").await;
+    assert_eq!(ran.notices, []);
 }

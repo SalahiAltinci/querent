@@ -30,7 +30,7 @@ use crate::{
     definition,
     error::{CANCELLED, not_run},
     statement::{self, Ending},
-    wire::Wire,
+    wire::{Wire, notice},
     words::{first_word, first_words},
 };
 
@@ -171,6 +171,48 @@ impl PostgresSession {
         }
     }
 
+    /// Tells the caller what came in since the last statement, or has no other place.
+    async fn send_notices(&mut self, output: &mpsc::Sender<Output>) {
+        for notice in std::mem::take(&mut self.wire.notices) {
+            // Nobody may be listening any more.
+            let _ = output.send(Output::Notice(notice)).await;
+        }
+    }
+
+    /// Texts are read and written as UTF-8 here. The server converts them to another encoding
+    /// if a statement such as `set client_encoding = 'LATIN1'` asks for it, and nobody would
+    /// notice that they are wrong.
+    async fn restore_encoding(&mut self) {
+        if std::mem::take(&mut self.wire.garbled) {
+            self.wire.notices.push(notice(
+                "WARNING",
+                "some characters are not UTF-8 and are shown as \u{fffd}",
+            ));
+        }
+        if !std::mem::take(&mut self.wire.was_not_utf8) {
+            return;
+        }
+        for _ in 0..ATTEMPTS {
+            if self.wire.is_utf8 || self.wire.lost {
+                break;
+            }
+            let _ = self.wire.simple(&["set client_encoding = 'UTF8'"]).await;
+        }
+        self.wire.was_not_utf8 = false;
+        let mut restored = notice(
+            "WARNING",
+            "the statement changed `client_encoding`, and Querent only works with UTF8",
+        );
+        restored.detail = Some(if self.wire.is_utf8 {
+            "It is UTF8 again. If the same statement returned rows, their texts can be wrong."
+                .to_owned()
+        } else {
+            self.wire.lost = true;
+            "It could not be set back, so this connection was given up.".to_owned()
+        });
+        self.wire.notices.push(restored);
+    }
+
     async fn statement(
         &mut self,
         text: &str,
@@ -293,14 +335,10 @@ fn refuse_transaction_control(text: &str) -> Result<(), Error> {
 }
 
 fn set_has_no_effect() -> Notice {
-    Notice {
-        severity: "WARNING".to_owned(),
-        code: None,
-        message: "in sessions of agents, settings end with the statement that makes them"
-            .to_owned(),
-        detail: None,
-        hint: None,
-    }
+    notice(
+        "WARNING",
+        "in sessions of agents, settings end with the statement that makes them",
+    )
 }
 
 /// Waits for the end of a statement and cancels it when the time is up. Nothing comes back when
@@ -353,7 +391,13 @@ impl Session for PostgresSession {
     ) -> Result<Summary, Error> {
         self.busy = true;
         let canceler = Arc::clone(&self.canceler);
-        let work = self.guarded(statement, limits, &output);
+        let work = async {
+            self.send_notices(&output).await;
+            let result = self.guarded(statement, limits, &output).await;
+            self.restore_encoding().await;
+            self.send_notices(&output).await;
+            result
+        };
         let result = in_time(work, limits.time, &canceler).await;
         let Some(result) = result else {
             // Still busy, so dropping the session asks once more.

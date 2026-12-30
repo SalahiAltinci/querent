@@ -6,6 +6,8 @@
 //! go. So nothing is left behind in the server, and a pooler such as PgBouncer can hand the next
 //! statement to another server connection.
 
+use std::borrow::Cow;
+
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use postgres_protocol::{
@@ -15,7 +17,7 @@ use postgres_protocol::{
         frontend,
     },
 };
-use querent_core::{Error, ErrorKind, TransactionState};
+use querent_core::{Error, ErrorKind, Notice, TransactionState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::Report;
@@ -34,6 +36,14 @@ pub struct Wire {
     pub lost: bool,
     /// Before that, errors that end the connection explain why nobody was let in.
     pub signed_in: bool,
+    /// Messages that belong to no statement, for the next one that can deliver them.
+    pub notices: Vec<Notice>,
+    /// The server uses the encoding in which texts are read and written here.
+    pub is_utf8: bool,
+    /// It has used another one in between.
+    pub was_not_utf8: bool,
+    /// Something could not be read, and replacement characters took its place.
+    pub garbled: bool,
 }
 
 impl Wire {
@@ -45,6 +55,10 @@ impl Wire {
             state: TransactionState::Idle,
             lost: false,
             signed_in: false,
+            notices: Vec::new(),
+            is_utf8: true,
+            was_not_utf8: false,
+            garbled: false,
         }
     }
 
@@ -91,7 +105,22 @@ impl Wire {
                 Err(error) => return Err(self.broken(&error.to_string())),
             };
             match message {
-                Some(Message::ParameterStatus(_)) => {}
+                Some(Message::ParameterStatus(body)) => {
+                    if body.name().is_ok_and(|name| name == "client_encoding") {
+                        let encoding = body.value().unwrap_or_default();
+                        self.is_utf8 = matches!(encoding, "UTF8" | "UNICODE");
+                        self.was_not_utf8 |= !self.is_utf8;
+                    }
+                }
+                // They can come at any time, also between two statements.
+                Some(Message::NotificationResponse(body)) => {
+                    let channel = body.channel().unwrap_or_default();
+                    let message = body.message().unwrap_or_default();
+                    self.notices.push(notice(
+                        "NOTIFY",
+                        format!("notification on channel {channel}: {message}"),
+                    ));
+                }
                 Some(Message::ReadyForQuery(body)) => {
                     self.state = match body.status() {
                         b'T' => TransactionState::Open,
@@ -179,7 +208,7 @@ impl Wire {
         while count > 0 {
             match self.receive().await? {
                 Message::DataRow(row) => {
-                    rows.push(text_row(&row).inspect_err(|_| self.lost = true)?);
+                    rows.push(self.text_row(&row)?);
                 }
                 Message::ErrorResponse(body) if failure.is_none() => {
                     failure = Some(Error {
@@ -198,6 +227,22 @@ impl Wire {
         }
     }
 
+    fn text_row(&mut self, row: &DataRowBody) -> Result<TextRow, Error> {
+        let mut garbled = false;
+        let texts = row
+            .ranges()
+            .map(|range| {
+                Ok(range.map(|range| decode(&row.buffer()[range], &mut garbled).into_owned()))
+            })
+            .collect()
+            .map_err(|error| {
+                self.lost = true;
+                unreadable(&error)
+            });
+        self.garbled |= garbled;
+        texts
+    }
+
     /// Says goodbye and waits until the server has ended its side, and with it the transaction.
     pub async fn close(&mut self) {
         self.output.clear();
@@ -206,6 +251,15 @@ impl Wire {
             while self.receive().await.is_ok() {}
         }
     }
+}
+
+/// Notes when something isn't UTF-8. The server checks what it sends, also from databases that can
+/// hold any bytes, so this happens only while a statement has changed the encoding.
+pub fn decode<'a>(bytes: &'a [u8], garbled: &mut bool) -> Cow<'a, str> {
+    let text = String::from_utf8_lossy(bytes);
+    // Valid texts are only borrowed.
+    *garbled |= matches!(text, Cow::Owned(_));
+    text
 }
 
 /// A text that doesn't fit into a message.
@@ -223,11 +277,12 @@ pub fn unreadable(error: &std::io::Error) -> Error {
     )
 }
 
-fn text_row(row: &DataRowBody) -> Result<TextRow, Error> {
-    row.ranges()
-        .map(|range| {
-            Ok(range.map(|range| String::from_utf8_lossy(&row.buffer()[range]).into_owned()))
-        })
-        .collect()
-        .map_err(|error| unreadable(&error))
+pub fn notice(severity: &str, message: impl Into<String>) -> Notice {
+    Notice {
+        severity: severity.to_owned(),
+        code: None,
+        message: message.into(),
+        detail: None,
+        hint: None,
+    }
 }
