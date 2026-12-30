@@ -10,7 +10,7 @@ use crate::{Secret, secret::serialize_exposed};
 ///
 /// It can be read from a connection file but not written with `Serialize`, because it holds
 /// passwords. [`Profile::expose`] is the explicit way.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Profile {
     pub kind: DatabaseKind,
@@ -36,7 +36,8 @@ pub struct Profile {
     /// Another user for agents, so that the database can limit them too.
     pub agent_login: Option<Login>,
     pub ssh: Option<SshTunnel>,
-    /// Settings that only one driver knows.
+    /// Settings that only one driver knows. Some of them can be secrets, such as `sslpassword`,
+    /// so only their names may be shown.
     #[serde(default)]
     pub options: BTreeMap<String, String>,
 }
@@ -192,6 +193,45 @@ impl Profile {
     }
 }
 
+/// Leaves out the values of the options. The passwords hide themselves.
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Without `..`, a new field can't be forgotten here.
+        let Self {
+            kind,
+            host,
+            port,
+            database,
+            user,
+            password,
+            tls,
+            ca_file,
+            access,
+            agents,
+            production,
+            agent_login,
+            ssh,
+            options,
+        } = self;
+        f.debug_struct("Profile")
+            .field("kind", kind)
+            .field("host", host)
+            .field("port", port)
+            .field("database", database)
+            .field("user", user)
+            .field("password", password)
+            .field("tls", tls)
+            .field("ca_file", ca_file)
+            .field("access", access)
+            .field("agents", agents)
+            .field("production", production)
+            .field("agent_login", agent_login)
+            .field("ssh", ssh)
+            .field("options", &options.keys())
+            .finish()
+    }
+}
+
 /// See [`Profile::expose`].
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -298,6 +338,7 @@ user = "me"
 
 [options]
 application_name = "querent"
+sslpassword = "hunter4"
 "#;
 
     #[test]
@@ -336,7 +377,7 @@ application_name = "querent"
     fn printing_a_profile_hides_its_passwords() {
         let profile: Profile = toml::from_str(FULL).unwrap();
         let text = format!("{profile:?} {profile:#?}");
-        assert!(text.contains("db.example.com"));
+        assert!(text.contains("db.example.com") && text.contains("sslpassword"));
         assert!(!text.contains("hunter"), "{text}");
     }
 
