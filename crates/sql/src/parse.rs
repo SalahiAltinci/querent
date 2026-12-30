@@ -94,8 +94,20 @@ pub(crate) struct ColumnRef {
     pub visible: Range<usize>,
     /// False where the place can hold something other than columns.
     pub sure: bool,
-    /// In `order by` or `group by`, where the names of the outputs count too.
-    pub outputs: bool,
+    pub outputs: OutputNames,
+    /// There is nothing else in the expression, except for parentheses.
+    pub alone: bool,
+}
+
+/// Where the names of the outputs count too, besides those of the columns. Each database has
+/// its own rules for which come first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputNames {
+    No,
+    /// Also in `distinct on`.
+    Order,
+    Group,
+    Having,
 }
 
 /// A column of one given table: in `insert into t (...)` and `update t set ...`.
@@ -355,6 +367,9 @@ struct Mode {
     case: bool,
     /// Among the arguments of a function that has `from` between them.
     from: bool,
+    outputs: OutputNames,
+    /// Directly among the outputs of a query, where a name can follow without `as`.
+    label: bool,
 }
 
 /// Which clauses of a query to read.
@@ -622,6 +637,10 @@ impl Parser<'_> {
             self.read[at] = true;
         }
         let text = &self.text[token.start..token.end];
+        if self.next_word() == "uescape" {
+            // Another letter takes the place of the backslash in it.
+            self.confuse();
+        }
         let dialect = self.dialect;
         let (text, quoted) = match token.kind {
             Kind::Quoted | Kind::String => (unquote(text), true),
@@ -1276,12 +1295,29 @@ impl Parser<'_> {
             let mode = self.mode(scope, Clause::On);
             self.value(&mode);
         }
+        // Without a partner, a row has only one side.
+        let one_sided = |parser: &mut Self, number: usize| {
+            let source = parser.sources(scope).get(number).cloned();
+            let side = parser.scope(Some(root));
+            parser.sources(side).extend(source);
+            side
+        };
+        let only_target = one_sided(self, 0);
+        let only_source = one_sided(self, 1);
+        let both = scope;
         while self.accept_word("when") {
             self.cursor(
-                scope,
+                both,
                 PlaceKind::Words(&["matched then", "not matched then"]),
             );
-            self.accept_words(&["not", "matched", "by", "source", "target"]);
+            let unmatched = self.is_word("not");
+            self.accept_words(&["not", "matched", "by"]);
+            let scope = match (unmatched, self.word()) {
+                (true, "source") => only_target,
+                (true, _) => only_source,
+                (false, _) => both,
+            };
+            self.accept_words(&["source", "target"]);
             if self.accept_word("and") {
                 let mode = Mode {
                     case: true,
@@ -1311,7 +1347,7 @@ impl Parser<'_> {
                 "insert" => {
                     self.at += 1;
                     if self.accept(b'(') {
-                        self.target_columns(scope);
+                        self.target_columns(both);
                     }
                     self.accept_words(&["overriding", "system", "user", "value"]);
                     if self.accept_word("default") {
@@ -1645,7 +1681,10 @@ impl Parser<'_> {
             self.other(scope);
             return;
         }
-        self.accept_word("recursive");
+        // It can also be the name of the query.
+        if !(self.next_word() == "as" || self.is_symbol_at(self.at + 1, b'(')) {
+            self.accept_word("recursive");
+        }
         loop {
             self.cursor(scope, PlaceKind::Nothing);
             let Some(token) = self.peek().filter(|_| self.is_name()) else {
@@ -1848,7 +1887,10 @@ impl Parser<'_> {
                 "distinct" | "unique" => {
                     self.at += 1;
                     if self.accept_word("on") && self.accept(b'(') {
-                        let mode = self.mode(scope, Clause::Select);
+                        let mode = Mode {
+                            outputs: OutputNames::Order,
+                            ..self.mode(scope, Clause::Select)
+                        };
                         self.values(&mode);
                         self.close(scope);
                     }
@@ -1880,7 +1922,10 @@ impl Parser<'_> {
 
     /// `a, b as c, t.*`
     fn select_items(&mut self, scope: usize, clause: Clause) {
-        let mode = self.mode(scope, clause);
+        let mode = Mode {
+            label: true,
+            ..self.mode(scope, clause)
+        };
         loop {
             let value = self.value(&mode);
             let alias = match value.star {
@@ -1934,7 +1979,10 @@ impl Parser<'_> {
                 }
                 "having" if !whole => {
                     self.at += 1;
-                    let mode = self.mode(scope, Clause::Having);
+                    let mode = Mode {
+                        outputs: OutputNames::Having,
+                        ..self.mode(scope, Clause::Having)
+                    };
                     self.value(&mode);
                 }
                 "group" if !whole => {
@@ -1966,7 +2014,10 @@ impl Parser<'_> {
                     if !self.accept_word("by") {
                         self.missing("`by`");
                     }
-                    self.order_by(&self.mode(scope, Clause::OrderBy));
+                    self.order_by(&Mode {
+                        outputs: OutputNames::Order,
+                        ..self.mode(scope, Clause::OrderBy)
+                    });
                 }
                 "limit" => {
                     self.at += 1;
@@ -2044,7 +2095,10 @@ impl Parser<'_> {
             self.missing("`by`");
         }
         self.accept_words(&["all", "distinct"]);
-        let mode = self.mode(scope, Clause::GroupBy);
+        let mode = Mode {
+            outputs: OutputNames::Group,
+            ..self.mode(scope, Clause::GroupBy)
+        };
         loop {
             // `rollup (a, b)` reads like a function, and `grouping sets (...)` nearly.
             if self.is_word("grouping") && self.next_word() == "sets" {
@@ -2557,6 +2611,9 @@ impl Parser<'_> {
 
     /// Whether the word here is an alias although no `as` says so.
     fn can_be_alias(&self, of_column: bool) -> bool {
+        if of_column && self.is_label() {
+            return true;
+        }
         let word = self.word();
         if self.begins_statement() || self.dialect.is_reserved(word) {
             return false;
@@ -2620,6 +2677,76 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether the word here is the name of an output, although it means something else in other
+    /// places: `select x like from t`. PostgreSQL takes nearly all keywords there.
+    fn is_label(&self) -> bool {
+        const NEEDS_AS: [&str; 39] = [
+            "array",
+            "as",
+            "char",
+            "character",
+            "create",
+            "day",
+            "except",
+            "fetch",
+            "filter",
+            "for",
+            "from",
+            "grant",
+            "group",
+            "having",
+            "hour",
+            "intersect",
+            "into",
+            "isnull",
+            "limit",
+            "minute",
+            "month",
+            "notnull",
+            "offset",
+            "on",
+            "order",
+            "over",
+            "overlaps",
+            "precision",
+            "returning",
+            "second",
+            "to",
+            "union",
+            "varying",
+            "where",
+            "window",
+            "with",
+            "within",
+            "without",
+            "year",
+        ];
+        let next = self.at + 1;
+        let ends = self
+            .tokens
+            .get(next)
+            .is_none_or(|token| matches!(token.kind, Kind::Symbol(b',' | b')' | b';')))
+            || matches!(
+                self.word_at(next),
+                "from"
+                    | "into"
+                    | "where"
+                    | "group"
+                    | "having"
+                    | "order"
+                    | "limit"
+                    | "offset"
+                    | "fetch"
+                    | "for"
+                    | "union"
+                    | "intersect"
+                    | "except"
+                    | "window"
+            );
+        let word = self.word();
+        self.dialect == Dialect::Postgres && !word.is_empty() && ends && !NEEDS_AS.contains(&word)
+    }
+
     /// `(a, b)`, if it is here.
     fn names(&mut self, scope: usize) -> Vec<Name> {
         let mut names = Vec::new();
@@ -2664,6 +2791,8 @@ impl Parser<'_> {
             sure: true,
             case: false,
             from: false,
+            outputs: OutputNames::No,
+            label: false,
         }
     }
 
@@ -2745,7 +2874,7 @@ impl Parser<'_> {
                         operands += 1;
                     }
                     Kind::Symbol(b'(') => {
-                        self.parentheses(mode);
+                        value.column = self.parentheses(mode);
                         open = false;
                         operands += 1;
                     }
@@ -2841,7 +2970,7 @@ impl Parser<'_> {
                     open = true;
                 }
                 Kind::Word => {
-                    if self.ends_value(mode, false) {
+                    if self.ends_value(mode, false) || (mode.label && self.is_label()) {
                         break;
                     }
                     match word {
@@ -2976,13 +3105,26 @@ impl Parser<'_> {
     }
 
     /// Forgets the column or star when there is more in the expression.
-    fn only_column(&self, begin: usize, mut value: Value) -> Value {
+    fn only_column(&mut self, begin: usize, mut value: Value) -> Value {
         if let Some(column) = value.column {
             let path = &self.parsed.columns[column].path;
+            // PostgreSQL forgets the parentheses.
+            let open = (begin..self.at)
+                .take_while(|&at| self.is_symbol_at(at, b'('))
+                .count();
+            // SQLite looks past this too.
+            let collate = self.at >= begin + 2
+                && self.dialect == Dialect::Sqlite
+                && self.word_at(self.at - 2) == "collate";
+            let end = self.at - if collate { 2 } else { 0 };
             let alone = path.first().is_some_and(|first| {
-                self.tokens[begin].start == first.at.start && self.at == begin + 2 * path.len() - 1
+                self.tokens[begin + open].start == first.at.start
+                    && end == begin + 2 * open + 2 * path.len() - 1
             });
-            if !alone {
+            if alone {
+                self.parsed.columns[column].alone = true;
+            }
+            if !alone || collate || (open > 0 && self.dialect != Dialect::Postgres) {
                 value.column = None;
             }
         }
@@ -3048,7 +3190,10 @@ impl Parser<'_> {
             return true;
         }
         if self.begins_statement() {
-            return true;
+            // Or a column: PostgreSQL doesn't reserve the word.
+            let column =
+                open && mode.label && word == "delete" && self.dialect == Dialect::Postgres;
+            return !column;
         }
         // `left(a, 1)` and `values(a)`
         if open && self.is_symbol_at(self.at + 1, b'(') && self.dialect.only_computes(word) {
@@ -3131,13 +3276,15 @@ impl Parser<'_> {
         self.at == before
     }
 
-    fn parentheses(&mut self, mode: &Mode) {
+    /// Returns the column if there is nothing else inside.
+    fn parentheses(&mut self, mode: &Mode) -> Option<usize> {
         if self.encloses_query() {
             self.at += 1;
             self.query(mode.scope, true);
             self.close(mode.scope);
-            return;
+            return None;
         }
+        let mut column = None;
         self.at += 1;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -3146,12 +3293,18 @@ impl Parser<'_> {
         } else if !self.is(b')') {
             let inner = Mode {
                 case: false,
+                label: false,
                 ..mode.clone()
             };
-            self.values(&inner);
+            column = self.value(&inner).column;
+            if self.accept(b',') {
+                self.values(&inner);
+                column = None;
+            }
         }
         self.depth -= 1;
         self.close(mode.scope);
+        column
     }
 
     /// The contents of `over (...)` and `within group (...)`.
@@ -3160,6 +3313,9 @@ impl Parser<'_> {
         let inner = Mode {
             arguments: true,
             case: false,
+            label: false,
+            // Here only the tables count.
+            outputs: OutputNames::No,
             clause: Clause::Other,
             ..mode.clone()
         };
@@ -3420,7 +3576,8 @@ impl Parser<'_> {
             path,
             scope: mode.scope,
             visible: mode.visible.clone(),
-            outputs: matches!(mode.clause, Clause::OrderBy | Clause::GroupBy),
+            outputs: mode.outputs,
+            alone: false,
         });
         Operand::Column(Some(self.parsed.columns.len() - 1))
     }
@@ -3457,6 +3614,7 @@ impl Parser<'_> {
             clause: Clause::Arguments,
             sure: mode.sure && !strange,
             case: false,
+            label: false,
             from: matches!(
                 function.as_str(),
                 "extract" | "trim" | "substring" | "substr" | "overlay" | "position" | "mid"
@@ -3491,6 +3649,7 @@ impl Parser<'_> {
         }
         let inner = Mode {
             case: true,
+            label: false,
             ..mode.clone()
         };
         if !self.is_word("when") {
@@ -3676,10 +3835,9 @@ pub(crate) fn span(path: &[Name]) -> Range<usize> {
 
 /// The name in quotes, without them.
 pub(crate) fn unquote(text: &str) -> String {
-    let text = text
-        .strip_prefix("U&")
-        .or(text.strip_prefix("u&"))
-        .unwrap_or(text);
+    if let Some(name) = text.strip_prefix("U&").or(text.strip_prefix("u&")) {
+        return unescape(&unquote(name));
+    }
     let Some(open) = text.chars().next() else {
         return String::new();
     };
@@ -3688,6 +3846,37 @@ pub(crate) fn unquote(text: &str) -> String {
     let inner = inner.strip_suffix(close).unwrap_or(inner);
     let doubled = format!("{close}{close}");
     inner.replace(&doubled, &close.to_string())
+}
+
+/// Puts letters in the place of `\0061` and `\+000061`.
+fn unescape(text: &str) -> String {
+    let mut parts = text.split('\\');
+    let mut result = parts.next().unwrap_or_default().to_owned();
+    while let Some(part) = parts.next() {
+        let (skip, digits) = match part.strip_prefix('+') {
+            Some(_) => (1, 6),
+            None => (0, 4),
+        };
+        let letter = part
+            .get(skip..skip + digits)
+            .and_then(|code| u32::from_str_radix(code, 16).ok())
+            .and_then(char::from_u32);
+        match letter {
+            Some(letter) => {
+                result.push(letter);
+                result.push_str(&part[skip + digits..]);
+            }
+            // Two backslashes are one.
+            None => {
+                result.push('\\');
+                if part.is_empty() {
+                    result.push_str(parts.next().unwrap_or_default());
+                }
+                result.push_str(part);
+            }
+        }
+    }
+    result
 }
 
 /// The candidate that is only a typing mistake away.

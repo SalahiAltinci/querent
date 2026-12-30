@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use crate::{
     Dialect,
     index::{Index, Lookup, RelationId},
-    parse::{ColumnRef, From, Name, Output, Parsed, Source},
+    parse::{ColumnRef, From, Name, Output, OutputNames, Parsed, Source},
 };
 
 /// A column that can be used in a query.
@@ -294,10 +294,12 @@ impl<'a> Resolver<'a> {
                 .iter()
                 .filter(|(number, _)| visible.contains(number))
                 .collect();
-            if near.len() > 1
-                && !self.is_merged(scope)
-                && !(column.outputs && self.is_output(scope, name))
-            {
+            if near.len() > 1 && !self.is_merged(scope) {
+                if scope == column.scope
+                    && let Some(output) = self.as_output(column, name)
+                {
+                    return output;
+                }
                 let names = near.iter().filter_map(|(number, _)| {
                     let name = sources[*number].name()?;
                     Some(name.key.clone())
@@ -307,7 +309,8 @@ impl<'a> Resolver<'a> {
             if let Some((_, column)) = near.first().copied().or(found.first()) {
                 return Meaning::Column(column.clone());
             }
-            if self.is_output(scope, name) || column.outputs && self.may_be_output(scope, name) {
+            let outputs = column.outputs != OutputNames::No;
+            if self.is_output(scope, name) || outputs && self.may_be_output(scope, name) {
                 return Meaning::Unsure;
             }
             for (number, source) in sources.iter().enumerate() {
@@ -324,6 +327,45 @@ impl<'a> Resolver<'a> {
             return Meaning::Unsure;
         }
         Meaning::Missing
+    }
+
+    /// The meaning of a name that several tables have, if the name of an output comes before
+    /// those of the tables here. `None` if the tables decide.
+    fn as_output(&self, column: &ColumnRef, name: &Name) -> Option<Meaning> {
+        use Dialect::{Mysql, Oracle, Postgres, Sqlite};
+        let scope = column.scope;
+        let counts = match (self.dialect, column.outputs) {
+            (_, OutputNames::No) => false,
+            (Postgres | Sqlite, OutputNames::Order) => column.alone,
+            (Postgres | Sqlite, _) => false,
+            // Their manuals leave some cases open, so nothing is marked in them.
+            (Mysql, _) | (Oracle, OutputNames::Order) => true,
+            (Oracle, _) => self.is_output(scope, name),
+        };
+        if !counts {
+            return None;
+        }
+        if self.dialect == Sqlite {
+            // Only the names from `as` and those behind a star. It takes the first of several.
+            let outputs = &self.parsed.scopes[scope].outputs;
+            let star = outputs
+                .iter()
+                .any(|output| matches!(output, Output::Star(_)));
+            return (star || self.is_output(scope, name)).then_some(Meaning::Unsure);
+        }
+        let outputs = self.outputs(scope);
+        let mut found = outputs.list.iter().filter(|column| column.key == name.key);
+        let Some(first) = found.next() else {
+            let unsure = !outputs.complete || self.may_be_output(scope, name);
+            return unsure.then_some(Meaning::Unsure);
+        };
+        let different = |other: &Column| {
+            other.origin.is_some() && first.origin.is_some() && other.origin != first.origin
+        };
+        if found.any(different) {
+            return None;
+        }
+        Some(Meaning::Column(first.clone()))
     }
 
     fn is_merged(&self, scope: usize) -> bool {

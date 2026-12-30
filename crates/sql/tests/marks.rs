@@ -147,6 +147,42 @@ fn a_mistake_gets_a_mark_with_a_hint() {
             "insert into orders (id, customer_id) values (1, 1) on conflict (id) do update set note = ⟦note⟧ || 'x'",
             "`note` can come from `orders` and `excluded`",
         ),
+        // The names of outputs count only alone and in `order by`.
+        (
+            "select o.id from orders o, customers c order by ⟦id⟧ + 1",
+            "`id` can come from `o` and `c`",
+        ),
+        (
+            "select o.id as id from orders o, customers c group by ⟦id⟧",
+            "`id` can come from `o` and `c`",
+        ),
+        (
+            "select o.id, c.id from orders o, customers c order by ⟦id⟧",
+            "`id` can come from `o` and `c`",
+        ),
+        (
+            "select o.id, rank() over (order by ⟦id⟧) from orders o, customers c",
+            "`id` can come from `o` and `c`",
+        ),
+        (
+            "select o.id from orders o, customers c group by o.id having ⟦id⟧ > 1",
+            "`id` can come from `o` and `c`",
+        ),
+        // A row without a partner has the columns of one table.
+        (
+            "merge into orders t using customers s on t.id = s.id \
+             when matched and ⟦id⟧ > 1 then delete",
+            "`id` can come from `t` and `s`",
+        ),
+        (
+            "merge into orders t using customers s on t.id = s.id \
+             when not matched then insert (id, note) values (id, ⟦note⟧)",
+            "There is no column `note`",
+        ),
+        (
+            "select ⟦u&\"n\\006fpe\"⟧ from orders",
+            "There is no column `nope`. Did you mean `note`?",
+        ),
         // Grammar.
         (
             "select * ⟦form⟧ orders",
@@ -259,6 +295,8 @@ fn nothing_is_marked_that_could_be_right() {
         "do $$ begin perform nope from nowhere; end $$",
         "create function f(a int) returns int begin atomic select a; end",
         "select * from :table where a = :b",
+        // The word belongs to the escapes of the name.
+        "select u&\"n!0061me\" uescape '!' from customers",
         // Still being written.
         "select ",
         "insert into orders",
@@ -268,6 +306,56 @@ fn nothing_is_marked_that_could_be_right() {
     ] {
         let marks = check(statement, Dialect::Postgres, Some(&shop));
         assert!(marks.is_empty(), "{statement}: {marks:#?}");
+    }
+}
+
+#[test]
+fn each_database_looks_for_the_names_of_outputs_in_its_own_way() {
+    use DatabaseKind::{Mysql, Oracle, Postgres, Sqlite};
+    let sql = "create table a (id int, x int); create table b (id int, y int);";
+    for (statement, unmarked) in [
+        // What SQLite says was tried with version 3.54, PostgreSQL's part with version 18.
+        (
+            "select a.id from a, b order by id",
+            vec![Postgres, Oracle, Mysql],
+        ),
+        (
+            "select a.* from a, b order by id",
+            vec![Postgres, Oracle, Mysql, Sqlite],
+        ),
+        (
+            "select a.id as id from a, b order by id",
+            vec![Postgres, Oracle, Mysql, Sqlite],
+        ),
+        (
+            "select a.id from a, b order by (id)",
+            vec![Postgres, Oracle, Mysql],
+        ),
+        ("select * from a, b order by id", vec![Sqlite]),
+        (
+            "select a.id as id from a, b order by id + 1",
+            vec![Oracle, Mysql],
+        ),
+        (
+            "select a.id from a, b group by a.id having id > 1",
+            vec![Mysql],
+        ),
+    ] {
+        for kind in [Postgres, Oracle, Mysql, Sqlite] {
+            let sql = match kind {
+                Oracle => sql
+                    .replace("a (id int, x", "A (ID int, X")
+                    .replace("b (id int, y", "B (ID int, Y"),
+                _ => sql.to_owned(),
+            };
+            let index = common::index(&sql, kind, &["main"]);
+            let marks = check(statement, Dialect::of(kind).unwrap(), Some(&index));
+            assert_eq!(
+                marks.is_empty(),
+                unmarked.contains(&kind),
+                "{kind}: {statement}: {marks:#?}"
+            );
+        }
     }
 }
 
