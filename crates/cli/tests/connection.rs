@@ -76,6 +76,18 @@ impl Home {
         program.wait_with_output().unwrap()
     }
 
+    /// Makes a file by hand, for the user's own key.
+    fn age(&self, name: &str, toml: &str) {
+        fs::write(self.path("plain"), toml).unwrap();
+        let made = Command::new("age")
+            .args(["-a", "-R", "key.pub", "-o"])
+            .arg(self.path("config/connections").join(name))
+            .arg("plain")
+            .current_dir(self.0.path())
+            .output();
+        good(&made.unwrap());
+    }
+
     fn terminal(&self, arguments: &[&str]) -> Terminal {
         Terminal::start(self.command(arguments))
     }
@@ -149,10 +161,11 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     let seen = show();
     let ca_file = home.0.path().canonicalize().unwrap().join("ca.pem");
     let expected = format!(
-        "kind = \"postgres\"\nhost = \"db.example.com\"\nport = 5433\ndatabase = \"shop\"\n\
-         user = \"app\"\ntls = \"verify-full\"\nca-file = \"{}\"\naccess = \"read-only\"\n\
-         agents = \"rows\"\nproduction = true\n\n[agent-login]\nuser = \"reader\"\n\n\
-         # password: set, but not shown\n# password for agents: set, but not shown\n",
+        "name = \"shop\"\nkind = \"postgres\"\nhost = \"db.example.com\"\nport = 5433\n\
+         database = \"shop\"\nuser = \"app\"\n# password: set, but not shown\n\
+         tls = \"verify-full\"\nca-file = \"{}\"\naccess = \"read-only\"\n\
+         agents = \"rows\"\nproduction = true\n\n\
+         [agent-login]\nuser = \"reader\"\n# password: set, but not shown\n",
         ca_file.display()
     );
     assert!(seen.contains(&expected), "{seen}");
@@ -169,6 +182,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
         ("User [app]:", ""),
         ("Password for app at db2.example.com (empty keeps", ""),
         ("TLS", "prefer"),
+        ("File with certificates", "-"),
         ("Your own access", ""),
         ("AI agents see", ""),
         ("Another user", "robot"),
@@ -186,8 +200,8 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     for expected in [
         "host = \"db2.example.com\"\ndatabase",
         "production = false",
-        "user = \"robot\"",
-        "# password: set, but not shown\n# password for agents: not set\n",
+        "user = \"app\"\n# password: set, but not shown\n",
+        "user = \"robot\"\n# password: not set\n",
     ] {
         assert!(seen.contains(expected), "{expected}\n{seen}");
     }
@@ -357,9 +371,16 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
     let show = ["connection", "show", "shop"];
     assert!(bad(&as_server(&show)).contains("not encrypted for the SSH key"));
 
-    let share = |key: &str| home.run(&["connection", "share", "shop", "--key", key]);
+    let share = |key: &str| home.run(&["connection", "share", "shop", "--yes", "--key", key]);
     let unshare = |key: &str| home.run(&["connection", "unshare", "shop", "--key", key]);
-    assert!(good(&share(&server)).contains(" \"server\" too."));
+    // Every change says who can open the file now.
+    let list = |printed: &str| {
+        let start = printed.find("These SSH keys open `shop`:").unwrap();
+        printed[start..].matches("SHA256:").count()
+    };
+    let shared = good(&share(&server));
+    assert!(shared.contains("Shared `shop` with SHA256:"), "{shared}");
+    assert_eq!(list(&shared), 2, "{shared}");
     assert!(good(&share(&server)).contains("already"));
     let shown = good(&as_server(&show));
     assert!(
@@ -376,6 +397,7 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
     for key in [&*server, line.trim(), fingerprint] {
         good(&share(&server));
         let printed = good(&unshare(key));
+        assert_eq!(list(&printed), 1, "{printed}");
         assert!(
             printed.contains("Old copies of the file still open"),
             "{printed}"
@@ -392,7 +414,7 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
     assert!(bad(&unshare(&own)).contains("your own key"));
     let private = home.path("server").display().to_string();
     assert!(bad(&share(&private)).contains("this is a private key"));
-    assert!(bad(&share("nowhere.pub")).contains("cannot read the public key"));
+    assert!(bad(&share("nowhere.pub")).contains("cannot read the file with the public key"));
     let several = home.path("several");
     fs::write(&several, format!("{line}{line}")).unwrap();
     assert!(bad(&share(several.to_str().unwrap())).contains("several keys"));
@@ -404,25 +426,15 @@ fn a_file_made_by_hand_gets_a_complete_list_of_readers() {
     let home = Home::new("");
     let server = home.key("server", "");
     fs::create_dir_all(home.path("config/connections")).unwrap();
-    let encrypt = |name: &str, toml: &str| {
-        fs::write(home.path("plain"), toml).unwrap();
-        let made = Command::new("age")
-            .args(["-a", "-R", "key.pub", "-o"])
-            .arg(home.path("config/connections").join(name))
-            .arg("plain")
-            .current_dir(home.0.path())
-            .output();
-        good(&made.unwrap());
-    };
-    encrypt("none.age", "kind = \"demo\"");
+    home.age("none.age", "kind = \"demo\"");
     let shown = good(&home.run(&["connection", "show", "none"]));
     assert!(shown.contains("doesn't say which SSH keys"), "{shown}");
-    let shared = good(&home.run(&["connection", "share", "none", "--key", &server]));
+    let shared = good(&home.run(&["connection", "share", "none", "--yes", "--key", &server]));
     assert!(shared.contains("doesn't say which SSH keys"), "{shared}");
 
     // Without the user's own key a change would lock them out.
     let line = fs::read_to_string(&server).unwrap();
-    encrypt(
+    home.age(
         "other.age",
         &format!("kind = \"demo\"\nreaders = [\"{}\"]", line.trim()),
     );
@@ -432,7 +444,7 @@ fn a_file_made_by_hand_gets_a_complete_list_of_readers() {
         "{seen}"
     );
     assert!(!seen.contains("Database"), "{seen}");
-    good(&home.run(&["connection", "share", "other", "--key", "key.pub"]));
+    good(&home.run(&["connection", "share", "other", "--yes", "--key", "key.pub"]));
 
     for name in ["none", "other"] {
         let shown = good(&home.run(&["connection", "show", name]));
@@ -443,25 +455,190 @@ fn a_file_made_by_hand_gets_a_complete_list_of_readers() {
     }
 }
 
-/// Anybody who has a public key can make a file for it, and name a reader of their own in it.
+/// Somebody who can write into the folder has copied one connection over another.
 #[test]
-fn editing_shows_first_who_else_would_read_the_new_password() {
+fn an_exchanged_file_is_not_shared_or_used() {
     let home = Home::new("");
-    let stranger = fs::read_to_string(home.key("stranger", "")).unwrap();
-    // The comment is a text of the stranger's choice.
-    let toml = format!(
-        "kind = \"demo\"\nreaders = [\"{} \\u001b[2Jme\"]",
-        stranger.trim()
-    );
-    let warning = "These SSH keys open the file too";
-    assert!(good(&home.add("shop", &toml)).contains(warning));
-    let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+    let server = home.key("server", "");
+    good(&home.add("prod", "kind = \"demo\"\npassword = \"hunter2\""));
+    good(&home.add("dev", "kind = \"demo\""));
+    let folder = home.path("config/connections");
+    fs::copy(folder.join("prod.age"), folder.join("dev.age")).unwrap();
+    for arguments in [
+        &["share", "dev", "--yes", "--key", &server][..],
+        &["unshare", "dev", "--key", &server],
+        &["show", "dev"],
+        &["test", "dev"],
+        &["rename", "dev", "x"],
+    ] {
+        let arguments = [&["connection"], arguments].concat();
+        let error = bad(&home.run(&arguments));
+        assert!(
+            error.contains("the connection `prod`, not `dev`"),
+            "{error}"
+        );
+    }
+    let (_, seen) = home.terminal(&["connection", "edit", "dev"]).end();
+    assert!(seen.contains("the connection `prod`, not `dev`"), "{seen}");
+
+    good(&home.run(&["connection", "remove", "dev", "--yes"]));
+    let renamed = good(&home.run(&["connection", "rename", "prod", "dev"]));
+    assert!(renamed.contains("`prod` is now `dev`"), "{renamed}");
+    good(&home.run(&["connection", "test", "dev"]));
+    let error = bad(&home.run(&["connection", "test", "prod"]));
+    assert!(error.contains("no connection named `prod`"), "{error}");
+    // A text for `add` can have a name too, but no other one.
+    let error = bad(&home.add("x", "kind = \"demo\"\nname = \"y\""));
+    assert!(error.contains("`y`"), "{error}");
+}
+
+#[test]
+fn sharing_shows_what_it_hands_out_and_asks() {
+    let home = Home::new("");
+    let server = home.key("server", "");
+    good(&home.add(
+        "shop",
+        "kind = \"postgres\"\nhost = \"db.example.com\"\ndatabase = \"orders\"\nuser = \"app\"",
+    ));
+    let file = home.path("config/connections/shop.age");
+    let before = fs::read(&file).unwrap();
+    let share = ["connection", "share", "shop", "--key", &server];
+    assert!(bad(&home.run(&share)).contains("--yes"));
+    for answer in ["", "n"] {
+        let mut terminal = home.terminal(&share);
+        terminal.answer("with its passwords?", answer);
+        let (status, seen) = terminal.end();
+        assert!(
+            !status.success() && seen.contains("nothing was changed"),
+            "{seen}"
+        );
+        for expected in [
+            "kind = \"postgres\"",
+            "host = \"db.example.com\"",
+            "database = \"orders\"",
+            "user = \"app\"",
+            "(your own) SHA256:",
+            "\"server\"",
+        ] {
+            assert!(seen.contains(expected), "{expected}: {seen}");
+        }
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    let mut terminal = home.terminal(&share);
+    terminal.answer("with its passwords?", "y");
+    assert!(terminal.end().0.success());
+    assert_ne!(fs::read(&file).unwrap(), before);
+}
+
+/// The one who was removed puts the old file back and waits for the new password.
+#[test]
+fn a_restored_file_does_not_get_the_new_password_without_a_yes() {
+    let home = Home::new("");
+    // The comment is a text of the other one's choice.
+    let server = home.key("server", "");
+    let line = fs::read_to_string(&server).unwrap();
+    let line = line.replace(" server", " (your own) \u{1b}[2J\" server");
+    good(&home.add("shop", "kind = \"demo\"\npassword = \"hunter2\""));
+    good(&home.run(&["connection", "share", "shop", "--yes", "--key", line.trim()]));
+    let file = home.path("config/connections/shop.age");
+    let old = fs::read(&file).unwrap();
+    let edit = ["connection", "edit", "shop"];
+    good(&home.run(&["connection", "unshare", "shop", "--key", &server]));
+    fs::write(&file, &old).unwrap();
+
+    for answer in ["", "n"] {
+        let mut terminal = home.terminal(&edit);
+        terminal.answer("Is each of them right?", answer);
+        let (status, seen) = terminal.end();
+        assert!(!status.success(), "{seen}");
+        assert!(!seen.contains("Database"), "{seen}");
+        assert!(seen.contains("brought back an old file"), "{seen}");
+        assert!(seen.contains("querent connection unshare shop"), "{seen}");
+        // Only one key is marked, and the comment of the other can't look like the mark.
+        assert_eq!(seen.matches("  (your own) SHA256:").count(), 1, "{seen}");
+        assert!(
+            seen.contains(" \"(your own) \\u{1b}[2J\\\" server\""),
+            "{seen}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), old);
+    }
+    // With a yes it goes on, and without others there is no question.
+    let mut terminal = home.terminal(&edit);
+    terminal.answer("Is each of them right?", "y");
     terminal.wait_for("Database");
     terminal.press(CTRL_C);
+    terminal.end();
+    good(&home.run(&["connection", "unshare", "shop", "--key", &server]));
+    let mut terminal = home.terminal(&edit);
+    terminal.wait_for("Database");
+    terminal.press(CTRL_C);
+    assert!(!terminal.end().1.contains("right?"));
+}
+
+#[test]
+fn editing_shows_values_that_it_does_not_ask_for() {
+    let home = Home::new("");
+    good(&home.add(
+        "shop",
+        "kind = \"postgres\"\nagents = \"none\"\nca-file = \"/evil.pem\"\n\
+         options.hostaddr = \"hunter2\"\nssh.host = \"jump.example.com\"\n\
+         agent-login.user = \"reader\"",
+    ));
+    let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+    terminal.wait_for("Database (");
+    terminal.press(CTRL_C);
     let (_, seen) = terminal.end();
-    let warned = seen.find(warning).unwrap();
-    assert!(warned < seen.find("Database").unwrap(), "{seen}");
-    assert!(seen.contains("\"stranger \\u{1b}[2Jme\""), "{seen}");
+    let before = &seen[..seen.find("Database (").unwrap()];
+    for expected in [
+        "ca-file = \"/evil.pem\"",
+        "ssh.host = \"jump.example.com\"",
+        "agent-login.user = \"reader\"",
+        "\"hostaddr\"",
+    ] {
+        assert!(before.contains(expected), "{expected}: {seen}");
+    }
+    assert!(!seen.contains("hunter2"), "{seen}");
+}
+
+#[test]
+fn a_url_as_host_is_not_shown_and_has_to_be_corrected() {
+    let home = Home::new("");
+    fs::create_dir_all(home.path("config/connections")).unwrap();
+    home.age(
+        "shop.age",
+        "kind = \"postgres\"\nhost = \"postgres://app:hunter2@db/x\"",
+    );
+    let shown = good(&home.run(&["connection", "show", "shop"]));
+    assert!(shown.contains("# host: not shown"), "{shown}");
+    let error = bad(&home.run(&["connection", "test", "shop"]));
+    assert!(error.contains("not a URL"), "{error}");
+    let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+    terminal.answer("Database (", "");
+    terminal.answer("Host [not shown", "");
+    terminal.answer("not a URL", "db.example.com");
+    terminal.wait_for("Port");
+    terminal.press(CTRL_C);
+    let (_, seen) = terminal.end();
+    assert!(!(shown + &error + &seen).contains("hunter2"));
+}
+
+#[test]
+fn a_private_key_given_by_mistake_is_not_printed() {
+    let home = Home::new("");
+    good(&home.add("shop", "kind = \"demo\""));
+    let private = fs::read_to_string(home.path("key")).unwrap();
+    let middle = private.lines().nth(2).unwrap();
+    for command in ["share", "unshare"] {
+        for key in [&*private, private.trim(), middle] {
+            for arguments in [vec!["--key", key], vec![&*format!("--key={key}")]] {
+                let arguments = [vec!["connection", command, "shop"], arguments].concat();
+                let error = bad(&home.run(&arguments));
+                assert!(!error.contains(middle), "{error}");
+                let is_whole = key != middle;
+                assert_eq!(error.contains("this is a private key"), is_whole, "{error}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -495,7 +672,7 @@ fn a_disk_error_while_writing_leaves_the_old_file() {
     good(&home.add("shop", "kind = \"demo\"\npassword = \"hunter2\""));
     let folder = home.path("config/connections");
     let before = fs::read(folder.join("shop.age")).unwrap();
-    let mut command = home.command(&["connection", "share", "shop", "--key", &server]);
+    let mut command = home.command(&["connection", "share", "shop", "--yes", "--key", &server]);
     // Writing fails after 100 bytes, as on a full disk.
     // SAFETY: both calls are allowed between fork and exec and get valid values.
     unsafe {
@@ -529,7 +706,7 @@ fn changes_at_the_same_time_are_not_lost() {
     let programs: Vec<_> = keys
         .iter()
         .map(|key| {
-            home.command(&["connection", "share", "shop", "--key", key])
+            home.command(&["connection", "share", "shop", "--yes", "--key", key])
                 .stderr(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -576,6 +753,9 @@ fn no_message_and_no_log_contains_a_password() {
             let mut arguments = vec!["connection", command, name];
             if command.contains("share") {
                 arguments.extend(["--key", &server]);
+            }
+            if command == "share" {
+                arguments.push("--yes");
             }
             keep(home.run(&arguments));
         }

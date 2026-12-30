@@ -5,6 +5,7 @@
 //! `list` and `test` ask the engine, because they are about what it can use.
 
 mod questions;
+mod shown;
 
 use std::{
     fs::File,
@@ -62,14 +63,19 @@ enum Command {
     Share {
         name: String,
         /// A public key, or the file that holds it
-        #[arg(long, value_name = "KEY OR FILE")]
+        // With hyphens, because a private key begins with some. Without this, the error of the
+        // argument parser would print it.
+        #[arg(long, value_name = "KEY OR FILE", allow_hyphen_values = true)]
         key: String,
+        /// Don't ask
+        #[arg(long)]
+        yes: bool,
     },
     /// Take a connection away from another SSH key
     Unshare {
         name: String,
         /// A public key, the file that holds it, or its fingerprint as `show` prints it
-        #[arg(long, value_name = "KEY OR FILE")]
+        #[arg(long, value_name = "KEY OR FILE", allow_hyphen_values = true)]
         key: String,
     },
     /// Connect to the database and disconnect again
@@ -85,7 +91,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
         Command::Show { name } => show(&vault, &name),
         Command::Rename { old, new } => rename(&vault, &old, &new),
         Command::Remove { name, yes } => remove(&vault, &name, yes),
-        Command::Share { name, key } => share(&vault, &name, &key),
+        Command::Share { name, key, yes } => share(&vault, &name, &key, yes),
         Command::Unshare { name, key } => unshare(&vault, &name, &key),
         Command::Test { name } => test(name),
     }
@@ -168,7 +174,9 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     questions::check(&profile)?;
     let readers = vault.create(name, &profile, readers)?;
     out!("Added `{name}`.")?;
-    print_others(&readers, &own.public);
+    if readers.len() > 1 {
+        print_readers(name, &readers, &own.public)?;
+    }
     if !own.has_passphrase {
         let key = paths::ssh_key()?;
         note!(
@@ -188,7 +196,26 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
     vault.check_readers(name, &file)?;
     // Before anything is typed. Whoever can write into the folder could have made this file, or
     // brought back an old one, so that a new password reaches a key that shouldn't have it.
-    print_others(&file.readers, &vault.own_key()?.public);
+    let own = vault.own_key()?.public;
+    if file.readers.len() > 1 {
+        print_readers(name, &file.readers, &own)?;
+        note!(
+            "All of them will read what you enter. If you have taken `{name}` away from one of \
+             them before, somebody has brought back an old file."
+        );
+        if !terminal::confirm("Is each of them right?")? {
+            return Err(format!(
+                "nothing was changed. `querent connection unshare {name} --key <fingerprint>` \
+                 takes it away from a key"
+            )
+            .into());
+        }
+    }
+    if let Some(values) = shown::without_question(&file.profile) {
+        note!(
+            "These values are set too. `add --stdin` can write a connection with others:\n{values}"
+        );
+    }
     let profile = questions::ask(Some(&file.profile))?;
     questions::check(&profile)?;
     if profile == file.profile {
@@ -203,25 +230,7 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
 
 fn show(vault: &Vault, name: &str) -> Result<(), Failure> {
     let file = with_key(vault, || vault.read(name))?;
-    let mut shown = file.profile.clone();
-    shown.password = None;
-    if let Some(login) = &mut shown.agent_login {
-        login.password = None;
-    }
-    // It has no password in it any more, but an error should still not quote the rest.
-    let text = toml::to_string(&shown.expose()).map_err(|_| "cannot show this connection")?;
-    out!("{}", printable_lines(&text))?;
-    let set = |is_set| {
-        if is_set {
-            "set, but not shown"
-        } else {
-            "not set"
-        }
-    };
-    out!("# password: {}", set(file.profile.password.is_some()))?;
-    if let Some(login) = &file.profile.agent_login {
-        out!("# password for agents: {}", set(login.password.is_some()))?;
-    }
+    out!("{}\n", shown::toml(name, &file.profile))?;
     if file.readers.is_empty() {
         out!("# The file doesn't say which SSH keys open it.")?;
     } else {
@@ -274,18 +283,30 @@ fn remove(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-fn share(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
+fn share(vault: &Vault, name: &str, key: &str, yes: bool) -> Result<(), Failure> {
     let key = public_key(key)?;
     let mut file = read_for_writing(vault, name)?;
+    let own = vault.own_key()?.public;
     if file.readers.contains(&key) {
         out!("This key opens `{name}` already.")?;
-        return Ok(());
+        return print_readers(name, &file.readers, &own);
     }
-    let added = describe_key(&key, &vault.own_key()?.public);
+    let added = describe_key(&key, &own);
+    note!("`{name}` is:\n{}", shown::summary(&file.profile));
+    if !yes {
+        print_readers(name, &file.readers, &own)?;
+        if !terminal::can_ask() {
+            return Err("this hands out the passwords in it. Say --yes to do it".into());
+        }
+        let question = format!("Let {added} read it too, with its passwords?");
+        if !terminal::confirm(&question)? {
+            return Err("nothing was changed".into());
+        }
+    }
     file.readers.push(key);
     vault.update(name, &file)?;
-    out!("`{name}` now opens with {added} too.")?;
-    Ok(())
+    out!("Shared `{name}` with {added}.")?;
+    print_readers(name, &file.readers, &own)
 }
 
 fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
@@ -312,10 +333,8 @@ fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
     };
     let removed = file.readers.remove(at);
     vault.update(name, &file)?;
-    out!(
-        "`{name}` no longer opens with {}.",
-        describe_key(&removed, &own)
-    )?;
+    out!("Took `{name}` away from {}.", describe_key(&removed, &own))?;
+    print_readers(name, &file.readers, &own)?;
     note!(
         "\nOld copies of the file still open with that key, for example in a backup or a Git \
          history.\nChange the password in the database, then tell Querent with `querent \
@@ -392,17 +411,12 @@ fn unlock(vault: &Vault) -> Result<(), Failure> {
     }
 }
 
-/// Tells who else can read what is about to be written, or was.
-fn print_others(readers: &[PublicKey], own: &PublicKey) {
-    let others: Vec<&PublicKey> = readers.iter().filter(|reader| *reader != own).collect();
-    if others.is_empty() {
-        return;
+fn print_readers(name: &str, readers: &[PublicKey], own: &PublicKey) -> Result<(), Failure> {
+    out!("These SSH keys open `{name}`:")?;
+    for reader in readers {
+        out!("  {}", describe_key(reader, own))?;
     }
-    note!("These SSH keys open the file too, and read the passwords in it:");
-    for other in others {
-        note!("  {}", describe_key(other, own));
-    }
-    note!("`querent connection unshare` takes it away from one of them.\n");
+    Ok(())
 }
 
 /// Whoever made the key has chosen its comment. So the comment comes last and in quotes, where it
@@ -416,29 +430,28 @@ fn describe_key(key: &PublicKey, own: &PublicKey) -> String {
     format!("{mark}{}{comment}", key.fingerprint())
 }
 
+/// Reads the value of `--key`. No error quotes it, because it can be a private key.
 fn public_key(key_or_file: &str) -> Result<PublicKey, Failure> {
     let is_key = ["ssh-", "ecdsa-", "sk-"]
         .iter()
         .any(|start| key_or_file.starts_with(start))
         && key_or_file.contains(' ');
-    if is_key {
+    if is_key || key_or_file.contains("PRIVATE KEY") {
         return Ok(PublicKey::parse(key_or_file)?);
     }
-    let shown = printable(key_or_file);
     let mut text = String::new();
     File::open(key_or_file)
         .and_then(|file| file.take(64 * 1024).read_to_string(&mut text))
-        .map_err(|error| format!("cannot read the public key `{shown}`: {error}"))?;
+        .map_err(|error| format!("cannot read the file with the public key: {error}"))?;
     let mut lines = text
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#'));
-    let first = lines.next().unwrap_or_default();
-    let key = PublicKey::parse(first).map_err(|error| format!("`{shown}`: {error}"))?;
+    let key = PublicKey::parse(lines.next().unwrap_or_default())?;
     if lines.next().is_some() {
-        return Err(format!(
-            "`{shown}` holds several keys. Give the one you mean in quotes instead of the file"
-        )
-        .into());
+        return Err(
+            "this file holds several keys. Give the one you mean in quotes instead of the file"
+                .into(),
+        );
     }
     Ok(key)
 }

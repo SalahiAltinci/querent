@@ -4,7 +4,10 @@ use querent_core::{Access, AgentAccess, DatabaseKind, Login, Profile, Secret, Tl
 
 use querent_vault::check_host;
 
-use super::absolute;
+use super::{
+    absolute,
+    shown::{has_server, in_brackets},
+};
 use crate::{
     Failure,
     terminal::{self, note, printable},
@@ -18,7 +21,7 @@ const KINDS: [(&str, DatabaseKind); 6] = [
     ("redis", DatabaseKind::Redis),
     ("demo", DatabaseKind::Demo),
 ];
-const TLS: [(&str, TlsMode); 5] = [
+pub const TLS: [(&str, TlsMode); 5] = [
     ("disable", TlsMode::Disable),
     ("prefer", TlsMode::Prefer),
     ("require", TlsMode::Require),
@@ -52,8 +55,7 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
         ..Profile::new(DatabaseKind::Postgres)
     });
     new.kind = choose("Database", &KINDS, new.kind)?;
-    let has_server = !matches!(new.kind, DatabaseKind::Demo | DatabaseKind::Sqlite);
-    if has_server {
+    if has_server(new.kind) {
         ask_server(&mut new)?;
     } else {
         // Left over from another kind.
@@ -68,7 +70,7 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
     }
     new.access = choose("Your own access", &ACCESS, new.access)?;
     new.agents = choose("AI agents see", &AGENTS, new.agents)?;
-    if has_server && new.agents != AgentAccess::None {
+    if has_server(new.kind) && new.agents != AgentAccess::None {
         ask_agent_login(&mut new)?;
     }
     new.production = choose(
@@ -87,7 +89,8 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
     let host = new.host.as_deref().unwrap_or("this server");
     new.password = ask_password(new.user.as_deref(), host, new.password.take())?;
     new.tls = choose("TLS", &TLS, new.tls)?;
-    if matches!(new.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
+    // One that is set already may be used in the other modes too.
+    if new.ca_file.is_some() || matches!(new.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
         let old = new.ca_file.as_ref().map(|path| path.display().to_string());
         let label = "File with certificates to trust, instead of those of the system";
         new.ca_file = ask_path(label, old.as_deref())?.map(Into::into);
@@ -117,7 +120,7 @@ fn ask_password(
     host: &str,
     old: Option<Secret>,
 ) -> Result<Option<Secret>, Failure> {
-    let user = user.map(|user| format!("{} at ", printable(user)));
+    let user = user.map(|user| format!("{} at ", in_brackets(user)));
     let hint = if old.is_some() {
         " (empty keeps the old one)"
     } else {
@@ -139,15 +142,17 @@ fn ask_text(
     check: impl Fn(&str) -> Result<(), String>,
 ) -> Result<Option<String>, Failure> {
     loop {
-        let shown = old.map(|old| format!(" [{}]", printable(old)));
+        let shown = old.map(|old| format!(" [{}]", in_brackets(old)));
         let answer = terminal::ask(&format!("{label}{}: ", shown.unwrap_or_default()))?;
-        match &*answer {
-            "" => return Ok(old.map(ToOwned::to_owned)),
-            "-" => return Ok(None),
-            answer => match check(answer) {
-                Ok(()) => return Ok(Some(answer.to_owned())),
-                Err(problem) => note!("  {problem}"),
-            },
+        let value = match &*answer {
+            "" => old,
+            "-" => None,
+            answer => Some(answer),
+        };
+        // An old value can be wrong too, in a file that was made by hand.
+        match value.map_or(Ok(()), &check) {
+            Ok(()) => return Ok(value.map(ToOwned::to_owned)),
+            Err(problem) => note!("  {problem}"),
         }
     }
 }

@@ -73,12 +73,12 @@ pub fn confirm(question: &str) -> io::Result<bool> {
 /// move the cursor, change the title of the window or worse, and those that are invisible or
 /// turn the direction of the text around, which could make it look like something else.
 pub fn printable(text: &str) -> String {
-    escape(text, |c| c.is_control())
+    escape(text, |c| c.is_control(), rust_escape)
 }
 
 /// The same, but leaves line breaks alone.
 pub fn printable_lines(text: &str) -> String {
-    escape(text, |c| c.is_control() && c != '\n')
+    escape(text, |c| c.is_control() && c != '\n', rust_escape)
 }
 
 /// A text of somebody else in quotes, so that it can't pose as a part of the sentence.
@@ -87,12 +87,26 @@ pub fn quoted(text: &str) -> String {
     format!("\"{}\"", printable(&text))
 }
 
-fn escape(text: &str, is_bad: impl Fn(char) -> bool) -> String {
+/// The same as TOML, on one line whatever is in it.
+pub fn toml_text(text: &str) -> String {
+    let is_bad = |c: char| c.is_control() || matches!(c, '"' | '\\');
+    let escaped = escape(text, is_bad, |c| match c {
+        '"' | '\\' => format!("\\{c}"),
+        c => format!("\\U{:08X}", u32::from(c)),
+    });
+    format!("\"{escaped}\"")
+}
+
+fn rust_escape(c: char) -> String {
+    c.escape_default().to_string()
+}
+
+fn escape(text: &str, is_bad: impl Fn(char) -> bool, show: impl Fn(char) -> String) -> String {
     let mut result = String::with_capacity(text.len());
     let mut before = None;
     for c in text.chars() {
         if is_bad(c) || is_invisible(c, before) {
-            result.extend(c.escape_default());
+            result += &show(c);
         } else {
             result.push(c);
         }

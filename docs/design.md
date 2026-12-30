@@ -61,7 +61,7 @@ Host, user and password always travel together. No code path combines a password
 - A mistake in the TOML is reported with the line and key, never with the text that the `toml` crate adds to its errors: it quotes the line, which can be the one with the password.
 - Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames. It fails when the file isn't the one any more that was read before. Folders and files that other users can write to are refused, also for reading.
 - A file can be a link, as with many dotfile managers. A change goes to its target and `remove` deletes only the link. `add` refuses a name that is taken, also by a link to nowhere. Only regular files of at most 1 MB are read.
-- The commands under `querent connection` work on the files themselves and ask for the passphrase each time, because the engine never hands out a password. Only `list` and `test` ask the engine.
+- The commands under `querent connection` work on the files themselves and ask for the passphrase each time, because the engine never hands out a password. Only `list` and `test` ask the engine. No command prints a password: `show` names the options without their values, and leaves out a host that is a URL and other values that look like they contain a password.
 - The private key defaults to `~/.ssh/id_ed25519`, `QUERENT_SSH_KEY` overrides it. ssh-agent can't decrypt, so the key file itself is needed. ECDSA and hardware keys don't work with age and get a clear error.
 - The `age` crate marks SSH recipients as deprecated, because they are not safe against future quantum computers. This was decided on purpose: these are passwords that can be changed, and the SSH key is what the user already has everywhere. Allow the deprecation in one module only.
 
@@ -178,6 +178,7 @@ Only one load per connection runs at a time, and everybody who waits for it shar
 - Agents can only read. Approving writes comes with the Neovim plugin.
 - Rows from a database are data written by others. Tools hand them over marked as data, so that text in a cell isn't mistaken for an instruction.
 - An agent with a shell can start `querent` itself. The engine therefore looks at the process on the other end of the socket. If it was started by a known agent, it counts as an agent, whatever it says about itself. This stops accidents and well-behaved agents. It does not stop a program that sets out to hide, which could read the user's files anyway. The README must say so.
+- The commands under `querent connection` work on the files and don't pass the engine, so these rules don't apply to them yet: an agent with a shell can run them when the key has no passphrase. Task 5 changes that.
 - Over a socket that was forwarded with SSH, the process at the other end is `ssh`, and the engine can't know who uses it. Such a client counts as an agent until task 9 finds something better.
 
 ## Testing
