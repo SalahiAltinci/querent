@@ -1,0 +1,253 @@
+//! The requests that the engine knows, with the types of their parameters and results.
+
+use querent_core::{
+    Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, TransactionState,
+    catalog::{Catalog, ObjectPath},
+    serialize_exposed,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// Ties the name of a request to its types: `client.request::<Run>(RunParams { .. })`.
+pub trait Method {
+    const NAME: &'static str;
+    type Params: Serialize + DeserializeOwned + Send;
+    type Result: Serialize + DeserializeOwned + Send;
+}
+
+macro_rules! methods {
+    ($($(#[$doc:meta])* $method:ident = $name:literal, $params:ty => $result:ty;)*) => {$(
+        $(#[$doc])*
+        pub enum $method {}
+
+        impl Method for $method {
+            const NAME: &'static str = $name;
+            type Params = $params;
+            type Result = $result;
+        }
+    )*};
+}
+
+methods! {
+    Status = "querent/status", Empty => StatusResult;
+    Unlock = "querent/unlock", UnlockParams => Empty;
+    Connections = "querent/connections", Empty => ConnectionsResult;
+    /// Opens a session. It ends with `querent/close` or when the client goes away.
+    Open = "querent/open", OpenParams => OpenResult;
+    Close = "querent/close", CloseParams => Empty;
+    Run = "querent/run", RunParams => RunResult;
+    Rows = "querent/rows", RowsParams => RowsResult;
+    Release = "querent/release", ReleaseParams => Empty;
+    GetCatalog = "querent/catalog", CatalogParams => Catalog;
+    Definition = "querent/definition", DefinitionParams => DefinitionResult;
+    Attach = "querent/attach", AttachParams => Empty;
+    /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
+    /// an engine that speaks another version of the protocol. Don't change it.
+    Shutdown = "querent/shutdown", Empty => Empty;
+}
+
+/// Who a client says it is. The engine may know better, see "Rules for agents".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClientKind {
+    #[default]
+    Editor,
+    Agent,
+    Cli,
+}
+
+/// `initializationOptions` of the `initialize` request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InitializationOptions {
+    pub client: ClientKind,
+    /// Missing means that the client uses only the Language Server Protocol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
+}
+
+/// No parameters, or nothing to say in return.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Empty {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusResult {
+    pub version: String,
+    pub pid: u32,
+    pub uptime_seconds: u64,
+    /// Including the one that asks.
+    pub clients: usize,
+    pub sessions: usize,
+    /// The SSH key still needs its passphrase.
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnlockParams {
+    #[serde(serialize_with = "serialize_exposed")]
+    pub passphrase: Secret,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionsResult {
+    /// The SSH key still needs its passphrase, so only names are known.
+    pub locked: bool,
+    pub connections: Vec<ConnectionInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionInfo {
+    pub name: String,
+    /// `None` while the connection file can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<ConnectionRules>,
+    /// Why the file can't be read, unless the key is just locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// The part of a profile that clients may know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionRules {
+    pub kind: DatabaseKind,
+    pub access: Access,
+    pub agents: AgentAccess,
+    pub production: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenParams {
+    pub connection: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenResult {
+    pub session: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseParams {
+    pub session: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunParams {
+    pub session: u64,
+    /// Exactly one statement.
+    pub sql: String,
+    /// How many rows the engine keeps at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<usize>,
+    /// How many characters of a cell the engine keeps at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cell: Option<usize>,
+    /// The user has agreed to this statement on a production database.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+impl RunParams {
+    pub fn new(session: u64, sql: impl Into<String>) -> Self {
+        Self {
+            session,
+            sql: sql.into(),
+            max_rows: None,
+            max_cell: None,
+            confirmed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    /// For `querent/rows`. `None` for a statement that returns no rows, which is not the same
+    /// as zero rows.
+    pub result: Option<u64>,
+    /// `None` together with `result`.
+    pub columns: Option<Vec<Column>>,
+    /// The first rows, at most 200. Get the others with `querent/rows`.
+    pub rows: Vec<Row>,
+    /// How many rows the engine keeps.
+    pub row_count: usize,
+    /// The statement had more rows than the engine keeps.
+    pub truncated: bool,
+    pub affected: Option<u64>,
+    pub elapsed_ms: u64,
+    pub notices: Vec<Notice>,
+    pub transaction: TransactionState,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowsParams {
+    pub result: u64,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowsResult {
+    /// Fewer than asked for when they are large. Empty only behind the last row.
+    pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseParams {
+    pub result: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogParams {
+    pub connection: String,
+    /// Ask the database again instead of using what the engine remembers.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionParams {
+    pub connection: String,
+    pub object: ObjectPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionResult {
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachParams {
+    pub uri: String,
+    pub connection: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_passphrase_shows_up_only_in_the_message_itself() {
+        let params = UnlockParams {
+            passphrase: Secret::new("hunter2".to_owned()),
+        };
+        assert!(!format!("{params:?}").contains("hunter2"));
+        assert_eq!(
+            serde_json::to_string(&params).unwrap(),
+            r#"{"passphrase":"hunter2"}"#
+        );
+    }
+}
