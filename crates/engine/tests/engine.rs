@@ -671,6 +671,29 @@ async fn stopping_rolls_back_first() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_stops_the_engine_learns_when_it_has_really_ended() {
+    let recorder = Recorder {
+        stubborn: Duration::from_secs(2),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(usual_store(), recorder, Duration::from_secs(60));
+    let editor = engine.client(ClientKind::Editor).await;
+    let session = open(&editor, "other").await.unwrap();
+    let _running = editor
+        .request::<Run>(RunParams::new(session, "stubborn"))
+        .unwrap();
+    engine.recorder.wait_for("run stubborn").await;
+
+    let client = Client::raw(engine.stream().await);
+    client.request::<Shutdown>(Empty {}).unwrap().await.unwrap();
+    assert!(!engine.has_let_go());
+    client.closed().await;
+    assert!(engine.has_let_go());
+    let events = engine.recorder.events();
+    assert!(events.contains(&"end stubborn".to_owned()), "{events:?}");
+}
+
 /// Sends one message by hand and returns the answer.
 async fn talk(stream: &mut UnixStream, message: Value) -> Value {
     stream.write_all(&encode(&message).unwrap()).await.unwrap();

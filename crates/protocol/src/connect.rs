@@ -25,8 +25,9 @@ pub const MAX_SOCKET_PATH: usize = std::mem::size_of::<libc::sockaddr_un>()
     - std::mem::offset_of!(libc::sockaddr_un, sun_path)
     - 1;
 
-/// An engine is up within a fraction of a second, so this is for very busy machines.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// An engine is up within a fraction of a second. But one that is just ending first gives its
+/// sessions time to roll back, and only then makes room for the next.
+pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {

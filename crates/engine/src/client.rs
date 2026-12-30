@@ -5,7 +5,10 @@ use std::{
     ops::ControlFlow,
     panic::AssertUnwindSafe,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::Ordering},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -146,6 +149,8 @@ struct Client {
     /// Set by `initialize`.
     hello: OnceLock<Hello>,
     running: Arc<Mutex<Running>>,
+    /// It has asked for the end of the engine.
+    ends_engine: AtomicBool,
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
 }
 
@@ -174,6 +179,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
                     break;
                 }
             }
+            socket
         }
     });
     let gone = engine.stop.child_token();
@@ -187,6 +193,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         tasks: TaskTracker::new(),
         hello: OnceLock::new(),
         running,
+        ends_engine: AtomicBool::new(false),
         sessions: Mutex::default(),
     });
 
@@ -219,9 +226,13 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
     client.tasks.close();
     client.tasks.wait().await;
     // The sessions, whose statements have ended by now, roll back on their own.
+    let ends_engine = client.ends_engine.load(Ordering::Relaxed);
     drop(client);
-    if timeout(FLUSH, &mut writer).await.is_err() {
-        writer.abort();
+    match timeout(FLUSH, &mut writer).await {
+        // The end of the connection tells the client that the engine has ended.
+        Ok(Ok(socket)) if ends_engine => lock(&engine.farewell).push(socket),
+        Ok(_) => {}
+        Err(_) => writer.abort(),
     }
     engine.clients.fetch_sub(1, Ordering::Relaxed);
     info!(client = number, "client left");
@@ -348,6 +359,7 @@ impl Client {
                 () = client.gone.cancelled() => {}
             }
             if done {
+                client.ends_engine.store(true, Ordering::Relaxed);
                 client.engine.stop.cancel();
             }
         });

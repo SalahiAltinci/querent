@@ -44,6 +44,7 @@ pub fn stop() -> Result<(), Failure> {
         // Without `initialize`, which an engine of another version might refuse.
         let client = Client::raw(stream);
         client.request::<Shutdown>(Empty {})?.await?;
+        // Its sessions may take some seconds to roll back.
         client.closed().await;
         println!("Stopped.");
         Ok(())

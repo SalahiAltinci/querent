@@ -15,7 +15,7 @@ mod startup;
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -24,9 +24,9 @@ use std::{
 use querent_core::{
     Driver, Error, ErrorKind, Profile, ProfileStore, Purpose, Session, StoreError, is_valid_name,
 };
-use querent_protocol::{RpcError, code};
+use querent_protocol::{RpcError, START_TIMEOUT, code};
 use tokio::{
-    net::UnixStream,
+    net::{UnixStream, unix::OwnedWriteHalf},
     signal::unix::{SignalKind, signal},
     task::JoinSet,
     time::{Instant, sleep, sleep_until, timeout},
@@ -49,6 +49,8 @@ const LONGEST_IDLE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
 /// How long sessions get to roll back when the engine ends.
 const GOODBYE: Duration = Duration::from_secs(10);
+// A client that starts the next engine waits until this one has ended.
+const _: () = assert!(GOODBYE.as_secs() * 2 <= START_TIMEOUT.as_secs());
 
 pub struct Options {
     /// Holds the socket, the lock file and the log.
@@ -83,6 +85,8 @@ struct Engine {
     /// Tasks that must finish before the process ends, because they roll back transactions.
     workers: TaskTracker,
     stop: CancellationToken,
+    /// The connections of clients that have asked for the end. They end last of all.
+    farewell: Mutex<Vec<OwnedWriteHalf>>,
 }
 
 /// Runs until somebody stops the engine or nobody has used it for a while.
@@ -108,6 +112,7 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
         next_id: AtomicU64::new(1),
         workers: TaskTracker::new(),
         stop: CancellationToken::new(),
+        farewell: Mutex::default(),
     });
     info!(pid = std::process::id(), "engine started");
 
@@ -158,6 +163,13 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     if timeout(GOODBYE, goodbye).await.is_err() {
         warn!("some sessions did not end in time");
     }
+    // Gives back the lock first: whoever learns about the end may start the next engine.
+    drop(listening);
+    let mut farewell = engine
+        .farewell
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    farewell.clear();
     Ok(Outcome::Finished)
 }
 

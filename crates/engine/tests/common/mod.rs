@@ -95,6 +95,8 @@ pub struct Recorder {
     pub catalogs: Option<Arc<Semaphore>>,
     /// The server takes its time to say that the password is wrong.
     pub refuses: AtomicBool,
+    /// How long the statement `stubborn` ignores that it is cancelled.
+    pub stubborn: Duration,
 }
 
 impl Recorder {
@@ -118,6 +120,7 @@ impl Recorder {
 }
 
 struct Recorded {
+    stubborn: Duration,
     inner: Box<dyn Session>,
     events: Arc<Mutex<Vec<String>>>,
     catalogs: Option<Arc<Semaphore>>,
@@ -154,6 +157,7 @@ impl Driver for Recorder {
             .unwrap()
             .push(format!("connect {purpose:?}"));
         Ok(Box::new(Recorded {
+            stubborn: self.stubborn,
             inner: DemoDriver.connect(profile, purpose).await?,
             events: Arc::clone(&self.events),
             catalogs: self.catalogs.clone(),
@@ -180,6 +184,10 @@ impl Session for Recorded {
         self.events.lock().unwrap().push(format!("run {statement}"));
         let result = if statement == "panic" {
             panic!("{PASSWORD} in a panic")
+        } else if statement == "stubborn" {
+            // Cancelling has no effect for a while.
+            tokio::time::sleep(self.stubborn).await;
+            self.inner.run("rollback", limits, output).await
         } else if statement == "talk" {
             // A write that has a lot to say.
             for _ in 0..100 {
@@ -276,6 +284,12 @@ impl TestEngine {
             recorder,
             task: tokio::spawn(querent_engine::run(options)),
         }
+    }
+
+    /// Whether a new engine could take over the folder.
+    pub fn has_let_go(&self) -> bool {
+        let lock = std::fs::File::open(self.folder.path().join("engine.lock")).unwrap();
+        lock.try_lock().is_ok()
     }
 
     pub fn socket(&self) -> PathBuf {

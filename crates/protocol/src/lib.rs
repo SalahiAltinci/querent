@@ -8,7 +8,9 @@ mod message;
 pub mod methods;
 
 pub use client::{Client, ClientError, Pending};
-pub use connect::{ConnectError, Connector, MAX_SOCKET_PATH, SOCKET_NAME, check_socket_path};
+pub use connect::{
+    ConnectError, Connector, MAX_SOCKET_PATH, SOCKET_NAME, START_TIMEOUT, check_socket_path,
+};
 pub use frame::{Frame, FrameError, FrameReader, MAX_MESSAGE, encode};
 pub use message::{Incoming, Notification, Request, RequestId, Response, RpcError, code};
 pub use methods::{ClientKind, Method};

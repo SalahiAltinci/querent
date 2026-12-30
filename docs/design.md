@@ -71,6 +71,7 @@ Host, user and password always travel together. No code path combines a password
 - Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
 - A statement that ignores cancelling for 30 seconds loses its connection.
 - The engine exits after 30 minutes without clients.
+- When the engine is stopped, its sessions get 10 seconds to roll back. The connection that has sent `querent/shutdown` ends last, when the next engine can start. `querent stop` waits for that, and a client that starts an engine waits up to 30 seconds for the one before to end.
 
 ## Protocol
 
