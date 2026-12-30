@@ -442,7 +442,13 @@ impl Client {
                 Ok((store.is_locked(), names.into_iter().map(load).collect()))
             })
             .await?
-            .map_err(|error| crate::store_error(error, ""))
+            .map_err(|error| match role {
+                Role::User => crate::store_error(error, ""),
+                // The text can name folders and files.
+                Role::Agent => {
+                    internal("the connection files can't be read. `querent run` tells the user why")
+                }
+            })
             .map(|found: (bool, Vec<_>)| found)?;
         let connections = profiles
             .into_iter()
@@ -471,8 +477,7 @@ impl Client {
     }
 
     async fn open(&self, role: Role, connection: String) -> Result<OpenResult, RpcError> {
-        let profile = self.engine.profile(&connection).await?;
-        policy::check_connection(role, &connection, &profile, Need::Rows)?;
+        let profile = self.engine.profile(role, &connection, Need::Rows).await?;
         let database = self.engine.connect(&profile, role.purpose()).await?;
         let session = self.engine.next_id();
         let rules = rules(&profile);

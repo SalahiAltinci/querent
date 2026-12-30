@@ -162,7 +162,7 @@ The engine loads catalogs and definitions over a session of its own, so they als
 
 ## Rules for agents
 
-- What an agent sees depends on `agents` in the profile. With `none` the connection doesn't exist for it.
+- What an agent sees depends on `agents` in the profile. With `none` the connection doesn't exist for it. An agent can't tell such a connection from a missing one by any answer: while the key is locked every name is answered with `-32002`, and a file that can't be read counts as missing.
 - Agents can only read. Approving writes comes with the Neovim plugin.
 - Rows from a database are data written by others. Tools hand them over marked as data, so that text in a cell isn't mistaken for an instruction.
 - An agent with a shell can start `querent` itself. The engine therefore looks at the process on the other end of the socket. If it was started by a known agent, it counts as an agent, whatever it says about itself. This stops accidents and well-behaved agents. It does not stop a program that sets out to hide, which could read the user's files anyway. The README must say so.

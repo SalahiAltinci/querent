@@ -92,6 +92,26 @@ pub fn check_connection(
     }
 }
 
+/// The last look at an error about a connection that a client has named. An agent could learn
+/// from the kind of the error that a connection exists that it may not know about.
+pub fn hide_name(role: Role, name: &str, locked: bool, error: RpcError) -> RpcError {
+    match (role, error.code) {
+        (Role::User, _) => error,
+        // The profile was read, and the agent may know the name.
+        (Role::Agent, code::REFUSED) => error,
+        // Nobody can tell now what the agent may know, so every name gets the same answer.
+        (Role::Agent, _) if locked || error.code == code::LOCKED => self::locked(),
+        (Role::Agent, _) => no_such_connection(name),
+    }
+}
+
+pub fn locked() -> RpcError {
+    RpcError::new(
+        code::LOCKED,
+        "the SSH key is locked. Run `querent unlock` in a terminal",
+    )
+}
+
 /// Whether a statement may run without asking the user first.
 pub fn check_run(
     role: Role,

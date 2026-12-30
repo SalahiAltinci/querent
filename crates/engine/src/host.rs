@@ -12,7 +12,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     Engine,
     catalogs::Change,
-    policy::{self, Need, Role},
+    policy::{Need, Role},
 };
 
 /// Cheap to clone. Every call follows the rules for this client.
@@ -31,16 +31,20 @@ pub struct Host {
 impl Host {
     /// Kind and rules of a connection. Reads its file every time.
     pub async fn rules(&self, connection: &str) -> Result<ConnectionRules, RpcError> {
-        let profile = self.engine.profile(connection).await?;
-        policy::check_connection(self.role, connection, &profile, Need::Name)?;
+        let profile = self
+            .engine
+            .profile(self.role, connection, Need::Name)
+            .await?;
         Ok(rules(&profile))
     }
 
     /// The catalog that the engine remembers, or a fresh one. Everybody shares the same value,
     /// so `Arc::ptr_eq` tells whether it is still the one from the last time.
     pub async fn catalog(&self, connection: &str, refresh: bool) -> Result<Arc<Catalog>, RpcError> {
-        let profile = self.engine.profile(connection).await?;
-        policy::check_connection(self.role, connection, &profile, Need::Schema)?;
+        let profile = self
+            .engine
+            .profile(self.role, connection, Need::Schema)
+            .await?;
         let purpose = self.role.purpose();
         self.engine
             .catalog(connection, profile, purpose, refresh)
@@ -52,8 +56,10 @@ impl Host {
         connection: &str,
         object: ObjectPath,
     ) -> Result<String, RpcError> {
-        let profile = self.engine.profile(connection).await?;
-        policy::check_connection(self.role, connection, &profile, Need::Schema)?;
+        let profile = self
+            .engine
+            .profile(self.role, connection, Need::Schema)
+            .await?;
         let purpose = self.role.purpose();
         self.engine
             .definition(connection, profile, purpose, object)

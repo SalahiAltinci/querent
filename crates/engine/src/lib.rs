@@ -33,7 +33,11 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
-use self::{catalogs::Catalogs, startup::Listening};
+use self::{
+    catalogs::Catalogs,
+    policy::{Need, Role},
+    startup::Listening,
+};
 
 pub use startup::StartError;
 
@@ -166,14 +170,26 @@ impl Engine {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Reads a profile. The rules for agents are up to the caller.
-    async fn profile(&self, name: &str) -> Result<Profile, RpcError> {
-        if !is_valid_name(name) {
-            return Err(policy::no_such_connection(name));
-        }
+    /// Reads a profile for a client that needs it for this.
+    async fn profile(&self, role: Role, name: &str, need: Need) -> Result<Profile, RpcError> {
         let owned = name.to_owned();
-        let loaded = self.with_store(move |store| store.load(&owned)).await?;
-        loaded.map_err(|error| store_error(error, name))
+        let (loaded, locked) = self
+            .with_store(move |store| {
+                let loaded = if is_valid_name(&owned) {
+                    store.load(&owned)
+                } else {
+                    Err(StoreError::NotFound(owned))
+                };
+                (loaded, store.is_locked())
+            })
+            .await?;
+        loaded
+            .map_err(|error| store_error(error, name))
+            .and_then(|profile| {
+                policy::check_connection(role, name, &profile, need)?;
+                Ok(profile)
+            })
+            .map_err(|error| policy::hide_name(role, name, locked, error))
     }
 
     /// Runs something slow with the store, without holding up anybody else.
@@ -213,10 +229,7 @@ impl Engine {
 
 fn store_error(error: StoreError, name: &str) -> RpcError {
     match error {
-        StoreError::Locked => RpcError::new(
-            code::LOCKED,
-            "the SSH key is locked. Run `querent unlock` in a terminal",
-        ),
+        StoreError::Locked => policy::locked(),
         StoreError::NotFound(_) => policy::no_such_connection(name),
         StoreError::WrongPassphrase => RpcError::new(code::REFUSED, error.to_string()),
         StoreError::Other(message) => RpcError::new(code::INTERNAL_ERROR, message),

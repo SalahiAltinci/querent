@@ -410,6 +410,59 @@ async fn an_agent_gets_what_the_profile_allows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_find_out_which_names_exist() {
+    let hidden = Profile {
+        agents: AgentAccess::None,
+        ..demo::profile()
+    };
+    let mut store = TestStore::new([("hidden", hidden), ("known", demo::profile())]);
+    store.damaged = Some("damaged");
+    store
+        .locked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
+    let agent = engine.client(ClientKind::Agent).await;
+    let user = engine.client(ClientKind::Cli).await;
+    // Every request that takes a name.
+    let ask = async |client: &Client, name: &str| {
+        let connection = || name.to_owned();
+        let catalog = CatalogParams {
+            connection: connection(),
+            refresh: false,
+        };
+        let definition = DefinitionParams {
+            connection: connection(),
+            object: ObjectPath::new(ObjectKind::Relation, "shop", "orders"),
+        };
+        [
+            rpc(open(client, name).await),
+            rpc(client.request::<GetCatalog>(catalog).unwrap().await),
+            rpc(client.request::<Definition>(definition).unwrap().await),
+        ]
+        .map(|error| (error.code, error.message.replace(name, "x"), error.data))
+    };
+    let names = ["hidden", "damaged", "missing", "../wrong"];
+    let expected = ask(&agent, "known").await;
+    assert!(expected.iter().all(|error| error.0 == code::LOCKED));
+    for name in names {
+        assert_eq!(ask(&agent, name).await, expected, "{name} while locked");
+    }
+
+    let passphrase = querent_core::Secret::new(common::PASSPHRASE.to_owned());
+    let unlock = user.request::<Unlock>(UnlockParams { passphrase });
+    unlock.unwrap().await.unwrap();
+    let expected = ask(&agent, "missing").await;
+    assert!(expected.iter().all(|error| error.0 == code::NOT_FOUND));
+    for name in names {
+        assert_eq!(ask(&agent, name).await, expected, "{name}");
+    }
+    // The user has to know what is wrong.
+    for (_, message, _) in ask(&user, "damaged").await {
+        assert_eq!(message, common::DAMAGE.replace("damaged", "x"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn production_asks_for_a_confirmation() {
     let profile = Profile {
         production: true,

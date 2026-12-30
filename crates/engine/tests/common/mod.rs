@@ -37,7 +37,12 @@ pub const PASSPHRASE: &str = "phrase-hunter3";
 pub struct TestStore {
     pub profiles: BTreeMap<String, Profile>,
     pub locked: AtomicBool,
+    /// Like a file with a mistake. Fails to load once the key is open.
+    pub damaged: Option<&'static str>,
 }
+
+/// The text of the error for the damaged file.
+pub const DAMAGE: &str = "line 3 of damaged.age is wrong";
 
 impl TestStore {
     pub fn new(profiles: impl IntoIterator<Item = (&'static str, Profile)>) -> Self {
@@ -45,17 +50,23 @@ impl TestStore {
         Self {
             profiles: profiles.map(|(name, p)| (name.to_owned(), p)).collect(),
             locked: AtomicBool::new(false),
+            damaged: None,
         }
     }
 }
 
 impl ProfileStore for TestStore {
     fn names(&self) -> Result<Vec<String>, StoreError> {
-        Ok(self.profiles.keys().cloned().collect())
+        let names = self.profiles.keys().cloned();
+        Ok(names.chain(self.damaged.map(str::to_owned)).collect())
     }
 
     fn load(&self, name: &str) -> Result<Profile, StoreError> {
         match self.profiles.get(name) {
+            _ if self.damaged == Some(name) && !self.is_locked() => {
+                Err(StoreError::Other(DAMAGE.to_owned()))
+            }
+            _ if self.damaged == Some(name) => Err(StoreError::Locked),
             None => Err(StoreError::NotFound(name.to_owned())),
             Some(_) if self.is_locked() => Err(StoreError::Locked),
             Some(profile) => Ok(profile.clone()),
