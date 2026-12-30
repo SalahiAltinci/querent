@@ -22,9 +22,13 @@ querent-vault = { path = "crates/vault" }
 
 age = { version = "0.13", default-features = false, features = ["armor", "ssh"] }
 async-trait = "0.1"
+bytes = "1.12"
 clap = { version = "4.6", features = ["derive"] }
+# Only because the iterators of postgres-protocol are of this kind.
+fallible-iterator = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
+postgres-protocol = "0.6.13"
 proptest = "1.12"
 rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
 rpassword = "8"
@@ -34,17 +38,19 @@ rustls-native-certs = "0.8"
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = { version = "0.11", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = "1.55"
-tokio-postgres = "0.7.19"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7.20"
 toml = "1.2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-# Without "tracing-log": libraries such as tokio-postgres log SQL through the log crate.
+# Without "tracing-log": some database libraries log SQL through the log crate.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 unicode-width = "0.2"
+# "hazmat" only adds a way to read certificates with an unusual serial number.
+x509-cert = { version = "0.3", default-features = false, features = ["hazmat", "std"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]
