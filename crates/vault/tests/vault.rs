@@ -11,7 +11,7 @@ use std::{
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use querent_core::{DatabaseKind, Login, Profile, ProfileStore, Secret, StoreError};
-use querent_vault::{PublicKey, Vault, parse};
+use querent_vault::{PublicKey, Vault, check_host, parse};
 use tempfile::TempDir;
 
 const PASSPHRASE: &str = "correct horse";
@@ -247,9 +247,10 @@ fn the_age_program_opens_a_file_and_only_with_the_right_key() {
         command
     };
     for key in [&own, &server] {
-        let (read, readers) = parse(run(&mut age(key)).as_bytes()).unwrap();
-        assert_eq!(read, profile());
-        assert_eq!(readers.len(), 2);
+        let content = parse(run(&mut age(key)).as_bytes()).unwrap();
+        assert_eq!(content.name.as_deref(), Some("shop"));
+        assert_eq!(content.profile, profile());
+        assert_eq!(content.readers.len(), 2);
     }
     assert!(!age(&stranger).output().unwrap().status.success());
     let error = text(home.vault(&stranger).load("shop"));
@@ -385,18 +386,183 @@ fn files_and_folders_are_closed_to_others() {
     let vault = home.vault(&home.ed25519("own"));
     let folder = home.path("config/connections");
     fs::create_dir_all(&folder).unwrap();
-    fs::set_permissions(&folder, Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
     vault.create("shop", &profile(), Vec::new()).unwrap();
     assert_eq!(mode(&folder), 0o700);
     assert_eq!(mode(&home.path("config")), 0o700);
     assert_eq!(mode(&home.file("shop.age")), 0o600);
 
-    fs::set_permissions(&folder, Permissions::from_mode(0o770)).unwrap();
+    fs::set_permissions(&folder, Permissions::from_mode(0o750)).unwrap();
     fs::set_permissions(home.file("shop.age"), Permissions::from_mode(0o644)).unwrap();
     let file = vault.read("shop").unwrap();
     vault.update("shop", &file).unwrap();
     assert_eq!(mode(&folder), 0o700);
     assert_eq!(mode(&home.file("shop.age")), 0o600);
+}
+
+#[test]
+fn nothing_is_read_or_written_where_others_can_write() {
+    let home = Home::new();
+    let vault = home.vault(&home.ed25519("own"));
+    vault.create("shop", &profile(), Vec::new()).unwrap();
+    let dotfiles = home.path("dotfiles");
+    fs::create_dir(&dotfiles).unwrap();
+    fs::copy(home.file("shop.age"), dotfiles.join("shop.age")).unwrap();
+    vault.remove("shop").unwrap();
+    symlink(dotfiles.join("shop.age"), home.file("shop.age")).unwrap();
+    let file = vault.read("shop").unwrap();
+
+    let folder = home.path("config/connections");
+    for (open, normal) in [
+        (home.path("config"), 0o700),
+        (folder.clone(), 0o700),
+        (dotfiles.clone(), 0o755),
+        (dotfiles.join("shop.age"), 0o600),
+    ] {
+        for bits in [0o777, 0o770] {
+            fs::set_permissions(&open, Permissions::from_mode(bits)).unwrap();
+            for error in [text(vault.load("shop")), text(vault.read("shop"))] {
+                assert!(error.contains("other users can write to"), "{error}");
+                assert!(error.contains("chmod go-w"), "{error}");
+            }
+            text(vault.update("shop", &file));
+            assert_eq!(mode(&open), bits, "it must not be closed quietly");
+        }
+        fs::set_permissions(&open, Permissions::from_mode(normal)).unwrap();
+        vault.load("shop").unwrap();
+    }
+    fs::set_permissions(&folder, Permissions::from_mode(0o777)).unwrap();
+    text(vault.names());
+    text(vault.create("new", &profile(), Vec::new()));
+    assert!(fs::read_dir(&folder).unwrap().count() == 1);
+    // In a folder like `/tmp` others can add files but not replace this one.
+    fs::set_permissions(&folder, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&dotfiles, Permissions::from_mode(0o1777)).unwrap();
+    vault.load("shop").unwrap();
+}
+
+#[test]
+fn a_file_under_another_name_is_refused() {
+    let home = Home::new();
+    let vault = home.vault(&home.ed25519("own"));
+    let dev = Profile::new(DatabaseKind::Demo);
+    vault.create("prod", &profile(), Vec::new()).unwrap();
+    vault.create("dev", &dev, Vec::new()).unwrap();
+    let old = vault.read("dev").unwrap();
+    // This needs no key.
+    fs::copy(home.file("prod.age"), home.file("dev.age")).unwrap();
+    for error in [
+        text(vault.load("dev")),
+        text(vault.read("dev")),
+        text(vault.rename("dev", &old, "x")),
+    ] {
+        assert!(
+            error.contains("the connection `prod`, not `dev`") || error.contains("changed it"),
+            "{error}"
+        );
+    }
+    vault.load("prod").unwrap();
+}
+
+#[test]
+fn a_file_made_by_hand_gets_its_name_with_the_first_change() {
+    let home = Home::new();
+    let own = home.ed25519("own");
+    let vault = home.vault(&own);
+    age_encrypt(&home, "shop.age", b"kind = \"demo\"", &["-a"], &own);
+    let mut file = vault.read("shop").unwrap();
+    fs::copy(home.file("shop.age"), home.file("copy.age")).unwrap();
+    vault.load("copy").unwrap();
+    file.readers.push(public(&own));
+    vault.update("shop", &file).unwrap();
+    fs::copy(home.file("shop.age"), home.file("copy.age")).unwrap();
+    assert!(text(vault.load("copy")).contains("`shop`, not `copy`"));
+
+    // A name can't pretend to be more than that.
+    let forged = b"kind = \"demo\"\nname = \"x`\\nhunter2\"";
+    age_encrypt(&home, "forged.age", forged, &["-a"], &own);
+    assert!(text(vault.load("forged")).contains("`?`, not `forged`"));
+}
+
+#[test]
+fn renaming_changes_the_name_inside_and_outside() {
+    let home = Home::new();
+    let [own, server] = ["own", "server"].map(|name| home.ed25519(name));
+    let vault = home.vault(&own);
+    vault
+        .create("old", &profile(), vec![public(&server)])
+        .unwrap();
+    vault.create("other", &profile(), Vec::new()).unwrap();
+    let file = vault.read("old").unwrap();
+    for taken in ["other", "old"] {
+        assert!(text(vault.rename("old", &file, taken)).contains("already a connection"));
+    }
+    assert!(text(vault.rename("old", &file, "../x")).contains("a name has only"));
+    assert_eq!(vault.names().unwrap(), ["old", "other"]);
+
+    assert_eq!(vault.rename("old", &file, "new").unwrap(), None);
+    assert_eq!(vault.names().unwrap(), ["new", "other"]);
+    let renamed = vault.read("new").unwrap();
+    assert_eq!(renamed.profile, profile());
+    assert_eq!(renamed.readers, file.readers);
+    home.vault(&server).load("new").unwrap();
+
+    // Of a link only the link goes away.
+    let target = home.path("dotfile");
+    fs::rename(home.file("new.age"), &target).unwrap();
+    symlink(&target, home.file("new.age")).unwrap();
+    let file = vault.read("new").unwrap();
+    assert_eq!(
+        vault.rename("new", &file, "last").unwrap(),
+        Some(target.clone())
+    );
+    assert!(target.exists() && !vault.exists("new"));
+    vault.load("last").unwrap();
+}
+
+#[test]
+fn what_a_killed_command_left_behind_disappears_with_the_next_write() {
+    let home = Home::new();
+    let vault = home.vault(&home.ed25519("own"));
+    vault.create("shop", &profile(), Vec::new()).unwrap();
+    let left = home.file(".querent-aB3xYz");
+    let others = [".querent-notes", ".other", "querent-aB3xYz"].map(|name| home.file(name));
+    for write in [0, 1] {
+        for path in others.iter().chain([&left]) {
+            fs::write(path, "").unwrap();
+        }
+        if write == 0 {
+            vault.create("new", &profile(), Vec::new()).unwrap();
+        } else {
+            vault.update("shop", &vault.read("shop").unwrap()).unwrap();
+        }
+        assert!(!left.exists());
+        assert!(others.iter().all(|path| path.exists()));
+    }
+}
+
+#[test]
+fn a_url_is_not_a_host_and_is_not_quoted() {
+    for host in ["db.example.com", "::1", "127.0.0.1", "/tmp"] {
+        check_host(host).unwrap();
+    }
+    for host in [
+        "postgres://app:hunter2@db/shop",
+        "app:hunter2@db",
+        "db/shop",
+        "a b",
+        "",
+    ] {
+        assert!(!check_host(host).unwrap_err().contains("hunter2"));
+    }
+    // The engine never gets such a host, but it can be read to correct it.
+    let home = Home::new();
+    let vault = home.vault(&home.ed25519("own"));
+    let mut wrong = profile();
+    wrong.host = Some("app:hunter2@db".to_owned());
+    vault.create("shop", &wrong, Vec::new()).unwrap();
+    assert!(text(vault.load("shop")).contains("not a URL"));
+    vault.read("shop").unwrap();
 }
 
 #[test]

@@ -16,7 +16,7 @@ use querent_core::{Secret, StoreError};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::file;
+use crate::file::{self, Trust};
 
 const MAX_KEY_FILE: u64 = 64 * 1024;
 
@@ -128,7 +128,7 @@ enum State {
 impl PrivateKey {
     pub fn read(path: &Path) -> Result<Self, StoreError> {
         let shown = path.display();
-        let content = file::read_limited(path, MAX_KEY_FILE)
+        let content = file::read_limited(path, MAX_KEY_FILE, Trust::Anybody)
             .map(Zeroizing::new)
             .map_err(|error| {
                 StoreError::Other(if error.kind() == std::io::ErrorKind::NotFound {
@@ -210,7 +210,7 @@ impl PrivateKey {
 fn comment(private: &Path, public: &PublicKey) -> Option<String> {
     let mut path = private.as_os_str().to_owned();
     path.push(".pub");
-    let content = file::read_limited(Path::new(&path), MAX_KEY_FILE).ok()?;
+    let content = file::read_limited(Path::new(&path), MAX_KEY_FILE, Trust::Anybody).ok()?;
     let found = PublicKey::parse(std::str::from_utf8(&content).ok()?).ok()?;
     (found == *public).then_some(found.comment)
 }
@@ -232,7 +232,8 @@ fn explain(content: &[u8]) -> String {
     }
 }
 
-/// A private key that is ready for use. Its memory is wiped when it is dropped.
+/// A private key that is ready for use. The `age` crate wipes it when it is dropped, but not all
+/// copies that it makes on the way; the allocator of the `querent` program wipes those.
 pub struct OpenKey(Identity);
 
 pub enum OpenError {
@@ -248,7 +249,6 @@ impl OpenKey {
         let mut reader = decryptor
             .decrypt(std::iter::once(identity))
             .map_err(reason)?;
-        // With all the room it can need, so that growing leaves no copies behind.
         let mut plain = Zeroizing::new(Vec::with_capacity(content.len()));
         // Whether the end is missing shows only when all of it has been read.
         reader

@@ -35,7 +35,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 
 ## Connection profiles
 
-A profile is everything needed to reach one database: kind, host, port, database, user, password, TLS mode, SSH tunnel, options, and the rules below. Its name is the name of its file and isn't repeated inside.
+A profile is everything needed to reach one database: kind, host, port, database, user, password, TLS mode, SSH tunnel, options, and the rules below. Its name is the name of its file. The file repeats it inside, see below.
 
 - `access`: `read-write` (default) or `read-only`, for the user's own sessions.
 - `agents`: `none`, `schema` (default) or `rows`. What agents may see. An optional second user and password for agents lets the database limit them too.
@@ -52,10 +52,14 @@ Host, user and password always travel together. No code path combines a password
 - One file per connection: `~/.config/querent/connections/<name>.age`. Names match `[A-Za-z0-9][A-Za-z0-9._-]*`.
 - The format is standard age, armored, encrypted to one or more SSH public keys. The `age` command line tool can open it: `age -d -i ~/.ssh/id_ed25519 <file>`.
 - The content is TOML: the profile with keys in kebab-case, plus `readers`, the full public keys the file is encrypted for. Editing encrypts to exactly these keys again. They are inside the file, because a readable list next to it could be changed to add a stranger's key. A file without `readers`, which somebody has made by hand, can be used; the first change encrypts it for the user's own key alone and says so.
-- A file that opens is no proof of who wrote it, because anybody can encrypt for a public key. Who can write into the folder can't read a password, but can bring back an old file, give a file another name, or make one with a reader of their own. So `edit` shows all other readers before it asks for anything. The user's own key can't be taken out.
+- The content also has the `name` of the connection. A file under another name is refused, except by `remove`: somebody without a key can copy one file over another, and `share dev` would then give away the password of `prod`. `querent connection rename` changes both names. A file made by hand can lack the name and gets it with the first change.
+- A file that opens is no proof of who wrote it, because anybody can encrypt for a public key. Who can write into the folder, for example into a synced copy of it, can't read a password, but can do this:
+  - Bring back an old file of the same name, with its old password, its old readers and its old rules, such as `production` and `agents`. Nothing notices this by itself. Querent keeps no record of the state of each file, because that would complain about every change that comes from another computer.
+  - Plant a file of their own, with a host, rules and readers of their choice.
+  - So `edit` shows who else can open the file, and values that it doesn't ask for, and needs a yes before the first question. `share` shows what it hands out and who has it already, and asks too. The user's own key can't be taken out.
 - Nothing about a connection except its name is readable without the key.
 - A mistake in the TOML is reported with the line and key, never with the text that the `toml` crate adds to its errors: it quotes the line, which can be the one with the password.
-- Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames. It fails when the file isn't the one any more that was read before.
+- Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames. It fails when the file isn't the one any more that was read before. Folders and files that other users can write to are refused, also for reading.
 - A file can be a link, as with many dotfile managers. A change goes to its target and `remove` deletes only the link. `add` refuses a name that is taken, also by a link to nowhere. Only regular files of at most 1 MB are read.
 - The commands under `querent connection` work on the files themselves and ask for the passphrase each time, because the engine never hands out a password. Only `list` and `test` ask the engine.
 - The private key defaults to `~/.ssh/id_ed25519`, `QUERENT_SSH_KEY` overrides it. ssh-agent can't decrypt, so the key file itself is needed. ECDSA and hardware keys don't work with age and get a clear error.

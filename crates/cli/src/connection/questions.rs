@@ -2,6 +2,8 @@
 
 use querent_core::{Access, AgentAccess, DatabaseKind, Login, Profile, Secret, TlsMode};
 
+use querent_vault::check_host;
+
 use super::absolute;
 use crate::{
     Failure,
@@ -215,41 +217,4 @@ pub fn check(profile: &Profile) -> Result<(), String> {
         return Err("`database` must be the absolute path of the SQLite file".to_owned());
     }
     Ok(())
-}
-
-/// Doesn't quote the host: a URL can contain a password, and the host is shown in many places.
-fn check_host(host: &str) -> Result<(), String> {
-    let is_socket = host.starts_with('/');
-    if host.is_empty()
-        || host.contains(|c: char| c.is_whitespace() || c.is_control() || c == '@')
-        || (!is_socket && host.contains('/'))
-    {
-        return Err(
-            "the host is only a name or an address, not a URL. The user, the password and the \
-             name of the database have their own places"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_url_is_not_a_host_and_is_not_quoted() {
-        for host in ["db.example.com", "::1", "127.0.0.1", "/tmp"] {
-            check_host(host).unwrap();
-        }
-        for host in [
-            "postgres://app:hunter2@db/shop",
-            "app:hunter2@db",
-            "db/shop",
-            "a b",
-            "",
-        ] {
-            assert!(!check_host(host).unwrap_err().contains("hunter2"));
-        }
-    }
 }

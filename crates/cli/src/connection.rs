@@ -48,6 +48,8 @@ enum Command {
     Edit { name: String },
     /// Print a connection as TOML, without its passwords
     Show { name: String },
+    /// Give a connection another name
+    Rename { old: String, new: String },
     /// Delete a connection
     Remove {
         name: String,
@@ -80,6 +82,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
         Command::Add { name, stdin } => add(&vault, &name, stdin),
         Command::Edit { name } => edit(&vault, &name),
         Command::Show { name } => show(&vault, &name),
+        Command::Rename { old, new } => rename(&vault, &old, &new),
         Command::Remove { name, yes } => remove(&vault, &name, yes),
         Command::Share { name, key } => share(&vault, &name, &key),
         Command::Unshare { name, key } => unshare(&vault, &name, &key),
@@ -151,7 +154,11 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     let (profile, readers) = if from_stdin {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
-        querent_vault::parse(Secret::new(text).expose().as_bytes())?
+        let content = querent_vault::parse(Secret::new(text).expose().as_bytes())?;
+        if let Some(inside) = content.name.filter(|inside| inside != name) {
+            return Err(format!("`name` is `{inside}` in this text, not `{name}`").into());
+        }
+        (content.profile, content.readers)
     } else if terminal::can_ask() {
         (questions::ask(None)?, Vec::new())
     } else {
@@ -228,6 +235,27 @@ fn show(vault: &Vault, name: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+fn rename(vault: &Vault, old: &str, new: &str) -> Result<(), Failure> {
+    if vault.exists(new) {
+        return Err(querent_vault::already_exists(new).into());
+    }
+    let file = read_for_writing(vault, old)?;
+    let target = vault.rename(old, &file, new)?;
+    println!("`{old}` is now `{new}`.");
+    print_target(target);
+    Ok(())
+}
+
+/// Tells that something is left when a link was deleted.
+fn print_target(target: Option<PathBuf>) {
+    if let Some(target) = target {
+        eprintln!(
+            "It was a link. The file that it pointed to is still there: {}",
+            printable(&target.display().to_string())
+        );
+    }
+}
+
 fn remove(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
     if !vault.exists(name) {
         return Err(StoreError::NotFound(name.to_owned()).into());
@@ -243,12 +271,7 @@ fn remove(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
     }
     let target = vault.remove(name)?;
     println!("Removed `{name}`.");
-    if let Some(target) = target {
-        eprintln!(
-            "It was a link. The file that it pointed to is still there: {}",
-            printable(&target.display().to_string())
-        );
-    }
+    print_target(target);
     Ok(())
 }
 

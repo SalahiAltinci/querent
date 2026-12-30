@@ -1,4 +1,4 @@
-//! What is inside a connection file: a profile and the keys that may read it, as TOML.
+//! What is inside a connection file: a profile, its name and the keys that may read it, as TOML.
 //!
 //! Errors name the line and the key. They never pass on a text of the `toml` crate, which
 //! quotes lines and values, and those can be passwords.
@@ -11,12 +11,15 @@ use toml::de::{DeTable, DeValue};
 use zeroize::Zeroizing;
 
 pub struct Document {
+    /// Missing in a file that somebody made by hand.
+    pub name: Option<String>,
     pub profile: Profile,
     /// Public keys the way they are written. Empty in a file that somebody made by hand and
     /// that doesn't name them.
     pub readers: Vec<String>,
 }
 
+const NAME: &str = "name";
 const READERS: &str = "readers";
 
 impl Document {
@@ -26,6 +29,14 @@ impl Document {
             format!("line {line}: this is not UTF-8 text")
         })?;
         let mut table = DeTable::parse(text).map_err(|error| not_toml(text, error.span()))?;
+        let name = match table.get_mut().remove(NAME) {
+            None => None,
+            Some(value) => {
+                let line = line_of(content, value.span().start);
+                let name = value.get_ref().as_str().map(ToOwned::to_owned);
+                Some(name.ok_or_else(|| format!("line {line}: `{NAME}` must be a text in quotes"))?)
+            }
+        };
         let readers = match table.get_mut().remove(READERS) {
             None => Vec::new(),
             Some(value) => {
@@ -37,21 +48,34 @@ impl Document {
         };
         let profile = Profile::deserialize(toml::Deserializer::from(table))
             .map_err(|error| not_a_profile(text, error.span()))?;
-        Ok(Self { profile, readers })
+        Ok(Self {
+            name,
+            profile,
+            readers,
+        })
     }
 
-    pub fn write(profile: &Profile, readers: &[String]) -> Result<Zeroizing<String>, String> {
+    pub fn write(
+        name: &str,
+        profile: &Profile,
+        readers: &[String],
+    ) -> Result<Zeroizing<String>, String> {
         #[derive(Serialize)]
         struct File<'a> {
+            name: &'a str,
             readers: &'a [String],
             #[serde(flatten)]
             profile: ExposedProfile<'a>,
         }
         let profile = profile.expose();
-        toml::to_string(&File { readers, profile })
-            .map(Zeroizing::new)
-            // Can't happen with the types above. The error could quote a value.
-            .map_err(|_| "cannot write this connection as TOML".to_owned())
+        toml::to_string(&File {
+            name,
+            readers,
+            profile,
+        })
+        .map(Zeroizing::new)
+        // Can't happen with the types above. The error could quote a value.
+        .map_err(|_| "cannot write this connection as TOML".to_owned())
     }
 }
 
@@ -78,7 +102,7 @@ fn not_toml(text: &str, at: Option<Range<usize>>) -> String {
         .nth(line - 1)
         .and_then(|line| line.split('=').next())
         .map(str::trim)
-        .filter(|key| *key == READERS || expected(key).is_some());
+        .filter(|key| [NAME, READERS].contains(key) || expected(key).is_some());
     let key = key.map(|key| format!(" (`{key}`)")).unwrap_or_default();
     format!(
         "line {line}{key}: this is not valid TOML. A text needs quotes around it. Use single \
@@ -216,6 +240,7 @@ mod tests {
                 "kind = \"demo\"\n[options]\nx = 1",
                 "line 3: `options.x` must be a text",
             ),
+            ("kind = \"demo\"\nname = 1", "line 2: `name` must be a text"),
             (
                 "kind = \"demo\"\nreaders = \"x\"",
                 "line 2: `readers` must be a list",

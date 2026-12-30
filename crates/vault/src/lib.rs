@@ -9,7 +9,7 @@ mod key;
 
 use std::{
     fmt, fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -18,7 +18,7 @@ use querent_core::{Profile, ProfileStore, Secret, StoreError, is_valid_name};
 pub use key::PublicKey;
 
 use document::Document;
-use file::Version;
+use file::{Trust, Version};
 use key::{OpenError, OpenKey, PrivateKey};
 
 /// Connection files are far smaller. The limit keeps a wrong file from filling the memory.
@@ -51,12 +51,39 @@ pub struct OwnKey {
     pub has_passphrase: bool,
 }
 
-/// A connection as TOML, the way it is inside a file. The second value holds the keys that it
-/// names. The error contains no value from the text.
-pub fn parse(content: &[u8]) -> Result<(Profile, Vec<PublicKey>), String> {
+/// A connection as TOML, the way it is inside a file.
+#[derive(Debug)]
+pub struct Content {
+    pub name: Option<String>,
+    pub profile: Profile,
+    pub readers: Vec<PublicKey>,
+}
+
+/// The error contains no value from the text.
+pub fn parse(content: &[u8]) -> Result<Content, String> {
     let document = Document::parse(content)?;
-    let readers = public_keys(&document.readers)?;
-    Ok((document.profile, readers))
+    Ok(Content {
+        readers: public_keys(&document.readers)?,
+        name: document.name,
+        profile: document.profile,
+    })
+}
+
+/// Finds a URL where only a host belongs. The host is shown in many places, and a URL can
+/// contain a password, so the error doesn't quote it.
+pub fn check_host(host: &str) -> Result<(), String> {
+    let is_socket = host.starts_with('/');
+    if host.is_empty()
+        || host.contains(|c: char| c.is_whitespace() || c.is_control() || c == '@')
+        || (!is_socket && host.contains('/'))
+    {
+        return Err(
+            "the host is only a name or an address, not a URL. The user, the password and the \
+             name of the database have their own places"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn public_keys(lines: &[String]) -> Result<Vec<PublicKey>, String> {
@@ -114,18 +141,12 @@ impl Vault {
         profile: &Profile,
         mut readers: Vec<PublicKey>,
     ) -> Result<Vec<PublicKey>, StoreError> {
-        if !is_valid_name(name) {
-            return Err(StoreError::Other(
-                "a name has only letters without accents, digits, `.`, `_` and `-`, starts with \
-                 a letter or digit, and is at most 100 characters long"
-                    .to_owned(),
-            ));
-        }
+        check_name(name)?;
         let own = self.own_key()?.public;
         if !readers.contains(&own) {
             readers.insert(0, own);
         }
-        let content = seal(profile, &readers)?;
+        let content = seal(name, profile, &readers)?;
         self.close_folders()?;
         file::create(&self.path(name), &content).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -156,18 +177,48 @@ impl Vault {
     /// else has changed it since, and when the user couldn't open the result.
     pub fn update(&self, name: &str, changed: &ConnectionFile) -> Result<(), StoreError> {
         self.check_readers(name, changed)?;
-        let content = seal(&changed.profile, &changed.readers)?;
+        let content = seal(name, &changed.profile, &changed.readers)?;
         self.close_folders()?;
         let current = || self.read_content(name).ok().map(|(_, version)| version);
         match file::replace(&changed.version, &content, current) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(self.problem(
-                name,
-                "another program has changed it in the meantime. Nothing was written, please \
-                 try again",
-            )),
+            Ok(false) => Err(self.has_changed(name)),
             Err(error) => Err(self.problem(name, &format!("cannot write it: {error}"))),
         }
+    }
+
+    /// Gives a connection another name, inside and outside. `file` is what was read from the old
+    /// one. If that is a link, only the link goes away, and this returns where it pointed.
+    pub fn rename(
+        &self,
+        old: &str,
+        file: &ConnectionFile,
+        new: &str,
+    ) -> Result<Option<PathBuf>, StoreError> {
+        check_name(new)?;
+        self.check_readers(old, file)?;
+        let content = seal(new, &file.profile, &file.readers)?;
+        self.close_folders()?;
+        let (old_path, new_path) = (self.path(old), self.path(new));
+        let target = fs::read_link(&old_path).ok();
+        let is_current = || {
+            let current = self.read_content(old);
+            current.is_ok_and(|(_, version)| version == file.version)
+        };
+        match file::rename(&old_path, &new_path, &content, is_current) {
+            Ok(true) => Ok(target),
+            Ok(false) => Err(self.has_changed(old)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(already_exists(new)),
+            Err(error) => Err(self.problem(old, &format!("cannot rename it: {error}"))),
+        }
+    }
+
+    fn has_changed(&self, name: &str) -> StoreError {
+        self.problem(
+            name,
+            "another program has changed it in the meantime. Nothing was written, please try \
+             again",
+        )
     }
 
     /// Deletes a file. If it is a link, only the link goes away: what it points to may be
@@ -185,9 +236,21 @@ impl Vault {
 
     /// Creates the folders, or closes them to other users.
     fn close_folders(&self) -> Result<(), StoreError> {
+        self.for_folders(file::private_folder)
+    }
+
+    /// Refuses to read where others can write.
+    fn check_folders(&self) -> Result<(), StoreError> {
+        self.for_folders(|folder| match file::check_folder(folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        })
+    }
+
+    fn for_folders(&self, work: impl Fn(&Path) -> io::Result<()>) -> Result<(), StoreError> {
         let config = self.folder.parent().unwrap_or(&self.folder);
         for folder in [config, &self.folder] {
-            file::private_folder(folder).map_err(|error| {
+            work(folder).map_err(|error| {
                 StoreError::Other(format!(
                     "cannot use the folder `{}`: {error}",
                     folder.display()
@@ -219,6 +282,19 @@ impl Vault {
                 OpenError::Damaged => self.problem(name, "it is damaged, or not an age file"),
             })?;
         let document = Document::parse(&plain).map_err(|error| self.problem(name, &error))?;
+        // Somebody without any key can still copy one file over another. The user would then
+        // hand out the wrong password, or change the wrong database.
+        if let Some(inside) = document.name.as_deref().filter(|inside| *inside != name) {
+            // Anything else could pretend to be a part of this message.
+            let inside = if is_valid_name(inside) { inside } else { "?" };
+            return Err(self.problem(
+                name,
+                &format!(
+                    "this is the connection `{inside}`, not `{name}`. If you have renamed the \
+                     file yourself, give it back its old name and use `querent connection rename`"
+                ),
+            ));
+        }
         Ok((document, version))
     }
 
@@ -227,6 +303,7 @@ impl Vault {
         if !self.exists(name) {
             return Err(StoreError::NotFound(name.to_owned()));
         }
+        self.check_folders()?;
         let failed = |error: io::Error| {
             if error.kind() == io::ErrorKind::NotFound {
                 self.problem(name, "it is a link to a file that doesn't exist")
@@ -235,7 +312,8 @@ impl Vault {
             }
         };
         let path = fs::canonicalize(self.path(name)).map_err(failed)?;
-        let content = file::read_limited(&path, MAX_CONTENT).map_err(failed)?;
+        file::check_folder_of(&path).map_err(failed)?;
+        let content = file::read_limited(&path, MAX_CONTENT, Trust::OnlyTheUser).map_err(failed)?;
         let version = Version::new(path, &content);
         Ok((content, version))
     }
@@ -267,9 +345,20 @@ pub fn already_exists(name: &str) -> StoreError {
     ))
 }
 
-fn seal(profile: &Profile, readers: &[PublicKey]) -> Result<Vec<u8>, StoreError> {
+fn check_name(name: &str) -> Result<(), StoreError> {
+    if is_valid_name(name) {
+        return Ok(());
+    }
+    Err(StoreError::Other(
+        "a name has only letters without accents, digits, `.`, `_` and `-`, starts with a \
+         letter or digit, and is at most 100 characters long"
+            .to_owned(),
+    ))
+}
+
+fn seal(name: &str, profile: &Profile, readers: &[PublicKey]) -> Result<Vec<u8>, StoreError> {
     let lines: Vec<String> = readers.iter().map(PublicKey::line).collect();
-    let text = Document::write(profile, &lines).map_err(StoreError::Other)?;
+    let text = Document::write(name, profile, &lines).map_err(StoreError::Other)?;
     let content = key::encrypt(text.as_bytes(), readers).map_err(StoreError::Other)?;
     if content.len() as u64 > MAX_CONTENT {
         return Err(StoreError::Other(
@@ -285,6 +374,7 @@ impl ProfileStore for Vault {
             let folder = self.folder.display();
             StoreError::Other(format!("cannot read the folder `{folder}`: {error}"))
         };
+        self.check_folders()?;
         let entries = match fs::read_dir(&self.folder) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries.map_err(failed)?,
@@ -304,7 +394,12 @@ impl ProfileStore for Vault {
 
     fn load(&self, name: &str) -> Result<Profile, StoreError> {
         // The readers matter only for writing.
-        Ok(self.read_document(name)?.0.profile)
+        let profile = self.read_document(name)?.0.profile;
+        // Errors of a driver quote the host. `read` lets it pass, so that it can be corrected.
+        if let Some(host) = &profile.host {
+            check_host(host).map_err(|error| self.problem(name, &error))?;
+        }
+        Ok(profile)
     }
 
     /// False for a key that is missing or can't work: no passphrase would help, and loading
