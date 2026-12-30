@@ -3,7 +3,7 @@
 Safe access to databases for Neovim, AI agents and the shell.
 
 > [!WARNING]
-> This is early work and not ready to use. So far it only talks to a small demo database.
+> This is early work. So far it keeps connections in encrypted files and runs statements on PostgreSQL from the shell. The Neovim plugin and the tools for AI agents are still missing.
 
 Querent is a Neovim plugin and a background program, the engine. The engine holds the connections and the passwords. Neovim, Claude Code and your shell all go through it, so you unlock your passwords once, and the rules for AI agents are kept in a place that the agent doesn't control. The name means "one who asks".
 
@@ -21,10 +21,10 @@ The rules for agents stop accidents, and agents that behave. They don't stop a p
 ## Status
 
 1. Foundation: the engine, the protocol and the `querent` command. Done.
-2. Connection files. In progress.
-3. PostgreSQL. In progress.
+2. Connection files. Done.
+3. PostgreSQL. Done.
 4. SQL language server. In progress.
-5. Read-only tools for agents
+5. Read-only tools for agents. In progress.
 6. Neovim plugin
 7. Oracle
 8. MySQL, SQLite and Redis
@@ -48,9 +48,22 @@ cargo run -- stop
 
 The first `cargo run` also starts the engine, which stays in the background. `stop` ends it. Otherwise it ends by itself after 30 minutes without clients.
 
+## Connect to PostgreSQL
+
+You need an SSH key of the type Ed25519 or RSA. Querent uses `~/.ssh/id_ed25519`, or the file that `QUERENT_SSH_KEY` names.
+
+```sh
+unset QUERENT_DEMO
+cargo run -- connection add shop
+cargo run -- connection test shop
+cargo run -- run shop "select version()"
+```
+
+`add` asks for the host, the user, the password and what AI agents may see. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
+
 ## Development
 
-`scripts/test-db.sh up` starts PostgreSQL in Docker for the tests, and `scripts/check.sh` runs everything that has to pass. The rules for the code are in [CLAUDE.md](CLAUDE.md).
+`scripts/test-db.sh up` starts PostgreSQL in Docker for the tests, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
 
 ## License
 
