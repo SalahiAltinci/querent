@@ -11,11 +11,11 @@ use std::sync::atomic::Ordering;
 
 use common::{Proxy, Tls, agent, connect, fail, in_database, in_schema, run, user, value};
 use querent_core::{
-    Profile, Purpose, Session, TransactionState,
+    ErrorKind, Profile, Purpose, Session, TransactionState,
     catalog::{
         Argument, ArgumentMode, Catalog, Check, ForeignKey, Identity, Index, IndexPart, Key,
-        Relation, RelationColumn, RelationKind, Routine, RoutineKind, Schema, Sequence, Trigger,
-        Type, TypeKind,
+        ObjectKind, ObjectPath, Relation, RelationColumn, RelationKind, Routine, RoutineKind,
+        Schema, Sequence, Trigger, Type, TypeKind,
     },
 };
 use tokio::time::{Duration, Instant};
@@ -53,7 +53,7 @@ async fn run_all(session: &mut dyn Session, statements: &[&str]) {
     }
 }
 
-/// Something of everything.
+/// Something of everything. The order matters, because definitions run in the same one.
 const OBJECTS: [&str; 62] = [
     "create type mood as enum ('sad', 'it''s ok')",
     "comment on type mood is 'How it''s going'",
@@ -485,12 +485,179 @@ async fn describing_leaves_an_open_transaction_as_it_was() {
         run(session, "create table t (i int)").await;
         let catalog = session.catalog().await.unwrap();
         relation(schema_of(&catalog, schema), "t");
+        let path = |name: &str| ObjectPath::new(ObjectKind::Relation, schema, name);
+        assert_eq!(
+            session.definition(&path("t")).await.unwrap(),
+            format!("CREATE TABLE {schema}.t (\n    i integer\n);\n")
+        );
+        let error = session.definition(&path("missing")).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
         assert_eq!(session.transaction(), TransactionState::Open);
         assert_eq!(value(session, "show search_path").await, schema);
         fail(session, "select 1/0").await;
         assert!(session.catalog().await.is_err());
         assert_eq!(session.transaction(), TransactionState::Failed);
         run(session, "rollback").await;
+    })
+    .await;
+}
+
+/// Every object that has a definition, in an order in which they can be created.
+fn objects(schema: &Schema) -> Vec<ObjectPath> {
+    let path = |kind, name: &str| ObjectPath::new(kind, &schema.name, name);
+    let mut paths = Vec::new();
+    for name in ["mood", "pair", "positive", "span"] {
+        paths.push(path(ObjectKind::Type, name));
+    }
+    paths.push(path(ObjectKind::Sequence, "counter"));
+    for routine in &schema.routines {
+        paths.push(ObjectPath {
+            signature: Some(routine.signature.clone()),
+            ..path(ObjectKind::Routine, &routine.name)
+        });
+    }
+    for name in [
+        "Weird \"Name",
+        "customers",
+        "orders",
+        "fast",
+        "nothing",
+        "measures",
+        "measures_old",
+        "measures_old_1",
+        "measures_rest",
+        "animals",
+        "dogs",
+        "happy",
+        "summary",
+        "empty",
+    ] {
+        paths.push(path(ObjectKind::Relation, name));
+    }
+    let relations = paths
+        .iter()
+        .filter(|path| path.kind == ObjectKind::Relation);
+    assert_eq!(relations.count(), schema.relations.len());
+    paths
+}
+
+async fn definitions(session: &mut dyn Session, schema: &str) -> Vec<String> {
+    let catalog = session.catalog().await.unwrap();
+    let mut definitions = Vec::new();
+    for path in objects(schema_of(&catalog, schema)) {
+        definitions.push(session.definition(&path).await.unwrap());
+    }
+    definitions
+}
+
+/// The catalog of a schema as text, without the name of the schema.
+async fn comparable(session: &mut dyn Session, name: &str) -> String {
+    let catalog = session.catalog().await.unwrap();
+    let mut schema = schema_of(&catalog, name).clone();
+    // By name, not by age.
+    let routines = &mut schema.routines;
+    routines.sort_by_key(|routine| (routine.name.clone(), routine.signature.len()));
+    let json = serde_json::to_string_pretty(&schema).unwrap();
+    json.replace(name, "x")
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn definitions_create_the_same_objects_again() {
+    in_schema(async |session, first| {
+        run_all(session, &OBJECTS).await;
+        in_schema(async |other, second| {
+            let original = definitions(session, first).await;
+            for definition in &original {
+                // `execute` takes any number of statements, which `run` does not.
+                let sql = definition.replace(first, second);
+                run(
+                    other,
+                    &format!("do $do$ begin execute $x${sql}$x$; end $do$"),
+                )
+                .await;
+            }
+            // What the server prints about both must be the same, and that includes much that
+            // the catalog has no place for.
+            for (copy, original) in definitions(other, second).await.iter().zip(&original) {
+                assert_eq!(&copy.replace(second, first), original);
+            }
+            assert_eq!(
+                comparable(other, second).await,
+                comparable(session, first).await
+            );
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn single_objects_have_definitions_too() {
+    in_schema(async |session, schema| {
+        run_all(session, &OBJECTS).await;
+        let table = |kind, name: &str, table: &str| ObjectPath {
+            relation: some(table),
+            ..ObjectPath::new(kind, schema, name)
+        };
+        let index = table(ObjectKind::Index, "orders_once", "orders");
+        assert_eq!(
+            session.definition(&index).await.unwrap(),
+            format!(
+                "CREATE UNIQUE INDEX orders_once ON {schema}.orders USING btree (parent) INCLUDE \
+                 (code) WITH (fillfactor='70');\n\nCOMMENT ON INDEX {schema}.orders_once IS \
+                 'only once';\n"
+            )
+        );
+        let key = table(ObjectKind::Index, "orders_pkey", "orders");
+        assert_eq!(
+            session.definition(&key).await.unwrap(),
+            format!("ALTER TABLE {schema}.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id);\n")
+        );
+        let trigger = table(ObjectKind::Trigger, "touch", "orders");
+        let definition = session.definition(&trigger).await.unwrap();
+        assert!(definition.starts_with("CREATE TRIGGER touch BEFORE INSERT"));
+        assert!(definition.contains("DISABLE TRIGGER touch;"));
+        let owned = ObjectPath::new(ObjectKind::Sequence, schema, "orders_id_seq");
+        assert_eq!(
+            session.definition(&owned).await.unwrap(),
+            format!(
+                "CREATE SEQUENCE {schema}.orders_id_seq AS integer;\n\nALTER SEQUENCE \
+                 {schema}.orders_id_seq OWNED BY {schema}.orders.id;\n"
+            )
+        );
+        // Without a signature, a name that isn't unique is not enough.
+        let area = ObjectPath::new(ObjectKind::Routine, schema, "area");
+        let error = session.definition(&area).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        assert!(error.message.contains("pair"), "{error}");
+        let builtin = ObjectPath::new(ObjectKind::Type, "pg_catalog", "int4");
+        let error = session.definition(&builtin).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        for name in ["pg_class", "pg_views"] {
+            let system = ObjectPath::new(ObjectKind::Relation, "pg_catalog", name);
+            session.definition(&system).await.unwrap();
+        }
+        let version = value(session, "show server_version_num").await;
+        if version.parse::<u32>().unwrap() >= 180_000 {
+            let sql = "create table news (a int constraint \"must\" not null no inherit,
+                b int generated always as (a * 2) virtual)";
+            run(session, sql).await;
+            let news = ObjectPath::new(ObjectKind::Relation, schema, "news");
+            assert_eq!(
+                session.definition(&news).await.unwrap(),
+                format!(
+                    "CREATE TABLE {schema}.news (\n    a integer CONSTRAINT must NOT NULL NO \
+                     INHERIT,\n    b integer GENERATED ALWAYS AS ((a * 2)) VIRTUAL\n);\n"
+                )
+            );
+        }
+        // For agents too.
+        let mut agent = agent().await;
+        let customers = ObjectPath::new(ObjectKind::Relation, schema, "customers");
+        let definition = agent.definition(&customers).await.unwrap();
+        assert_eq!(definition, session.definition(&customers).await.unwrap());
     })
     .await;
 }

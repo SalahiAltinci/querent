@@ -2,6 +2,7 @@
 
 mod catalog;
 mod connect;
+mod definition;
 mod error;
 mod names;
 mod session;

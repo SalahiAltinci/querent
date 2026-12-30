@@ -27,6 +27,7 @@ use tokio::{
 use crate::{
     catalog,
     connect::Canceler,
+    definition,
     error::{CANCELLED, not_run},
     statement::{self, Ending},
     wire::Wire,
@@ -249,6 +250,13 @@ impl PostgresSession {
             }
         }
     }
+
+    async fn describe_one(&mut self, object: &ObjectPath) -> Result<String, Error> {
+        let describing = self.begin_describing().await?;
+        let result = definition::load(&mut self.wire, object).await;
+        self.end_describing(describing).await;
+        result
+    }
 }
 
 enum Describing {
@@ -383,11 +391,11 @@ impl Session for PostgresSession {
         result
     }
 
-    async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            "the PostgreSQL driver can't show definitions yet",
-        ))
+    async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
+        self.busy = true;
+        let result = self.describe_one(object).await;
+        self.busy = false;
+        result
     }
 
     async fn close(mut self: Box<Self>) {
