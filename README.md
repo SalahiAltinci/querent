@@ -20,10 +20,10 @@ The rules for agents stop accidents, and agents that behave. They don't stop a p
 
 ## Status
 
-1. Foundation: the engine, the protocol and the `querent` command. Built, and waiting for its review on the branch [`foundation`](https://github.com/SalahiAltinci/querent/tree/foundation).
-2. Connection files
-3. PostgreSQL
-4. SQL language server
+1. Foundation: the engine, the protocol and the `querent` command. Done.
+2. Connection files. In progress.
+3. PostgreSQL. In progress.
+4. SQL language server. In progress.
 5. Read-only tools for agents
 6. Neovim plugin
 7. Oracle
@@ -39,7 +39,7 @@ The code refers to these numbers, for example as "task 4".
 You need [Rust](https://rustup.rs). It has only been built and tested on macOS so far.
 
 ```sh
-git clone --branch foundation https://github.com/SalahiAltinci/querent
+git clone https://github.com/SalahiAltinci/querent
 cd querent
 export QUERENT_DEMO=1
 cargo run -- run demo "select * from customers"
