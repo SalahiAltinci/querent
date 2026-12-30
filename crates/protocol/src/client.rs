@@ -165,6 +165,8 @@ impl Drop for Client {
         for task in &self.tasks {
             task.abort();
         }
+        // The task that reads would do this at its end, but it has none now.
+        *self.shared.waiting() = None;
     }
 }
 
@@ -212,7 +214,8 @@ async fn read(input: OwnedReadHalf, shared: &Shared) {
     }
 }
 
-/// A request that is on its way.
+/// A request that is on its way. It ends with [`ClientError::Closed`] when the client is
+/// dropped before the answer is there.
 #[must_use = "dropping it cancels the request"]
 pub struct Pending<M> {
     id: i64,
@@ -268,5 +271,26 @@ impl<M> Drop for Pending<M> {
         if unanswered {
             self.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::methods::{Empty, Status};
+
+    #[tokio::test]
+    async fn a_request_ends_with_its_client() {
+        // The other side never answers and never hangs up.
+        let (stream, _other) = UnixStream::pair().unwrap();
+        let client = Client::raw(stream);
+        let pending = client.request::<Status>(Empty {}).unwrap();
+        drop(client);
+        let answer = timeout(Duration::from_secs(5), pending).await.unwrap();
+        assert!(matches!(answer, Err(ClientError::Closed)), "{answer:?}");
     }
 }
