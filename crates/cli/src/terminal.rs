@@ -1,6 +1,11 @@
 //! Talks to the person at the terminal.
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, BufRead, IsTerminal, Read, Write},
+    mem::MaybeUninit,
+    os::fd::AsRawFd,
+};
 
 use querent_core::Secret;
 
@@ -10,8 +15,83 @@ pub fn can_ask() -> bool {
 }
 
 /// Asks without showing what is typed.
+///
+/// `rpassword` alone asks first and hides afterwards. What a password manager types in between
+/// would be on the screen. So this hides first, and `rpassword` only reads.
 pub fn ask_secret(question: &str) -> io::Result<Secret> {
-    rpassword::prompt_password(question).map(Secret::new)
+    let mut hidden = Hidden::new()?;
+    hidden.terminal.write_all(question.as_bytes())?;
+    let config = rpassword::ConfigBuilder::new()
+        .input_reader(&mut hidden)
+        .output_discard()
+        .build();
+    let answer = rpassword::read_password_with_config(config).map(Secret::new);
+    hidden.terminal.write_all(b"\n")?;
+    let interrupted = hidden.interrupted;
+    // Before anything can end the program, or the terminal would stay as it is now.
+    drop(hidden);
+    if interrupted {
+        // SAFETY: no handler of this program does anything that isn't allowed in one.
+        unsafe { libc::raise(libc::SIGINT) };
+    }
+    answer
+}
+
+/// The terminal while it doesn't show what is typed. It is back to normal when this is dropped.
+struct Hidden {
+    terminal: File,
+    normal: libc::termios,
+    /// Ctrl-C was pressed. It arrives as a character, not as a signal.
+    interrupted: bool,
+}
+
+impl Hidden {
+    fn new() -> io::Result<Self> {
+        let terminal = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        let mut normal = MaybeUninit::uninit();
+        // SAFETY: the pointer is valid for writing one `termios`.
+        if unsafe { libc::tcgetattr(terminal.as_raw_fd(), normal.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hidden = Self {
+            terminal,
+            // SAFETY: `tcgetattr` has filled it, because it reported no error.
+            normal: unsafe { normal.assume_init() },
+            interrupted: false,
+        };
+        let mut settings = hidden.normal;
+        settings.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG);
+        settings.c_cc[libc::VMIN] = 1;
+        settings.c_cc[libc::VTIME] = 0;
+        hidden.set(&settings)?;
+        Ok(hidden)
+    }
+
+    fn set(&self, settings: &libc::termios) -> io::Result<()> {
+        // SAFETY: the pointer comes from a reference, and the call only reads it.
+        match unsafe { libc::tcsetattr(self.terminal.as_raw_fd(), libc::TCSANOW, settings) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        // An error means that the terminal is gone.
+        let _ = self.set(&self.normal);
+    }
+}
+
+impl Read for Hidden {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = self.terminal.read(buffer)?;
+        if buffer[..length].contains(&0x03) {
+            self.interrupted = true;
+            return Err(io::Error::other("interrupted"));
+        }
+        Ok(length)
+    }
 }
 
 /// Asks a question whose answer is no, unless the person says yes.
