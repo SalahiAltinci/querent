@@ -216,6 +216,9 @@ impl Client {
             } else {
                 match cancel.run_until_cancelled(work).await {
                     Some(answer) => answer,
+                    // The engine is being stopped, or nobody listens. A client that is only just
+                    // connecting sees the end of the connection and tries again.
+                    None if client.gone.is_cancelled() => return,
                     None => Ok(Err(RpcError::new(code::CANCELLED, "cancelled"))),
                 }
             };
