@@ -514,7 +514,7 @@ fn renaming_changes_the_name_inside_and_outside() {
     let file = vault.read("new").unwrap();
     assert_eq!(
         vault.rename("new", &file, "last").unwrap(),
-        Some(target.clone())
+        Some(target.canonicalize().unwrap())
     );
     assert!(target.exists() && !vault.exists("new"));
     vault.load("last").unwrap();
@@ -614,7 +614,8 @@ fn a_link_stays_a_link_when_its_file_changes() {
     assert_eq!(fs::read_dir(&dotfiles).unwrap().count(), 2);
 
     // What a link points to can be anything, so it is never deleted.
-    assert_eq!(vault.remove("shop").unwrap(), Some(dotfiles.join("link")));
+    let left = vault.remove("shop").unwrap();
+    assert_eq!(left, Some(target.canonicalize().unwrap()));
     assert!(!vault.exists("shop"));
     assert!(target.exists());
 }
@@ -674,6 +675,118 @@ fn a_change_by_another_program_is_not_overwritten() {
             .count(),
         2
     );
+}
+
+/// An engine runs for a long time.
+#[test]
+fn a_key_that_was_replaced_is_forgotten() {
+    let home = Home::new();
+    let own = home.key("own", &["-t", "ed25519"], PASSPHRASE);
+    let vault = home.vault(&own);
+    vault.create("old", &profile(), Vec::new()).unwrap();
+    vault.unlock(&Secret::new(PASSPHRASE.to_owned())).unwrap();
+    vault.load("old").unwrap();
+    let foreign = home.ed25519("foreign");
+    home.vault(&foreign)
+        .create("foreign", &profile(), Vec::new())
+        .unwrap();
+    assert!(text(vault.load("foreign")).contains("not encrypted for"));
+    assert!(!vault.is_locked(), "the open key is still the right one");
+
+    for name in ["own", "own.pub"] {
+        fs::remove_file(home.path(name)).unwrap();
+    }
+    home.key("own", &["-t", "ed25519"], "another one");
+    home.vault(&own)
+        .create("new", &profile(), Vec::new())
+        .unwrap();
+    assert_eq!(vault.load("new"), Err(StoreError::Locked));
+    assert!(vault.is_locked());
+    vault
+        .unlock(&Secret::new("another one".to_owned()))
+        .unwrap();
+    vault.load("new").unwrap();
+    assert!(text(vault.load("old")).contains("not encrypted for"));
+
+    // One without a passphrase works at once.
+    for name in ["own", "own.pub"] {
+        fs::remove_file(home.path(name)).unwrap();
+    }
+    home.ed25519("own");
+    home.vault(&own)
+        .create("newer", &profile(), Vec::new())
+        .unwrap();
+    vault.load("newer").unwrap();
+}
+
+/// The lock that every writer takes: with it, nothing else may change a name.
+#[test]
+fn removing_and_changes_through_a_link_wait_for_each_other() {
+    let home = Home::new();
+    let own = home.ed25519("own");
+    let vault = home.vault(&own);
+    for name in ["shop", "linked", "old"] {
+        vault.create(name, &profile(), Vec::new()).unwrap();
+    }
+    fs::create_dir(home.path("dotfiles")).unwrap();
+    fs::rename(home.file("linked.age"), home.path("dotfiles/linked.age")).unwrap();
+    symlink("../../dotfiles/linked.age", home.file("linked.age")).unwrap();
+    let [linked, old] = ["linked", "old"].map(|name| vault.read(name).unwrap());
+
+    let lock = fs::File::open(home.path("config/connections")).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let changes = [
+            scope.spawn(|| drop(vault.remove("shop").unwrap())),
+            scope.spawn(|| vault.update("linked", &linked).unwrap()),
+            scope.spawn(|| drop(vault.rename("old", &old, "new").unwrap())),
+        ];
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(changes.iter().all(|change| !change.is_finished()));
+        lock.unlock().unwrap();
+    });
+    assert_eq!(vault.names().unwrap(), ["linked", "new"]);
+}
+
+/// Whether the disk tells `shop` from `Shop` or not.
+#[test]
+fn a_name_is_the_one_in_the_folder() {
+    let home = Home::new();
+    let vault = home.vault(&home.ed25519("own"));
+    vault.create("shop", &profile(), Vec::new()).unwrap();
+    assert!(!vault.exists("SHOP"));
+    for error in [
+        text(vault.load("SHOP")),
+        text(vault.read("SHOP")),
+        text(vault.remove("SHOP")),
+    ] {
+        assert!(error.contains("no connection named `SHOP`"), "{error}");
+    }
+    let is_one = home.file("SHOP.age").exists();
+    assert_eq!(vault.check_new_name("SHOP", None).is_err(), is_one);
+    if is_one {
+        let error = text(vault.create("SHOP", &profile(), Vec::new()));
+        assert!(
+            error.contains("already a connection named `shop`"),
+            "{error}"
+        );
+    }
+
+    let file = vault.read("shop").unwrap();
+    vault.rename("shop", &file, "Shop").unwrap();
+    assert_eq!(vault.names().unwrap(), ["Shop"]);
+    assert_eq!(vault.load("Shop").unwrap(), profile());
+    let file = vault.read("Shop").unwrap();
+    assert!(text(vault.rename("Shop", &file, "Shop")).contains("already a connection"));
+
+    // The same for a link.
+    fs::rename(home.file("Shop.age"), home.path("dotfile")).unwrap();
+    symlink(home.path("dotfile"), home.file("Shop.age")).unwrap();
+    let file = vault.read("Shop").unwrap();
+    assert!(vault.rename("Shop", &file, "shop").unwrap().is_some());
+    assert!(home.path("dotfile").exists());
+    assert_eq!(vault.names().unwrap(), ["shop"]);
+    vault.load("shop").unwrap();
 }
 
 #[test]

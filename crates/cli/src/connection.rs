@@ -154,10 +154,9 @@ fn list() -> Result<(), Failure> {
 
 fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     // Before anybody types a lot for nothing.
-    if vault.exists(name) {
-        return Err(querent_vault::already_exists(name).into());
-    }
+    vault.check_new_name(name, None)?;
     let own = vault.own_key()?;
+    vault.check_writable(None)?;
     let (profile, readers) = if from_stdin {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
@@ -194,6 +193,7 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
     }
     let mut file = read_for_writing(vault, name)?;
     vault.check_readers(name, &file)?;
+    vault.check_writable(Some(&file))?;
     // Before anything is typed. Whoever can write into the folder could have made this file, or
     // brought back an old one, so that a new password reaches a key that shouldn't have it.
     let own = vault.own_key()?.public;
@@ -244,9 +244,8 @@ fn show(vault: &Vault, name: &str) -> Result<(), Failure> {
 }
 
 fn rename(vault: &Vault, old: &str, new: &str) -> Result<(), Failure> {
-    if vault.exists(new) {
-        return Err(querent_vault::already_exists(new).into());
-    }
+    // Before anybody types a passphrase for nothing.
+    vault.check_new_name(new, Some(old))?;
     let file = read_for_writing(vault, old)?;
     let target = vault.rename(old, &file, new)?;
     out!("`{old}` is now `{new}`.")?;

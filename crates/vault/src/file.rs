@@ -55,6 +55,10 @@ impl Version {
             digest: Sha256::digest(content).into(),
         }
     }
+
+    pub fn folder(&self) -> Option<&Path> {
+        self.path.parent()
+    }
 }
 
 /// Creates a file that must not exist yet. A link counts as existing, even one to nowhere:
@@ -67,14 +71,36 @@ pub fn create(path: &Path, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a file could be written into this folder.
+pub fn check_writable(folder: &Path) -> io::Result<()> {
+    Folder::lock(folder)?.write_temporary(&[]).map(drop)
+}
+
+/// Deletes a file or a link.
+pub fn remove(path: &Path) -> io::Result<()> {
+    let folder = Folder::lock(folder_of(path)?)?;
+    fs::remove_file(path)?;
+    folder.sync();
+    Ok(())
+}
+
 /// Replaces a file, unless `current` says that it isn't the expected version any more. Then it
-/// returns false.
+/// returns false. The file can be somewhere else, behind a link in the folder `links`.
 pub fn replace(
+    links: &Path,
     expected: &Version,
     content: &[u8],
     current: impl FnOnce() -> Option<Version>,
 ) -> io::Result<bool> {
-    let folder = Folder::lock(folder_of(&expected.path)?)?;
+    // Renaming and removing lock the folder with the link, so this has to do the same.
+    let links = Folder::lock(links)?;
+    let target = folder_of(&expected.path)?;
+    let elsewhere = if links.is_same(target)? {
+        None
+    } else {
+        Some(Folder::lock(target)?)
+    };
+    let folder = elsewhere.as_ref().unwrap_or(&links);
     let new = folder.write_temporary(content)?;
     // As late as possible. A program that writes in the very moment between this line and the
     // next can't be noticed.
@@ -88,10 +114,13 @@ pub fn replace(
 
 /// Creates a file and deletes another one in the same folder. Returns false, and changes
 /// nothing, when `is_current` says that the old one has changed. A crash in between leaves both.
+/// With `same_entry` the names differ only in case, on a disk that doesn't tell them apart. A
+/// crash then leaves the new name with the old content.
 pub fn rename(
     old: &Path,
     new: &Path,
     content: &[u8],
+    same_entry: bool,
     is_current: impl FnOnce() -> bool,
 ) -> io::Result<bool> {
     let folder = Folder::lock(folder_of(new)?)?;
@@ -99,10 +128,33 @@ pub fn rename(
     if !is_current() {
         return Ok(false);
     }
-    file.persist_noclobber(new).map_err(|error| error.error)?;
-    fs::remove_file(old)?;
+    if same_entry {
+        // First the name: replacing the file would keep the old one.
+        fs::rename(old, new)?;
+        if let Err(error) = file.persist(new) {
+            return Err(match fs::rename(new, old) {
+                Ok(()) => unchanged(&error.error),
+                Err(_) => error.error,
+            });
+        }
+    } else {
+        file.persist_noclobber(new).map_err(|error| error.error)?;
+        if let Err(error) = fs::remove_file(old) {
+            return Err(match fs::remove_file(new) {
+                Ok(()) => unchanged(&error),
+                Err(_) => io::Error::other(format!(
+                    "{error}. It is there under both names now, and `querent connection remove` \
+                     deletes one of them"
+                )),
+            });
+        }
+    }
     folder.sync();
     Ok(true)
+}
+
+fn unchanged(error: &io::Error) -> io::Error {
+    io::Error::other(format!("{error}. Nothing was changed"))
 }
 
 /// How the names of temporary files begin. The dot keeps them from being taken for connections.
@@ -127,6 +179,11 @@ impl<'a> Folder<'a> {
             file,
             is_locked,
         })
+    }
+
+    fn is_same(&self, other: &Path) -> io::Result<bool> {
+        let (own, other) = (self.file.metadata()?, fs::metadata(other)?);
+        Ok((own.dev(), own.ino()) == (other.dev(), other.ino()))
     }
 
     /// In the same folder, because only then renaming it is a single step. It has mode 0600, and
@@ -224,4 +281,21 @@ fn check_owner(found: &Metadata, path: &Path) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rename_that_fails_halfway_is_undone() {
+        let folder = tempfile::tempdir().unwrap();
+        let [old, new] = ["old", "new"].map(|name| folder.path().join(name));
+        // Deleting a folder as if it were a file fails, whoever runs this.
+        fs::create_dir(&old).unwrap();
+        let error = rename(&old, &new, b"x", false, || true).unwrap_err();
+        assert!(error.to_string().contains("Nothing was changed"), "{error}");
+        assert!(old.exists() && !new.exists());
+    }
 }

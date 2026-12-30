@@ -186,20 +186,26 @@ impl PrivateKey {
 
     /// Slow on purpose: the key is made to resist guessing.
     pub fn unlock(self, passphrase: &Secret) -> Result<OpenKey, StoreError> {
-        let key = match self.state {
+        let identity = match self.state {
             State::Open(key) => key,
             State::Locked(key) => key
                 .decrypt(SecretString::from(passphrase.expose().to_owned()))
                 .map_err(|_| StoreError::WrongPassphrase)?
                 .into(),
         };
-        Ok(OpenKey(key))
+        Ok(OpenKey {
+            public: self.public,
+            identity,
+        })
     }
 
     /// `None` when it needs a passphrase.
     pub fn open(self) -> Option<OpenKey> {
         match self.state {
-            State::Open(key) => Some(OpenKey(key)),
+            State::Open(identity) => Some(OpenKey {
+                public: self.public,
+                identity,
+            }),
             State::Locked(_) => None,
         }
     }
@@ -234,7 +240,10 @@ fn explain(content: &[u8]) -> String {
 
 /// A private key that is ready for use. The `age` crate wipes it when it is dropped, but not all
 /// copies that it makes on the way; the allocator of the `querent` program wipes those.
-pub struct OpenKey(Identity);
+pub struct OpenKey {
+    pub public: PublicKey,
+    identity: Identity,
+}
 
 pub enum OpenError {
     /// The content isn't encrypted for this key.
@@ -245,7 +254,7 @@ pub enum OpenError {
 impl OpenKey {
     pub fn decrypt(&self, content: &[u8]) -> Result<Zeroizing<Vec<u8>>, OpenError> {
         let decryptor = Decryptor::new_buffered(ArmoredReader::new(content)).map_err(reason)?;
-        let identity: &dyn age::Identity = &self.0;
+        let identity: &dyn age::Identity = &self.identity;
         let mut reader = decryptor
             .decrypt(std::iter::once(identity))
             .map_err(reason)?;

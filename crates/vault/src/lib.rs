@@ -118,9 +118,45 @@ impl Vault {
         })
     }
 
+    /// Whether there is a file with exactly this name. A link to nowhere counts.
     pub fn exists(&self, name: &str) -> bool {
-        // A link to nowhere is in the way too.
-        is_valid_name(name) && fs::symlink_metadata(self.path(name)).is_ok()
+        self.taken(name).as_deref() == Some(name)
+    }
+
+    /// The name that is in the way of a new one. Some disks don't tell `shop` from `Shop`, so it
+    /// can differ in case.
+    fn taken(&self, name: &str) -> Option<String> {
+        if !is_valid_name(name) || fs::symlink_metadata(self.path(name)).is_err() {
+            return None;
+        }
+        // In a folder that can't be listed, reading the file still tells what is wrong.
+        let names = self.list().unwrap_or_default();
+        let is_other = |other: &&String| other.eq_ignore_ascii_case(name);
+        if names.iter().any(|other| other == name) {
+            return Some(name.to_owned());
+        }
+        let other = names.iter().find(is_other);
+        Some(other.map_or_else(|| name.to_owned(), Clone::clone))
+    }
+
+    /// Whether a connection can get this name. `old` is the name that it has now.
+    pub fn check_new_name(&self, name: &str, old: Option<&str>) -> Result<(), StoreError> {
+        check_name(name)?;
+        match self.taken(name) {
+            Some(taken) if name == taken || old != Some(&taken) => Err(already_exists(&taken)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a new file could be written, or this one again. Creates the folders.
+    pub fn check_writable(&self, file: Option<&ConnectionFile>) -> Result<(), StoreError> {
+        self.close_folders()?;
+        let folder = file.and_then(|file| file.version.folder());
+        let folder = folder.unwrap_or(&self.folder);
+        file::check_writable(folder).map_err(|error| {
+            let folder = folder.display();
+            StoreError::Other(format!("cannot write into the folder `{folder}`: {error}"))
+        })
     }
 
     pub fn read(&self, name: &str) -> Result<ConnectionFile, StoreError> {
@@ -150,7 +186,7 @@ impl Vault {
         self.close_folders()?;
         file::create(&self.path(name), &content).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
-                already_exists(name)
+                already_exists(&self.taken(name).unwrap_or_else(|| name.to_owned()))
             } else {
                 self.problem(name, &format!("cannot write it: {error}"))
             }
@@ -180,7 +216,7 @@ impl Vault {
         let content = seal(name, &changed.profile, &changed.readers)?;
         self.close_folders()?;
         let current = || self.read_content(name).ok().map(|(_, version)| version);
-        match file::replace(&changed.version, &content, current) {
+        match file::replace(&self.folder, &changed.version, &content, current) {
             Ok(true) => Ok(()),
             Ok(false) => Err(self.has_changed(name)),
             Err(error) => Err(self.problem(name, &format!("cannot write it: {error}"))),
@@ -188,24 +224,25 @@ impl Vault {
     }
 
     /// Gives a connection another name, inside and outside. `file` is what was read from the old
-    /// one. If that is a link, only the link goes away, and this returns where it pointed.
+    /// one. If that is a link, only the link goes away, and this returns the file behind it.
     pub fn rename(
         &self,
         old: &str,
         file: &ConnectionFile,
         new: &str,
     ) -> Result<Option<PathBuf>, StoreError> {
-        check_name(new)?;
+        self.check_new_name(new, Some(old))?;
         self.check_readers(old, file)?;
         let content = seal(new, &file.profile, &file.readers)?;
         self.close_folders()?;
         let (old_path, new_path) = (self.path(old), self.path(new));
-        let target = fs::read_link(&old_path).ok();
+        let target = target_of(&old_path);
+        let same_entry = self.taken(new).is_some();
         let is_current = || {
             let current = self.read_content(old);
             current.is_ok_and(|(_, version)| version == file.version)
         };
-        match file::rename(&old_path, &new_path, &content, is_current) {
+        match file::rename(&old_path, &new_path, &content, same_entry, is_current) {
             Ok(true) => Ok(target),
             Ok(false) => Err(self.has_changed(old)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(already_exists(new)),
@@ -222,14 +259,14 @@ impl Vault {
     }
 
     /// Deletes a file. If it is a link, only the link goes away: what it points to may be
-    /// anything. Returns where it pointed.
+    /// anything. Returns the file that it pointed to, if there is one.
     pub fn remove(&self, name: &str) -> Result<Option<PathBuf>, StoreError> {
         if !self.exists(name) {
             return Err(StoreError::NotFound(name.to_owned()));
         }
         let path = self.path(name);
-        let target = fs::read_link(&path).ok();
-        fs::remove_file(&path)
+        let target = target_of(&path);
+        file::remove(&path)
             .map_err(|error| self.problem(name, &format!("cannot delete it: {error}")))?;
         Ok(target)
     }
@@ -267,20 +304,25 @@ impl Vault {
 
     fn read_document(&self, name: &str) -> Result<(Document, Version), StoreError> {
         let (content, version) = self.read_content(name)?;
-        let plain = self
-            .open_key()?
-            .decrypt(&content)
-            .map_err(|error| match error {
-                OpenError::OtherKey => self.problem(
-                    name,
-                    &format!(
-                        "it is not encrypted for the SSH key `{}`. Somebody who can open it can \
+        let key = self.open_key()?;
+        let plain = match key.decrypt(&content) {
+            // The user can have replaced the key since. An engine runs for a long time.
+            Err(OpenError::OtherKey) if self.forget_replaced(&key)? => {
+                self.open_key()?.decrypt(&content)
+            }
+            result => result,
+        };
+        let plain = plain.map_err(|error| match error {
+            OpenError::OtherKey => self.problem(
+                name,
+                &format!(
+                    "it is not encrypted for the SSH key `{}`. Somebody who can open it can \
                          add your public key with `querent connection share`",
-                        self.ssh_key.display()
-                    ),
+                    self.ssh_key.display()
                 ),
-                OpenError::Damaged => self.problem(name, "it is damaged, or not an age file"),
-            })?;
+            ),
+            OpenError::Damaged => self.problem(name, "it is damaged, or not an age file"),
+        })?;
         let document = Document::parse(&plain).map_err(|error| self.problem(name, &error))?;
         // Somebody without any key can still copy one file over another. The user would then
         // hand out the wrong password, or change the wrong database.
@@ -329,8 +371,34 @@ impl Vault {
         Ok(key)
     }
 
+    /// Forgets an open key when another one is in its file by now.
+    fn forget_replaced(&self, key: &Arc<OpenKey>) -> Result<bool, StoreError> {
+        if self.own_key()?.public == key.public {
+            return Ok(false);
+        }
+        let mut open = self.lock();
+        // Somebody may have opened the new one already.
+        if open.as_ref().is_some_and(|open| Arc::ptr_eq(open, key)) {
+            *open = None;
+        }
+        Ok(true)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Arc<OpenKey>>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The valid names in the folder, in no order.
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.folder)? {
+            let name = entry?.file_name();
+            let name = name.to_str().and_then(|name| name.strip_suffix(EXTENSION));
+            if let Some(name) = name.filter(|name| is_valid_name(name)) {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
     }
 
     fn problem(&self, name: &str, problem: &str) -> StoreError {
@@ -338,11 +406,17 @@ impl Vault {
     }
 }
 
-pub fn already_exists(name: &str) -> StoreError {
+fn already_exists(name: &str) -> StoreError {
     StoreError::Other(format!(
         "there is already a connection named `{name}`. `querent connection edit {name}` changes \
          it"
     ))
+}
+
+/// What a link leads to. `None` for anything else, and for a link to nowhere.
+fn target_of(path: &Path) -> Option<PathBuf> {
+    fs::read_link(path).ok()?;
+    fs::canonicalize(path).ok()
 }
 
 fn check_name(name: &str) -> Result<(), StoreError> {
@@ -370,26 +444,20 @@ fn seal(name: &str, profile: &Profile, readers: &[PublicKey]) -> Result<Vec<u8>,
 
 impl ProfileStore for Vault {
     fn names(&self) -> Result<Vec<String>, StoreError> {
-        let failed = |error: io::Error| {
-            let folder = self.folder.display();
-            StoreError::Other(format!("cannot read the folder `{folder}`: {error}"))
-        };
         self.check_folders()?;
-        let entries = match fs::read_dir(&self.folder) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            entries => entries.map_err(failed)?,
-        };
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(failed)?;
-            let name = entry.file_name();
-            let name = name.to_str().and_then(|name| name.strip_suffix(EXTENSION));
-            if let Some(name) = name.filter(|name| is_valid_name(name)) {
-                names.push(name.to_owned());
+        match self.list() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => {
+                let folder = self.folder.display();
+                Err(StoreError::Other(format!(
+                    "cannot read the folder `{folder}`: {error}"
+                )))
+            }
+            Ok(mut names) => {
+                names.sort();
+                Ok(names)
             }
         }
-        names.sort();
-        Ok(names)
     }
 
     fn load(&self, name: &str) -> Result<Profile, StoreError> {
