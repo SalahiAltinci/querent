@@ -7,6 +7,10 @@ mod dialect;
 mod document;
 mod hover;
 mod index;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "../tests/common/live.rs"]
+mod live;
 mod marks;
 mod parse;
 mod resolve;

@@ -495,9 +495,8 @@ const ORACLE_FUNCTIONS: &str = "\
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use tokio_postgres::{Config, NoTls};
-
     use super::*;
+    use crate::live;
 
     fn sorted<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let mut words: Vec<String> = words.into_iter().map(str::to_owned).collect();
@@ -509,38 +508,35 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs scripts/test-db.sh up"]
     async fn postgres_agrees_with_the_lists() {
-        let mut config = Config::new();
-        config.host("127.0.0.1").port(54329).dbname("querent");
-        config.user("querent").password("querent");
-        let (client, connection) = config.connect(NoTls).await.unwrap();
-        tokio::spawn(connection);
-
+        let mut session = live::connect("querent").await;
         for (kinds, list) in [
-            ("RT", POSTGRES_RESERVED),
+            ("R', 'T", POSTGRES_RESERVED),
             ("C", POSTGRES_SPECIAL),
             ("U", POSTGRES_PLAIN),
         ] {
-            let query = "select word from pg_get_keywords() where strpos($1, catcode::text) > 0";
-            let rows = client.query(query, &[&kinds]).await.unwrap();
-            let words: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
-            let words = sorted(words.iter().map(String::as_str));
+            let query = format!("select word from pg_get_keywords() where catcode in ('{kinds}')");
+            let rows = live::rows(&mut *session, &query).await.unwrap();
+            let words = sorted(rows.iter().map(|row| row[0].as_str()));
             assert_eq!(words, sorted(list.split_whitespace()), "{kinds}");
         }
 
-        let functions: Vec<&str> = POSTGRES_FUNCTIONS.split_whitespace().collect();
-        let query = "select name, coalesce(bool_or(provolatile = 'v'), false), count(proname) = 0
-            from unnest($1::text[]) name
+        let query =
+            format!(
+            "select name, coalesce(bool_or(provolatile = 'v'), false)::text, count(proname)::text
+            from regexp_split_to_table('{}', ' +') name
             left join pg_proc on proname = name and pronamespace = 'pg_catalog'::regnamespace
-            group by name order by name";
-        let rows = client.query(query, &[&functions]).await.unwrap();
+            group by name order by name collate \"C\"",
+            POSTGRES_FUNCTIONS.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        let rows = live::rows(&mut *session, &query).await.unwrap();
+        session.close().await;
         let mut volatile = Vec::new();
         let mut unknown = Vec::new();
-        for row in &rows {
-            let name: String = row.get(0);
-            if row.get(1) {
-                volatile.push(name);
-            } else if row.get(2) {
-                unknown.push(name);
+        for row in rows {
+            if row[1] == "true" {
+                volatile.push(row[0].clone());
+            } else if row[2] == "0" {
+                unknown.push(row[0].clone());
             }
         }
         // Volatile because their result changes, not because they change something.
