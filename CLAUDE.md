@@ -8,6 +8,7 @@ Read `docs/design.md` before you change anything. It holds the decisions that al
 
 - `scripts/check.sh` runs everything that must pass: formatting, clippy, and all tests, including those that need a database.
 - `scripts/test-db.sh up` starts the test databases in Docker, `down` stops them. They are shared by all worktrees, so never run `down` while you work on a task.
+- `scripts/vm.sh run '<command>'` copies your worktree into a virtual machine and runs the command there. Dangerous tests run only this way, see below.
 - `cargo test -p querent-core` tests one crate. Prefer this while you work.
 
 Every worktree builds into its own `target` folder. Leave `CARGO_TARGET_DIR` unset.
@@ -25,6 +26,7 @@ Every worktree builds into its own `target` folder. Leave `CARGO_TARGET_DIR` uns
 - Give every engine you start, in tests and by hand, its own `QUERENT_STATE_DIR` and `QUERENT_CONFIG_DIR` in a temporary folder. Otherwise all worktrees, and the user, share one engine. Keep these paths short: a socket path has at most 104 bytes on macOS.
 - Docker also holds containers, images and volumes of other projects. Touch only those of the compose project `querent`, and never prune.
 - Stop the programs you started, by process id. Never kill by name.
+- Dangerous tests never run on this computer, only in the virtual machine, which sees none of its files. Dangerous are: fuzzing, long stress runs, input that can use up memory or the stack, killing at random, filling a disk, hostile servers, attack code, and anything that makes a database run programs or write files. `scripts/vm.sh up` starts the machine; leave it running, because others use it too. A small version of such a test may be part of `scripts/check.sh` if it is limited in time and memory and touches only its own temporary folder or schema.
 - Read only the repository, the folders your brief names, your own temporary folder, `~/.cargo/registry` and the Rust toolchain. Never start `find`, `grep -r`, `rg`, `du` or `mdfind` at `/`, `/Users` or the home folder: macOS then asks the user for access to their private folders, also when the results leave these out.
 - Don't install anything outside the repository.
 - Don't download anything over 200 MB, such as database images, unless your brief allows it. Leave that part out and name it in your report.
