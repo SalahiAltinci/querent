@@ -47,6 +47,12 @@ pub enum ConnectError {
         socket: PathBuf,
         error: std::io::Error,
     },
+    #[error(
+        "the engine at `{}` belongs to another user, who would get your passphrase and see your \
+         rows. Let QUERENT_STATE_DIR or QUERENT_SOCKET point into a folder of your own",
+        .0.display()
+    )]
+    OtherUser(PathBuf),
     #[error("cannot start the engine: {0}")]
     Spawn(std::io::Error),
     #[error("the engine did not start. Run `querent engine` in a terminal to see why")]
@@ -114,7 +120,7 @@ impl Connector {
         let mut engine: Option<Child> = None;
         loop {
             let error = match UnixStream::connect(&self.socket).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => return self.check_owner(stream),
                 Err(error) => error,
             };
             let socket = self.socket.clone();
@@ -151,6 +157,21 @@ impl Connector {
                 engine = Some(spawn(program).map_err(ConnectError::Spawn)?);
             }
             sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The folder of the socket can belong to somebody who created it first. The process at
+    /// the other end of a forwarded socket is the user's own ssh.
+    fn check_owner(&self, stream: UnixStream) -> Result<UnixStream, ConnectError> {
+        let peer = stream.peer_cred().map_err(|error| ConnectError::Io {
+            socket: self.socket.clone(),
+            error,
+        })?;
+        // SAFETY: `geteuid` has no preconditions.
+        if peer.uid() == unsafe { libc::geteuid() } {
+            Ok(stream)
+        } else {
+            Err(ConnectError::OtherUser(self.socket.clone()))
         }
     }
 }
@@ -206,6 +227,22 @@ fn detach() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test can't become another user, but the system has sockets of its own that everybody
+    /// may connect to.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_engine_of_another_user_is_refused() {
+        for foreign in [false, true] {
+            let connector = Connector {
+                socket: PathBuf::from("/var/run/mDNSResponder"),
+                program: None,
+                foreign,
+            };
+            let error = connector.open().await.unwrap_err();
+            assert!(matches!(error, ConnectError::OtherUser(_)), "{error:?}");
+        }
+    }
 
     #[test]
     fn a_long_socket_path_is_explained() {

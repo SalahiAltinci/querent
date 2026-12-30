@@ -67,7 +67,7 @@ Host, user and password always travel together. No code path combines a password
 - A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides. The lock file stays when the engine ends.
 - macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
 - The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates: `tokio-postgres`, for one, logs every statement.
-- The engine accepts only peers with its own user id.
+- The engine accepts only peers with its own user id, and clients refuse an engine of another user.
 - Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
 - A statement that ignores cancelling for 30 seconds loses its connection.
 - The engine exits after 30 minutes without clients.
