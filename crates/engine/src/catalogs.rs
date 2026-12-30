@@ -183,8 +183,9 @@ impl Catalogs {
         let login = profile.agent_login.as_ref();
         let agent = login.and_then(|login| login.password.as_ref());
         let passwords = [profile.password.as_ref(), agent].map(|secret| secret.map(Secret::expose));
-        // The passwords are missing in what is printed.
-        Version(self.key.hash_one((format!("{profile:?}"), passwords)))
+        // The passwords and the values of the options are missing in what is printed.
+        let printed = format!("{profile:?}");
+        Version(self.key.hash_one((printed, passwords, &profile.options)))
     }
 
     fn entry(&self, connection: &str, purpose: Purpose) -> Arc<Entry> {
@@ -410,7 +411,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_password_makes_another_version_of_a_profile() {
+    fn a_new_password_or_option_makes_another_version_of_a_profile() {
         let catalogs = Catalogs::default();
         let with = |password: &str, agent: &str| {
             let secret = |text: &str| Some(Secret::new(text.to_owned()));
@@ -426,5 +427,13 @@ mod tests {
         assert!(with("a", "b") == with("a", "b"));
         assert!(with("a", "b") != with("c", "b"));
         assert!(with("a", "b") != with("a", "c"));
+
+        let with_option = |value: &str| {
+            let mut profile = Profile::new(DatabaseKind::Demo);
+            profile.options.insert("x".to_owned(), value.to_owned());
+            catalogs.version(&profile)
+        };
+        assert!(with_option("a") == with_option("a"));
+        assert!(with_option("a") != with_option("b"));
     }
 }

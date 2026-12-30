@@ -1,13 +1,36 @@
-//! The PostgreSQL driver. Task 3 fills this in.
+//! The PostgreSQL driver, for version 13 and later.
 
-// In Cargo.toml from the start, so that Cargo.lock doesn't change in several tasks at once.
-// Remove a line as soon as the crate is really used.
-use async_trait as _;
-use futures_util as _;
-use querent_core as _;
-use rustls as _;
-use rustls_native_certs as _;
-use tokio as _;
-use tokio_postgres as _;
-use tokio_rustls as _;
-use tracing as _;
+mod catalog;
+mod connect;
+mod definition;
+mod error;
+mod names;
+mod session;
+mod statement;
+mod tls;
+mod wire;
+mod words;
+
+use async_trait::async_trait;
+use querent_core::{DatabaseKind, Driver, Error, Profile, Purpose, Session};
+
+use crate::session::PostgresSession;
+
+pub struct PostgresDriver;
+
+#[async_trait]
+impl Driver for PostgresDriver {
+    fn kind(&self) -> DatabaseKind {
+        DatabaseKind::Postgres
+    }
+
+    async fn connect(
+        &self,
+        profile: &Profile,
+        purpose: Purpose,
+    ) -> Result<Box<dyn Session>, Error> {
+        let (wire, canceler) = connect::connect(profile, purpose).await?;
+        let session = PostgresSession::new(wire, canceler, purpose, profile.access);
+        Ok(Box::new(session))
+    }
+}

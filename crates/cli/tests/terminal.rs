@@ -1,20 +1,18 @@
 //! `querent run` in a real terminal: what Ctrl-C does at every moment.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
-    fs::File,
-    io::{Read, Write},
-    os::{
-        fd::{FromRawFd, OwnedFd},
-        unix::process::{CommandExt, ExitStatusExt},
-    },
-    process::{Child, Command, ExitStatus},
+    os::unix::process::ExitStatusExt,
+    process::Command,
     sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
+use common::{CTRL_C, Terminal};
 use querent_core::{
     Cancel, DatabaseKind, Driver, Error, ErrorKind, Limits, Output, Profile, ProfileStore, Purpose,
     Secret, Session, StoreError, Summary, TransactionState,
@@ -24,8 +22,6 @@ use querent_core::{
 use querent_engine::{Options, Outcome, StartError};
 use tempfile::TempDir;
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
-
-const CTRL_C: &[u8] = b"\x03";
 
 /// The connection `shop` is a production database, and `stuck` never reacts to cancelling.
 struct Store;
@@ -142,87 +138,6 @@ impl Engine {
             .env("QUERENT_STATE_DIR", self.folder.path())
             .env("QUERENT_CONFIG_DIR", self.folder.path());
         Terminal::start(command)
-    }
-}
-
-/// A program with a terminal of its own, seen from the side of the person.
-struct Terminal {
-    keyboard_and_screen: File,
-    program: Child,
-    seen: String,
-}
-
-impl Terminal {
-    fn start(mut command: Command) -> Self {
-        let (mut ours, mut theirs) = (-1, -1);
-        let nothing = std::ptr::null_mut();
-        // SAFETY: the two numbers are valid for writing, and the other arguments may be null.
-        let opened = unsafe {
-            libc::openpty(
-                &mut ours,
-                &mut theirs,
-                nothing,
-                nothing.cast(),
-                nothing.cast(),
-            )
-        };
-        assert_eq!(opened, 0);
-        // SAFETY: `openpty` has just created both, and nobody else owns them.
-        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-        // The program must not get this end, or it would keep its own terminal open.
-        // SAFETY: only sets a flag of a descriptor that is open.
-        unsafe {
-            libc::fcntl(
-                std::os::fd::AsRawFd::as_raw_fd(&ours),
-                libc::F_SETFD,
-                libc::FD_CLOEXEC,
-            )
-        };
-        command
-            .stdin(theirs.try_clone().unwrap())
-            .stdout(theirs.try_clone().unwrap())
-            .stderr(theirs);
-        // SAFETY: both calls are safe between fork and exec, and stdin is the terminal by then.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let program = command.spawn().unwrap();
-        Self {
-            keyboard_and_screen: ours.into(),
-            program,
-            seen: String::new(),
-        }
-    }
-
-    fn press(&mut self, keys: &[u8]) {
-        // It may have ended already.
-        let _ = self.keyboard_and_screen.write_all(keys);
-    }
-
-    /// False at the end of the program.
-    fn read(&mut self) -> bool {
-        let mut buffer = [0; 4096];
-        // Linux reports an error at the end, macOS nothing.
-        let length = self.keyboard_and_screen.read(&mut buffer).unwrap_or(0);
-        self.seen += &String::from_utf8_lossy(&buffer[..length]);
-        length > 0
-    }
-
-    /// Reads no further than that, so a program that prints a lot has to wait.
-    fn wait_for(&mut self, text: &str) {
-        while !self.seen.contains(text) {
-            assert!(self.read(), "no `{text}` in `{}`", self.seen);
-        }
-    }
-
-    fn end(mut self) -> (ExitStatus, String) {
-        while self.read() {}
-        (self.program.wait().unwrap(), self.seen)
     }
 }
 

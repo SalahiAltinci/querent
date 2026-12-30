@@ -35,7 +35,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 
 ## Connection profiles
 
-A profile is everything needed to reach one database: kind, host, port, database, user, password, TLS mode, SSH tunnel, options, and the rules below. Its name is the name of its file and isn't repeated inside.
+A profile is everything needed to reach one database: kind, host, port, database, user, password, TLS mode, SSH tunnel, options, and the rules below. Its name is the name of its file. The file repeats it inside, see below.
 
 - `access`: `read-write` (default) or `read-only`, for the user's own sessions.
 - `agents`: `none`, `schema` (default) or `rows`. What agents may see. An optional second user and password for agents lets the database limit them too.
@@ -51,11 +51,20 @@ Host, user and password always travel together. No code path combines a password
 
 - One file per connection: `~/.config/querent/connections/<name>.age`. Names match `[A-Za-z0-9][A-Za-z0-9._-]*`.
 - The format is standard age, armored, encrypted to one or more SSH public keys. The `age` command line tool can open it: `age -d -i ~/.ssh/id_ed25519 <file>`.
-- The content is TOML: the profile with keys in kebab-case, plus `readers`, the full public keys the file is encrypted for. Editing encrypts to exactly these keys again. They are inside the file, because a readable list next to it could be changed to add a stranger's key.
-- Nothing about a connection except its name is readable without the key.
+- The content is TOML: the profile with keys in kebab-case, plus `readers`, the full public keys the file is encrypted for. Editing encrypts to exactly these keys again. They are inside the file, because a readable list next to it could be changed to add a stranger's key. A file without `readers`, which somebody has made by hand, can be used; the first change encrypts it for the user's own key alone and says so.
+- The content also has the `name` of the connection. A file under another name is refused, except by `remove`: somebody without a key can copy one file over another, and `share dev` would then give away the password of `prod`. `querent connection rename` changes both names. A file made by hand can lack the name and gets it with the first change. The name is the one in the folder, also on a disk that doesn't tell `shop` from `Shop`: there `Shop` doesn't open `shop.age`, but can't be added next to it either.
+- A file that opens is no proof of who wrote it, because anybody can encrypt for a public key. Who can write into the folder, for example into a synced copy of it, can't read a password, but can do this:
+  - Bring back an old file of the same name, with its old password, its old readers and its old rules, such as `production` and `agents`. Nothing notices this by itself. Querent keeps no record of the state of each file, because that would complain about every change that comes from another computer.
+  - Plant a file of their own, with a host, rules and readers of their choice.
+  - So `edit` needs a yes before the first question when other keys can open the file, or when it sets `ssh`, `options` or `ca-file`, which have a say in where the password goes. It shows all of them. With `--stdin` it needs `--yes` instead. `share` shows what it hands out and who has it already, and asks too. The user's own key can't be taken out.
+- Without the key a file shows its name, how many keys open it, and for each SSH key a short digest. Whoever has a public key can test whether it is one of them. Everything else is encrypted.
 - A mistake in the TOML is reported with the line and key, never with the text that the `toml` crate adds to its errors: it quotes the line, which can be the one with the password.
-- Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames.
-- The private key defaults to `~/.ssh/id_ed25519`, `QUERENT_SSH_KEY` overrides it. ssh-agent can't decrypt, so the key file itself is needed. ECDSA and hardware keys don't work with age and get a clear error.
+- Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames. It fails when the file isn't the one any more that was read before. Every change of a file or a name locks the folder `connections`, then the folder of the target if the file is a link. Folders and files that other users can write to are refused, also for reading. This looks at the owner and the mode, not at access control lists.
+- A file can be a link, as with many dotfile managers. A change goes to its target and `remove` deletes only the link. `add` refuses a name that is taken, also by a link to nowhere. Only regular files of at most 1 MB are read.
+- `querent connection edit <name> --stdin` replaces a connection with a text, for example the changed output of `show`. It is the way to values that have no question. It keeps the readers, and it keeps passwords and options that the text doesn't mention, because `show` can't print them, and says so. An empty text removes one.
+- The commands under `querent connection` work on the files themselves and ask for the passphrase each time, because the engine never hands out a password. Only `list` and `test` ask the engine. No command prints a password: `show` names the options without their values, and leaves out a host that is a URL and other values that look like they contain a password.
+- The allocator of the `querent` program wipes every block of memory that is freed, because `age`, `toml` and `rpassword` leave copies of passwords and keys behind. Reading a million rows of the demo takes about 5 percent longer with it. The engine and all commands that touch a password turn off core dumps. Copies on the stack and in swap space stay possible.
+- The private key defaults to `~/.ssh/id_ed25519`, `QUERENT_SSH_KEY` overrides it. ssh-agent can't decrypt, so the key file itself is needed. An engine keeps the open key. When a file isn't encrypted for it and another key is at the path by now, it forgets the old one and counts as locked. ECDSA and hardware keys don't work with age and get a clear error.
 - The `age` crate marks SSH recipients as deprecated, because they are not safe against future quantum computers. This was decided on purpose: these are passwords that can be changed, and the SSH key is what the user already has everywhere. Allow the deprecation in one module only.
 
 ## Engine lifecycle
@@ -66,7 +75,7 @@ Host, user and password always travel together. No code path combines a password
 - These variables hold absolute paths, because the engine runs in another folder than its clients. An engine keeps the environment it was started with.
 - A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides. The lock file stays when the engine ends.
 - macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
-- The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates: `tokio-postgres`, for one, logs every statement.
+- The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates, because some database libraries log every statement.
 - The engine accepts only peers with its own user id, and clients refuse an engine of another user.
 - Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
 - A statement that ignores cancelling for 30 seconds loses its connection.
@@ -152,15 +161,56 @@ Rules for every driver:
 
 1. `run` gets exactly one statement and must refuse more than one, also when the text hides the second one.
 2. Rows go out in batches through the bounded channel. A driver never collects the whole result.
-3. At `limits.rows` the driver stops sending. With `limits.may_write` it lets the statement finish and drops the extra rows, because cancelling would undo the write. Otherwise it cancels the rest. Drivers don't look at the SQL for this: the engine asks `querent-sql`, where an unknown statement counts as a write, and says false for sessions that can't write anyway. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
+3. At `limits.rows` the driver stops sending. With `limits.may_write` it lets the statement finish and drops the extra rows, because cancelling would undo the write. Otherwise it cancels the rest, but never in a way that makes the user's open transaction fail. Drivers don't look at the SQL for this: the engine asks `querent-sql`, where an unknown statement counts as a write, and says false for sessions that can't write anyway. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
 4. A cancelled or timed out statement leaves the session usable, or marks it as lost. The driver enforces `limits.time`. The engine repeats a request to cancel until `run` returns, because the first one can arrive before the statement does. It starts nothing else on the session before the last request is through.
 5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
 6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.
-7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user.
+7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
+8. The driver's own queries can't be made to run code that another user of the database has planted, for example through the search path.
+
+### PostgreSQL
+
+- The driver speaks the protocol itself, with the messages and the password exchange of the `postgres-protocol` crate. `tokio-postgres` hides the transaction state and the tag of a finished command, and has no text results together with their types.
+- The server parses each statement on its own before it runs, and refuses a text with several. Nothing of the caller is ever sent as a simple query, which could hold more than one. Only unnamed statements are used, so PgBouncer works in transaction mode.
+- A read in the user's open transaction gets its rows in portions, so that it can end at the limit without an error. Everywhere else the rest is cancelled.
+- `commit` in a failed transaction rolls back, and the server reports that as a success. The driver makes it an error.
+- `copy ... from stdin` and `copy ... to stdout` are refused as `unsupported`.
+- The driver's own queries run with the rights of whoever is signed in, so they must not find a function, operator or type that somebody else has put into the search path. Queries for the catalog and for definitions only run after `set local search_path = pg_catalog, pg_temp`; `Wire::query` refuses to run them otherwise. The few that depend on the user's path, for example to write types as `psql` does, are all in `names.rs` and name the schema of everything, also of operators. A test plants doubles of all functions, operators and types of the server.
+- Types in the catalog are written as `psql` shows them in this session. In defaults, checks and other expressions, everything has its schema that isn't part of the server.
+- A user who may not read one of the server's own tables gets the rest of the catalog, and a notice with the next statement on that session. The engine loads catalogs over sessions of its own, so today nobody sees this notice there.
+- Texts are UTF-8. When a statement changes `client_encoding`, as old dump files do, the driver sets it back at once and says so in a notice. If that fails, the session is lost.
+- Notifications that arrive between two statements come with the next one.
+- `prefer` and `require` accept any certificate, as in `psql`. `verify-ca`, `verify-full`, and `require` with a `ca-file` also accept a certificate that signed itself and is in the `ca-file`, version 1 certificates, and a host that is only in the common name. Unlike `psql`, they refuse signatures with SHA-1 and RSA keys under 2048 bits, version 1 certificates that somebody other than a trusted certificate itself has signed, and a certificate in the `ca-file` that is neither an authority nor signed by itself. The message names the reason.
+- When `prefer` ends up without encryption, the user gets a notice with the first statement, except on loopback addresses and Unix sockets. It goes on without TLS only if the server refused before it asked for the password.
+- Over TLS the password exchange is tied to the certificate (`SCRAM-SHA-256-PLUS`) when the server offers that. Passwords with more than 100,000 rounds of hashing (`scram_iterations`) are refused as `unsupported`.
+- Definitions leave out owners, privileges, security labels, tablespaces, access methods of tables, publications, what an extension owns, and identity sequences that are logged differently from their table. Everything else in the tests is the same as in the output of `pg_dump`.
+
+Each statement of an agent runs as `begin transaction read only`, a query, the statement, `rollback`, `discard all`. The query matters: after it, nothing can make the transaction read-write again. It also looks for the rights that a read-only transaction doesn't stop, and nothing runs if the login is a superuser, has `REPLICATION`, or is a member of `pg_execute_server_program`, `pg_write_server_files` or `pg_read_server_files`, also through other roles. Agents then need a login of their own, which goes into `[agent-login]` of the connection:
+
+```sql
+create role querent_agent login password '...';
+grant pg_read_all_data to querent_agent;  -- before version 14: usage on schemas and select on tables
+```
+
+A second time limit in the server ends the statement if the engine dies. A `do` block can catch that, and also requests to cancel, and go on. So the server looks every two seconds whether the agent is still connected (`client_connection_check_interval`), and the engine closes the connection of a statement that doesn't react to cancelling. Version 13 can't look, nor can servers on Windows, or version 14 outside of Linux. There, such a block runs until somebody ends it with `pg_terminate_backend`. The block can also turn the check off by itself.
+
+With `access = "read-only"`, a statement of the user outside of a transaction runs in the same way, but without the check of the login, and ends with `commit`, so that `set` lasts. Transactions of the user are made read-only again before each statement.
+
+What an agent can still do, because a rollback doesn't undo it or it isn't a write for PostgreSQL:
+
+- End or cancel other sessions of the same database user, also the user's own if there is no login for agents.
+- Lock tables that it could write to, and take advisory locks, until its statement ends.
+- Write to the WAL with `pg_logical_emit_message(false, ...)`, which reaches those who read the changes of the database.
+- Run `analyze`, which changes the statistics of its own tables for good, and `reindex` or `cluster`, which lock them. The driver refuses them by their first word, and also `vacuum`, `checkpoint` and `load`. That prevents accidents only, because `do` can run most of them.
+- Leave something in its own session that `discard all` doesn't reset: libraries from `load`, named connections of `dblink`, the seed of `random()`. It reaches only later statements of agents, as every session of an agent belongs to one.
+- Write through `dblink`, where that is installed and the agent knows a password or has a user mapping. What a foreign table does on the other server depends on its wrapper; `postgres_fdw` rolls back there too.
+- Whatever functions were written for that are in other languages than SQL and PL/pgSQL, or that run with the rights of their owner (`security definer`). Such a function of a superuser can also write files and run programs.
+
+So the login of agents should only be able to read. That also keeps them away from the user's sessions.
 
 ## Catalog
 
-The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables.
+The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables. The default schemas include those that the database searches without being told, such as `pg_catalog`, which PostgreSQL searches first. The first one is therefore not always where a new table goes.
 
 The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed. It remembers the catalog of each connection, separately for the user and for agents, who may sign in as somebody else. It loads the catalog again when a client asks for a fresh one, when the profile has changed, or after a statement that `querent-sql` classifies as changing the schema, once its transaction has ended.
 
@@ -183,6 +233,7 @@ The engine is a language server for editors: buffers with incremental changes, c
 - Agents can only read. Approving writes comes with the Neovim plugin.
 - Rows from a database are data written by others. Tools hand them over marked as data, so that text in a cell isn't mistaken for an instruction.
 - An agent with a shell can start `querent` itself. The engine therefore looks at the process on the other end of the socket. If it was started by a known agent, it counts as an agent, whatever it says about itself. This stops accidents and well-behaved agents. It does not stop a program that sets out to hide, which could read the user's files anyway. The README must say so.
+- The commands under `querent connection` work on the files and don't pass the engine, so these rules don't apply to them yet: an agent with a shell can run them when the key has no passphrase. Task 5 changes that.
 - Over a socket that was forwarded with SSH, the process at the other end is `ssh`, and the engine can't know who uses it. Such a client counts as an agent until task 9 finds something better.
 
 ## Testing

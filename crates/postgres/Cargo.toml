@@ -9,17 +9,23 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-futures-util.workspace = true
+bytes.workspace = true
+fallible-iterator.workspace = true
+postgres-protocol.workspace = true
 querent-core.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
-tokio-postgres.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
-tracing.workspace = true
+x509-cert.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+futures-util.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true
