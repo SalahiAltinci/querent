@@ -30,7 +30,7 @@ pub trait Session: Send {
     /// they come. A batch should stay below about 1,000 rows and 1 MB.
     ///
     /// When the receiver is closed, the caller has enough. This counts as reaching
-    /// `limits.rows`: cancel a statement that only reads, let one finish that may write.
+    /// `limits.rows`: cancel the statement, or let it finish if `limits.may_write`.
     ///
     /// The engine normally waits for the end, also after cancelling. If it drops the future
     /// all the same, it drops the session right after.
@@ -94,6 +94,10 @@ pub struct Limits {
     ///
     /// [`ErrorKind::Timeout`]: crate::ErrorKind::Timeout
     pub time: Option<Duration>,
+    /// At the limit, let the statement finish and drop the extra rows, because cancelling
+    /// would undo what it writes. When false, cancel the rest. It says nothing about whether
+    /// the session is allowed to write.
+    pub may_write: bool,
 }
 
 impl Default for Limits {
@@ -102,6 +106,8 @@ impl Default for Limits {
             rows: 5_000,
             cell: 10_000,
             time: None,
+            // Taking a write for a read loses data, the opposite only takes longer.
+            may_write: true,
         }
     }
 }

@@ -10,7 +10,7 @@ use std::{
 };
 
 use querent_core::{
-    Cancel, Error, ErrorKind, Limits, Notice, Session as Database, TransactionState,
+    Access, Cancel, Error, ErrorKind, Limits, Notice, Session as Database, TransactionState,
 };
 use querent_protocol::{
     RpcError, code,
@@ -351,12 +351,14 @@ fn stop_when_cancelled(
 }
 
 /// What a client asks for, within what it may have.
-pub fn limits(role: policy::Role, params: &RunParams) -> Limits {
+pub fn limits(role: policy::Role, rules: &ConnectionRules, params: &RunParams) -> Limits {
     let usual = Limits::default();
+    let writable = role == policy::Role::User && rules.access == Access::ReadWrite;
     Limits {
         rows: params.max_rows.unwrap_or(usual.rows),
         cell: params.max_cell.unwrap_or(usual.cell),
         time: policy::time_limit(role),
+        may_write: writable && querent_sql::classify(&params.sql, rules.kind).may_write(),
     }
 }
 
@@ -364,7 +366,7 @@ pub fn limits(role: policy::Role, params: &RunParams) -> Limits {
 mod tests {
     use async_trait::async_trait;
     use querent_core::{
-        Output, Summary,
+        AgentAccess, DatabaseKind, Output, Summary,
         catalog::{Catalog, ObjectPath},
     };
     use tokio::time::sleep;
@@ -444,6 +446,22 @@ mod tests {
         let (ended, requests) = cancel_at_once(3).await;
         assert!(matches!(ended, Ended::Normally(Err(_))));
         assert_eq!(requests, 3);
+    }
+
+    #[test]
+    fn only_sessions_that_can_write_let_statements_finish() {
+        let may_write = |role, access| {
+            let rules = ConnectionRules {
+                kind: DatabaseKind::Demo,
+                access,
+                agents: AgentAccess::Rows,
+                production: false,
+            };
+            limits(role, &rules, &RunParams::new(1, "delete from orders")).may_write
+        };
+        assert!(may_write(policy::Role::User, Access::ReadWrite));
+        assert!(!may_write(policy::Role::User, Access::ReadOnly));
+        assert!(!may_write(policy::Role::Agent, Access::ReadWrite));
     }
 
     #[tokio::test(start_paused = true)]

@@ -13,7 +13,7 @@
 //! | `select * from orders limit 2` | Reads a table or the view. `shop.` and `limit` are optional. |
 //! | `select 1`, `select 'text'`, `select null` | Returns the value. |
 //! | `select rows(1000000)` | Returns this many rows. |
-//! | `select rows(5000, 10)` | The same, spread over 10 seconds. |
+//! | `select rows(5000, 10)` | The same, spread over 10 seconds. At the row limit it goes on without sending, unless the caller says that it only reads. |
 //! | `select text(20000)` | Returns one text of this many characters. |
 //! | `select sleep(1.5)` | Waits, then returns one row. |
 //! | `select notice('hello')` | Sends a notice, then returns one row. |
@@ -354,15 +354,22 @@ async fn send_rows(
     let batches = count.div_ceil(BATCH).max(1);
     let pause = time / u32::try_from(batches).unwrap_or(u32::MAX);
     let mut sent = 0;
-    while sent < wanted {
+    let mut enough = wanted == 0;
+    for _ in 0..batches {
+        // What is left is only the time that a real statement would take.
+        if enough && (!limits.may_write || pause.is_zero()) {
+            break;
+        }
         if !pause.is_zero() {
             sleep(pause).await;
         }
-        let end = (sent + BATCH).min(wanted);
-        if !send(output, Output::Rows((sent..end).map(&row).collect())).await {
-            break;
+        if !enough {
+            let end = (sent + BATCH).min(wanted);
+            if send(output, Output::Rows((sent..end).map(&row).collect())).await {
+                sent = end;
+            }
+            enough = sent == wanted || output.is_closed();
         }
-        sent = end;
     }
     Summary {
         affected: None,
@@ -386,6 +393,8 @@ fn column(name: &str, type_name: &str, kind: ValueKind) -> Column {
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::Instant;
+
     use super::*;
     use crate::catalog::ObjectKind;
 
@@ -454,6 +463,30 @@ mod tests {
         drop(receiver);
         let summary = session.run("select rows(2000)", limits, sender).await;
         assert!(summary.unwrap().truncated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_statement_that_may_write_goes_on_after_the_limit() {
+        let mut session = session(Purpose::User).await;
+        for (may_write, seconds) in [(true, 10), (false, 1)] {
+            let limits = Limits {
+                rows: BATCH,
+                may_write,
+                ..Limits::default()
+            };
+            let started = Instant::now();
+            let statement = "select rows(5000, 10)";
+            let (summary, outputs) = run(&mut *session, statement, limits).await;
+            assert!(summary.unwrap().truncated);
+            assert_eq!(rows(&outputs).len(), BATCH);
+            assert_eq!(started.elapsed().as_secs(), seconds);
+
+            let (sender, receiver) = mpsc::channel(1);
+            drop(receiver);
+            let started = Instant::now();
+            session.run(statement, limits, sender).await.unwrap();
+            assert_eq!(started.elapsed().as_secs(), seconds);
+        }
     }
 
     #[tokio::test]

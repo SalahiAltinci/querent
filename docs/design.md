@@ -138,7 +138,7 @@ pub trait Cancel: Send + Sync {
     async fn cancel(&self) -> Result<(), Error>;
 }
 
-pub struct Limits { rows: usize, cell: usize, time: Option<Duration> }
+pub struct Limits { rows: usize, cell: usize, time: Option<Duration>, may_write: bool }
 pub struct Summary { affected: Option<u64>, truncated: bool }
 pub enum Purpose { User, Agent }
 pub enum Output { Columns(Vec<Column>), Rows(Vec<Row>), Notice(Notice) }
@@ -148,7 +148,7 @@ Rules for every driver:
 
 1. `run` gets exactly one statement and must refuse more than one, also when the text hides the second one.
 2. Rows go out in batches through the bounded channel. A driver never collects the whole result.
-3. At `limits.rows` the driver stops. If the statement only reads, it cancels the rest. If it may write, it lets it finish and drops the extra rows, because cancelling would undo the write. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
+3. At `limits.rows` the driver stops sending. With `limits.may_write` it lets the statement finish and drops the extra rows, because cancelling would undo the write. Otherwise it cancels the rest. Drivers don't look at the SQL for this: the engine asks `querent-sql`, where an unknown statement counts as a write, and says false for sessions that can't write anyway. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
 4. A cancelled or timed out statement leaves the session usable, or marks it as lost. The driver enforces `limits.time`. The engine repeats a request to cancel until `run` returns, because the first one can arrive before the statement does. It starts nothing else on the session before the last request is through.
 5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
 6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.

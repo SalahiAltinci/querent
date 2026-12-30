@@ -308,7 +308,7 @@ impl Client {
                     &params.sql,
                     params.confirmed,
                 )?;
-                let limits = limits(role, &params);
+                let limits = limits(role, &session.rules, &params);
                 work(session.run(params, limits, cancel.clone()))
             }
             Rows::NAME => {

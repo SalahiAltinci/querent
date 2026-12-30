@@ -4,11 +4,13 @@
 use querent_core::DatabaseKind;
 use serde::{Deserialize, Serialize};
 
-/// What a statement does. This is for warnings and for keeping the catalog fresh. It is not
-/// what stops agents from writing.
+/// What a statement does. This is for warnings, for keeping the catalog fresh, and for deciding
+/// whether a statement can be cancelled once there are enough rows. It is not what stops agents
+/// from writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StatementClass {
+    /// Certainly changes nothing. A write that is taken for a read can be cancelled halfway.
     Read,
     Write,
     /// Creates, changes or drops objects.
