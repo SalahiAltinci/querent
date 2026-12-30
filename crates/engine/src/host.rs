@@ -28,7 +28,6 @@ pub struct Host {
     pub(crate) gone: CancellationToken,
 }
 
-#[allow(dead_code, reason = "the language server of task 4 uses the rest")]
 impl Host {
     /// Kind and rules of a connection. Reads its file every time.
     pub async fn rules(&self, connection: &str) -> Result<ConnectionRules, RpcError> {
