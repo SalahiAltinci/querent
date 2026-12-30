@@ -127,11 +127,10 @@ pub fn summary(profile: &Profile) -> String {
     indented(lines)
 }
 
-/// Values that have a say in where a password goes, but that `edit` doesn't always ask for.
+/// Values that have a say in where a password goes, but that few people look at.
 pub fn without_question(profile: &Profile) -> Option<String> {
     let ssh = profile.ssh.as_ref();
     let ca_file = profile.ca_file.as_ref();
-    let login = profile.agent_login.as_ref();
     let lines = [
         host_line("ssh.host", ssh.map(|ssh| &*ssh.host)),
         ssh.and_then(|ssh| ssh.port)
@@ -141,7 +140,6 @@ pub fn without_question(profile: &Profile) -> Option<String> {
             "ca-file",
             ca_file.map(|path| path.display().to_string()).as_deref(),
         ),
-        line("agent-login.user", login.map(|login| &*login.user)),
         options_line(profile),
     ];
     let text = indented(lines);

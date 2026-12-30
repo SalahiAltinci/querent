@@ -58,7 +58,7 @@ pub fn unlock() -> Result<(), Failure> {
             out!("There is nothing to unlock.")?;
             return Ok(());
         }
-        if !terminal::can_ask() {
+        if !terminal::can_ask_secret() {
             return Err(
                 "run `querent unlock` in a terminal, it has to ask for a passphrase".into(),
             );

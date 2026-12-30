@@ -49,12 +49,21 @@ pub fn name_of<T: PartialEq>(names: &[(&'static str, T)], value: T) -> &'static 
 /// Asks for a new connection, or for what to change in an old one. Values that have no
 /// question, such as `options`, stay as they are.
 pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
-    note!("Enter takes the value in brackets, `-` leaves it empty, Ctrl-C ends this.");
+    note!("Enter takes the value in brackets, `-` stands for no value, Ctrl-C ends this.");
     let mut new = old.cloned().unwrap_or_else(|| Profile {
         host: Some("localhost".to_owned()),
         ..Profile::new(DatabaseKind::Postgres)
     });
+    let old_kind = new.kind;
     new.kind = choose("Database", &KINDS, new.kind)?;
+    if new.kind != old_kind {
+        // They mean something else there, or nothing.
+        new.port = None;
+        new.options.clear();
+        if !has_server(old_kind) || !has_server(new.kind) {
+            new.database = None;
+        }
+    }
     if has_server(new.kind) {
         ask_server(&mut new)?;
     } else {
@@ -64,8 +73,11 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
         new.user = None;
         new.password = None;
         new.agent_login = None;
+        new.tls = TlsMode::default();
+        new.ca_file = None;
+        new.ssh = None;
         if new.kind == DatabaseKind::Sqlite {
-            new.database = ask_path("File", new.database.as_deref())?;
+            new.database = ask_path("File", new.database.as_deref(), Needed::Yes)?;
         }
     }
     new.access = choose("Your own access", &ACCESS, new.access)?;
@@ -82,10 +94,11 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
 }
 
 fn ask_server(new: &mut Profile) -> Result<(), Failure> {
-    new.host = ask_text("Host", new.host.as_deref(), check_host)?;
+    new.host = ask_text("Host", new.host.as_deref(), Needed::Yes, check_host)?;
     new.port = ask_port(new.port, new.kind.default_port())?;
-    new.database = ask_text("Name of the database", new.database.as_deref(), anything)?;
-    new.user = ask_text("User", new.user.as_deref(), anything)?;
+    let database = new.database.as_deref();
+    new.database = ask_text("Name of the database", database, Needed::No, anything)?;
+    new.user = ask_text("User", new.user.as_deref(), Needed::No, anything)?;
     let host = new.host.as_deref().unwrap_or("this server");
     new.password = ask_password(new.user.as_deref(), host, new.password.take())?;
     new.tls = choose("TLS", &TLS, new.tls)?;
@@ -93,7 +106,7 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
     if new.ca_file.is_some() || matches!(new.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
         let old = new.ca_file.as_ref().map(|path| path.display().to_string());
         let label = "File with certificates to trust, instead of those of the system";
-        new.ca_file = ask_path(label, old.as_deref())?.map(Into::into);
+        new.ca_file = ask_path(label, old.as_deref(), Needed::No)?.map(Into::into);
     }
     Ok(())
 }
@@ -101,7 +114,8 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
 fn ask_agent_login(new: &mut Profile) -> Result<(), Failure> {
     let old = new.agent_login.take();
     let label = "Another user for AI agents, so that the database limits them too";
-    let user = ask_text(label, old.as_ref().map(|old| &*old.user), anything)?;
+    let old_user = old.as_ref().map(|old| &*old.user);
+    let user = ask_text(label, old_user, Needed::No, anything)?;
     if let Some(user) = user {
         // The password of one user is no use to another.
         let password = old
@@ -122,23 +136,30 @@ fn ask_password(
 ) -> Result<Option<Secret>, Failure> {
     let user = user.map(|user| format!("{} at ", in_brackets(user)));
     let hint = if old.is_some() {
-        " (empty keeps the old one)"
+        " (Enter keeps the old one, `-` removes it)"
     } else {
-        " (can be empty)"
+        " (Enter or `-` for none)"
     };
     let user = user.unwrap_or_default();
     let password =
         terminal::ask_secret(&format!("Password for {user}{}{hint}: ", printable(host)))?;
-    Ok(if password.expose().is_empty() {
-        old
-    } else {
-        Some(password)
+    Ok(match password.expose() {
+        "" => old,
+        "-" => None,
+        _ => Some(password),
     })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Needed {
+    Yes,
+    No,
 }
 
 fn ask_text(
     label: &str,
     old: Option<&str>,
+    needed: Needed,
     check: impl Fn(&str) -> Result<(), String>,
 ) -> Result<Option<String>, Failure> {
     loop {
@@ -150,15 +171,23 @@ fn ask_text(
             answer => Some(answer),
         };
         // An old value can be wrong too, in a file that was made by hand.
-        match value.map_or(Ok(()), &check) {
+        let problem = match value {
+            None if needed == Needed::Yes => Err("this needs an answer".to_owned()),
+            Some(value) if value.contains(char::is_control) => Err(
+                "this contains a control character, as from an arrow key. Please type it again"
+                    .to_owned(),
+            ),
+            value => value.map_or(Ok(()), &check),
+        };
+        match problem {
             Ok(()) => return Ok(value.map(ToOwned::to_owned)),
             Err(problem) => note!("  {problem}"),
         }
     }
 }
 
-fn ask_path(label: &str, old: Option<&str>) -> Result<Option<String>, Failure> {
-    let path = ask_text(label, old, anything)?;
+fn ask_path(label: &str, old: Option<&str>, needed: Needed) -> Result<Option<String>, Failure> {
+    let path = ask_text(label, old, needed, anything)?;
     let path = path.map(|path| absolute(&path)).transpose()?;
     path.map(|path| path.into_os_string().into_string())
         .transpose()
@@ -171,7 +200,7 @@ fn ask_port(old: Option<u16>, usual: Option<u16>) -> Result<Option<u16>, Failure
         Ok(1..) => Ok(()),
         _ => Err("a port is a number from 1 to 65535".to_owned()),
     };
-    let answer = ask_text("Port", shown.as_deref(), is_port)?;
+    let answer = ask_text("Port", shown.as_deref(), Needed::No, is_port)?;
     let port = answer.and_then(|answer| answer.parse().ok());
     // Not in the file unless it was before or is different.
     Ok(port.filter(|_| old.is_some() || port != usual))
@@ -207,6 +236,18 @@ fn anything(_: &str) -> Result<(), String> {
 
 /// Finds mistakes that the types allow but that would only confuse later.
 pub fn check(profile: &Profile) -> Result<(), String> {
+    let ca_file = profile.ca_file.as_ref().map(|path| path.to_string_lossy());
+    let login = profile.agent_login.as_ref();
+    for (key, value) in [
+        ("host", profile.host.as_deref()),
+        ("database", profile.database.as_deref()),
+        ("user", profile.user.as_deref()),
+        ("ca-file", ca_file.as_deref()),
+        ("agent-login.user", login.map(|login| &*login.user)),
+    ] {
+        check_characters(key, value)?;
+    }
+    check_unasked(profile)?;
     if let Some(host) = &profile.host {
         check_host(host)?;
     }
@@ -220,6 +261,32 @@ pub fn check(profile: &Profile) -> Result<(), String> {
     let file = profile.database.as_deref().unwrap_or_default();
     if profile.kind == DatabaseKind::Sqlite && !file.starts_with('/') {
         return Err("`database` must be the absolute path of the SQLite file".to_owned());
+    }
+    Ok(())
+}
+
+/// The same for the values that have no question.
+pub fn check_unasked(profile: &Profile) -> Result<(), String> {
+    if let Some(ssh) = &profile.ssh {
+        check_characters("ssh.host", Some(&ssh.host))?;
+        check_characters("ssh.user", ssh.user.as_deref())?;
+        check_host(&ssh.host).map_err(|error| format!("`ssh.host`: {error}"))?;
+    }
+    if profile
+        .options
+        .keys()
+        .any(|name| name.contains(char::is_control))
+    {
+        return Err("the name of an option contains a control character".to_owned());
+    }
+    Ok(())
+}
+
+fn check_characters(key: &str, value: Option<&str>) -> Result<(), String> {
+    if value.is_some_and(|value| value.contains(char::is_control)) {
+        return Err(format!(
+            "`{key}` contains a control character, such as a line break or an arrow key"
+        ));
     }
     Ok(())
 }

@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    fs::File,
     io::{self, BufRead, IsTerminal, Write},
 };
 
@@ -12,6 +13,12 @@ use crate::hidden::Hidden;
 /// Whether somebody is there to answer a question.
 pub fn can_ask() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+/// Whether somebody is there to type a passphrase. That comes from the terminal itself, so stdin
+/// can be a file or a pipe.
+pub fn can_ask_secret() -> bool {
+    io::stderr().is_terminal() && File::open("/dev/tty").is_ok()
 }
 
 /// Asks one question without showing what is typed.
@@ -49,24 +56,36 @@ pub fn write_note(text: fmt::Arguments<'_>) {
 
 /// Asks a question. Ctrl-D is an error, because an empty answer often means "as it is".
 pub fn ask(question: &str) -> io::Result<String> {
-    write!(io::stderr(), "{question}")?;
-    let mut answer = String::new();
-    if io::stdin().lock().read_line(&mut answer)? == 0 {
-        note!("");
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "the input has ended, nothing was changed",
-        ));
+    loop {
+        write!(io::stderr(), "{question}")?;
+        let mut answer = Vec::new();
+        if io::stdin().lock().read_until(b'\n', &mut answer)? == 0 {
+            note!("");
+            return Err(end_of_input());
+        }
+        match str::from_utf8(&answer) {
+            Ok(answer) => return Ok(answer.trim().to_owned()),
+            Err(_) => note!("  {NOT_UTF8}"),
+        }
     }
-    Ok(answer.trim().to_owned())
+}
+
+/// For a terminal that is set to another encoding.
+pub const NOT_UTF8: &str = "this is not UTF-8 text, please type it again";
+
+pub fn end_of_input() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the input has ended, nothing was changed",
+    )
 }
 
 /// Asks a question whose answer is no, unless the person says yes.
 pub fn confirm(question: &str) -> io::Result<bool> {
     write!(io::stderr(), "{question} [y/N] ")?;
-    let mut answer = String::new();
-    io::stdin().lock().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+    let mut answer = Vec::new();
+    io::stdin().lock().read_until(b'\n', &mut answer)?;
+    Ok(matches!(answer.trim_ascii(), b"y" | b"Y" | b"yes"))
 }
 
 /// Shows characters that nobody can see instead of sending them: control characters, which could

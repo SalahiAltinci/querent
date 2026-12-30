@@ -64,16 +64,33 @@ impl Home {
     }
 
     fn add(&self, name: &str, toml: &str) -> Output {
+        self.run_with(&["connection", "add", name, "--stdin"], toml)
+    }
+
+    fn run_with(&self, arguments: &[&str], stdin: &str) -> Output {
         let mut program = self
-            .command(&["connection", "add", name, "--stdin"])
+            .command(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         // It may refuse before it reads.
-        let _ = program.stdin.take().unwrap().write_all(toml.as_bytes());
+        let _ = program.stdin.take().unwrap().write_all(stdin.as_bytes());
         program.wait_with_output().unwrap()
+    }
+
+    /// What is really in a file.
+    fn plain(&self, name: &str) -> String {
+        let read = Command::new("age")
+            .args(["-d", "-i", "key"])
+            .arg(self.path("config/connections").join(format!("{name}.age")))
+            .current_dir(self.0.path())
+            .output()
+            .unwrap();
+        // It warns that the key isn't safe against quantum computers.
+        good(&read);
+        text(&read.stdout)
     }
 
     /// Makes a file by hand, for the user's own key.
@@ -175,25 +192,31 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     let mut terminal = home.terminal(&["connection", "edit", "shop"]);
     terminal.answer("Passphrase", PASSPHRASE);
     for (question, answer) in [
+        ("Is all of this right?", "y"),
         ("Database", ""),
         ("Host [db.example.com]:", "db2.example.com"),
         ("Port [5433]:", "-"),
         ("Name of the database [shop]:", ""),
         ("User [app]:", ""),
-        ("Password for app at db2.example.com (empty keeps", ""),
+        ("Password for app at db2.example.com (Enter keeps", ""),
         ("TLS", "prefer"),
         ("File with certificates", "-"),
         ("Your own access", ""),
         ("AI agents see", ""),
         ("Another user", "robot"),
-        ("Password for robot at db2.example.com (can be empty)", ""),
+        (
+            "Password for robot at db2.example.com (Enter or `-` for none)",
+            "",
+        ),
         ("Production", "no"),
     ] {
         terminal.answer(question, answer);
     }
     let (status, seen) = terminal.end();
     assert!(
-        status.success() && seen.contains("Changed `shop`"),
+        status.success()
+            && seen.contains("Changed `shop`: host, port, tls, ca-file, production, agent-login.")
+            && seen.contains("The password was kept. The password for AI agents was removed."),
         "{seen}"
     );
     let seen = show();
@@ -412,6 +435,9 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
 
     let own = home.path("key.pub").display().to_string();
     assert!(bad(&unshare(&own)).contains("your own key"));
+    // As in `--key=~/server.pub`, which a shell leaves alone.
+    let mut command = home.command(&["connection", "share", "shop", "--yes", "--key=~/server.pub"]);
+    good(&command.env("HOME", home.0.path()).output().unwrap());
     let private = home.path("server").display().to_string();
     assert!(bad(&share(&private)).contains("this is a private key"));
     assert!(bad(&share("nowhere.pub")).contains("cannot read the file with the public key"));
@@ -548,7 +574,7 @@ fn a_restored_file_does_not_get_the_new_password_without_a_yes() {
 
     for answer in ["", "n"] {
         let mut terminal = home.terminal(&edit);
-        terminal.answer("Is each of them right?", answer);
+        terminal.answer("Is all of this right?", answer);
         let (status, seen) = terminal.end();
         assert!(!status.success(), "{seen}");
         assert!(!seen.contains("Database"), "{seen}");
@@ -564,7 +590,7 @@ fn a_restored_file_does_not_get_the_new_password_without_a_yes() {
     }
     // With a yes it goes on, and without others there is no question.
     let mut terminal = home.terminal(&edit);
-    terminal.answer("Is each of them right?", "y");
+    terminal.answer("Is all of this right?", "y");
     terminal.wait_for("Database");
     terminal.press(CTRL_C);
     terminal.end();
@@ -581,23 +607,328 @@ fn editing_shows_values_that_it_does_not_ask_for() {
     good(&home.add(
         "shop",
         "kind = \"postgres\"\nagents = \"none\"\nca-file = \"/evil.pem\"\n\
-         options.hostaddr = \"hunter2\"\nssh.host = \"jump.example.com\"\n\
-         agent-login.user = \"reader\"",
+         options.hostaddr = \"hunter2\"\nssh.host = \"jump.example.com\"",
     ));
     let mut terminal = home.terminal(&["connection", "edit", "shop"]);
-    terminal.wait_for("Database (");
-    terminal.press(CTRL_C);
-    let (_, seen) = terminal.end();
-    let before = &seen[..seen.find("Database (").unwrap()];
+    terminal.answer("Is all of this right?", "");
+    let (status, seen) = terminal.end();
+    assert!(!status.success() && !seen.contains("Database ("), "{seen}");
+    let before = &seen[..seen.find("Is all of this right?").unwrap()];
     for expected in [
         "ca-file = \"/evil.pem\"",
         "ssh.host = \"jump.example.com\"",
-        "agent-login.user = \"reader\"",
         "\"hostaddr\"",
+        // The way out has to lead somewhere.
+        "`querent connection edit shop --stdin`",
     ] {
         assert!(before.contains(expected), "{expected}: {seen}");
     }
     assert!(!seen.contains("hunter2"), "{seen}");
+    // Each of them decides where the password goes.
+    for value in ["ssh.host = \"x\"", "options.x = \"y\"", "ca-file = \"/x\""] {
+        good(&home.run(&["connection", "remove", "shop", "--yes"]));
+        good(&home.add("shop", &format!("kind = \"demo\"\n{value}")));
+        let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+        terminal.answer("Is all of this right?", "n");
+        assert!(!terminal.end().0.success());
+    }
+}
+
+/// Answers all questions for a PostgreSQL server with Enter, except these.
+fn edit(home: &Home, name: &str, answers: &[(&str, &str)]) -> String {
+    let mut terminal = home.terminal(&["connection", "edit", name]);
+    for question in [
+        "Database (",
+        "Host",
+        "Port",
+        "Name of the database",
+        "User",
+        "Password for app",
+        "TLS",
+        "Your own access",
+        "AI agents see",
+        "Another user",
+        "Password for reader",
+        "Production",
+    ] {
+        let answer = answers.iter().find(|(at, _)| question.starts_with(at));
+        terminal.answer(question, answer.map_or("", |(_, answer)| answer));
+    }
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    assert!(!seen.contains("hunter"), "{seen}");
+    seen
+}
+
+#[test]
+fn a_dash_removes_a_password_and_edit_tells_what_became_of_each() {
+    let home = Home::new("");
+    good(&home.add(
+        "shop",
+        "kind = \"postgres\"\nhost = \"db\"\nuser = \"app\"\npassword = \"hunter2\"\n\
+         agent-login = { user = \"reader\", password = \"hunter3\" }",
+    ));
+    let seen = edit(&home, "shop", &[("Port", "5433")]);
+    assert!(seen.contains("`-` removes it"), "{seen}");
+    assert!(
+        seen.contains("The password was kept. The password for AI agents was kept."),
+        "{seen}"
+    );
+    let seen = edit(
+        &home,
+        "shop",
+        &[
+            ("Password for app", "-"),
+            ("Password for reader", "hunter4"),
+        ],
+    );
+    assert!(
+        seen.contains("The password was removed. The password for AI agents was changed."),
+        "{seen}"
+    );
+    let plain = home.plain("shop");
+    assert!(
+        plain.contains("hunter4") && plain.matches("password").count() == 1,
+        "{plain}"
+    );
+    let seen = edit(&home, "shop", &[("Password for app", "hunter5")]);
+    assert!(seen.contains("The password was added."), "{seen}");
+}
+
+#[test]
+fn nobody_answers_questions_for_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new(PASSPHRASE);
+    good(&home.add("shop", "kind = \"demo\""));
+    let folder = home.path("config/connections");
+    let refused = |arguments: &[&str], expected: &str| {
+        let (status, seen) = home.terminal(&[&["connection"], arguments].concat()).end();
+        assert!(!status.success() && seen.contains(expected), "{seen}");
+        assert!(
+            !seen.contains("Database") && !seen.contains("Passphrase"),
+            "{seen}"
+        );
+    };
+    refused(&["add", "my shop"], "a name has only");
+    refused(&["add", "shop"], "already a connection");
+    refused(&["rename", "shop", "a b"], "a name has only");
+    refused(&["rename", "shop", "shop"], "already a connection");
+    let close = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    close(0o500);
+    refused(&["add", "new"], "cannot write into the folder");
+    let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+    terminal.answer("Passphrase", PASSPHRASE);
+    let (_, seen) = terminal.end();
+    assert!(seen.contains("cannot write into the folder"), "{seen}");
+    assert!(!seen.contains("Database"), "{seen}");
+    close(0o777);
+    refused(&["add", "new"], "other users can write to");
+    close(0o700);
+
+    let mut terminal = home.terminal(&["connection", "add", "lite"]);
+    terminal.answer("Database", "sqlite");
+    terminal.answer("File:", "");
+    terminal.answer("needs an answer", "-");
+    terminal.answer("needs an answer", "shop.db");
+    terminal.wait_for("Your own access");
+    terminal.press(CTRL_C);
+    terminal.end();
+}
+
+#[test]
+fn a_text_replaces_a_connection_and_keeps_what_it_cannot_know() {
+    let home = Home::new("");
+    let server = home.key("server", "");
+    good(&home.add(
+        "shop",
+        "kind = \"postgres\"\nhost = \"db\"\nport = 1\nuser = \"app\"\npassword = \"hunter2\"\n\
+         options = { application_name = \"x\", sslpassword = \"hunter3\" }",
+    ));
+    good(&home.run(&["connection", "share", "shop", "--yes", "--key", &server]));
+    let edit = |toml: &str, yes: bool| {
+        let arguments = ["connection", "edit", "shop", "--stdin", "--yes"];
+        home.run_with(&arguments[..4 + usize::from(yes)], toml)
+    };
+    // The way of a user: change what `show` prints.
+    let shown = text(&home.run(&["connection", "show", "shop"]).stdout);
+    let wanted = shown.replace("port = 1\n", "") + "\n[ssh]\nhost = \"jump\"\n";
+    let error = bad(&edit(&wanted, false));
+    assert!(
+        error.contains("Say --yes") && error.contains("\"server\"") && error.contains("sslpass"),
+        "{error}"
+    );
+    let printed = good(&edit(&wanted, true));
+    assert!(printed.contains("Changed `shop`: port, ssh."), "{printed}");
+    assert!(
+        printed.contains(
+            "doesn't mention it: the password, the option \"application_name\", the option \"sslpassword\""
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains("hunter"), "{printed}");
+    let plain = home.plain("shop");
+    for expected in ["hunter2", "hunter3", "jump", "\"x\""] {
+        assert!(plain.contains(expected), "{expected}: {plain}");
+    }
+    assert_eq!(plain.matches("ssh-ed25519").count(), 2, "{plain}");
+    assert!(!plain.contains("port"), "{plain}");
+    assert!(good(&edit(&plain, true)).contains("Nothing has changed"));
+
+    good(&edit(
+        "kind = \"postgres\"\npassword = \"\"\noptions.sslpassword = \"\"",
+        true,
+    ));
+    let plain = home.plain("shop");
+    assert!(
+        !plain.contains("hunter") && plain.contains("application_name"),
+        "{plain}"
+    );
+    for (toml, expected) in [
+        ("kind = \"demo\"\nname = \"x\"", "not `shop`"),
+        (
+            "kind = \"demo\"\nuser = \"ap\\u001B[Dp\"",
+            "`user` contains a control",
+        ),
+        ("kind = hunter2", "line 1"),
+    ] {
+        let error = bad(&edit(toml, true));
+        assert!(error.contains(expected), "{error}");
+    }
+    let own = fs::read_to_string(home.path("key.pub")).unwrap();
+    let toml = format!("kind = \"demo\"\nreaders = [\"{}\"]", own.trim());
+    assert!(bad(&edit(&toml, true)).contains("who can open"));
+    assert_eq!(home.plain("shop"), plain);
+}
+
+/// Stdin holds the text, so the passphrase comes from the terminal itself.
+#[test]
+fn a_locked_connection_can_be_replaced_too() {
+    let home = Home::new(PASSPHRASE);
+    good(&home.add("shop", "kind = \"demo\""));
+    let program = env!("CARGO_BIN_EXE_querent");
+    let script = format!(
+        "printf 'kind = \"demo\"\\nproduction = true' | {program} connection edit shop --stdin"
+    );
+    let mut terminal = Terminal::start(home.command_of("sh", &["-c", &script]));
+    terminal.answer("Passphrase", PASSPHRASE);
+    let (status, seen) = terminal.end();
+    assert!(
+        status.success() && seen.contains("Changed `shop`: production."),
+        "{seen}"
+    );
+}
+
+#[test]
+fn keys_that_are_no_text_do_not_end_up_in_a_value() {
+    let home = Home::new("");
+    let mut terminal = home.terminal(&["connection", "add", "shop"]);
+    for (question, answer) in [
+        ("Database", ""),
+        ("Host", "d\u{1b}[Db"),
+        ("arrow key. Please type it again", "db"),
+        ("Port", ""),
+        ("Name of the database", "x\u{1b}[A"),
+        ("arrow key. Please type it again", "orders"),
+    ] {
+        terminal.answer(question, answer);
+    }
+    terminal.wait_for("User");
+    terminal.press(b"b\xfccher\n");
+    terminal.answer("not UTF-8 text", "app");
+    terminal.wait_for("Password for app");
+    terminal.press(b"b\xfccher\n");
+    terminal.answer("not UTF-8 text", "hunter2");
+    for question in ["TLS", "Your own", "AI agents", "Another user", "Production"] {
+        terminal.answer(question, "");
+    }
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    let plain = home.plain("shop");
+    for expected in ["\"orders\"", "\"app\"", "\"hunter2\""] {
+        assert!(plain.contains(expected), "{plain}");
+    }
+    let error = bad(&home.add("x", "kind = \"demo\"\nssh.host = \"a\\u0007\""));
+    assert!(error.contains("`ssh.host` contains a control"), "{error}");
+}
+
+#[test]
+fn another_kind_of_database_starts_without_the_old_values() {
+    let home = Home::new("");
+    good(&home.add(
+        "shop",
+        "kind = \"postgres\"\nhost = \"db\"\ndatabase = \"orders\"\npassword = \"hunter2\"\n\
+         tls = \"verify-full\"\nca-file = \"/x.pem\"\nssh.host = \"jump\"\noptions.a = \"b\"",
+    ));
+    let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+    for (question, answer) in [
+        ("Is all of this right?", "y"),
+        ("Database", "sqlite"),
+        ("File: ", "/shop.db"),
+        ("Your own", ""),
+        ("AI agents", ""),
+        ("Production", ""),
+    ] {
+        terminal.answer(question, answer);
+    }
+    let (status, seen) = terminal.end();
+    assert!(
+        status.success() && seen.contains("The password was removed."),
+        "{seen}"
+    );
+    let plain = home.plain("shop");
+    for old in ["orders", "hunter2", "verify", "x.pem", "jump", "options"] {
+        assert!(!plain.contains(old), "{old}: {plain}");
+    }
+}
+
+#[test]
+fn the_time_of_a_test_is_not_the_time_of_typing() {
+    let home = Home::new(PASSPHRASE);
+    good(&home.add("shop", "kind = \"demo\""));
+    let mut terminal = home.terminal(&["connection", "test", "shop"]);
+    terminal.wait_for("Passphrase");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    terminal.answer("Passphrase", PASSPHRASE);
+    let (_, seen) = terminal.end();
+    let time = seen.split("Connected to `shop` in ").nth(1).unwrap();
+    let time: u32 = time.split(' ').next().unwrap().parse().unwrap();
+    assert!(time < 3000, "{seen}");
+}
+
+#[test]
+fn the_end_of_the_input_is_explained_at_a_hidden_question_too() {
+    let home = Home::new(PASSPHRASE);
+    good(&home.add("shop", "kind = \"demo\""));
+    let mut terminal = home.terminal(&["connection", "show", "shop"]);
+    terminal.wait_for("Passphrase");
+    terminal.press(b"\x04");
+    let (status, seen) = terminal.end();
+    assert!(
+        !status.success() && seen.contains("the input has ended, nothing was changed"),
+        "{seen}"
+    );
+}
+
+/// `querent connection edit shop > log` must not ask about something that only the log shows.
+#[test]
+fn a_question_stands_next_to_what_it_is_about() {
+    let home = Home::new("");
+    let [one, two] = ["one", "two"].map(|name| home.key(name, ""));
+    good(&home.add("shop", "kind = \"demo\""));
+    good(&home.run(&["connection", "share", "shop", "--yes", "--key", &one]));
+    let share = format!("share shop --key {two}");
+    for (command, question) in [
+        ("edit shop", "all of this right?"),
+        (&*share, "with its passwords?"),
+    ] {
+        let program = env!("CARGO_BIN_EXE_querent");
+        let script = format!("{program} connection {command} > log");
+        let mut terminal = Terminal::start(home.command_of("sh", &["-c", &script]));
+        terminal.answer(question, "n");
+        let (_, seen) = terminal.end();
+        assert!(seen.contains("\"one\""), "{seen}");
+    }
 }
 
 #[test]
@@ -660,6 +991,19 @@ fn removing_asks_first_and_leaves_what_a_link_points_to() {
     let (status, seen) = terminal.end();
     assert!(status.success() && seen.contains("still there"), "{seen}");
     assert!(target.exists() && fs::symlink_metadata(&file).is_err());
+    // The whole path, wherever the link was. Of nothing, nothing is left.
+    let folder = home.0.path().canonicalize().unwrap();
+    for (link, expected) in [
+        ("../../dotfile", Some(folder.join("dotfile"))),
+        ("../../nowhere", None),
+    ] {
+        std::os::unix::fs::symlink(link, &file).unwrap();
+        let removed = good(&home.run(&["connection", "remove", "shop", "--yes"]));
+        match expected {
+            Some(path) => assert!(removed.contains(&*path.to_string_lossy()), "{removed}"),
+            None => assert_eq!(removed, "Removed `shop`.\n"),
+        }
+    }
     for name in ["shop", "../x", ""] {
         bad(&home.run(&["connection", "remove", name, "--yes"]));
     }

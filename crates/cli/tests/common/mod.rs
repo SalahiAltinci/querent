@@ -52,9 +52,14 @@ impl Terminal {
             .stdin(theirs.try_clone().unwrap())
             .stdout(theirs.try_clone().unwrap())
             .stderr(theirs);
-        // SAFETY: both calls are safe between fork and exec, and stdin is the terminal by then.
+        // SAFETY: all calls are safe between fork and exec, and stdin is the terminal by then.
         unsafe {
             command.pre_exec(|| {
+                // A script or a service can have started the tests with these ignored, and
+                // programs inherit that.
+                for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }

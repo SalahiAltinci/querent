@@ -4,6 +4,7 @@
 //! can't do it for them, and they ask for the passphrase of the SSH key again each time. Only
 //! `list` and `test` ask the engine, because they are about what it can use.
 
+mod changes;
 mod questions;
 mod shown;
 
@@ -11,15 +12,14 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
-    time::Instant,
 };
 
-use querent_core::{ProfileStore, Secret, StoreError, paths};
+use querent_core::{Profile, ProfileStore, StoreError, paths};
 use querent_protocol::{
     ClientError,
     methods::{Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams},
 };
-use querent_vault::{ConnectionFile, PublicKey, Vault};
+use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
 
 use crate::{
     Failure,
@@ -47,7 +47,17 @@ enum Command {
         stdin: bool,
     },
     /// Change a connection, starting from its present values
-    Edit { name: String },
+    Edit {
+        name: String,
+        /// Replace the connection with the TOML from stdin. It can be the output of `show`, with
+        /// changes. Passwords and options that it doesn't mention stay as they are, and so do
+        /// the SSH keys that open it
+        #[arg(long)]
+        stdin: bool,
+        /// Don't ask whether the old values are right
+        #[arg(long, requires = "stdin")]
+        yes: bool,
+    },
     /// Print a connection as TOML, without its passwords
     Show { name: String },
     /// Give a connection another name
@@ -87,7 +97,8 @@ pub fn run(args: Args) -> Result<(), Failure> {
     match args.command {
         Command::List => list(),
         Command::Add { name, stdin } => add(&vault, &name, stdin),
-        Command::Edit { name } => edit(&vault, &name),
+        Command::Edit { name, stdin, yes } if stdin => replace(&vault, &name, yes),
+        Command::Edit { name, .. } => edit(&vault, &name),
         Command::Show { name } => show(&vault, &name),
         Command::Rename { old, new } => rename(&vault, &old, &new),
         Command::Remove { name, yes } => remove(&vault, &name, yes),
@@ -158,12 +169,7 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     let own = vault.own_key()?;
     vault.check_writable(None)?;
     let (profile, readers) = if from_stdin {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text)?;
-        let content = querent_vault::parse(Secret::new(text).expose().as_bytes())?;
-        if let Some(inside) = content.name.filter(|inside| inside != name) {
-            return Err(format!("`name` is `{inside}` in this text, not `{name}`").into());
-        }
+        let content = read_stdin(name)?;
         (content.profile, content.readers)
     } else if terminal::can_ask() {
         (questions::ask(None)?, Vec::new())
@@ -174,7 +180,7 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     let readers = vault.create(name, &profile, readers)?;
     out!("Added `{name}`.")?;
     if readers.len() > 1 {
-        print_readers(name, &readers, &own.public)?;
+        out!("{}", list_readers(name, &readers, &own.public))?;
     }
     if !own.has_passphrase {
         let key = paths::ssh_key()?;
@@ -189,43 +195,115 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
 
 fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
     if !terminal::can_ask() {
-        return Err("run this in a terminal, it has to ask for the values".into());
+        return Err("run this in a terminal, or use --stdin to read the connection as TOML".into());
     }
     let mut file = read_for_writing(vault, name)?;
     vault.check_readers(name, &file)?;
     vault.check_writable(Some(&file))?;
-    // Before anything is typed. Whoever can write into the folder could have made this file, or
-    // brought back an old one, so that a new password reaches a key that shouldn't have it.
-    let own = vault.own_key()?.public;
-    if file.readers.len() > 1 {
-        print_readers(name, &file.readers, &own)?;
-        note!(
-            "All of them will read what you enter. If you have taken `{name}` away from one of \
-             them before, somebody has brought back an old file."
-        );
-        if !terminal::confirm("Is each of them right?")? {
+    questions::check_unasked(&file.profile).map_err(|error| {
+        format!("{error}. `querent connection edit {name} --stdin` can correct it")
+    })?;
+    if let Some(origin) = doubts(vault, name, &file)? {
+        note!("{origin}");
+        if !terminal::confirm("Is all of this right?")? {
             return Err(format!(
                 "nothing was changed. `querent connection unshare {name} --key <fingerprint>` \
-                 takes it away from a key"
+                 takes the connection away from a key, and `querent connection edit {name} \
+                 --stdin` replaces the other values"
             )
             .into());
         }
     }
-    if let Some(values) = shown::without_question(&file.profile) {
-        note!(
-            "These values are set too. `add --stdin` can write a connection with others:\n{values}"
-        );
-    }
     let profile = questions::ask(Some(&file.profile))?;
     questions::check(&profile)?;
-    if profile == file.profile {
+    let old = std::mem::replace(&mut file.profile, profile);
+    if old == file.profile {
         out!("Nothing has changed.")?;
         return Ok(());
     }
-    file.profile = profile;
     vault.update(name, &file)?;
-    out!("Changed `{name}`. Open sessions go on as before.")?;
+    print_changes(name, &old, &file.profile)
+}
+
+/// `edit --stdin`
+fn replace(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
+    let mut content = read_stdin(name)?;
+    let mut file = read_for_writing(vault, name)?;
+    vault.check_readers(name, &file)?;
+    let same_readers = content.readers.len() == file.readers.len()
+        && content.readers.iter().all(|key| file.readers.contains(key));
+    if !content.readers.is_empty() && !same_readers {
+        return Err(
+            "this doesn't change who can open the connection. Leave out `readers`, and use \
+             `querent connection share` and `unshare`"
+                .into(),
+        );
+    }
+    let kept = changes::keep_secrets(&file.profile, &mut content.profile);
+    questions::check(&content.profile)?;
+    if !yes && let Some(origin) = doubts(vault, name, &file)? {
+        note!("{origin}");
+        return Err("nothing was changed. Say --yes if all of this is right".into());
+    }
+    let old = std::mem::replace(&mut file.profile, content.profile);
+    if old == file.profile {
+        out!("Nothing has changed.")?;
+        return Ok(());
+    }
+    vault.update(name, &file)?;
+    print_changes(name, &old, &file.profile)?;
+    if !kept.is_empty() {
+        out!(
+            "Kept, because the text doesn't mention it: {}. An empty text removes a value, as in \
+             `password = \"\"`.",
+            kept.join(", ")
+        )?;
+    }
     Ok(())
+}
+
+/// Shows what somebody else could have put into the file. Whoever can write into the folder
+/// could have made it, or brought back an old one, so that a new password reaches a key or a
+/// server that shouldn't have it. `None` when there is nothing like that.
+fn doubts(vault: &Vault, name: &str, file: &ConnectionFile) -> Result<Option<String>, Failure> {
+    let mut parts = Vec::new();
+    if file.readers.len() > 1 {
+        parts.push(format!(
+            "{}\nAll of them can read what is written now. If you have taken `{name}` away from one of \
+             them before, somebody has brought back an old file.",
+            list_readers(name, &file.readers, &vault.own_key()?.public)
+        ));
+    }
+    if let Some(values) = shown::without_question(&file.profile) {
+        parts.push(format!(
+            "These values have a say in where the password goes:\n{values}\n`querent connection \
+             edit {name} --stdin` changes those that have no question."
+        ));
+    }
+    Ok((!parts.is_empty()).then(|| parts.join("\n")))
+}
+
+fn print_changes(name: &str, old: &Profile, new: &Profile) -> Result<(), Failure> {
+    let changed = changes::changed(old, new).join(", ");
+    let what = if changed.is_empty() { "" } else { ": " };
+    out!("Changed `{name}`{what}{changed}. Open sessions go on as before.")?;
+    let passwords = changes::passwords(old, new);
+    if !passwords.is_empty() {
+        out!("{passwords}")?;
+    }
+    Ok(())
+}
+
+/// A connection as TOML from stdin.
+fn read_stdin(name: &str) -> Result<Content, Failure> {
+    // The allocator wipes it.
+    let mut text = Vec::new();
+    io::stdin().read_to_end(&mut text)?;
+    let content = querent_vault::parse(&text)?;
+    if let Some(inside) = content.name.as_deref().filter(|inside| *inside != name) {
+        return Err(format!("`name` is `{inside}` in this text, not `{name}`").into());
+    }
+    Ok(content)
 }
 
 fn show(vault: &Vault, name: &str) -> Result<(), Failure> {
@@ -288,12 +366,12 @@ fn share(vault: &Vault, name: &str, key: &str, yes: bool) -> Result<(), Failure>
     let own = vault.own_key()?.public;
     if file.readers.contains(&key) {
         out!("This key opens `{name}` already.")?;
-        return print_readers(name, &file.readers, &own);
+        return Ok(out!("{}", list_readers(name, &file.readers, &own))?);
     }
     let added = describe_key(&key, &own);
     note!("`{name}` is:\n{}", shown::summary(&file.profile));
     if !yes {
-        print_readers(name, &file.readers, &own)?;
+        note!("{}", list_readers(name, &file.readers, &own));
         if !terminal::can_ask() {
             return Err("this hands out the passwords in it. Say --yes to do it".into());
         }
@@ -305,7 +383,7 @@ fn share(vault: &Vault, name: &str, key: &str, yes: bool) -> Result<(), Failure>
     file.readers.push(key);
     vault.update(name, &file)?;
     out!("Shared `{name}` with {added}.")?;
-    print_readers(name, &file.readers, &own)
+    Ok(out!("{}", list_readers(name, &file.readers, &own))?)
 }
 
 fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
@@ -333,7 +411,7 @@ fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
     let removed = file.readers.remove(at);
     vault.update(name, &file)?;
     out!("Took `{name}` away from {}.", describe_key(&removed, &own))?;
-    print_readers(name, &file.readers, &own)?;
+    out!("{}", list_readers(name, &file.readers, &own))?;
     note!(
         "\nOld copies of the file still open with that key, for example in a backup or a Git \
          history.\nChange the password in the database, then tell Querent with `querent \
@@ -345,19 +423,18 @@ fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
 fn test(name: String) -> Result<(), Failure> {
     block_on(async {
         let client = client::connect().await?;
-        let started = Instant::now();
         let params = OpenParams {
             connection: name.clone(),
         };
-        let session = client::request::<Open>(&client, params)
+        let (opened, elapsed) = client::timed_request::<Open>(&client, params)
             .await
             .map_err(|error| match error.downcast::<ClientError>() {
                 // With the hints of the database.
                 Ok(error) => describe(*error, ""),
                 Err(other) => other,
-            })?
-            .session;
-        let elapsed = started.elapsed().as_millis();
+            })?;
+        let elapsed = elapsed.as_millis();
+        let session = opened.session;
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
         out!("Connected to `{name}` in {elapsed} ms.")?;
@@ -381,7 +458,7 @@ fn read_for_writing(vault: &Vault, name: &str) -> Result<ConnectionFile, Failure
 /// Does something that needs the private key. If it is locked, asks for its passphrase.
 fn with_key<T>(vault: &Vault, work: impl Fn() -> Result<T, StoreError>) -> Result<T, Failure> {
     match work() {
-        Err(StoreError::Locked) if terminal::can_ask() => {}
+        Err(StoreError::Locked) if terminal::can_ask_secret() => {}
         Err(StoreError::Locked) => {
             return Err(
                 "the SSH key is locked. Run this in a terminal, it has to ask for the passphrase"
@@ -410,12 +487,14 @@ fn unlock(vault: &Vault) -> Result<(), Failure> {
     }
 }
 
-fn print_readers(name: &str, readers: &[PublicKey], own: &PublicKey) -> Result<(), Failure> {
-    out!("These SSH keys open `{name}`:")?;
-    for reader in readers {
-        out!("  {}", describe_key(reader, own))?;
-    }
-    Ok(())
+fn list_readers(name: &str, readers: &[PublicKey], own: &PublicKey) -> String {
+    let mut lines = vec![format!("These SSH keys open `{name}`:")];
+    lines.extend(
+        readers
+            .iter()
+            .map(|reader| format!("  {}", describe_key(reader, own))),
+    );
+    lines.join("\n")
 }
 
 /// Whoever made the key has chosen its comment. So the comment comes last and in quotes, where it
@@ -439,7 +518,8 @@ fn public_key(key_or_file: &str) -> Result<PublicKey, Failure> {
         return Ok(PublicKey::parse(key_or_file)?);
     }
     let mut text = String::new();
-    File::open(key_or_file)
+    absolute(key_or_file)
+        .and_then(File::open)
         .and_then(|file| file.take(64 * 1024).read_to_string(&mut text))
         .map_err(|error| format!("cannot read the file with the public key: {error}"))?;
     let mut lines = text

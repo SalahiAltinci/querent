@@ -1,5 +1,7 @@
 //! What the commands share that talk to the engine.
 
+use std::time::{Duration, Instant};
+
 use querent_protocol::{
     Client, ClientError, ClientKind, Connector, Method, code, methods::Unlock,
     methods::UnlockParams,
@@ -32,13 +34,28 @@ pub async fn request<M: Method>(client: &Client, params: M::Params) -> Result<M:
 where
     M::Params: Clone,
 {
-    match client.request::<M>(params.clone())?.await {
-        Err(ClientError::Rpc(error)) if error.code == code::LOCKED && terminal::can_ask() => {
-            unlock(client).await?;
-            Ok(client.request::<M>(params)?.await?)
-        }
-        result => Ok(result?),
+    Ok(timed_request::<M>(client, params).await?.0)
+}
+
+/// Also tells how long the engine took, without the person who typed the passphrase.
+pub async fn timed_request<M: Method>(
+    client: &Client,
+    params: M::Params,
+) -> Result<(M::Result, Duration), Failure>
+where
+    M::Params: Clone,
+{
+    let mut started = Instant::now();
+    let mut result = client.request::<M>(params.clone())?.await;
+    if let Err(ClientError::Rpc(error)) = &result
+        && error.code == code::LOCKED
+        && terminal::can_ask_secret()
+    {
+        unlock(client).await?;
+        started = Instant::now();
+        result = client.request::<M>(params)?.await;
     }
+    Ok((result?, started.elapsed()))
 }
 
 /// Asks for the passphrase up to three times.

@@ -15,6 +15,8 @@ use std::{
 use libc::{c_int, sigaction, termios};
 use querent_core::Secret;
 
+use crate::terminal::{NOT_UTF8, end_of_input};
+
 /// The terminal while it doesn't show what is typed. It is back to normal when this is dropped,
 /// and also when a signal ends the program.
 pub struct Hidden {
@@ -74,6 +76,17 @@ impl Hidden {
 
     /// Asks one question. Between two of them the terminal stays hidden.
     pub fn ask(&mut self, question: &str) -> io::Result<Secret> {
+        loop {
+            let answer = self.ask_once(question)?;
+            // `rpassword` puts this in the place of what isn't UTF-8.
+            if !answer.expose().contains(char::REPLACEMENT_CHARACTER) {
+                return Ok(answer);
+            }
+            self.say(NOT_UTF8)?;
+        }
+    }
+
+    fn ask_once(&mut self, question: &str) -> io::Result<Secret> {
         self.hide()?;
         self.terminal.write_all(question.as_bytes())?;
         let config = rpassword::ConfigBuilder::new()
@@ -82,7 +95,10 @@ impl Hidden {
             .build();
         let answer = rpassword::read_password_with_config(config).map(Secret::new);
         self.terminal.write_all(b"\n")?;
-        answer
+        answer.map_err(|error| match error.kind() {
+            ErrorKind::UnexpectedEof => end_of_input(),
+            _ => error,
+        })
     }
 
     pub fn say(&mut self, line: &str) -> io::Result<()> {
