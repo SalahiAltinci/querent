@@ -9,6 +9,7 @@ mod hidden;
 mod interrupt;
 mod lsp;
 mod mcp;
+mod memory;
 mod run;
 mod terminal;
 
@@ -48,7 +49,32 @@ enum Command {
 type Failure = Box<dyn std::error::Error>;
 
 fn main() -> ExitCode {
-    let result = match Arguments::parse().command {
+    let command = Arguments::parse().command;
+    let result = prepare(&command).and_then(|()| run_command(command));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // The text can quote a database, which may contain anything.
+            terminal::note!("querent: {}", terminal::printable_lines(&error.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Before a password or a passphrase is in memory.
+fn prepare(command: &Command) -> Result<(), Failure> {
+    match command {
+        Command::Run(_) | Command::Connection(_) | Command::Unlock | Command::Engine(_) => {
+            memory::forbid_core_dumps()
+                .map_err(|error| format!("cannot turn off core dumps: {error}").into())
+        }
+        // They only pass messages on, and those have no secrets of Querent in them.
+        Command::Status | Command::Stop | Command::Lsp | Command::Mcp(_) => Ok(()),
+    }
+}
+
+fn run_command(command: Command) -> Result<(), Failure> {
+    match command {
         Command::Run(args) => run::run(args),
         Command::Connection(args) => connection::run(args),
         Command::Unlock => control::unlock(),
@@ -57,13 +83,5 @@ fn main() -> ExitCode {
         Command::Lsp => lsp::run(),
         Command::Mcp(args) => mcp::run(args),
         Command::Engine(args) => engine::run(args),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            // The text can quote a database, which may contain anything.
-            terminal::note!("querent: {}", terminal::printable_lines(&error.to_string()));
-            ExitCode::FAILURE
-        }
     }
 }
