@@ -1,0 +1,358 @@
+//! Connection profiles: how to reach a database and who may do what there.
+
+use std::{collections::BTreeMap, fmt, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Secret, secret::serialize_exposed};
+
+/// Everything needed to reach one database, except its name, which belongs to the store.
+///
+/// It can be read from a connection file but not written with `Serialize`, because it holds
+/// passwords. [`Profile::expose`] is the explicit way.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Profile {
+    pub kind: DatabaseKind,
+    /// A host name or address, or a path beginning with `/` for a Unix socket.
+    pub host: Option<String>,
+    /// `None` means the usual port, see [`DatabaseKind::default_port`].
+    pub port: Option<u16>,
+    /// The database on the server, or the path of a SQLite file.
+    pub database: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<Secret>,
+    #[serde(default)]
+    pub tls: TlsMode,
+    /// Certificates to trust instead of those of the system.
+    pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub access: Access,
+    #[serde(default)]
+    pub agents: AgentAccess,
+    /// A statement that may write needs a confirmation from the user.
+    #[serde(default)]
+    pub production: bool,
+    /// Another user for agents, so that the database can limit them too.
+    pub agent_login: Option<Login>,
+    pub ssh: Option<SshTunnel>,
+    /// Settings that only one driver knows.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+}
+
+/// A user and password that only work together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Login {
+    pub user: String,
+    #[serde(serialize_with = "serialize_exposed_option", default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<Secret>,
+}
+
+/// A machine to go through on the way to the database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SshTunnel {
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DatabaseKind {
+    Postgres,
+    Oracle,
+    Mysql,
+    Sqlite,
+    Redis,
+    Demo,
+}
+
+/// As in `psql`: what `sslmode` means there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsMode {
+    Disable,
+    #[default]
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+/// What the user's own sessions may do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Access {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+/// What agents may see.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentAccess {
+    None,
+    #[default]
+    Schema,
+    Rows,
+}
+
+impl DatabaseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Oracle => "oracle",
+            Self::Mysql => "mysql",
+            Self::Sqlite => "sqlite",
+            Self::Redis => "redis",
+            Self::Demo => "demo",
+        }
+    }
+
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Postgres => Some(5432),
+            Self::Oracle => Some(1521),
+            Self::Mysql => Some(3306),
+            Self::Redis => Some(6379),
+            Self::Sqlite | Self::Demo => None,
+        }
+    }
+}
+
+impl fmt::Display for DatabaseKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Profile {
+    /// A profile with every other value at its default.
+    pub fn new(kind: DatabaseKind) -> Self {
+        Self {
+            kind,
+            host: None,
+            port: None,
+            database: None,
+            user: None,
+            password: None,
+            tls: TlsMode::default(),
+            ca_file: None,
+            access: Access::default(),
+            agents: AgentAccess::default(),
+            production: false,
+            agent_login: None,
+            ssh: None,
+            options: BTreeMap::new(),
+        }
+    }
+
+    /// For writing a connection file: a view that serializes the passwords too.
+    pub fn expose(&self) -> ExposedProfile<'_> {
+        // Without `..`, a new field can't be forgotten here.
+        let Self {
+            kind,
+            host,
+            port,
+            database,
+            user,
+            password,
+            tls,
+            ca_file,
+            access,
+            agents,
+            production,
+            agent_login,
+            ssh,
+            options,
+        } = self;
+        ExposedProfile {
+            kind: *kind,
+            host: host.as_deref(),
+            port: *port,
+            database: database.as_deref(),
+            user: user.as_deref(),
+            password: password.as_ref(),
+            tls: *tls,
+            ca_file: ca_file.as_ref(),
+            access: *access,
+            agents: *agents,
+            production: *production,
+            agent_login: agent_login.as_ref(),
+            ssh: ssh.as_ref(),
+            options,
+        }
+    }
+}
+
+/// See [`Profile::expose`].
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ExposedProfile<'a> {
+    kind: DatabaseKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<&'a str>,
+    #[serde(serialize_with = "serialize_exposed_option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<&'a Secret>,
+    tls: TlsMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_file: Option<&'a PathBuf>,
+    access: Access,
+    agents: AgentAccess,
+    production: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_login: Option<&'a Login>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh: Option<&'a SshTunnel>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    options: &'a BTreeMap<String, String>,
+}
+
+fn serialize_exposed_option<S: serde::Serializer>(
+    secret: &Option<impl std::borrow::Borrow<Secret>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match secret {
+        Some(secret) => serialize_exposed(secret.borrow(), serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Where profiles come from. The calls may read files and do slow cryptography, so the engine
+/// makes them on a thread of their own.
+pub trait ProfileStore: Send + Sync {
+    /// All names in order. Works while the key is locked.
+    fn names(&self) -> Result<Vec<String>, StoreError>;
+
+    fn load(&self, name: &str) -> Result<Profile, StoreError>;
+
+    /// True while the key needs a passphrase that nobody has given yet.
+    fn is_locked(&self) -> bool;
+
+    /// Does nothing when the key isn't locked.
+    fn unlock(&self, passphrase: &Secret) -> Result<(), StoreError>;
+}
+
+/// Why a store can't give out a profile. Contains no password and no content of a file.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    #[error("the SSH key is locked")]
+    Locked,
+    #[error("there is no connection named `{0}`")]
+    NotFound(String),
+    #[error("this is not the passphrase of the SSH key")]
+    WrongPassphrase,
+    /// Anything else, as a text for the user.
+    #[error("{0}")]
+    Other(String),
+}
+
+/// A name becomes a file name, so it can't contain a path: `[A-Za-z0-9][A-Za-z0-9._-]*`, and
+/// at most 100 characters.
+pub fn is_valid_name(name: &str) -> bool {
+    name.len() <= 100
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str = r#"
+kind = "postgres"
+host = "db.example.com"
+port = 5433
+database = "shop"
+user = "app"
+password = "hunter2"
+tls = "verify-full"
+ca-file = "/etc/ca.pem"
+access = "read-only"
+agents = "rows"
+production = true
+
+[agent-login]
+user = "reader"
+password = "hunter3"
+
+[ssh]
+host = "jump.example.com"
+user = "me"
+
+[options]
+application_name = "querent"
+"#;
+
+    #[test]
+    fn a_written_profile_reads_back_the_same() {
+        let profile: Profile = toml::from_str(FULL).unwrap();
+        assert_eq!(profile.tls, TlsMode::VerifyFull);
+        assert_eq!(profile.password.as_ref().unwrap().expose(), "hunter2");
+        let written = toml::to_string(&profile.expose()).unwrap();
+        assert_eq!(toml::from_str::<Profile>(&written).unwrap(), profile);
+
+        let small = Profile::new(DatabaseKind::Demo);
+        let written = toml::to_string(&small.expose()).unwrap();
+        assert_eq!(toml::from_str::<Profile>(&written).unwrap(), small);
+    }
+
+    /// The vault keeps the readers of a file next to the profile.
+    #[test]
+    fn a_written_profile_can_be_part_of_a_larger_file() {
+        #[derive(Serialize)]
+        struct File<'a> {
+            readers: Vec<&'a str>,
+            #[serde(flatten)]
+            profile: ExposedProfile<'a>,
+        }
+        let profile: Profile = toml::from_str(FULL).unwrap();
+        let file = File {
+            readers: vec!["ssh-ed25519 AAAA"],
+            profile: profile.expose(),
+        };
+        let mut table: toml::Table = toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
+        assert!(table.remove("readers").is_some());
+        assert_eq!(table.try_into::<Profile>().unwrap(), profile);
+    }
+
+    #[test]
+    fn printing_a_profile_hides_its_passwords() {
+        let profile: Profile = toml::from_str(FULL).unwrap();
+        let text = format!("{profile:?} {profile:#?}");
+        assert!(text.contains("db.example.com"));
+        assert!(!text.contains("hunter"), "{text}");
+    }
+
+    #[test]
+    fn a_misspelled_key_is_an_error() {
+        let error = toml::from_str::<Profile>("kind = \"demo\"\nproducton = true").unwrap_err();
+        assert!(error.to_string().contains("producton"), "{error}");
+    }
+
+    #[test]
+    fn names_that_could_leave_the_folder_are_refused() {
+        for good in ["shop", "9lives", "a.b_c-d"] {
+            assert!(is_valid_name(good), "{good}");
+        }
+        for bad in ["", ".", "..", "../x", "a/b", "-x", "a b", "ä", "a\0"] {
+            assert!(!is_valid_name(bad), "{bad}");
+        }
+    }
+}

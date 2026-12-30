@@ -1,0 +1,22 @@
+//! Types that all parts of Querent share: connection profiles, the driver interface, values,
+//! errors and the catalog. Also the demo database, which stands in for a real one in tests.
+
+pub mod catalog;
+pub mod demo;
+mod driver;
+mod error;
+pub mod paths;
+mod profile;
+mod secret;
+mod value;
+
+pub use driver::{
+    Cancel, Driver, Limits, Notice, Output, Purpose, Session, Summary, TransactionState,
+};
+pub use error::{Error, ErrorKind};
+pub use profile::{
+    Access, AgentAccess, DatabaseKind, ExposedProfile, Login, Profile, ProfileStore, SshTunnel,
+    StoreError, TlsMode, is_valid_name,
+};
+pub use secret::{Secret, serialize_exposed};
+pub use value::{Cell, Column, ColumnSource, Row, ValueKind};

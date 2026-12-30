@@ -1,0 +1,149 @@
+//! What every database driver implements. The numbered rules under "Drivers" in
+//! `docs/design.md` belong to these traits.
+
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::{Column, DatabaseKind, Error, Profile, Row, catalog::Catalog, catalog::ObjectPath};
+
+#[async_trait]
+pub trait Driver: Send + Sync {
+    fn kind(&self) -> DatabaseKind;
+
+    /// Opens a connection, or gives up within 15 seconds or so. The caller may drop the future
+    /// at any time.
+    ///
+    /// A session for [`Purpose::Agent`] signs in with `profile.agent_login` when there is one.
+    /// It is read-only, and so is any session when `profile.access` says so.
+    async fn connect(&self, profile: &Profile, purpose: Purpose)
+    -> Result<Box<dyn Session>, Error>;
+}
+
+/// One connection to a database.
+#[async_trait]
+pub trait Session: Send {
+    /// Runs one statement, which may end with a semicolon, and sends its output in batches:
+    /// first the columns, if the statement returns rows, then the rows. Notices come whenever
+    /// they come. A batch should stay below about 1,000 rows and 1 MB.
+    ///
+    /// When the receiver is closed, the caller has enough. This counts as reaching
+    /// `limits.rows`: cancel a statement that only reads, let one finish that may write.
+    ///
+    /// The engine normally waits for the end, also after cancelling. If it drops the future
+    /// all the same, it drops the session right after.
+    async fn run(
+        &mut self,
+        statement: &str,
+        limits: Limits,
+        output: mpsc::Sender<Output>,
+    ) -> Result<Summary, Error>;
+
+    /// Stops the running statement from another task.
+    fn canceler(&self) -> Arc<dyn Cancel>;
+
+    fn transaction(&self) -> TransactionState;
+
+    /// True once the connection is unusable. The engine asks after every call and then drops
+    /// the session.
+    fn is_lost(&self) -> bool;
+
+    async fn catalog(&mut self) -> Result<Catalog, Error>;
+
+    /// SQL that would create the object again.
+    async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error>;
+
+    /// Rolls back an open transaction and disconnects. The engine waits a few seconds at most,
+    /// so dropping a session must have the same effect in the end.
+    async fn close(self: Box<Self>);
+}
+
+#[async_trait]
+pub trait Cancel: Send + Sync {
+    /// Asks the database to stop what the session is running, and returns when the request is
+    /// on its way. `run`, `catalog` or `definition` then ends with [`ErrorKind::Cancelled`],
+    /// unless it was faster.
+    ///
+    /// The request can come too early, before the statement has reached the database. The
+    /// engine therefore repeats it until the call ends. It never starts another call on the
+    /// session before `cancel` has returned.
+    ///
+    /// [`ErrorKind::Cancelled`]: crate::ErrorKind::Cancelled
+    async fn cancel(&self) -> Result<(), Error>;
+}
+
+/// Whom a session is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Purpose {
+    User,
+    /// The database itself has to prevent writes: every statement runs in a read-only
+    /// transaction that is rolled back.
+    Agent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Stop after this many rows.
+    pub rows: usize,
+    /// Cut longer values, see [`Cell::text`](crate::Cell::text). In characters.
+    pub cell: usize,
+    /// The driver ends a statement that takes longer with [`ErrorKind::Timeout`], best through
+    /// the database's own setting.
+    ///
+    /// [`ErrorKind::Timeout`]: crate::ErrorKind::Timeout
+    pub time: Option<Duration>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            rows: 5_000,
+            cell: 10_000,
+            time: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// Sent once by a statement that has a result, before the rows, also when there are none.
+    Columns(Vec<Column>),
+    Rows(Vec<Row>),
+    Notice(Notice),
+}
+
+/// A message from the database that is not an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notice {
+    /// As the database spells it, for example `NOTICE` or `WARNING`.
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// How a statement ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Rows inserted, changed or deleted. `None` for statements that don't change rows.
+    pub affected: Option<u64>,
+    /// The statement had more rows than were sent.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransactionState {
+    #[default]
+    Idle,
+    Open,
+    /// A statement failed, and the database accepts nothing but a rollback.
+    Failed,
+}

@@ -1,0 +1,61 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+publish = false
+
+# Versions live here, crates name only the features they need on top. Some entries are for
+# tasks that haven't started yet, so that parallel work doesn't collide in this list.
+[workspace.dependencies]
+querent-core = { path = "crates/core" }
+querent-engine = { path = "crates/engine" }
+querent-mcp = { path = "crates/mcp" }
+querent-postgres = { path = "crates/postgres" }
+querent-protocol = { path = "crates/protocol" }
+querent-sql = { path = "crates/sql" }
+querent-vault = { path = "crates/vault" }
+
+age = { version = "0.13", default-features = false, features = ["armor", "ssh"] }
+async-trait = "0.1"
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+proptest = "1.12"
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
+rpassword = "8"
+# ring instead of the default aws-lc, which needs cmake and a C toolchain to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3"
+thiserror = "2"
+tokio = "1.55"
+tokio-postgres = "0.7.19"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = "0.7.20"
+toml = "1.2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Without "tracing-log": libraries such as tokio-postgres log SQL through the log crate.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+unicode-width = "0.2"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
