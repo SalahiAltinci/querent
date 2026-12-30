@@ -6,7 +6,7 @@ use querent_core::{demo::WithDemo, paths};
 use querent_engine::{IDLE_EXIT, Options, Outcome};
 use querent_vault::Vault;
 
-use crate::{Failure, client::block_on, drivers};
+use crate::{Failure, client::block_on, drivers, terminal::note};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -28,7 +28,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
     };
     if block_on(querent_engine::run(options))?? == Outcome::AlreadyRunning {
         // Not an error: whoever starts an engine wants one to run.
-        eprintln!("An engine is already running.");
+        note!("An engine is already running.");
     }
     Ok(())
 }

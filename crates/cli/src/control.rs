@@ -8,7 +8,7 @@ use querent_protocol::{
 use crate::{
     Failure,
     client::{self, block_on},
-    terminal,
+    terminal::{self, out},
 };
 
 pub fn status() -> Result<(), Failure> {
@@ -16,17 +16,17 @@ pub fn status() -> Result<(), Failure> {
         let connector = Connector::from_environment()?.only_running();
         let client = connector.connect(ClientKind::Cli).await?;
         let status = client.request::<Status>(Empty {})?.await?;
-        println!("version   {}", status.version);
-        println!("process   {}", status.pid);
-        println!("running   {}", duration(status.uptime_seconds));
-        println!("socket    {}", connector.socket.display());
+        out!("version   {}", status.version)?;
+        out!("process   {}", status.pid)?;
+        out!("running   {}", duration(status.uptime_seconds))?;
+        out!("socket    {}", connector.socket.display())?;
         // This command is a client too, but not one that anybody wants to know about.
-        println!("clients   {}", status.clients.saturating_sub(1));
-        println!("sessions  {}", status.sessions);
-        println!(
+        out!("clients   {}", status.clients.saturating_sub(1))?;
+        out!("sessions  {}", status.sessions)?;
+        out!(
             "SSH key   {}",
             if status.locked { "locked" } else { "open" }
-        );
+        )?;
         Ok(())
     })?
 }
@@ -36,7 +36,7 @@ pub fn stop() -> Result<(), Failure> {
         let connector = Connector::from_environment()?.only_running();
         let stream = match connector.open().await {
             Err(ConnectError::NotRunning) => {
-                println!("No engine is running.");
+                out!("No engine is running.")?;
                 return Ok(());
             }
             stream => stream?,
@@ -46,7 +46,7 @@ pub fn stop() -> Result<(), Failure> {
         client.request::<Shutdown>(Empty {})?.await?;
         // Its sessions may take some seconds to roll back.
         client.closed().await;
-        println!("Stopped.");
+        out!("Stopped.")?;
         Ok(())
     })?
 }
@@ -55,16 +55,16 @@ pub fn unlock() -> Result<(), Failure> {
     block_on(async {
         let client = client::connect().await?;
         if !client.request::<Status>(Empty {})?.await?.locked {
-            println!("The SSH key is already open.");
+            out!("There is nothing to unlock.")?;
             return Ok(());
         }
-        if !terminal::can_ask() {
+        if !terminal::can_ask_secret() {
             return Err(
                 "run `querent unlock` in a terminal, it has to ask for a passphrase".into(),
             );
         }
         client::unlock(&client).await?;
-        println!("The SSH key is open until the engine stops.");
+        out!("The SSH key is open until the engine stops.")?;
         Ok(())
     })?
 }

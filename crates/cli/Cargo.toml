@@ -18,7 +18,6 @@ querent-protocol.workspace = true
 querent-vault.workspace = true
 rpassword.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
-toml.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
