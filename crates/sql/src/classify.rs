@@ -1,0 +1,982 @@
+//! Tells what a statement does, from its words alone.
+//!
+//! [`StatementClass::Read`] is a promise, so a statement gets it only when every part of it is
+//! known to change nothing: no word that can begin a write, and no function that isn't on the
+//! list of those that only compute. Whatever is unusual is `Unknown`, which counts as a write.
+//!
+//! What the text can't show stays unseen: a view, an operator, a cast, a policy or an overload of
+//! a built-in function can run a function of the user, and in Oracle and with
+//! `row.function` in PostgreSQL a call can look like a column. Databases forbid most of these to
+//! write, and nobody can tell from the statement.
+
+use querent_core::{DatabaseKind, StatementClass};
+
+use crate::{
+    Dialect, split,
+    token::{Kind, Lexer, Token},
+};
+
+use StatementClass::{Read, Schema, Transaction, Unknown, Write};
+
+/// Says what a single statement does. A text with several is `Unknown`.
+pub fn classify(statement: &str, kind: DatabaseKind) -> StatementClass {
+    let Some(dialect) = Dialect::of(kind) else {
+        return Unknown;
+    };
+    // Databases disagree on where such a text ends.
+    if statement.contains('\0') {
+        return Unknown;
+    }
+    let mut statements = split(statement, Some(dialect));
+    statements.retain(|piece| !piece.is_empty());
+    if statements.len() != 1 {
+        return Unknown;
+    }
+    let text = statement;
+    let demo = kind == DatabaseKind::Demo;
+    let class = Words::new(text, dialect, demo, false).map_or(Unknown, |words| words.statement());
+    if class != Read || !text.contains('\\') {
+        return class;
+    }
+    // Servers can be set to the other meaning of `\'` in a string. Then the text has to be
+    // harmless too, or it is nothing that the server would run.
+    match Words::new(text, dialect, demo, true) {
+        Some(other) if other.statement() != Read => Unknown,
+        _ => Read,
+    }
+}
+
+struct Words<'a> {
+    text: &'a str,
+    tokens: Vec<Token>,
+    /// In lower case. Empty for everything but words without quotes.
+    words: Vec<String>,
+    dialect: Dialect,
+    demo: bool,
+}
+
+/// Words that write or take locks, wherever they stand in a query.
+const WRITES: [&str; 7] = [
+    "insert", "update", "delete", "merge", "upsert", "truncate", "call",
+];
+
+/// Words that can stand before a parenthesis and that no function can have as its name.
+const NEVER_FUNCTIONS: [&str; 25] = [
+    "select",
+    "as",
+    "distinct",
+    "all",
+    "from",
+    "where",
+    "and",
+    "or",
+    "not",
+    "in",
+    "on",
+    "using",
+    "values",
+    "exists",
+    "any",
+    "some",
+    "having",
+    "union",
+    "intersect",
+    "except",
+    "when",
+    "then",
+    "else",
+    "case",
+    "lateral",
+];
+
+/// Words that connect two values. Without a value in front they are functions: pgTAP has `is()`.
+const INFIX: [&str; 15] = [
+    "join", "is", "like", "ilike", "between", "escape", "xor", "div", "regexp", "rlike", "minus",
+    "offset", "limit", "glob", "overlaps",
+];
+
+/// Not reserved everywhere, but no value either.
+const NO_VALUE: [&str; 13] = [
+    "by",
+    "sets",
+    "set",
+    "value",
+    "recursive",
+    "apply",
+    "prior",
+    "binary",
+    "returning",
+    "return",
+    "materialized",
+    "distinctrow",
+    "connect_by_root",
+];
+
+impl<'a> Words<'a> {
+    /// `None` when a quote or comment has no end or is something to run.
+    fn new(text: &'a str, dialect: Dialect, demo: bool, other_strings: bool) -> Option<Self> {
+        let mut lexer = Lexer::new(text, 0, dialect);
+        lexer.backslash ^= other_strings;
+        let mut tokens = Vec::new();
+        while let Some(token) = lexer.next() {
+            // `/*!` runs in MySQL, and is a habit nowhere else.
+            let executable =
+                token.kind == Kind::Executable || text[token.start..].starts_with("/*!");
+            if !token.closed || executable {
+                return None;
+            }
+            // What ends a line for one database can be a part of the comment for another.
+            if token.kind == Kind::LineComment
+                && text[token.start..].trim_end_matches('\n').contains('\r')
+                && dialect != Dialect::Postgres
+                && lone_return(&text[token.start..token.end])
+            {
+                return None;
+            }
+            if !token.is_comment() {
+                tokens.push(token);
+            }
+        }
+        while tokens.last().is_some_and(|token| token.is(b';')) {
+            tokens.pop();
+        }
+        let words = tokens
+            .iter()
+            .map(|token| match token.kind {
+                Kind::Word => text[token.start..token.end].to_ascii_lowercase(),
+                _ => String::new(),
+            })
+            .collect();
+        Some(Self {
+            text,
+            tokens,
+            words,
+            dialect,
+            demo,
+        })
+    }
+
+    fn word(&self, at: usize) -> &str {
+        self.words.get(at).map_or("", String::as_str)
+    }
+
+    fn is(&self, at: usize, symbol: u8) -> bool {
+        self.tokens.get(at).is_some_and(|token| token.is(symbol))
+    }
+
+    fn statement(&self) -> StatementClass {
+        // A second statement inside of a block or behind another delimiter.
+        if self.tokens.iter().any(|token| token.is(b';')) {
+            return match (self.word(0), self.dialect) {
+                ("create", _) => Schema,
+                _ => Unknown,
+            };
+        }
+        self.class(0)
+    }
+
+    /// Of what begins at this token.
+    fn class(&self, at: usize) -> StatementClass {
+        use Dialect::{Mysql, Oracle, Postgres, Sqlite};
+        match (self.word(at), self.dialect) {
+            ("select" | "with" | "values", _) | ("table", Postgres | Mysql) => self.query(at),
+            ("", _) if self.is(at, b'(') => self.query(at),
+            ("insert" | "update" | "delete" | "merge" | "truncate", _)
+            | ("replace", Mysql | Sqlite)
+            | ("copy" | "vacuum" | "analyze" | "reindex" | "cluster" | "refresh", Postgres)
+            | ("vacuum" | "analyze" | "reindex", Sqlite)
+            | ("load" | "optimize", Mysql) => Write,
+            ("create" | "alter" | "drop", _)
+            | ("grant" | "revoke", Postgres | Mysql | Oracle)
+            | ("comment", Postgres | Oracle)
+            | ("rename", Mysql | Oracle)
+            | ("purge" | "flashback", Oracle)
+            | ("attach" | "detach", Sqlite)
+            | ("import" | "reassign", Postgres) => Schema,
+            ("explain", _) => self.explain(at),
+            ("describe" | "desc", Mysql) => self.explain(at),
+            ("show", Postgres | Mysql) => self.only_reads(at + 1),
+            ("pragma", Sqlite) => self.pragma(at),
+            (word, _) => self.transaction(at, word),
+        }
+    }
+
+    fn transaction(&self, at: usize, word: &str) -> StatementClass {
+        use Dialect::{Mysql, Oracle, Postgres, Sqlite};
+        let begins = match (word, self.dialect) {
+            // `begin` starts a block in Oracle. In MySQL a block can't be a statement.
+            ("begin", Postgres | Mysql | Sqlite)
+            | ("end", Postgres | Sqlite)
+            | ("abort", Postgres)
+            | ("commit" | "rollback" | "savepoint", _)
+            | ("release", Postgres | Mysql | Sqlite) => true,
+            ("start", Postgres | Mysql) => self.word(at + 1) == "transaction",
+            ("prepare", Postgres) => self.word(at + 1) == "transaction",
+            ("set", Postgres | Mysql | Oracle) => self.word(at + 1) == "transaction",
+            _ => false,
+        };
+        // Names, numbers and options, but nothing that could be more than that.
+        let plain = self.tokens[at..].iter().all(|token| {
+            matches!(token.kind, Kind::Word | Kind::Quoted | Kind::String) || token.is(b',')
+        });
+        if begins && plain {
+            Transaction
+        } else {
+            Unknown
+        }
+    }
+
+    fn explain(&self, at: usize) -> StatementClass {
+        // It writes the plan into a table.
+        if self.dialect == Dialect::Oracle {
+            return Write;
+        }
+        const STATEMENTS: [&str; 8] = [
+            "select", "with", "values", "insert", "update", "delete", "replace", "merge",
+        ];
+        let mut runs = false;
+        let mut next = at + 1;
+        // Options in front of the statement, also `(analyze, format json)`.
+        while next < self.tokens.len() {
+            let word = self.word(next);
+            if self.is(next, b'(') {
+                let first = self.word(next + 1);
+                if first.is_empty() || matches!(first, "select" | "with" | "values" | "table") {
+                    break;
+                }
+            }
+            if STATEMENTS.contains(&word) || (word == "table" && self.dialect != Dialect::Sqlite) {
+                break;
+            }
+            match word {
+                // `(analyze false)` counts as well, which is on the safe side.
+                "analyze" | "analyse" => runs = true,
+                // `into @variable` in MySQL.
+                "create" if runs => return Schema,
+                "into" | "execute" | "create" | "declare" => return Unknown,
+                _ => {}
+            }
+            next += 1;
+        }
+        if next >= self.tokens.len() {
+            // `describe orders`, `explain for connection 5`.
+            return match self.dialect {
+                Dialect::Mysql => self.only_reads(at + 1),
+                _ => Unknown,
+            };
+        }
+        if runs {
+            return self.class(next);
+        }
+        // The statement doesn't run, but planning can already compute functions.
+        if self.unknown_call(next) {
+            Unknown
+        } else {
+            Read
+        }
+    }
+
+    fn pragma(&self, at: usize) -> StatementClass {
+        // These return something, with or without an argument.
+        const QUERIES: [&str; 17] = [
+            "table_info",
+            "table_xinfo",
+            "table_list",
+            "index_list",
+            "index_info",
+            "index_xinfo",
+            "foreign_key_list",
+            "foreign_key_check",
+            "database_list",
+            "function_list",
+            "module_list",
+            "pragma_list",
+            "collation_list",
+            "compile_options",
+            "integrity_check",
+            "quick_check",
+            "data_version",
+        ];
+        // These return the setting, unless there is a value for it.
+        const SETTINGS: [&str; 17] = [
+            "user_version",
+            "schema_version",
+            "application_id",
+            "page_count",
+            "page_size",
+            "freelist_count",
+            "encoding",
+            "journal_mode",
+            "foreign_keys",
+            "cache_size",
+            "synchronous",
+            "auto_vacuum",
+            "busy_timeout",
+            "temp_store",
+            "mmap_size",
+            "max_page_count",
+            "locking_mode",
+        ];
+        let name = if self.is(at + 2, b'.') {
+            at + 3
+        } else {
+            at + 1
+        };
+        let word = self.word(name);
+        let alone = name + 1 == self.tokens.len();
+        if (QUERIES.contains(&word) && !self.is(name + 1, b'='))
+            || (SETTINGS.contains(&word) && alone)
+        {
+            Read
+        } else {
+            Unknown
+        }
+    }
+
+    fn query(&self, at: usize) -> StatementClass {
+        let mut found = Read;
+        for index in at..self.tokens.len() {
+            let word = self.word(index);
+            // Behind a dot it is a name, except for sequences in Oracle.
+            let after_dot = index > 0 && self.is(index - 1, b'.');
+            let writes = match word {
+                "nextval" => after_dot || self.is(index + 1, b'('),
+                "into" if !after_dot => {
+                    // PostgreSQL creates a table, the others fill a file or variables.
+                    if self.dialect == Dialect::Postgres {
+                        found = Schema;
+                    }
+                    true
+                }
+                "for" => {
+                    let next = self.word(index + 1);
+                    matches!(next, "update" | "share" | "no" | "key")
+                }
+                "lock" => self.word(index + 1) == "in",
+                word => !after_dot && WRITES.contains(&word) && !self.is_known_call(index),
+            };
+            if writes {
+                return if found == Schema { Schema } else { Write };
+            }
+        }
+        self.only_reads(at)
+    }
+
+    /// For what can't write, apart from the functions in it.
+    fn only_reads(&self, at: usize) -> StatementClass {
+        let strange = self.tokens[at..].iter().any(|token| match token.kind {
+            // `:=` sets a variable in MySQL, and braces and backslashes belong to clients.
+            Kind::Symbol(b':') => {
+                self.dialect == Dialect::Mysql && self.text[token.end..].starts_with('=')
+            }
+            Kind::Symbol(symbol) => {
+                matches!(symbol, b'{' | b'}' | b'\\' | b'$' | b'`') || symbol.is_ascii_control()
+            }
+            _ => false,
+        });
+        if strange || self.unknown_call(at) {
+            Unknown
+        } else {
+            Read
+        }
+    }
+
+    fn unknown_call(&self, at: usize) -> bool {
+        (at..self.tokens.len()).any(|index| {
+            let name = matches!(self.tokens[index].kind, Kind::Word | Kind::Quoted | Kind::Param)
+                // A string can be a name in MySQL and SQLite.
+                || (self.tokens[index].kind == Kind::String && self.dialect == Dialect::Mysql
+                    && self.text[self.tokens[index].start..].starts_with('"'));
+            // Functions can be defined in the statement itself, with any body.
+            let defines = self.dialect == Dialect::Oracle
+                && matches!(
+                    self.word(index),
+                    "function" | "procedure" | "begin" | "declare"
+                );
+            defines
+                || (name && self.is(index + 1, b'(') && !self.is_harmless_parenthesis(index))
+                || self.sequence_or_call_without_parentheses(index)
+        })
+    }
+
+    fn sequence_or_call_without_parentheses(&self, index: usize) -> bool {
+        // `next value for s`
+        self.word(index) == "next" && self.word(index + 1) == "value"
+    }
+
+    fn is_known_call(&self, index: usize) -> bool {
+        self.is(index + 1, b'(') && self.dialect.only_computes(self.word(index))
+    }
+
+    /// The token at `index` is a name, and a parenthesis follows.
+    fn is_harmless_parenthesis(&self, index: usize) -> bool {
+        use Dialect::{Mysql, Oracle, Postgres, Sqlite};
+        let token = &self.tokens[index];
+        let before = index.checked_sub(1).map_or("", |at| self.word(at));
+        let after_dot = index > 0 && self.is(index - 1, b'.');
+        let name = match token.kind {
+            Kind::Word => self.word(index),
+            // `"count"(*)`, but only in this spelling.
+            Kind::Quoted if self.dialect == Postgres => {
+                self.text[token.start..token.end].trim_matches('"')
+            }
+            _ => "",
+        };
+        // `t.a = u.a (+)`
+        if self.dialect == Oracle && self.is(index + 2, b'+') && self.is(index + 3, b')') {
+            return true;
+        }
+        if after_dot {
+            return self.is_known_package(index, name);
+        }
+        // `as t (a, b)` and `cast(x as numeric(10, 2))`.
+        if before == "as" || self.is_cte(index) {
+            return true;
+        }
+        if token.kind == Kind::Word {
+            if NEVER_FUNCTIONS.contains(&name)
+                || (INFIX.contains(&name) && self.follows_a_value(index))
+            {
+                return true;
+            }
+            // Words that only mean something in their place.
+            let in_place = match (name, self.dialect) {
+                ("over", _) | ("filter", Postgres | Sqlite) | ("keep", Oracle) => {
+                    self.follows_a_call(index)
+                }
+                ("group", _) => before == "within",
+                ("sets", _) => before == "grouping",
+                ("rollup" | "cube", Postgres | Oracle | Mysql) => self.is_grouped(index),
+                ("by", _) => matches!(
+                    before,
+                    "group" | "order" | "partition" | "siblings" | "connect"
+                ),
+                ("to", _) => before == "similar",
+                ("materialized", _) => before == "not",
+                ("row" | "array" | "only", Postgres) | ("row" | "match", Mysql) => true,
+                ("table" | "prior", Oracle) => true,
+                ("unique", Oracle) => before == "select",
+                ("index" | "key", Mysql) => matches!(before, "use" | "force" | "ignore"),
+                ("of", Mysql) => before == "member",
+                ("against", Mysql) => self.follows_a_call(index),
+                ("bernoulli" | "system", Postgres) => before == "tablesample",
+                ("repeatable", Postgres) => self.follows_a_call(index),
+                ("columns", Postgres | Mysql | Oracle) => {
+                    index > 0 && self.tokens[index - 1].kind == Kind::String
+                }
+                ("last_insert_id", Mysql) => self.is(index + 2, b')'),
+                // The functions of the demo database that change nothing.
+                ("rows" | "sleep" | "text" | "notice", Postgres) => self.demo,
+                _ => false,
+            };
+            if in_place {
+                return true;
+            }
+        }
+        // MySQL looks for a function of the user when there is a space.
+        let adjacent = self.tokens[index + 1].start == token.end;
+        self.dialect.only_computes(name) && (adjacent || self.dialect != Mysql)
+    }
+
+    /// Built-in functions with the name of their schema or package.
+    fn is_known_package(&self, index: usize, name: &str) -> bool {
+        if index < 2 || (index > 2 && self.is(index - 3, b'.')) {
+            return false;
+        }
+        match self.dialect {
+            Dialect::Postgres => {
+                self.word(index - 2) == "pg_catalog" && self.dialect.only_computes(name)
+                    || self.demo
+                        && self.word(index - 2) == "shop"
+                        && matches!(name, "rows" | "sleep" | "text" | "notice")
+            }
+            Dialect::Oracle => matches!(
+                (self.word(index - 2), name),
+                ("dbms_lob", "getlength" | "substr" | "instr")
+                    | ("dbms_metadata", "get_ddl" | "get_dependent_ddl")
+                    | ("dbms_random", "value" | "string")
+            ),
+            _ => false,
+        }
+    }
+
+    /// `with name (a, b) as (select`. In PostgreSQL, `from f(1) as (a int)` looks similar.
+    fn is_cte(&self, index: usize) -> bool {
+        if !matches!(self.tokens[index].kind, Kind::Word | Kind::Quoted) {
+            return false;
+        }
+        let begins = index > 0
+            && (matches!(self.word(index - 1), "with" | "recursive") || self.is(index - 1, b','));
+        let mut next = index + 2;
+        // Only names in there.
+        while self
+            .tokens
+            .get(next)
+            .is_some_and(|token| matches!(token.kind, Kind::Word | Kind::Quoted) || token.is(b','))
+        {
+            next += 1;
+        }
+        if !begins || !self.is(next, b')') || self.word(next + 1) != "as" {
+            return false;
+        }
+        next += 2;
+        while matches!(self.word(next), "not" | "materialized") {
+            next += 1;
+        }
+        self.is(next, b'(')
+            && match self.word(next + 1) {
+                "select" | "with" | "table" => true,
+                "values" => self.is(next + 2, b'('),
+                _ => self.is(next + 1, b'('),
+            }
+    }
+
+    fn follows_a_value(&self, index: usize) -> bool {
+        let index = match index.checked_sub(1) {
+            Some(at) if self.word(at) == "not" => at,
+            _ => index,
+        };
+        let Some(before) = index.checked_sub(1) else {
+            return false;
+        };
+        match self.tokens[before].kind {
+            Kind::Quoted | Kind::String | Kind::Number | Kind::Param => true,
+            Kind::Symbol(symbol) => symbol == b')' && self.follows_a_call(index) || symbol == b']',
+            Kind::Word => {
+                let word = self.word(before);
+                matches!(word, "end" | "null" | "true" | "false")
+                    || matches!(
+                        word,
+                        "left" | "right" | "inner" | "outer" | "full" | "cross" | "natural"
+                    ) && self.word(index) == "join"
+                    || !self.dialect.is_reserved(word)
+                        && !NO_VALUE.contains(&word)
+                        && !INFIX.contains(&word)
+            }
+            _ => false,
+        }
+    }
+
+    /// Behind a closing parenthesis, but not the one of `distinct on (...)`, where a new
+    /// expression begins.
+    fn follows_a_call(&self, index: usize) -> bool {
+        let mut depth = 0;
+        for at in (0..index).rev() {
+            if self.is(at, b')') {
+                depth += 1;
+            } else if self.is(at, b'(') {
+                depth -= 1;
+            }
+            if depth == 0 {
+                return at + 1 < index
+                    && at > 0
+                    && !(self.word(at - 1) == "on" && at > 1 && self.word(at - 2) == "distinct");
+            }
+        }
+        false
+    }
+
+    /// In a `group by`, where `rollup (a)` is no function.
+    fn is_grouped(&self, index: usize) -> bool {
+        const CLAUSES: [&str; 7] = ["select", "from", "where", "group", "having", "order", "by"];
+        let clause = |at: &usize| CLAUSES.contains(&self.word(*at));
+        let Some(by) = (0..index).rev().find(clause) else {
+            return false;
+        };
+        by > 0 && self.word(by) == "by" && self.word(by - 1) == "group"
+    }
+}
+
+/// A carriage return that isn't a part of the end of the line.
+fn lone_return(comment: &str) -> bool {
+    comment.trim_end_matches('\r').contains('\r')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn check(kind: DatabaseKind, class: StatementClass, statements: &[&str]) {
+        for statement in statements {
+            assert_eq!(classify(statement, kind), class, "{kind}: {statement}");
+        }
+    }
+
+    const ALL: [DatabaseKind; 5] = [
+        DatabaseKind::Postgres,
+        DatabaseKind::Oracle,
+        DatabaseKind::Mysql,
+        DatabaseKind::Sqlite,
+        DatabaseKind::Demo,
+    ];
+
+    #[test]
+    fn usual_statements_are_what_they_look_like() {
+        for kind in ALL {
+            check(
+                kind,
+                Read,
+                &[
+                    "select 1",
+                    "SELECT count(*) FROM orders;",
+                    "/* delete */ select 'delete from t' as \"insert\" -- update\n",
+                    "(select 1) union (select 2)",
+                    "with a (x) as (select 1), b as (select 2) select * from a, b",
+                    "with a (x, y) as (values (1, 2)) select * from a join (select 1) b on (1 = 1)",
+                    "select a from t where b like ('x') and b not like ('y') limit 5",
+                    "select o.id, row_number() over (partition by o.a order by o.b) from orders o",
+                    "select * from t where a in (1, 2) and (b = 1 or not (c = 2))",
+                    "select cast(a as decimal(10, 2)), coalesce(max(b), 0) from t group by a \
+                     having count(*) > 1",
+                    "select x.\"update\", x.delete from x",
+                ],
+            );
+            check(
+                kind,
+                Write,
+                &[
+                    "insert into t values (1)",
+                    "update t set a = 1",
+                    "Delete From t",
+                    "-- select\ndelete from t",
+                    "merge into t using s on (t.a = s.a) when matched then delete",
+                    "truncate table t",
+                    "select * from t for update",
+                    "select * from t for update skip locked;",
+                    "with a as (select 1) delete from t",
+                    "with a as (delete from t returning *) select * from a",
+                ],
+            );
+            check(
+                kind,
+                Schema,
+                &[
+                    "create table t (a int)",
+                    "drop table t",
+                    "alter table t add b int",
+                ],
+            );
+            check(kind, Transaction, &["commit", "ROLLBACK;", "savepoint a"]);
+            check(
+                kind,
+                Unknown,
+                &[
+                    "",
+                    " -- nothing",
+                    ";",
+                    "select 1; select 2",
+                    "select 1; delete from t",
+                    "select do_it()",
+                    "select a, my.do_it(1) from t",
+                    "select \"Count\"(1)",
+                    "select count(do_it(1))",
+                    "select 'a",
+                    "select 1 /*! */",
+                    "select 1 \0",
+                    "whatever",
+                    "\\d t",
+                    "commit; delete from t",
+                    "savepoint a(1)",
+                    "select last_insert_id(5)",
+                    "call p()",
+                    "execute p",
+                    "set a = 1",
+                    "select next value for s",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn postgres() {
+        let kind = DatabaseKind::Postgres;
+        check(
+            kind,
+            Read,
+            &[
+                "select now(), current_date, date '2020-01-01', extract(year from a) from t",
+                "select a::numeric(10, 2), interval(3) '1 day', b[1:2], c->>'x', d @> '{1}' from t",
+                "select * from generate_series(1, 10) as g(n)",
+                "select sum(a) filter (where b > 1) over w from t window w as (order by c)",
+                "select percentile_cont(0.5) within group (order by a) from t",
+                "select a, count(*) from t group by grouping sets ((a), ()), rollup (b)",
+                "select pg_catalog.count(*), \"count\"(*), pg_size_pretty(pg_table_size('t'))",
+                "select * from t tablesample bernoulli (10) repeatable (1)",
+                "with a as materialized (select 1), b as not materialized (select 2) table a",
+                "values (1, 2), (3, 4)",
+                "table t",
+                "show search_path",
+                "explain delete from t",
+                "explain (costs off) select 1",
+                "explain analyze select 1",
+                "select distinct on (a) a, b from t",
+                "select substring(a from 1 for 2), 'x' similar to 'y' from t",
+                "select $$ delete $$, $1, e'\\'', '\\' from t",
+                "select 1 as nextval, t.into from t",
+            ],
+        );
+        check(
+            kind,
+            Write,
+            &[
+                "explain analyze delete from t",
+                "explain (analyze, buffers) insert into t values (1)",
+                "explain (analyze false) delete from t",
+                "select nextval('s')",
+                "select * from t for no key update",
+                "select * from t for key share of t",
+                "copy t from stdin",
+                "copy t to '/tmp/x'",
+                "refresh materialized view v",
+                "vacuum t",
+            ],
+        );
+        check(
+            kind,
+            Schema,
+            &[
+                "select * into copy from t",
+                "select a into temp x from t",
+                "with a as (select 1) select * into b from a",
+                "explain analyze create table t as select 1",
+                "comment on table t is 'x'",
+                "create function f() returns int begin atomic select 1; end",
+            ],
+        );
+        check(
+            kind,
+            Transaction,
+            &[
+                "begin",
+                "begin isolation level serializable, read only",
+                "start transaction read write",
+                "end",
+                "rollback to savepoint a",
+                "release a",
+                "prepare transaction 'x'",
+                "set transaction read only",
+            ],
+        );
+        check(
+            kind,
+            Unknown,
+            &[
+                "do $$ begin end $$",
+                "select setval('s', 1)",
+                "select pg_terminate_backend(1)",
+                "select set_config('a', 'b', false)",
+                "select pg_advisory_lock(1)",
+                "select query_to_xml('delete from t', true, true, '')",
+                "select dblink_exec('delete from t')",
+                "select lo_unlink(1)",
+                "select distinct on (a) wipe(1) from t",
+                "select * from wipe(1) as (a int)",
+                "select * from a, wipe(b) as (a int)",
+                "select * from t order by wipe (a)",
+                "select u&\"\\0064\"(1)",
+                "select not like(1)",
+                "select system(1), key(1), index(1), sets(1), filter(1), path(1), columns(1)",
+                "explain select wipe(1)",
+                "select is(a, 1), 2 from t",
+                "select a from t order by like(1)",
+                "select distinct on (a) filter(b) from t",
+                "select a, rollup(b) from t",
+                "select join(1)",
+                "select by(1)",
+                "select over(1)",
+                "select * from a, wipe(b) as materialized (a int)",
+                "select * from a, wipe(b) as (values int)",
+                "explain execute p",
+                "select 1 operator(my.+) 2",
+                "select * from t cross join lateral wipe(1)",
+                "select --\rwipe()",
+                "set role admin",
+                "fetch 10 from c",
+                // With the old meaning of backslashes, the string ends elsewhere.
+                "select '\\'', wipe(), '\\''",
+                "select 1 /* /* */",
+            ],
+        );
+    }
+
+    #[test]
+    fn mysql() {
+        let kind = DatabaseKind::Mysql;
+        check(
+            kind,
+            Read,
+            &[
+                "select if(a, 'it\\'s', \"b\"), left(c, 1), `count` from t use index (i)",
+                "select @@version, @a, last_insert_id()",
+                "show create table t",
+                "show full processlist",
+                "describe t",
+                "desc t a",
+                "explain t",
+                "explain format=tree select 1",
+                "explain update t set a = 1",
+                "explain analyze select 1",
+                "select match (a) against ('x' in boolean mode) from t",
+                "select a from t # delete\n",
+                "select 5--1",
+                "select * from t limit 5 offset 2",
+                "select a xor (b), a div (b), a regexp ('x') from t",
+            ],
+        );
+        check(
+            kind,
+            Write,
+            &[
+                "select * from t into outfile '/tmp/x'",
+                "select 1 into @a",
+                "select * from t lock in share mode",
+                "select * from t for share",
+                "explain analyze delete from t",
+                "replace into t values (1)",
+                "load data infile 'x' into table t",
+            ],
+        );
+        check(
+            kind,
+            Transaction,
+            &["begin", "start transaction read only", "begin work"],
+        );
+        check(
+            kind,
+            Unknown,
+            &[
+                "select 1 /*!50000 into outfile 'x' */",
+                "/*! delete from t */",
+                "/*M! delete from t */",
+                "select 1 /*M! into outfile 'x' */",
+                "select @a := 1",
+                "select get_lock('a', 1)",
+                "select count (*) from t",
+                "select \"wipe\"(1)",
+                "select `wipe`(1)",
+                "handler t open",
+                "use other",
+                "start replica",
+                "begin; delete from t; end",
+                // A comment only for others.
+                "select 1 --\rwipe()",
+                "select 1 -- \r, wipe()",
+                "explain format=json into @a select 1",
+                "select '\\', wipe(), \\''",
+            ],
+        );
+    }
+
+    #[test]
+    fn oracle() {
+        let kind = DatabaseKind::Oracle;
+        check(
+            kind,
+            Read,
+            &[
+                "select nvl(a, 0), sysdate, q'[it's; delete]' from dual",
+                "select a from t, u where t.a = u.a (+)",
+                "select listagg(a, ',') within group (order by a) from t",
+                "select level from dual connect by level < 5",
+                "select dbms_lob.getlength(a) from t",
+                "select max(a) keep (dense_rank first order by b) from t",
+                "select * from t where a = :a fetch first 5 rows only",
+            ],
+        );
+        check(
+            kind,
+            Write,
+            &[
+                "select s.nextval from dual",
+                "explain plan for select 1 from dual",
+            ],
+        );
+        check(
+            kind,
+            Schema,
+            &[
+                "create or replace procedure p is begin delete from t; end;",
+                "drop table t purge",
+            ],
+        );
+        check(
+            kind,
+            Unknown,
+            &[
+                "begin delete from t; end;",
+                "begin null; end;",
+                "declare a number; begin null; end;",
+                "with function f return number is begin wipe; return 1; end; select f from dual",
+                "select pkg.wipe(1) from dual",
+                "select * from table(wipe(1))",
+                "exec wipe",
+                "alter_it",
+                "lock table t in exclusive mode",
+            ],
+        );
+    }
+
+    #[test]
+    fn sqlite() {
+        let kind = DatabaseKind::Sqlite;
+        check(
+            kind,
+            Read,
+            &[
+                "select [a b], `c`, \"d\" from t",
+                "pragma table_info(t)",
+                "pragma main.table_info('t')",
+                "pragma user_version",
+                "explain query plan delete from t",
+                "select * from pragma_table_info('t')",
+                "select datetime('now'), json_extract(a, '$.b') from t",
+            ],
+        );
+        check(
+            kind,
+            Write,
+            &[
+                "replace into t values (1)",
+                "vacuum",
+                "with a as (select 1) insert into t select * from a",
+            ],
+        );
+        check(kind, Schema, &["attach 'x' as y"]);
+        check(
+            kind,
+            Transaction,
+            &["begin immediate", "end transaction", "release a"],
+        );
+        check(
+            kind,
+            Unknown,
+            &[
+                "pragma user_version = 1",
+                "pragma user_version(1)",
+                "pragma journal_mode = wal",
+                "pragma optimize",
+                "pragma incremental_vacuum",
+                "select load_extension('x')",
+                "select [wipe](1)",
+                "select writefile('a', 'b')",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_demo_database_only_plays() {
+        let kind = DatabaseKind::Demo;
+        check(
+            kind,
+            Read,
+            &[
+                "select rows(100)",
+                "select shop.sleep(1)",
+                "select * from orders",
+            ],
+        );
+        check(kind, Unknown, &["select disconnect()", "select fail('x')"]);
+        check(DatabaseKind::Redis, Unknown, &["get a", "select 1"]);
+    }
+}

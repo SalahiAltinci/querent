@@ -1753,6 +1753,8 @@ dependencies = [
  "proptest",
  "querent-core",
  "serde",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
