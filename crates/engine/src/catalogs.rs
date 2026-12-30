@@ -3,12 +3,15 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    hash::{BuildHasher, RandomState},
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use querent_core::{
-    Error, ErrorKind, Profile, Purpose, Session,
+    Error, ErrorKind, Profile, Purpose, Secret, Session,
     catalog::{Catalog, ObjectPath},
 };
 use querent_protocol::RpcError;
@@ -24,6 +27,10 @@ use crate::{Engine, internal};
 const KEEP_SESSION: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a failure answers further requests. Completion asks with every key that is typed.
+const KEEP_FAILURE: Duration = Duration::from_secs(10);
+/// The same after a wrong password. Many servers lock an account after a few of them.
+const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
 
 /// Something that makes a client's idea of the databases outdated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,10 +41,16 @@ pub enum Change {
     Unlocked,
 }
 
+/// Tells whether a profile has been edited, because then it can mean another database or have
+/// the right password at last. A hash with a random key, so that no password is kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Version(u64);
+
 pub struct Catalogs {
     /// What agents see can differ, because they may sign in as another user.
     entries: Mutex<HashMap<(String, Purpose), Arc<Entry>>>,
     changes: broadcast::Sender<Change>,
+    key: RandomState,
 }
 
 impl Default for Catalogs {
@@ -46,6 +59,7 @@ impl Default for Catalogs {
             entries: Mutex::default(),
             // Whoever is this far behind only learns that something was missed.
             changes: broadcast::channel(64).0,
+            key: RandomState::new(),
         }
     }
 }
@@ -54,33 +68,90 @@ impl Default for Catalogs {
 struct Entry {
     cached: Mutex<Cached>,
     /// Whoever holds this lock talks to the database.
-    session: AsyncMutex<Option<Open>>,
+    session: Arc<AsyncMutex<Option<Open>>>,
 }
 
 #[derive(Default)]
 struct Cached {
-    /// The profile, printed without its passwords: an edited one can mean another database.
-    profile: String,
+    profile: Option<Version>,
     catalog: Option<Arc<Catalog>>,
     loaded: Option<Instant>,
     changed: Option<Instant>,
+    /// The last attempt, if it failed.
+    failure: Option<Failure>,
+}
+
+struct Failure {
+    profile: Version,
+    started: Instant,
+    ended: Instant,
+    /// There was not even a connection, so it also answers requests for a definition.
+    connecting: bool,
+    error: Error,
 }
 
 struct Open {
     session: Box<dyn Session>,
-    profile: String,
+    profile: Version,
     used: Instant,
     /// It has answered before.
     reused: bool,
 }
 
 impl Entry {
-    /// The catalog, if it was asked for after `since` and nothing has changed after that.
-    fn cached(&self, profile: &str, since: Option<Instant>) -> Option<Arc<Catalog>> {
-        let cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        let fresh =
-            cached.profile == profile && cached.loaded >= since && cached.loaded > cached.changed;
-        cached.catalog.clone().filter(|_| fresh)
+    fn cached(&self) -> MutexGuard<'_, Cached> {
+        self.cached.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a new load would bring anyway: the catalog, if nothing has changed since it was
+    /// loaded, or a failure that is still young. With `since` only what was asked for later.
+    fn known(
+        &self,
+        profile: Version,
+        since: Option<Instant>,
+    ) -> Option<Result<Arc<Catalog>, Error>> {
+        let cached = self.cached();
+        let fresh = cached.profile == Some(profile)
+            && cached.loaded >= since
+            && cached.loaded > cached.changed;
+        if let Some(catalog) = cached.catalog.as_ref().filter(|_| fresh) {
+            return Some(Ok(Arc::clone(catalog)));
+        }
+        let failure = cached.failure.as_ref()?;
+        failure
+            .holds(profile, since)
+            .then(|| Err(failure.error.clone()))
+    }
+
+    /// Why there was no connection a moment ago.
+    fn no_connection(&self, profile: Version) -> Option<Error> {
+        let cached = self.cached();
+        let failure = cached.failure.as_ref()?;
+        (failure.connecting && failure.holds(profile, None)).then(|| failure.error.clone())
+    }
+}
+
+impl Failure {
+    fn new(profile: Version, started: Instant, connecting: bool, error: &Error) -> Self {
+        Self {
+            profile,
+            started,
+            ended: Instant::now(),
+            connecting,
+            error: error.clone(),
+        }
+    }
+
+    fn holds(&self, profile: Version, since: Option<Instant>) -> bool {
+        let keep = match self.error.kind {
+            ErrorKind::Authentication => KEEP_REFUSAL,
+            _ => KEEP_FAILURE,
+        };
+        self.profile == profile
+            && match since {
+                Some(since) => self.started >= since,
+                None => self.ended.elapsed() < keep,
+            }
     }
 }
 
@@ -98,11 +169,22 @@ impl Catalogs {
     /// catalog loads it again.
     pub fn mark_changed(&self, connection: &str) {
         for purpose in [Purpose::User, Purpose::Agent] {
-            let entry = self.entry(connection, purpose);
-            let mut cached = entry.cached.lock().unwrap_or_else(PoisonError::into_inner);
-            cached.changed = Some(Instant::now());
+            self.entry(connection, purpose).cached().changed = Some(Instant::now());
         }
         self.announce(Change::Catalog(connection.to_owned()));
+    }
+
+    /// Somebody has just signed in, so an older failure means nothing any more.
+    pub fn mark_reachable(&self, connection: &str, purpose: Purpose) {
+        self.entry(connection, purpose).cached().failure = None;
+    }
+
+    fn version(&self, profile: &Profile) -> Version {
+        let login = profile.agent_login.as_ref();
+        let agent = login.and_then(|login| login.password.as_ref());
+        let passwords = [profile.password.as_ref(), agent].map(|secret| secret.map(Secret::expose));
+        // The passwords are missing in what is printed.
+        Version(self.key.hash_one((format!("{profile:?}"), passwords)))
     }
 
     fn entry(&self, connection: &str, purpose: Purpose) -> Arc<Entry> {
@@ -122,52 +204,91 @@ impl Engine {
         refresh: bool,
     ) -> Result<Arc<Catalog>, RpcError> {
         let entry = self.catalogs.entry(connection, purpose);
-        let printed = format!("{profile:?}");
+        let version = self.catalogs.version(&profile);
         let since = refresh.then(Instant::now);
-        if let Some(catalog) = entry.cached(&printed, since) {
-            return Ok(catalog);
+        if let Some(known) = entry.known(version, since) {
+            return Ok(known?);
+        }
+        // Waiting is up to the client: once it has lost patience, nobody needs its turn.
+        let mut open = Arc::clone(&entry.session).lock_owned().await;
+        // Somebody else may have loaded it while this request waited.
+        if let Some(known) = entry.known(version, since) {
+            return Ok(known?);
         }
         let engine = Arc::clone(self);
         let connection = connection.to_owned();
-        // On its own, so that a client that loses patience doesn't throw away the work.
+        // On its own, so that a client that loses patience doesn't throw away work that has
+        // begun, which the next request would start again.
         let load = tokio::spawn(async move {
-            let mut open = entry.session.lock().await;
-            // Somebody else may have loaded it while this request waited.
-            if let Some(catalog) = entry.cached(&printed, since) {
-                return Ok(catalog);
-            }
             let started = Instant::now();
-            let loaded = loop {
-                let mut database = engine.take_open(&mut open, &profile, purpose).await?;
-                let answer = in_time(database.session.catalog()).await?;
-                if !put_back(&mut open, database, answer.is_err()) {
-                    break answer;
+            let load = engine.load(&entry, &mut open, &profile, purpose);
+            let loaded = AssertUnwindSafe(load).catch_unwind().await;
+            let loaded = loaded.unwrap_or_else(|_| {
+                Err(Error::new(
+                    ErrorKind::Internal,
+                    "loading the catalog made a part of the engine crash. The log says where",
+                ))
+            });
+            let mut differs = false;
+            let loaded = match loaded {
+                Ok(catalog) => {
+                    info!(
+                        connection,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "catalog loaded"
+                    );
+                    let catalog = Arc::new(catalog);
+                    let mut cached = entry.cached();
+                    let old = cached.catalog.replace(Arc::clone(&catalog));
+                    cached.profile = Some(version);
+                    cached.loaded = Some(started);
+                    cached.failure = None;
+                    differs = old.is_some_and(|old| old != catalog);
+                    Ok(catalog)
+                }
+                Err(error) => {
+                    // Unless it is known already, because there was not even a connection.
+                    let mut cached = entry.cached();
+                    if cached
+                        .failure
+                        .as_ref()
+                        .is_none_or(|old| old.started < started)
+                    {
+                        cached.failure = Some(Failure::new(version, started, false, &error));
+                    }
+                    Err(error)
                 }
             };
+            let kept = open.is_some();
+            // Not earlier: whoever is next must find the outcome.
             drop(open);
-            engine.close_later(&entry);
-            let loaded = loaded?;
-            info!(
-                connection,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "catalog loaded"
-            );
-            let catalog = Arc::new(loaded);
-            let differs = {
-                let mut cached = entry.cached.lock().unwrap_or_else(PoisonError::into_inner);
-                let old = cached.catalog.replace(Arc::clone(&catalog));
-                cached.profile = printed;
-                cached.loaded = Some(started);
-                old.is_some_and(|old| old != catalog)
-            };
+            if kept {
+                engine.close_later(&entry);
+            }
             if differs {
                 engine.catalogs.announce(Change::Catalog(connection));
             }
-            Ok(catalog)
+            loaded
         });
-        load.await
-            .map_err(|_| internal("loading the catalog failed"))?
-            .map_err(|error: Error| error.into())
+        Ok(load
+            .await
+            .map_err(|_| internal("loading the catalog failed"))??)
+    }
+
+    async fn load(
+        &self,
+        entry: &Entry,
+        open: &mut Option<Open>,
+        profile: &Profile,
+        purpose: Purpose,
+    ) -> Result<Catalog, Error> {
+        loop {
+            let mut database = self.take_open(entry, open, profile, purpose).await?;
+            let answer = in_time(database.session.catalog()).await?;
+            if !put_back(open, database, answer.is_err()) {
+                return answer;
+            }
+        }
     }
 
     pub async fn definition(
@@ -178,11 +299,21 @@ impl Engine {
         object: ObjectPath,
     ) -> Result<String, RpcError> {
         let entry = self.catalogs.entry(connection, purpose);
+        let version = self.catalogs.version(&profile);
+        if let Some(error) = entry.no_connection(version) {
+            return Err(error.into());
+        }
+        let mut open = Arc::clone(&entry.session).lock_owned().await;
+        if let Some(error) = entry.no_connection(version) {
+            return Err(error.into());
+        }
         let engine = Arc::clone(self);
+        // On its own, so that the session survives when the client loses patience.
         let load = tokio::spawn(async move {
-            let mut open = entry.session.lock().await;
             let sql = loop {
-                let mut database = engine.take_open(&mut open, &profile, purpose).await?;
+                let mut database = engine
+                    .take_open(&entry, &mut open, &profile, purpose)
+                    .await?;
                 let answer = in_time(database.session.definition(&object)).await?;
                 if !put_back(&mut open, database, answer.is_err()) {
                     break answer;
@@ -201,20 +332,27 @@ impl Engine {
     /// that a panic or a timeout drops it.
     async fn take_open(
         &self,
+        entry: &Entry,
         open: &mut Option<Open>,
         profile: &Profile,
         purpose: Purpose,
     ) -> Result<Open, Error> {
-        let printed = format!("{profile:?}");
-        if let Some(open) = open.take().filter(|open| open.profile == printed) {
+        let version = self.catalogs.version(profile);
+        if let Some(open) = open.take().filter(|open| open.profile == version) {
             return Ok(Open {
                 reused: true,
                 ..open
             });
         }
+        let started = Instant::now();
+        let connected = self.connect(profile, purpose).await;
+        entry.cached().failure = connected
+            .as_ref()
+            .err()
+            .map(|error| Failure::new(version, started, true, error));
         Ok(Open {
-            session: self.connect(profile, purpose).await?,
-            profile: printed,
+            session: connected?,
+            profile: version,
             used: Instant::now(),
             reused: false,
         })
@@ -263,4 +401,30 @@ fn put_back(open: &mut Option<Open>, database: Open, failed: bool) -> bool {
         ..database
     });
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use querent_core::{DatabaseKind, Login};
+
+    use super::*;
+
+    #[test]
+    fn a_new_password_makes_another_version_of_a_profile() {
+        let catalogs = Catalogs::default();
+        let with = |password: &str, agent: &str| {
+            let secret = |text: &str| Some(Secret::new(text.to_owned()));
+            catalogs.version(&Profile {
+                password: secret(password),
+                agent_login: Some(Login {
+                    user: "agent".to_owned(),
+                    password: secret(agent),
+                }),
+                ..Profile::new(DatabaseKind::Demo)
+            })
+        };
+        assert!(with("a", "b") == with("a", "b"));
+        assert!(with("a", "b") != with("c", "b"));
+        assert!(with("a", "b") != with("a", "c"));
+    }
 }

@@ -160,6 +160,8 @@ The catalog describes the objects of a database: schemas with relations (tables,
 
 The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed. It remembers the catalog of each connection, separately for the user and for agents, who may sign in as somebody else. It loads the catalog again when a client asks for a fresh one, when the profile has changed, or after a statement that `querent-sql` classifies as changing the schema, once its transaction has ended.
 
+Only one load per connection runs at a time, and everybody who waits for it shares its result, also an error. A failure answers further requests for ten seconds, a wrong password for ten minutes, because completion asks with every key and many servers lock an account after a few failed attempts. Asking for a fresh catalog, a changed profile or a session that opens successfully ends this. A load that has begun goes on when its client loses patience; one that waits for its turn doesn't.
+
 ## Rules for agents
 
 - What an agent sees depends on `agents` in the profile. With `none` the connection doesn't exist for it. An agent can't tell such a connection from a missing one by any answer: while the key is locked every name is answered with `-32002`, and a file that can't be read counts as missing.

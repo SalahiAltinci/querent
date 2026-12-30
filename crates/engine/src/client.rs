@@ -479,6 +479,8 @@ impl Client {
     async fn open(&self, role: Role, connection: String) -> Result<OpenResult, RpcError> {
         let profile = self.engine.profile(role, &connection, Need::Rows).await?;
         let database = self.engine.connect(&profile, role.purpose()).await?;
+        let catalogs = &self.engine.catalogs;
+        catalogs.mark_reachable(&connection, role.purpose());
         let session = self.engine.next_id();
         let rules = rules(&profile);
         let started = Session::start(&self.engine, session, connection, rules, database);

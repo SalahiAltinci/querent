@@ -3,7 +3,13 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use common::{Recorder, TestEngine, TestStore, open, rpc, run, usual_store};
 use querent_core::{
@@ -11,7 +17,9 @@ use querent_core::{
     catalog::ObjectPath, demo,
 };
 use querent_engine::Outcome;
-use querent_protocol::{Client, ClientError, ClientKind, FrameReader, code, encode, methods::*};
+use querent_protocol::{
+    Client, ClientError, ClientKind, FrameReader, Pending, RpcError, code, encode, methods::*,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -340,12 +348,100 @@ async fn the_catalog_is_loaded_once_until_something_changes() {
     assert_eq!(connects.count(), 1, "all over the same session");
 }
 
+fn ask_catalog(client: &Client, refresh: bool) -> Pending<GetCatalog> {
+    let connection = "other".to_owned();
+    let params = CatalogParams {
+        connection,
+        refresh,
+    };
+    client.request::<GetCatalog>(params).unwrap()
+}
+
+fn ask_definition(client: &Client) -> Pending<Definition> {
+    let params = DefinitionParams {
+        connection: "other".to_owned(),
+        object: ObjectPath::new(ObjectKind::Relation, "shop", "orders"),
+    };
+    client.request::<Definition>(params).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_password_is_not_tried_again_and_again() {
+    let recorder = Recorder {
+        refuses: AtomicBool::new(true),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(usual_store(), recorder, Duration::from_secs(60));
+    let client = engine.client(ClientKind::Editor).await;
+    let attempts = || {
+        let events = engine.recorder.events();
+        events.iter().filter(|event| *event == "refuse").count()
+    };
+    // As somebody types: each key makes the last question obsolete.
+    for _ in 0..10 {
+        let (catalog, definition) = (ask_catalog(&client, false), ask_definition(&client));
+        sleep(Duration::from_millis(40)).await;
+        drop((catalog, definition));
+    }
+    let kind = |error: RpcError| error.database_error().unwrap().kind;
+    let (catalog, definition) = (ask_catalog(&client, false), ask_definition(&client));
+    assert_eq!(kind(rpc(catalog.await)), ErrorKind::Authentication);
+    assert_eq!(kind(rpc(definition.await)), ErrorKind::Authentication);
+    assert_eq!(attempts(), 1);
+
+    // Asking for a fresh one tries again, once for everybody who has asked before it started.
+    let running = ask_catalog(&client, true);
+    while attempts() < 2 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let waiting: Vec<_> = (0..5).map(|_| ask_catalog(&client, true)).collect();
+    for answer in std::iter::once(running).chain(waiting) {
+        assert_eq!(kind(rpc(answer.await)), ErrorKind::Authentication);
+    }
+    assert_eq!(attempts(), 3);
+
+    // Once it works for the user, it works for the catalog.
+    engine.recorder.refuses.store(false, Ordering::SeqCst);
+    assert_eq!(
+        kind(rpc(ask_catalog(&client, false).await)),
+        ErrorKind::Authentication
+    );
+    open(&client, "other").await.unwrap();
+    ask_definition(&client).await.unwrap();
+    ask_catalog(&client, false).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catalog_that_nobody_waits_for_any_more_is_not_loaded() {
+    let permits = Arc::new(Semaphore::new(0));
+    let recorder = Recorder {
+        catalogs: Some(Arc::clone(&permits)),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(usual_store(), recorder, Duration::from_secs(60));
+    let client = engine.client(ClientKind::Editor).await;
+    let first = ask_catalog(&client, false);
+    engine.recorder.wait_for("catalog").await;
+    for _ in 0..5 {
+        let abandoned = ask_catalog(&client, true);
+        // So that it is cancelled in the queue and not on the way there.
+        sleep(Duration::from_millis(50)).await;
+        abandoned.cancel();
+        assert_eq!(rpc(abandoned.await).code, code::CANCELLED);
+    }
+    permits.add_permits(10);
+    first.await.unwrap();
+    // It waits for its turn behind all the others.
+    ask_definition(&client).await.unwrap();
+    let events = engine.recorder.events();
+    let loads = events.iter().filter(|event| *event == "catalog").count();
+    assert_eq!(loads, 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_locked_key_is_opened_by_its_passphrase() {
     let store = usual_store();
-    store
-        .locked
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    store.locked.store(true, Ordering::SeqCst);
     let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
     let client = engine.client(ClientKind::Cli).await;
     let agent = engine.client(ClientKind::Agent).await;
@@ -417,9 +513,7 @@ async fn an_agent_cannot_find_out_which_names_exist() {
     };
     let mut store = TestStore::new([("hidden", hidden), ("known", demo::profile())]);
     store.damaged = Some("damaged");
-    store
-        .locked
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    store.locked.store(true, Ordering::SeqCst);
     let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
     let agent = engine.client(ClientKind::Agent).await;
     let user = engine.client(ClientKind::Cli).await;

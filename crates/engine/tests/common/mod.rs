@@ -93,6 +93,8 @@ pub struct Recorder {
     pub events: Arc<Mutex<Vec<String>>>,
     /// Without permits, `catalog` waits.
     pub catalogs: Option<Arc<Semaphore>>,
+    /// The server takes its time to say that the password is wrong.
+    pub refuses: AtomicBool,
 }
 
 impl Recorder {
@@ -141,6 +143,11 @@ impl Driver for Recorder {
                 ErrorKind::Unreachable,
                 format!("no answer from {host}"),
             ));
+        }
+        if self.refuses.load(Ordering::SeqCst) {
+            self.events.lock().unwrap().push("refuse".to_owned());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return Err(Error::new(ErrorKind::Authentication, "wrong password"));
         }
         self.events
             .lock()
