@@ -1,0 +1,29 @@
+[package]
+name = "querent"
+description = "Safe access to databases for Neovim and AI agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+querent-core.workspace = true
+querent-engine.workspace = true
+querent-mcp.workspace = true
+querent-postgres.workspace = true
+querent-protocol.workspace = true
+querent-vault.workspace = true
+rpassword.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+toml.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
