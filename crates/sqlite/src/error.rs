@@ -25,6 +25,13 @@ pub fn from_sqlite(error: rusqlite::Error, statement: &str) -> Error {
     };
     let primary = code.extended_code.get() & 0xff;
     let mut result = match code.code {
+        // In WAL mode. No waiting helps: what the transaction has read is no longer true.
+        ErrorCode::DatabaseBusy if code.extended_code.get() == ffi::SQLITE_BUSY_SNAPSHOT => {
+            let message = "another program has written to the database since this transaction \
+                           read it, so the transaction can't write any more";
+            Error::new(ErrorKind::Statement, message)
+                .hint("Run `rollback`, then the whole transaction again")
+        }
         ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
             Error::new(ErrorKind::Statement, LOCKED)
                 .detail(message)

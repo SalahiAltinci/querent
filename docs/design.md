@@ -225,6 +225,7 @@ So the login of agents should only be able to read. That also keeps them away fr
 - Values are written as `sqlite3` writes them, blobs as `X'0AFF'`. A column without a declared type gets the type of its first value. Texts that aren't UTF-8 are shown with U+FFFD and a notice.
 - Foreign keys are not enforced, as in `sqlite3`, unless the option or `pragma foreign_keys` says so. Enforced, `drop table` first deletes the rows, so the usual way to rebuild a table would silently delete the rows that point to it with `on delete cascade`.
 - Only SQLite opens a database file, never Querent's own code in the engine, not even to look at its header. On POSIX, closing any descriptor of a file drops the locks that the process holds on it, so other sessions would lose theirs and another program could destroy the database.
+- Some errors, and cancelling a write, make SQLite roll back the whole transaction. The error says so.
 - A statement waits up to 5 seconds for another program that is writing, then fails with "the database is locked". Cancelling and the time limit end the wait.
 - Files can come from anywhere, so every session turns on the defensive mode, turns off `trusted_schema` and the two-argument `fts3_tokenizer`, checks cell sizes, maps no memory, and loads no extensions. All sessions together may use 1 GB of memory.
 - The driver's own queries are pragmas and reads of `sqlite_schema`. It uses no table functions such as `pragma_table_info`, whose names a view in the file could take.

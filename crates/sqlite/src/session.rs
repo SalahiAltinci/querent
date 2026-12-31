@@ -41,6 +41,9 @@ const CATALOG: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Control {
     cancelled: AtomicBool,
+    /// Set for good when the session is dropped. The thread may then still be on its way to a
+    /// statement, so this can't be a request to interrupt, which only reaches a running one.
+    dropped: AtomicBool,
     deadline: Mutex<Option<Instant>>,
     /// True while a request to cancel may interrupt. It is held while interrupting, so that
     /// none arrives at what the driver does afterwards.
@@ -73,6 +76,7 @@ impl Control {
 
     pub fn should_stop(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+            || self.dropped.load(Ordering::SeqCst)
             || lock(&self.deadline).is_some_and(|deadline| Instant::now() >= deadline)
     }
 
@@ -170,6 +174,11 @@ impl Worker {
         work: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.control.start(time);
+        if self.control.dropped.load(Ordering::SeqCst) {
+            // Nobody waits for it any more.
+            self.control.finish();
+            return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
+        }
         let result = work(self);
         let stopped = self.control.finish();
         result.map_err(|mut error| {
@@ -206,6 +215,7 @@ impl Worker {
                 .execute_batch("begin")
                 .map_err(|error| from_sqlite(error, ""))?;
         }
+        let in_transaction = !self.connection.is_autocommit();
         let result = self.limited(limits.time, |worker| {
             worker.guard.denied.store(false, Ordering::Relaxed);
             worker.guard.agent.store(agent, Ordering::Relaxed);
@@ -225,7 +235,14 @@ impl Worker {
                 .execute_batch("rollback")
                 .map_err(|error| from_sqlite(error, ""))?;
         }
-        result.map_err(|error| {
+        // Some errors, and a write that is interrupted, end the transaction with everything in
+        // it, and the next statement would commit by itself.
+        let undone = in_transaction && !agent && self.connection.is_autocommit();
+        result.map_err(|mut error| {
+            if undone {
+                error.message += ". SQLite has rolled back the whole transaction, also what \
+                                  earlier statements in it had changed";
+            }
             if self.guard.denied.load(Ordering::Relaxed) {
                 Error::new(
                     ErrorKind::ReadOnly,
@@ -341,7 +358,8 @@ impl SqliteSession {
 impl Drop for SqliteSession {
     fn drop(&mut self) {
         // The thread ends when the channel closes, and dropping the connection rolls back.
-        self.control.interrupt();
+        // The handlers of SQLite look at this while a statement runs or waits.
+        self.control.dropped.store(true, Ordering::SeqCst);
     }
 }
 
@@ -408,5 +426,35 @@ impl Session for SqliteSession {
                 Ok(())
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
+
+    use super::*;
+
+    /// Between two statements the driver rolls back and asks about the transaction. A request
+    /// to cancel that comes late must not reach that, or what is still running then.
+    #[test]
+    fn a_late_cancel_does_not_reach_what_runs_after_the_statement() {
+        let connection = Connection::open_in_memory().unwrap();
+        let control = Control::default();
+        control
+            .interrupt
+            .set(connection.get_interrupt_handle())
+            .ok()
+            .unwrap();
+        control.start(None);
+        control.finish();
+        let mut statement = connection
+            .prepare("with n(x) as (values (1), (2)) select x from n")
+            .unwrap();
+        let mut rows = statement.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        control.interrupt();
+        assert!(!control.should_stop());
+        assert!(rows.next().unwrap().is_some(), "it was interrupted");
     }
 }

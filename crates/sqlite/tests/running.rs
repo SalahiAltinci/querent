@@ -389,3 +389,105 @@ async fn foreign_keys_are_enforced_only_with_the_option() {
     .await;
     assert_eq!(left, "0");
 }
+
+/// The endless statement holds the lock for writing. Its thread has to let go of it, however
+/// early the session is dropped.
+#[tokio::test]
+async fn a_dropped_session_stops_its_statement() {
+    const ENDLESS: &str = "insert into t with recursive n(x) as (select 1 union all \
+                           select x + 1 from n) select sum(x) from n";
+    let file = File::new("create table t(a)");
+    let limits = Limits {
+        time: None,
+        ..Limits::default()
+    };
+    for wait in [None, Some(Duration::from_millis(200))] {
+        let mut session = file.user().await;
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut running = session.run(ENDLESS, limits, sender);
+        // Once polled, the statement is on its way to the thread.
+        tokio::select! {
+            biased;
+            _ = &mut running => panic!("it never ends"),
+            () = sleep(wait.unwrap_or_default()) => {}
+        }
+        drop(running);
+        drop(session);
+        let mut other = file.user().await;
+        run(&mut *other, "insert into t values (1)").await;
+    }
+    let mut session = file.user().await;
+    assert_eq!(value(&mut *session, "select count(*) from t").await, "2");
+}
+
+#[tokio::test]
+async fn a_cancel_around_the_end_of_a_statement_leaves_the_next_one_alone() {
+    const QUICK: &str = "insert into t with recursive n(x) as (select 1 union all \
+                         select x + 1 from n where x < 3000) select x from n";
+    let file = File::new("create table t(a)");
+    let mut session = file.user().await;
+    let mut kept = 0;
+    for round in 0..300_u64 {
+        let cancel = session.canceler();
+        let (result, ()) = tokio::join!(run_with(&mut *session, QUICK, Limits::default()), async {
+            sleep(Duration::from_micros(round % 60 * 40)).await;
+            cancel.cancel().await.unwrap();
+        });
+        match result {
+            Ok(_) => kept += 3000,
+            Err(error) => assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}"),
+        }
+        let count = value(&mut *session, "select count(*) from t").await;
+        assert_eq!(count, kept.to_string(), "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn a_rollback_of_the_whole_transaction_is_said() {
+    let file = File::new("create table t(a unique)");
+    let mut session = file.user().await;
+    run(&mut *session, "begin").await;
+    run(&mut *session, "insert into t values (1)").await;
+    // One that only undoes itself.
+    let error = refusal(&mut *session, "insert into t values (1)").await;
+    assert!(!error.message.contains("rolled back"), "{error:?}");
+    let error = refusal(&mut *session, "insert or rollback into t values (1)").await;
+    assert!(
+        error.message.contains("rolled back the whole transaction"),
+        "{error:?}"
+    );
+    assert_eq!(session.transaction(), TransactionState::Idle);
+
+    run(&mut *session, "begin").await;
+    run(&mut *session, "insert into t values (2)").await;
+    let cancel = session.canceler();
+    let endless = "insert into t with recursive n(x) as (select 3 union all \
+                   select x + 1 from n) select x from n where x < 0";
+    let (result, ()) = tokio::join!(run_with(&mut *session, endless, Limits::default()), async {
+        sleep(Duration::from_millis(100)).await;
+        cancel.cancel().await.unwrap();
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert!(
+        error.message.contains("rolled back the whole transaction"),
+        "{error:?}"
+    );
+    assert_eq!(value(&mut *session, "select count(*) from t").await, "0");
+}
+
+#[tokio::test]
+async fn a_transaction_that_is_behind_is_told_to_roll_back() {
+    let file = File::new("pragma journal_mode = wal; create table t(a)");
+    let mut behind = file.user().await;
+    run(&mut *behind, "begin").await;
+    run(&mut *behind, "select * from t").await;
+    let mut other = file.user().await;
+    run(&mut *other, "insert into t values (1)").await;
+    let error = refusal(&mut *behind, "insert into t values (2)").await;
+    assert!(
+        error.hint.unwrap().contains("rollback"),
+        "{}",
+        error.message
+    );
+}
