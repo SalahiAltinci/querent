@@ -18,4 +18,8 @@ pub use methods::{ClientKind, Method};
 /// Raised when an old client and a new engine would misunderstand each other.
 pub const PROTOCOL: u32 = 1;
 
+/// Grows with every request or field that is new, so that a client can tell an older engine of the
+/// same version from its own. The Neovim plugin compares it with the number it was written for.
+pub const REQUESTS: u32 = 2;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

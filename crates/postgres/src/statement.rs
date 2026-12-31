@@ -124,7 +124,8 @@ async fn describe(wire: &mut Wire, text: &str) -> Result<Option<Vec<Field>>, Err
                 }
             }
             Message::ErrorResponse(body) => {
-                failure = Some(Report::read(body.fields()).into_error());
+                let error = Report::read(body.fields()).into_error();
+                failure = Some(name_parameter(text, error));
             }
             Message::ReadyForQuery(_) => break,
             _ => {}
@@ -133,6 +134,40 @@ async fn describe(wire: &mut Wire, text: &str) -> Result<Option<Vec<Field>>, Err
     match failure {
         Some(error) => Err(error),
         None => Ok(fields),
+    }
+}
+
+/// Programs write `:id` or `?` for a value that they send along. PostgreSQL knows neither and only
+/// complains about a character.
+fn name_parameter(text: &str, error: Error) -> Error {
+    let Some(position) = error
+        .position
+        .filter(|_| error.code.as_deref() == Some("42601"))
+    else {
+        return error;
+    };
+    let at = text
+        .char_indices()
+        .nth(position)
+        .map_or(text.len(), |(at, _)| at);
+    let (before, behind) = text.split_at(at);
+    let is_part = |char: char| char.is_alphanumeric() || char == '_';
+    let name = behind.strip_prefix(':').map(|rest| {
+        let end = rest.find(|char| !is_part(char)).unwrap_or(rest.len());
+        &behind[..=end]
+    });
+    let name = match name {
+        Some(name) if name.len() > 1 => name,
+        // An operator, so the server misses what would come behind it.
+        _ if behind.starts_with('?') || before.trim_end().ends_with('?') => "?",
+        _ => return error,
+    };
+    Error {
+        message: format!(
+            "the statement has a parameter `{name}`, for which there is no value. Write the value \
+             in its place. Nothing was run"
+        ),
+        ..error
     }
 }
 

@@ -215,6 +215,7 @@ impl Session for RedisSession {
             // Queued, or the answers of all that was queued.
             Shape::Plain
         };
+        let is_exec = name == "EXEC";
         // Until the answer has been read, the connection is in the middle of it.
         self.lost = true;
         let id = self.connection.id;
@@ -240,7 +241,27 @@ impl Session for RedisSession {
                 answered.store(true, Ordering::Relaxed);
                 let mut table = Table::new(&mut connection.stream, limits, &output, receiver);
                 table.stoppable = reading;
+                if is_exec {
+                    if matches!(head, resp::Head::Null) {
+                        return Err(Error::new(
+                            ErrorKind::Statement,
+                            "the transaction did nothing, because a key that it watches has \
+                             changed. None of its commands ran",
+                        ));
+                    }
+                    table.failures = Some(Default::default());
+                }
                 table.answer(head, shape).await?;
+                if let Some((failed, first)) = table.failures.take()
+                    && failed > 0
+                {
+                    let commands = if failed == 1 { "command" } else { "commands" };
+                    let message = format!(
+                        "{failed} {commands} of the transaction failed, and what the others \
+                         changed stays changed. The first error: {first}"
+                    );
+                    notify(&output, &message).await;
+                }
                 Ok(Summary {
                     affected: None,
                     truncated: table.truncated || !table.open,

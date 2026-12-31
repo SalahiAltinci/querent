@@ -1,0 +1,396 @@
+--- What runs statements: a buffer with SQL, or the list of connections, which reads first rows.
+--- Each has a session of its own in the engine, so `begin`, temporary tables and `set` last.
+---
+--- A session belongs to one connection for good. A buffer that gets another connection gets
+--- another session, so whatever still waits for something can't end up in the wrong database.
+---
+--- Everything that runs is an order. It begins with the key that somebody presses, and holds the
+--- session and the text of that moment. Only one at a time exists in a session. `M.stopped` tells
+--- whether it may still go on, and has to be asked after each wait.
+local async = require('querent.async')
+local client = require('querent.client')
+local config = require('querent.config')
+local events = require('querent.events')
+local util = require('querent.util')
+
+local M = {}
+
+local confirm = client.take_confirm()
+
+--- All that exist. Each has
+---
+--- - `connection`: the name, which never changes
+--- - `label`: what the user calls it, such as the name of the file
+--- - `id` and `version`: of the session in the engine, once it is open, and of the connection file
+---   that it was opened with
+--- - `transaction`: `idle`, `open` or `failed`
+--- - `mixed`: something ran in this transaction that could commit or undo a part of it, so an end
+---   doesn't say what became of all changes: a second `begin` in MySQL, `rollback to a`, `call p()`
+--- - `lost`: a transaction ended without the user, who doesn't know yet what that means: `undone`,
+---   or `unsure` when nobody knows
+--- - `ended`: how the last transaction ended, one of the keys of `ENDED` in `results.lua`, or
+---   nothing when only that it has ended is certain
+--- - `order`: what runs or is about to
+--- - `closed`: nothing may run here any more, and `successor` has its tabs
+--- - `tabs` and `current`: results, see `results.lua`
+M.all = {}
+
+--- Values longer than this are cut in tables. The engine keeps all of them up to `MAX_CELL`.
+local SHOW_CELL = 300
+local MAX_CELL = 1000000
+
+local CANCELLED = { code = 'stopped', message = 'cancelled', data = { kind = 'cancelled' } }
+
+function M.new(connection, label)
+  local session = { connection = connection, label = label, transaction = 'idle', tabs = {} }
+  table.insert(M.all, session)
+  return session
+end
+
+local function set_transaction(session, state)
+  if state and state ~= session.transaction then
+    if session.transaction == 'idle' then
+      session.ended, session.lost, session.mixed = nil, nil, nil
+    end
+    session.transaction = state
+    events.emit('sessions')
+  end
+end
+
+--- Forgets the session in the engine. The next statement opens another one and says `why`, because
+--- everything that was set in the old one is gone.
+local function forget(session, why)
+  if session.id then
+    session.renewed = why or 'connected again, in a new session'
+  end
+  session.id, session.version = nil, nil
+  -- Rows that aren't here yet can't be read any more.
+  for _, tab in ipairs(session.tabs) do
+    tab.gone = true
+  end
+  set_transaction(session, 'idle')
+end
+
+--- Ends a session in the engine that has no name here any more. Nobody waits for that.
+local function end_in_engine(id)
+  if client.is_running() then
+    client.send('querent/close', { session = id }, {}, function() end)
+  end
+end
+
+--- What a lost transaction means. `unsure` when something could have committed it: whoever believes
+--- that it is undone would do everything twice.
+M.LOST = {
+  undone = 'the transaction was lost, its changes are undone',
+  unsure = 'the transaction was lost. Look whether its changes are kept',
+}
+
+--- An open or failed transaction has ended without a `commit` or `rollback` that was answered. `may_commit`
+--- says that something was on its way that could commit.
+local function lose(session)
+  session.lost = (session.may_commit or session.mixed) and 'unsure' or 'undone'
+  session.ended = session.lost == 'unsure' and 'unsure' or 'lost'
+  session.may_commit = nil
+end
+
+--- Whether the database has something to say that casts doubt on a success.
+function M.warns(answer)
+  return vim.iter(answer.notices or {}):any(function(notice)
+    return notice.severity == 'WARNING' or notice.severity == 'ERROR'
+  end)
+end
+
+--- Notes what became of a transaction that was `before` and isn't there any more. `answer` is
+--- nothing after an error.
+local function settle(session, statement, before, answer)
+  local how = statement.how or statement.step
+  local ends = how == 'commit' or how == 'rollback'
+  if not ends and (not answer or not statement.mayCommit) then
+    -- The database has ended it with an error, or while the statement ran.
+    lose(session)
+  elseif not ends or not answer then
+    session.ended = nil
+  elseif before == 'failed' then
+    -- Whatever was asked for, there was nothing to keep.
+    session.ended = 'rollback'
+  elseif session.mixed or M.warns(answer) then
+    session.ended = how == 'commit' and 'committed' or 'rolled_back'
+  else
+    session.ended = how
+  end
+end
+
+table.insert(client.when_gone, function()
+  local lost, unsure = 0, false
+  for _, session in ipairs(M.all) do
+    if session.transaction ~= 'idle' then
+      lose(session)
+      unsure = unsure or session.lost == 'unsure'
+      lost = lost + 1
+    end
+    forget(session)
+  end
+  if lost > 0 then
+    -- Short, because Neovim waits for Enter after a longer one. The files say the rest.
+    util.warn(
+      unsure and 'the engine has ended. Look whether the last changes are kept'
+        or lost == 1 and 'the engine has ended. The open transaction is undone'
+        or ('the engine has ended. %d open transactions are undone'):format(lost)
+    )
+  end
+  events.emit('sessions')
+end)
+
+--- Begins an order, or returns nothing when the one before isn't over.
+function M.begin(session)
+  if session.order or session.closed then
+    return nil
+  end
+  local order = { session = session, connection = session.connection }
+  session.order = order
+  return order
+end
+
+function M.finish(order)
+  if order.session.order == order then
+    order.session.order = nil
+  end
+  order.running = nil
+  events.emit('sessions')
+end
+
+--- Why an order may not go on, in words, or nothing.
+function M.stopped(order)
+  if order.session.closed then
+    return ('%s has another connection now'):format(order.session.label)
+  elseif order.cancelled then
+    return 'cancelled'
+  end
+end
+
+local open
+
+--- Makes sure that there is a session in the engine for this order. Returns whether, or an error.
+function open(order)
+  local session = order.session
+  if session.id then
+    if not order.version or session.version == order.version then
+      return true
+    end
+    -- Somebody has edited the connection. `run.lua` has seen to an open transaction.
+    end_in_engine(session.id)
+    forget(session, 'the connection was changed, so in a new session')
+  end
+  local since = vim.uv.hrtime()
+  local answer, err = async.wait(function(done)
+    -- Connecting can take a while. Whoever cancels doesn't wait for it, and a session that comes
+    -- after that belongs to nobody.
+    local over = false
+    order.give_up = function()
+      over = true
+      done(nil, CANCELLED)
+    end
+    client.send('querent/open', { connection = order.connection }, {}, function(answer, err)
+      if not over then
+        done(answer, err)
+      elseif answer then
+        end_in_engine(answer.session)
+      end
+    end)
+  end)
+  order.give_up = nil
+  if not answer and not M.stopped(order) and require('querent.connections').sign_in(order.connection, err, since) then
+    return open(order)
+  elseif not answer then
+    return false, err
+  elseif M.stopped(order) then
+    end_in_engine(answer.session)
+    return false, CANCELLED
+  end
+  session.id, session.version = answer.session, answer.version
+  return true
+end
+
+--- Runs one statement of an order and waits for its answer. `confirmed` means that the user has
+--- just agreed to this very statement. With `statement.how` instead of a text, ends the transaction
+--- with whatever the database has for that.
+---
+--- Not for others to call: `run.lua` asks the user. No function that a program outside of this
+--- Neovim could call by its name takes the agreement as a parameter.
+local function execute(order, statement, options)
+  local session = order.session
+  local before = session.transaction
+  local sent = false
+  local function once()
+    order.request = nil
+    local is_open, problem = open(order)
+    if not is_open then
+      return nil, problem
+    end
+    order.running.started = vim.uv.hrtime()
+    local params = {
+      session = session.id,
+      connection = order.connection,
+      version = order.version,
+      sql = statement.text,
+      maxRows = options.max_rows or config.options.max_rows,
+      maxCell = MAX_CELL,
+      showCell = SHOW_CELL,
+    }
+    if options.confirmed then
+      confirm(params)
+    end
+    local result, err = async.wait(function(done)
+      if M.stopped(order) then
+        done(nil, CANCELLED)
+      elseif statement.how then
+        order.request =
+          client.send('querent/endTransaction', { session = session.id, how = statement.how }, {}, done)
+      else
+        order.request = client.send('querent/run', params, {}, done)
+      end
+    end)
+    sent = order.request ~= nil
+    return result, err
+  end
+  order.running = { started = vim.uv.hrtime(), sql = statement.text or statement.how, class = statement.class }
+  -- Stays until the database has answered.
+  session.may_commit = before == 'open' and (statement.how == 'commit' or statement.mayCommit)
+  events.emit('sessions')
+  local answer, err = once()
+  local is_gone = err and err.code == client.GONE and sent
+  local is_lost = err
+    and (
+      is_gone
+      or err.code == client.NOT_FOUND and session.id
+      or err.code == client.DATABASE and err.data.kind == 'lost'
+    )
+  if is_lost and not session.closed then
+    if before ~= 'idle' and not session.lost then
+      -- First, because the results say what became of it as soon as it is over.
+      lose(session)
+    end
+    forget(session)
+    -- A server or a firewall closes a connection that nobody has used for a while. Whatever
+    -- certainly only reads can run again, if there is nothing that the old session knew.
+    if before == 'idle' and statement.class == 'read' and not order.cancelled and not is_gone then
+      answer, err = once()
+    elseif before == 'idle' and statement.class ~= 'read' and statement.step ~= 'begin' then
+      err.is_unknown = true
+      err.advice = 'Nobody knows whether it took effect. Look before you run it again.'
+    elseif before ~= 'idle' and session.lost == 'unsure' then
+      err.is_unknown = true
+      err.advice = 'Nobody knows whether the changes of the transaction are kept. Look before you run it again.'
+    elseif before ~= 'idle' then
+      err.advice = 'The open transaction is lost with it: the database undoes its changes.'
+    end
+  end
+  order.running, order.request = nil, nil
+  if not session.closed then
+    if session.id then
+      (answer or err).renewed, session.renewed = session.renewed, nil
+    end
+    local state = answer and answer.transaction or type(err.data) == 'table' and err.data.transaction or nil
+    if state and not is_lost then
+      if state == 'idle' and before ~= 'idle' then
+        settle(session, statement, before, answer)
+        if err then
+          err.advice = session.lost and util.sentence(M.LOST[session.lost]) or 'The transaction has ended with this error.'
+        end
+      elseif state ~= 'idle' and before ~= 'idle' and statement.mayCommit then
+        session.mixed = true
+      end
+    end
+    if state then
+      session.may_commit = nil
+      set_transaction(session, state)
+    end
+  end
+  events.emit('sessions')
+  return answer, err
+end
+
+--- Gives the way to run something to `run.lua` alone, once.
+function M.take_execute()
+  local taken = execute
+  execute = nil
+  return taken
+end
+
+--- Cancels what runs or is about to. Returns whether there was something.
+function M.cancel(session)
+  local order = session.order
+  if not order then
+    return false
+  end
+  order.cancelled = true
+  if order.request then
+    client.cancel(order.request)
+  elseif order.give_up then
+    order.give_up()
+  end
+  events.emit('sessions')
+  return true
+end
+
+--- Closes the session for good, which rolls back what is open. Never waits.
+local function close(session)
+  session.closed = true
+  M.cancel(session)
+  if session.id then
+    end_in_engine(session.id)
+  end
+  forget(session)
+  for index, other in ipairs(M.all) do
+    if other == session then
+      table.remove(M.all, index)
+      break
+    end
+  end
+end
+
+--- Closes a session that nobody needs any more.
+function M.drop(session)
+  close(session)
+  events.emit('sessions')
+end
+
+--- Closes a session and returns a new one for another connection, which gets the results.
+function M.replace(old, connection)
+  close(old)
+  local session = M.new(connection, old.label)
+  session.tabs, session.current = old.tabs, old.current
+  old.tabs, old.current, old.successor = {}, nil, session
+  for _, tab in ipairs(session.tabs) do
+    tab.session = session
+  end
+  events.emit('sessions')
+  return session
+end
+
+--- Where the results of a session belong now.
+function M.home(session)
+  while session.successor do
+    session = session.successor
+  end
+  return session
+end
+
+--- Whether an order that may change something isn't over.
+function M.is_writing(session)
+  return session.order ~= nil and session.order.may_write == true
+end
+
+--- Whether leaving now would undo something.
+function M.has_changes(session)
+  return session.transaction == 'open' or M.is_writing(session)
+end
+
+--- Waits until nothing runs any more.
+function M.wait(session)
+  while session.order do
+    async.sleep(30)
+  end
+end
+
+return M

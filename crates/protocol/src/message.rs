@@ -26,6 +26,9 @@ pub mod code {
     pub const NEEDS_CONFIRMATION: i64 = -32004;
     /// No such connection, session or result.
     pub const NOT_FOUND: i64 = -32005;
+    /// The session belongs to another connection, or to one as it was before somebody has changed
+    /// it. Nothing has run.
+    pub const OUTDATED: i64 = -32006;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

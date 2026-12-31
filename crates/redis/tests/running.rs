@@ -53,6 +53,17 @@ async fn every_shape_of_answer_becomes_a_table() {
         let scanned = run(s, &format!("sscan {p}:set 0")).await;
         assert_eq!(scanned.texts(), [["m"]]);
         assert_eq!(scanned.notices[0].message, "the scan is complete");
+        let keys = run(s, &format!("scan 0 match {p}:* count 10000")).await;
+        assert_eq!(keys.names(), ["key", "type"]);
+        let mut found = keys.texts();
+        found.sort_unstable();
+        let set = format!("{p}:set");
+        assert!(found.contains(&vec![set.as_str(), "set"]), "{found:?}");
+        assert!(found.iter().all(|row| row.len() == 2), "{found:?}");
+        // The answers to all the questions were read.
+        assert_eq!(value(s, "ping").await, "PONG");
+        let none = run(s, &format!("scan 0 match {p}none* count 10")).await;
+        assert!(none.rows.is_empty() && none.names() == ["key", "type"]);
         let fields = run(s, &format!("hscan {p}:h 0")).await;
         assert_eq!(fields.texts(), [["a", "1"], ["b", "2"]]);
         run(s, &format!("xadd {p}:x 1-1 f v")).await;
@@ -107,6 +118,45 @@ async fn multi_keeps_the_state_of_the_transaction() {
         run(s, "multi").await;
         run(s, "discard").await;
         assert_eq!(s.transaction(), TransactionState::Idle);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn exec_says_when_it_or_a_command_in_it_did_nothing() {
+    with_keys(async |s, p| {
+        let mut other = user().await;
+        run(s, &format!("set {p}:k 1")).await;
+        run(s, &format!("watch {p}:k")).await;
+        run(s, "multi").await;
+        run(s, &format!("set {p}:k 2")).await;
+        run(&mut *other, &format!("set {p}:k other")).await;
+        let error = refusal(s, "exec").await;
+        assert!(error.message.contains("did nothing"), "{error:?}");
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        assert_eq!(value(s, &format!("get {p}:k")).await, "other");
+
+        // The last one fails, behind the rows that anybody wants to see.
+        run(s, "multi").await;
+        run(s, &format!("set {p}:v 1")).await;
+        run(s, &format!("get {p}:v")).await;
+        run(s, &format!("incr {p}:k")).await;
+        let limits = Limits {
+            rows: 1,
+            ..Limits::default()
+        };
+        let done = run_with(s, "exec", limits).await.unwrap();
+        assert_eq!(done.texts(), [["OK"]]);
+        assert_eq!(done.notices.len(), 1, "{:?}", done.notices);
+        assert_eq!(done.notices[0].severity, "WARNING");
+        assert!(
+            done.notices[0]
+                .message
+                .starts_with("1 command of the transaction failed")
+        );
+        assert!(done.notices[0].message.contains("not an integer"));
+        assert_eq!(value(s, &format!("get {p}:v")).await, "1");
     })
     .await;
 }

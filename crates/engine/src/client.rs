@@ -14,17 +14,23 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use querent_core::{DatabaseKind, Limits, Purpose};
+use querent_core::{
+    DatabaseKind, Error, ErrorKind, Limits, Purpose,
+    catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
+};
 use querent_protocol::{
-    ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, RequestId,
-    Response, RpcError, VERSION, code, encode,
+    ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
+    RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
-        Close, ConnectionInfo, Connections, ConnectionsResult, Definition, DefinitionResult, Empty,
-        GetCatalog, InitializationOptions, Open, OpenResult, Release, Rows, Run, Shutdown,
-        SshCommand, SshLogin, SshLoginDone, SshLoginResult, Status, StatusResult, TestAgentLogin,
+        CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
+        DefinitionResult, Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation,
+        InitializationOptions, Open, OpenResult, Outline, ReadKey, ReadKeyResult, RelationResult,
+        Release, Rows, Run, RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone,
+        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TestAgentLogin,
         TestAgentLoginResult, Unlock,
     },
 };
+use querent_sql::{Dialect, ending, redis::read_key, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value, json,
@@ -47,10 +53,12 @@ use crate::{
     Engine, Look,
     caller::Sign,
     catalogs::Change,
+    export::export,
     host::{Host, rules},
     internal,
-    language::{Answer, Language},
+    language::{Answer, Language, statements},
     policy::{self, Need, Role},
+    results::StoredResult,
     room::{Room, Taken},
     session::{Session, limits},
     tunnel::{self, Login},
@@ -390,7 +398,7 @@ impl Client {
             Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
             Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
-        let waits_for_database = method == Run::NAME;
+        let waits_for_database = [Run::NAME, EndTransaction::NAME].contains(&method);
         let ends_engine = method == Shutdown::NAME;
         let client = Arc::clone(self);
         self.tasks.spawn(async move {
@@ -490,6 +498,7 @@ impl Client {
                 })?;
                 work(async move {
                     client.engine.tunnels.finish_login(login).await?;
+                    client.engine.catalogs.forget_failures();
                     Ok(Empty {})
                 })
             }
@@ -504,52 +513,51 @@ impl Client {
                     Ok(Empty {})
                 })
             }
-            Run::NAME => {
-                let params = read::<Run>(params)?;
-                let session = lock(&self.sessions)
-                    .get(&params.session)
-                    .cloned()
-                    .ok_or_else(|| no_session(params.session))?;
-                policy::check_run(
-                    role,
-                    &session.connection,
-                    &session.rules,
-                    &params.sql,
-                    params.confirmed,
-                )?;
-                let limits = limits(role, &session.rules, &params);
-                // It has to be in the queue before the next message is read, so the last check
-                // happens there.
-                let room = self.room.clone();
-                let cancel = cancel.clone();
-                let check = client.check_again(role, params.session, &session).boxed();
-                let answer = session.run(params, limits, cancel, room, check);
-                Box::pin(async move {
-                    let (result, room) = answer.await;
-                    let answer = result.and_then(|mut result| {
-                        let json = raw(&result)?;
-                        if json.get().len() <= MAX_ANSWER {
-                            return Ok(json);
-                        }
-                        // The statement has run, and the client has to know. It can still ask
-                        // for the rows on their own.
-                        result.rows.clear();
-                        raw(&result)
-                    });
-                    Reply { answer, room }
+            Statements::NAME => {
+                let params = read::<Statements>(params)?;
+                let encoding = self.hello.get().ok_or_else(crashed)?.language.encoding();
+                work(async move {
+                    let engine = &client.engine;
+                    let profile = engine.profile(role, &params.connection, Need::Rows).await?;
+                    let version = engine.catalogs.version(&profile);
+                    let split = move || statements(params, encoding, profile.kind);
+                    let rules = rules(&profile);
+                    let statements = tokio::task::spawn_blocking(split)
+                        .await
+                        .map_err(|_| crashed())?;
+                    Ok(StatementsResult {
+                        statements,
+                        rules,
+                        version,
+                    })
                 })
+            }
+            Run::NAME => client.run(role, read::<Run>(params)?, cancel)?,
+            EndTransaction::NAME => {
+                let params = read::<EndTransaction>(params)?;
+                let kind = lock(&self.sessions)
+                    .get(&params.session)
+                    .map(|session| session.rules.kind)
+                    .ok_or_else(|| no_session(params.session))?;
+                let run = RunParams {
+                    confirmed: true,
+                    ..RunParams::new(params.session, ending(kind, params.how))
+                };
+                client.run(role, run, cancel)?
+            }
+            ReadKey::NAME => {
+                let params = read::<ReadKey>(params)?;
+                let text = read_key(&params.key, &params.type_name).ok_or_else(|| {
+                    let message = format!("nobody knows how to read a `{}`", params.type_name);
+                    RpcError::new(code::INVALID_PARAMS, message)
+                })?;
+                ready(&ReadKeyResult { text })
             }
             Rows::NAME => {
                 let params = read::<Rows>(params)?;
-                let (id, session, result) = lock(&self.sessions)
-                    .iter()
-                    .find_map(|(id, session)| {
-                        let result = session.results().get(params.result)?;
-                        Some((*id, Arc::clone(session), result))
-                    })
-                    .ok_or_else(|| no_result(params.result))?;
+                let (id, session, result) = self.result(params.result)?;
                 Box::pin(async move {
-                    if let Err(error) = client.check_again(role, id, &session).await {
+                    if let Err(error) = client.check_again(role, id, &session, false).await {
                         return Err(error).into();
                     }
                     let page = result.page(params.offset, params.limit);
@@ -564,6 +572,38 @@ impl Client {
                              it, or run the statement with a smaller `maxCell`",
                         ))
                     });
+                    Reply { answer, room }
+                })
+            }
+            GetCell::NAME => {
+                let params = read::<GetCell>(params)?;
+                let (_, _, result) = self.result(params.result)?;
+                Box::pin(async move {
+                    let row = result.rows(params.row, 1).first();
+                    let Some(cell) = row.and_then(|row| row.get(params.column)) else {
+                        let error = "this result has no such row or column";
+                        return Err(RpcError::new(code::INVALID_PARAMS, error)).into();
+                    };
+                    let size = cell.as_str().map_or(0, str::len);
+                    let room = client.room.take(size).await;
+                    let value = cell.clone();
+                    let answer = raw(&CellResult { value });
+                    Reply { answer, room }
+                })
+            }
+            Export::NAME => {
+                let params = read::<Export>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let kind = session.rules.kind;
+                Box::pin(async move {
+                    // One at a time, because nobody knows the size before.
+                    let _alone = client.writing.lock().await;
+                    let exported = tokio::task::spawn_blocking(move || {
+                        export(&result, &params, kind).and_then(|exported| raw(&exported))
+                    });
+                    let answer = exported.await.unwrap_or_else(|_| Err(crashed()));
+                    let size = answer.as_ref().map_or(0, |json| json.get().len());
+                    let room = client.room.take(size).await;
                     Reply { answer, room }
                 })
             }
@@ -588,6 +628,50 @@ impl Client {
                     let size = answer.as_ref().map_or(0, |json| json.get().len());
                     let room = client.room.take(size).await;
                     Reply { answer, room }
+                })
+            }
+            Outline::NAME => {
+                let params = read::<Outline>(params)?;
+                let host = self.host()?;
+                work(async move {
+                    let catalog = host.catalog(&params.connection, params.refresh).await?;
+                    Ok(outline(&catalog, params.schema.as_deref()))
+                })
+            }
+            GetRelation::NAME => {
+                let params = read::<GetRelation>(params)?;
+                let host = self.host()?;
+                work(async move {
+                    let kind = host.rules(&params.connection).await?.kind;
+                    let catalog = host.catalog(&params.connection, false).await?;
+                    let schema = catalog.schemas.iter().find(|s| s.name == params.schema);
+                    let mut relations = schema.iter().flat_map(|schema| &schema.relations);
+                    let relation = relations.find(|relation| relation.name == params.name);
+                    let relation = relation.ok_or_else(|| {
+                        let message = format!(
+                            "there is no table or view `{}` in `{}` any more. Refresh the list",
+                            params.name, params.schema
+                        );
+                        RpcError::from(Error::new(ErrorKind::NotFound, message))
+                    })?;
+                    let select = match Dialect::of(kind) {
+                        Some(dialect) => select_all(&params.schema, &params.name, dialect),
+                        // For Redis, that is the command which lists a group of keys.
+                        None => {
+                            let object = ObjectPath {
+                                kind: ObjectKind::Relation,
+                                schema: params.schema,
+                                name: params.name,
+                                relation: None,
+                                signature: None,
+                            };
+                            host.definition(&params.connection, object).await?
+                        }
+                    };
+                    Ok(RelationResult {
+                        relation: relation.clone(),
+                        select,
+                    })
                 })
             }
             Definition::NAME => {
@@ -616,6 +700,64 @@ impl Client {
                 }
             }
         })
+    }
+
+    /// Puts a statement in the queue of its session, before the next message is read.
+    fn run(
+        self: &Arc<Self>,
+        role: Role,
+        params: RunParams,
+        cancel: &CancellationToken,
+    ) -> Result<Work, RpcError> {
+        let client = Arc::clone(self);
+        let session = lock(&self.sessions)
+            .get(&params.session)
+            .cloned()
+            .ok_or_else(|| no_session(params.session))?;
+        check_order(&session, &params)?;
+        policy::check_run(
+            role,
+            &session.connection,
+            &session.rules,
+            &params.sql,
+            params.confirmed,
+        )?;
+        let limits = limits(role, &session.rules, &params);
+        // It has to be in the queue before the next message is read, so the last check
+        // happens there.
+        let room = self.room.clone();
+        let cancel = cancel.clone();
+        let check = {
+            let user_too = params.version.is_some();
+            client
+                .check_again(role, params.session, &session, user_too)
+                .boxed()
+        };
+        let answer = session.run(params, limits, cancel, room, check);
+        Ok(Box::pin(async move {
+            let (result, room) = answer.await;
+            let answer = result.and_then(|mut result| {
+                let json = raw(&result)?;
+                if json.get().len() <= MAX_ANSWER {
+                    return Ok(json);
+                }
+                // The statement has run, and the client has to know. It can still ask
+                // for the rows on their own.
+                result.rows.clear();
+                raw(&result)
+            });
+            Reply { answer, room }
+        }))
+    }
+
+    /// A result that the engine still has, with its session.
+    fn result(&self, wanted: u64) -> Result<(u64, Arc<Session>, Arc<StoredResult>), RpcError> {
+        let sessions = lock(&self.sessions);
+        let mut found = sessions.iter().filter_map(|(id, session)| {
+            let result = session.results().get(wanted)?;
+            Some((*id, Arc::clone(session), result))
+        });
+        found.next().ok_or_else(|| no_result(wanted))
     }
 
     fn host(&self) -> Result<Host, RpcError> {
@@ -680,7 +822,7 @@ impl Client {
         Ok(json!({
             "capabilities": capabilities,
             "serverInfo": {"name": "querent", "version": VERSION},
-            "experimental": {"querent": {"protocol": PROTOCOL, "version": VERSION}},
+            "experimental": {"querent": {"protocol": PROTOCOL, "version": VERSION, "requests": REQUESTS}},
         }))
     }
 
@@ -725,6 +867,7 @@ impl Client {
         let engine = &self.engine;
         Ok(StatusResult {
             version: VERSION.to_owned(),
+            requests: REQUESTS,
             pid: match role {
                 Role::User => std::process::id(),
                 Role::Agent => 0,
@@ -743,17 +886,19 @@ impl Client {
     }
 
     /// An agent keeps a session only as long as nobody has changed the connection, so that the
-    /// user can take away a permission at once.
+    /// user can take away a permission at once. For a user who has named a version, only the
+    /// statement doesn't run, because the session can have a transaction open.
     fn check_again(
         self: &Arc<Self>,
         role: Role,
         id: u64,
         session: &Session,
+        user_too: bool,
     ) -> impl Future<Output = Result<(), RpcError>> + Send + use<> {
         let client = Arc::clone(self);
         let (name, version) = (session.connection.clone(), session.version);
         async move {
-            if role == Role::User {
+            if role == Role::User && !user_too {
                 return Ok(());
             }
             let engine = &client.engine;
@@ -762,6 +907,9 @@ impl Client {
                 if engine.catalogs.version(&profile) == version {
                     return Ok(());
                 }
+                if role == Role::User {
+                    return Err(outdated(&name));
+                }
                 Err(RpcError::new(
                     code::NOT_FOUND,
                     format!(
@@ -769,7 +917,7 @@ impl Client {
                     ),
                 ))
             });
-            if checked.is_err() {
+            if checked.is_err() && role == Role::Agent {
                 lock(&client.sessions).remove(&id);
             }
             checked
@@ -807,6 +955,10 @@ impl Client {
                         name,
                         rules: Some(rules(&profile)),
                         agent_login: profile.agent_login.is_some(),
+                        via: match role {
+                            Role::User => profile.ssh.as_ref().map(|ssh| ssh.host.clone()),
+                            Role::Agent => None,
+                        },
                         problem: None,
                     })
                 }
@@ -816,6 +968,7 @@ impl Client {
                     name,
                     rules: None,
                     agent_login: false,
+                    via: None,
                     problem: (error != querent_core::StoreError::Locked).then(|| error.to_string()),
                 }),
             })
@@ -843,10 +996,11 @@ impl Client {
             engine.catalogs.mark_reachable(&connection, Purpose::Agent);
         }
         let session = engine.next_id();
-        let known = (rules(&profile), engine.catalogs.version(&profile));
+        let version = engine.catalogs.version(&profile);
+        let known = (rules(&profile), version);
         let started = Session::start(engine, session, connection, known, database, place);
         lock(&self.sessions).insert(session, Arc::new(started));
-        Ok(OpenResult { session })
+        Ok(OpenResult { session, version })
     }
 
     /// Only for the user, who sees the real error.
@@ -944,6 +1098,72 @@ impl Client {
             // Closed means that the connection has just ended, which the reader notices too.
             Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
         }
+    }
+}
+
+/// Whether the session is the one that the client means.
+fn check_order(session: &Session, params: &RunParams) -> Result<(), RpcError> {
+    if let Some(wanted) = &params.connection
+        && *wanted != session.connection
+    {
+        return Err(RpcError::new(
+            code::OUTDATED,
+            format!(
+                "this session belongs to `{}` and not to `{wanted}`, so nothing was run",
+                session.connection
+            ),
+        ));
+    }
+    match params.version {
+        Some(version) if version != session.version => Err(outdated(&session.connection)),
+        _ => Ok(()),
+    }
+}
+
+fn outdated(connection: &str) -> RpcError {
+    RpcError::new(
+        code::OUTDATED,
+        format!(
+            "`{connection}` has been changed since this session was opened, so nothing was run"
+        ),
+    )
+}
+
+/// The names in a catalog, or in one of its schemas.
+fn outline(catalog: &Catalog, wanted: Option<&str>) -> Catalog {
+    let schemas = catalog
+        .schemas
+        .iter()
+        .filter(|schema| wanted.is_none_or(|wanted| wanted == schema.name))
+        .map(|schema| {
+            let mut short = Schema {
+                name: schema.name.clone(),
+                system: schema.system,
+                comment: schema.comment.clone(),
+                ..Schema::default()
+            };
+            if wanted.is_none() && schema.system {
+                return short;
+            }
+            let relation = |relation: &Relation| Relation {
+                name: relation.name.clone(),
+                kind: relation.kind,
+                row_estimate: relation.row_estimate,
+                partition_of: relation.partition_of.clone(),
+                ..Relation::default()
+            };
+            short.relations = schema.relations.iter().map(relation).collect();
+            short.routines = schema.routines.clone();
+            short.sequences = schema.sequences.clone();
+            short.types = schema.types.clone();
+            short
+        })
+        .collect();
+    Catalog {
+        server: catalog.server.clone(),
+        default_schemas: catalog.default_schemas.clone(),
+        missing: catalog.missing.clone(),
+        schemas,
     }
 }
 

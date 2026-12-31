@@ -50,9 +50,40 @@ fn show(text: &str, is_running: bool) {
     if is_running {
         sleep(POLL);
     }
-    let is_asked = is_running && terminal::is_asking_for_secret();
-    note!("{}{}", if is_asked { "\n" } else { "" }, lines.join("\n"));
-    if is_asked {
-        note!("ssh waits for your answer to the question above.");
+    if is_running && terminal::is_asking_for_secret() {
+        terminal::write_as_is(&above_question(&lines, terminal::columns()));
+    } else {
+        note!("{}", lines.join("\n"));
+    }
+}
+
+/// Puts lines above the one with the cursor, which has the question of `ssh`. The cursor stays
+/// behind the question.
+fn above_question(lines: &[String], columns: usize) -> String {
+    let rows = |line: &str| line.chars().count().div_ceil(columns.max(1)).max(1);
+    let lines: Vec<&str> = lines.iter().flat_map(|text| text.split('\n')).collect();
+    let count: usize = lines.iter().map(|line| rows(line)).sum();
+    // Makes room below first, because the question can stand in the last line of the screen. Then
+    // it moves down by as many lines, and what is new takes their place. Restoring the cursor
+    // brings back its column, but the line of before.
+    format!(
+        "\x1b7{}\x1b[{count}A\x1b[{count}L{}\x1b8\x1b[{count}B",
+        "\r\n".repeat(count),
+        lines.join("\r\n"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_ssh_says_moves_its_question_down_by_as_many_lines() {
+        let long = "x".repeat(25);
+        let lines = ["a".to_owned(), long.clone()];
+        assert_eq!(
+            above_question(&lines, 10),
+            format!("\x1b7\r\n\r\n\r\n\r\n\x1b[4A\x1b[4La\r\n{long}\x1b8\x1b[4B")
+        );
     }
 }

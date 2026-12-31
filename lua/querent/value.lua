@@ -1,0 +1,104 @@
+--- One whole value in a window of its own.
+local float = require('querent.float')
+local util = require('querent.util')
+
+local M = {}
+
+--- Over this, formatting would take too long to go unnoticed.
+local LONGEST = 1000000
+
+--- Puts each part of a JSON text on a line of its own. Works on the text, so that no digit, key
+--- or order gets lost. Returns nothing if it isn't JSON.
+function M.format_json(text)
+  if #text > LONGEST or not text:find('^%s*[%[{]') or not pcall(vim.json.decode, text) then
+    return nil
+  end
+  local parts, depth, at = {}, 0, 1
+  local function new_line()
+    table.insert(parts, '\n' .. ('  '):rep(depth))
+  end
+  while true do
+    at = text:find('%S', at)
+    if not at then
+      break
+    end
+    local char = text:sub(at, at)
+    if char == '"' then
+      local last = at + 1
+      while true do
+        local found = text:find('["\\]', last)
+        if text:sub(found, found) == '"' then
+          last = found
+          break
+        end
+        last = found + 2
+      end
+      table.insert(parts, text:sub(at, last))
+      at = last + 1
+    elseif char == '{' or char == '[' then
+      local close = text:match('^%s*([%]}])', at + 1)
+      if close then
+        table.insert(parts, char .. close)
+        at = text:find(close, at + 1, true) + 1
+      else
+        table.insert(parts, char)
+        depth = depth + 1
+        new_line()
+        at = at + 1
+      end
+    elseif char == '}' or char == ']' then
+      depth = depth - 1
+      new_line()
+      table.insert(parts, char)
+      at = at + 1
+    elseif char == ',' then
+      table.insert(parts, ',')
+      new_line()
+      at = at + 1
+    elseif char == ':' then
+      table.insert(parts, ': ')
+      at = at + 1
+    else
+      local last = text:find('[%s,%]}]', at) or #text + 1
+      table.insert(parts, text:sub(at, last - 1))
+      at = last
+    end
+  end
+  return table.concat(parts)
+end
+
+--- - `title`
+--- - `kind`: of the column
+--- - `length`: how many characters there would be, if the end is missing
+function M.show(value, options)
+  if value == vim.NIL then
+    float.show({
+      title = options.title,
+      lines = { 'null: there is no value' },
+      marks = { { { 0, 4, 'QuerentNull' } } },
+    })
+    return
+  end
+  if value == '' then
+    float.show({
+      title = options.title,
+      lines = { 'An empty text' },
+      marks = { { { 0, 13, 'QuerentDim' } } },
+    })
+    return
+  end
+  local is_json = options.kind == 'json' or options.kind == 'text' or options.kind == 'other'
+  local formatted = is_json and M.format_json(value)
+  local footer = 'q closes, y copies a selection'
+  if options.length then
+    footer = ('Only the beginning: it has %s characters'):format(util.count(options.length))
+  end
+  float.show({
+    title = options.title,
+    lines = vim.split((formatted or value):gsub('\r\n', '\n'), '\n'),
+    syntax = formatted and 'json' or nil,
+    footer = footer,
+  })
+end
+
+return M

@@ -714,3 +714,63 @@ async fn what_an_agent_creates_is_rolled_back_and_changes_no_marks() {
         .unwrap();
     assert!(user.is_quiet().await);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_statements_of_a_buffer_or_a_selection_come_in_order() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    let text =
+        "-- first\nselect 'ä;'; delete from orders;\n\n-- nothing here\n\nselect 3\n  from x";
+    let params = json!({"connection": "demo", "text": text});
+    let answer = editor.request("querent/statements", params).await;
+    assert_eq!(answer["result"]["rules"]["production"], false);
+    let found = answer["result"]["statements"].as_array().unwrap().clone();
+    let seen = |found: &Value| {
+        let range = &found["range"];
+        let place = |at: &Value| (at["line"].as_u64(), at["character"].as_u64());
+        (
+            found["text"].as_str().unwrap().to_owned(),
+            place(&range["start"]),
+            place(&range["end"]),
+        )
+    };
+    let place = |line, character| (Some(line), Some(character));
+    assert_eq!(found.len(), 3);
+    assert_eq!(
+        seen(&found[0]),
+        ("select 'ä;'".to_owned(), place(1, 0), place(1, 12))
+    );
+    assert_eq!(found[1]["class"], "write");
+    assert_eq!(found[1]["everyRow"], true);
+    assert_eq!(found[2].get("everyRow"), None);
+    assert_eq!(
+        seen(&found[2]),
+        ("select 3\n  from x".to_owned(), place(5, 0), place(6, 8))
+    );
+
+    // A selection counts as it is, also when it begins inside of a statement.
+    let range = json!({
+        "start": {"line": 1, "character": 7},
+        "end": {"line": 5, "character": 8},
+    });
+    let params = json!({"connection": "demo", "text": text, "range": range});
+    let answer = editor.request("querent/statements", params).await;
+    let found = answer["result"]["statements"].as_array().unwrap().clone();
+    assert_eq!(found.len(), 3);
+    assert_eq!(
+        seen(&found[0]),
+        ("'ä;'".to_owned(), place(1, 7), place(1, 12))
+    );
+    assert_eq!(
+        seen(&found[2]),
+        ("select 3".to_owned(), place(5, 0), place(5, 8))
+    );
+
+    // Only the one at a position. What is open in the editor plays no role.
+    let position = json!({"line": 6, "character": 2});
+    let params = json!({"connection": "demo", "text": text, "position": position});
+    let answer = editor.request("querent/statements", params).await;
+    let found = answer["result"]["statements"].as_array().unwrap().clone();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["text"], "select 3\n  from x");
+}

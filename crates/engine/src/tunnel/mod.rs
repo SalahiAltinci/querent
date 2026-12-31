@@ -125,6 +125,9 @@ struct Tunnel {
     patience: Duration,
     /// What `ssh` has said in the end.
     last_words: OnceLock<String>,
+    /// Where its log was when the connection was there. What it has said before that, such as that
+    /// a password was wrong, explains nothing later.
+    log_start: u64,
 }
 
 #[derive(Default)]
@@ -349,6 +352,7 @@ impl Tunnels {
         // Every program of the user could otherwise use the server through it.
         let _ = std::fs::remove_file(folder.control());
         let (forwards, asked) = mpsc::channel(8);
+        let log_start = folder.log_size();
         let tunnel = Arc::new(Tunnel {
             server: server.clone(),
             folder,
@@ -361,6 +365,7 @@ impl Tunnels {
                 ANSWER_TIMEOUT
             },
             last_words: OnceLock::new(),
+            log_start,
         });
         let keeper = Keeper {
             tunnel: Arc::clone(&tunnel),
@@ -664,7 +669,7 @@ impl Keeper {
         self.tunnel
             .usage
             .send_modify(|usage| usage.is_closed = true);
-        let printed = self.tunnel.folder.log_since(0);
+        let printed = self.tunnel.folder.log_since(self.tunnel.log_start);
         if let Some(words) = ssh::last_words(&printed) {
             let _ = self.tunnel.last_words.set(words.to_owned());
         }

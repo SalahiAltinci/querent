@@ -89,9 +89,9 @@ async fn sample(connection: &mut Connection, total: Option<u64>) -> Result<Schem
             } else {
                 format!("{}:*", show(&prefix))
             },
+            // The first words say the most, because an editor has little room for this.
             comment: Some(format!(
-                "a sample: {count} of the {seen} keys that were looked at, of {total}. One is a \
-                 {kind}"
+                "one is a {kind}. {count} of {seen} keys in a sample, of {total}"
             )),
             row_estimate: Some(estimate),
             ..Relation::default()
