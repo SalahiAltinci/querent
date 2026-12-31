@@ -92,10 +92,11 @@ Requests, all with camelCase fields:
 
 | Method | Parameters | Result |
 |---|---|---|
-| `querent/status` | | `version`, `pid`, `uptimeSeconds`, `clients`, `sessions`, `locked`, and `agent` when the client counts as one: the reason |
+| `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, and `agent` when the client counts as one: the reason |
 | `querent/unlock` | `passphrase` | |
 | `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
 | `querent/open` | `connection` | `session` |
+| `querent/testAgentLogin` | `connection` | `exists`: whether agents have a login of their own. If so, it has worked. Only for the user. |
 | `querent/close` | `session` | |
 | `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `confirmed?` | see below |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
@@ -213,7 +214,7 @@ The catalog describes the objects of a database: schemas with relations (tables,
 
 The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed. It remembers the catalog of each connection, separately for the user and for agents, who may sign in as somebody else. `missing` in a catalog names the kinds of objects that the database user may not read about; whoever shows a catalog should say so. It loads the catalog again when a client asks for a fresh one, when the profile has changed, or after a statement that `querent-sql` classifies as changing the schema, once its transaction has ended.
 
-Only one load per connection runs at a time, and everybody who waits for it shares its result, also an error. A failure answers further requests for ten seconds, a wrong password for ten minutes, because completion asks with every key and many servers lock an account after a few failed attempts. Asking for a fresh catalog, a changed profile or a session that opens successfully ends this. For agents asking for a fresh catalog doesn't, see below. A load that has begun goes on when its client loses patience; one that waits for its turn doesn't.
+Only one load per connection runs at a time, and everybody who waits for it shares its result, also an error. A failure answers further requests for ten seconds, a wrong password for ten minutes, because completion asks with every key and many servers lock an account after a few failed attempts. Asking for a fresh catalog, a changed profile or a session that opens successfully ends this. A refusal of agents is remembered with their login instead, see below. A load that has begun goes on when its client loses patience; one that waits for its turn doesn't.
 
 ## Rules for agents
 
@@ -232,8 +233,8 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 - On a production database they may only run what `querent-sql` classifies as `Read`. Everything else gets `-32003`, and `confirmed` changes nothing. Their transactions are rolled back anyway, but a rollback doesn't undo everything, see "PostgreSQL".
 - They may send only the requests that these tools need. Everything else is refused, and notifications of the language server are ignored.
 - Before every `querent/run` and `querent/rows` the engine reads the profile again. If it has changed in any way, the session of the agent ends. So the user can take away a permission at once.
-- All agents together have at most 10 sessions.
-- For each connection agents sign in one after the other, and an attempt goes on when the client leaves. A wrong password is remembered for ten minutes and not tried again, whatever the request. It ends earlier when the profile changes, or when the user has opened the connection with the same login.
+- All agents together have at most 10 sessions of their own. Next to them, the engine keeps one session per connection for the catalogs and definitions of agents, for up to a minute after its last use.
+- With each login agents sign in one after the other, and an attempt goes on when the client leaves. A login is the kind, host, port, user and password that agents use, because that is what a server counts failed attempts for; several connections can have the same one. A refusal is remembered for ten minutes and not tried again, whatever the request. It ends earlier when the user has signed in with the same login, or with `querent connection test`, which tries the login for agents too and shows the real error. A server that doesn't answer is remembered for ten seconds.
 
 **How agents are recognized**
 

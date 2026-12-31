@@ -13,14 +13,14 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use querent_core::Purpose;
+use querent_core::{DatabaseKind, Limits, Purpose};
 use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, RequestId,
     Response, RpcError, VERSION, code, encode,
     methods::{
         Close, ConnectionInfo, Connections, ConnectionsResult, Definition, DefinitionResult, Empty,
         GetCatalog, InitializationOptions, Open, OpenResult, Release, Rows, Run, Shutdown, Status,
-        StatusResult, Unlock,
+        StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -416,7 +416,7 @@ impl Client {
             // Of the Language Server Protocol. The client says `exit` next.
             "shutdown" => ready(&Value::Null),
             Shutdown::NAME => ready(&Empty {}),
-            Status::NAME => work(async move { client.status().await }),
+            Status::NAME => work(async move { client.status(role).await }),
             Unlock::NAME => {
                 let params = read::<Unlock>(params)?;
                 work(async move {
@@ -434,6 +434,10 @@ impl Client {
             Open::NAME => {
                 let params = read::<Open>(params)?;
                 work(async move { client.open(role, params.connection).await })
+            }
+            TestAgentLogin::NAME => {
+                let params = read::<TestAgentLogin>(params)?;
+                work(async move { client.test_agent_login(params.connection).await })
             }
             Close::NAME => {
                 let params = read::<Close>(params)?;
@@ -629,11 +633,14 @@ impl Client {
         }))
     }
 
-    async fn status(&self) -> Result<StatusResult, RpcError> {
+    async fn status(&self, role: Role) -> Result<StatusResult, RpcError> {
         let engine = &self.engine;
         Ok(StatusResult {
             version: VERSION.to_owned(),
-            pid: std::process::id(),
+            pid: match role {
+                Role::User => std::process::id(),
+                Role::Agent => 0,
+            },
             uptime_seconds: engine.started.elapsed().as_secs(),
             clients: engine.clients.load(Ordering::Relaxed),
             sessions: engine.sessions.load(Ordering::Relaxed),
@@ -723,16 +730,15 @@ impl Client {
     async fn open(&self, role: Role, connection: String) -> Result<OpenResult, RpcError> {
         let profile = self.engine.profile(role, &connection, Need::Rows).await?;
         let engine = &self.engine;
-        let place = match role {
-            Role::User => None,
-            Role::Agent => Some(engine.sign_ins.session().ok_or_else(policy::too_many)?),
+        let (database, place) = match role {
+            Role::User => (engine.try_login(&profile, Purpose::User).await?, None),
+            Role::Agent => {
+                let (database, place) = engine.sign_in_with_place(&connection, &profile).await?;
+                (database, Some(place))
+            }
         };
-        let database = engine
-            .sign_in(&connection, &profile, role.purpose())
-            .await?;
         engine.catalogs.mark_reachable(&connection, role.purpose());
         if role == Role::User && profile.agent_login.is_none() {
-            engine.sign_ins.forget(&connection);
             engine.catalogs.mark_reachable(&connection, Purpose::Agent);
         }
         let session = engine.next_id();
@@ -740,6 +746,31 @@ impl Client {
         let started = Session::start(engine, session, connection, known, database, place);
         lock(&self.sessions).insert(session, Arc::new(started));
         Ok(OpenResult { session })
+    }
+
+    /// Only for the user, who sees the real error.
+    async fn test_agent_login(&self, connection: String) -> Result<TestAgentLoginResult, RpcError> {
+        let engine = &self.engine;
+        let profile = engine.profile(Role::User, &connection, Need::Rows).await?;
+        if profile.agent_login.is_none() {
+            return Ok(TestAgentLoginResult { exists: false });
+        }
+        let mut database = engine.try_login(&profile, Purpose::Agent).await?;
+        engine.catalogs.mark_reachable(&connection, Purpose::Agent);
+        // A driver refuses a login that is too powerful only when it is about to run something.
+        if !matches!(profile.kind, DatabaseKind::Redis | DatabaseKind::Oracle) {
+            let limits = Limits {
+                rows: 1,
+                time: policy::time_limit(Role::Agent),
+                may_write: false,
+                ..Limits::default()
+            };
+            let (output, rows) = mpsc::channel(1);
+            drop(rows);
+            database.run("select 1", limits, output).await?;
+        }
+        database.close().await;
+        Ok(TestAgentLoginResult { exists: true })
     }
 
     fn message(&self, id: Option<RequestId>, reply: Reply) -> Outgoing {

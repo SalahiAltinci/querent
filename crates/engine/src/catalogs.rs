@@ -28,7 +28,7 @@ const KEEP_SESSION: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a failure answers further requests. Completion asks with every key that is typed.
-const KEEP_FAILURE: Duration = Duration::from_secs(10);
+pub const KEEP_FAILURE: Duration = Duration::from_secs(10);
 /// The same after a wrong password. Many servers lock an account after a few of them.
 pub const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
 
@@ -155,6 +155,12 @@ impl Failure {
     }
 }
 
+/// The refusal of a login for agents is remembered with the login, see `signins.rs`. Another
+/// connection may have the same one, and then it ends for both at the same time.
+fn is_kept_here(error: &Error, purpose: Purpose) -> bool {
+    purpose == Purpose::User || error.kind != ErrorKind::Authentication
+}
+
 impl Catalogs {
     pub fn changes(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
@@ -250,10 +256,11 @@ impl Engine {
                 Err(error) => {
                     // Unless it is known already, because there was not even a connection.
                     let mut cached = entry.cached();
-                    if cached
-                        .failure
-                        .as_ref()
-                        .is_none_or(|old| old.started < started)
+                    if is_kept_here(&error, purpose)
+                        && cached
+                            .failure
+                            .as_ref()
+                            .is_none_or(|old| old.started < started)
                     {
                         cached.failure = Some(Failure::new(version, started, false, &error));
                     }
@@ -355,6 +362,7 @@ impl Engine {
         entry.cached().failure = connected
             .as_ref()
             .err()
+            .filter(|error| is_kept_here(error, purpose))
             .map(|error| Failure::new(version, started, true, error));
         Ok(Open {
             session: connected?,

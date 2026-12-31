@@ -108,6 +108,8 @@ pub struct Recorder {
     pub catalogs: Option<Arc<Semaphore>>,
     /// The server takes its time to say that the password is wrong.
     pub refuses: AtomicBool,
+    /// How long it takes to notice that the database `unreachable` is that.
+    pub silence: Duration,
     /// How long the statement `stubborn` ignores that it is cancelled.
     pub stubborn: Duration,
 }
@@ -153,6 +155,8 @@ impl Driver for Recorder {
         purpose: Purpose,
     ) -> Result<Box<dyn Session>, Error> {
         if profile.database.as_deref() == Some("unreachable") {
+            self.events.lock().unwrap().push("no answer".to_owned());
+            tokio::time::sleep(self.silence).await;
             // As a driver should do it: with the host, without the password.
             let host = profile.host.clone().unwrap_or_default();
             return Err(Error::new(

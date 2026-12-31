@@ -21,7 +21,10 @@ pub fn status() -> Result<(), Failure> {
         let client = connector.connect(kind).await?;
         let status = client.request::<Status>(Empty {})?.await?;
         out!("version   {}", status.version)?;
-        out!("process   {}", status.pid)?;
+        // Agents don't learn it.
+        if status.pid != 0 {
+            out!("process   {}", status.pid)?;
+        }
         out!("running   {}", duration(status.uptime_seconds))?;
         out!("socket    {}", connector.socket.display())?;
         // This command is a client too, but not one that anybody wants to know about.

@@ -13,6 +13,7 @@ use std::{
 };
 
 use tempfile::TempDir;
+use tokio::net::UnixStream;
 
 const QUERENT: &str = env!("CARGO_BIN_EXE_querent");
 
@@ -76,12 +77,12 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let status = self.command(QUERENT).arg("status").output().unwrap();
-        let status = String::from_utf8(status.stdout).unwrap();
-        let mut lines = status.lines();
-        if let Some(process) = lines.find_map(|line| line.strip_prefix("process")) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let connected = UnixStream::connect(self.path("state/engine.sock"));
+        if let Ok(stream) = runtime.block_on(connected) {
+            let process = stream.peer_cred().unwrap().pid().unwrap();
             // SAFETY: this engine runs in the folder of this test, so the test has started it.
-            unsafe { libc::kill(process.trim().parse().unwrap(), libc::SIGTERM) };
+            unsafe { libc::kill(process, libc::SIGTERM) };
         }
     }
 }
@@ -104,6 +105,8 @@ fn a_program_below_an_agent_counts_as_one() {
     let process = output.lines().next().unwrap();
     let expected = format!("it was started by claude (process {process}, ");
     assert!(output.contains(&expected), "{output}");
+    assert!(output.contains("version   "), "{output}");
+    assert!(!output.contains("process   "), "{output}");
 }
 
 #[test]

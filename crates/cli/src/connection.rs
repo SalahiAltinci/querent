@@ -16,8 +16,10 @@ use std::{
 
 use querent_core::{Profile, ProfileStore, StoreError, paths};
 use querent_protocol::{
-    ClientError,
-    methods::{Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams},
+    Client, ClientError, code,
+    methods::{
+        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, TestAgentLogin,
+    },
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
 
@@ -88,7 +90,7 @@ enum Command {
         #[arg(long, value_name = "KEY OR FILE", allow_hyphen_values = true)]
         key: String,
     },
-    /// Connect to the database and disconnect again
+    /// Connect to the database and disconnect again, also with the login for AI agents
     Test { name: String },
 }
 
@@ -453,8 +455,30 @@ fn test(name: String) -> Result<(), Failure> {
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
         out!("Connected to `{name}` in {elapsed} ms.")?;
+        if caller::sign().is_none() {
+            test_agent_login(&client, name).await?;
+        }
         Ok(())
     })?
+}
+
+/// Agents only learn that their login doesn't work. Here the user sees why.
+async fn test_agent_login(client: &Client, name: String) -> Result<(), Failure> {
+    let params = OpenParams { connection: name };
+    match client.request::<TestAgentLogin>(params)?.await {
+        Ok(tested) => {
+            if tested.exists {
+                out!("The login for AI agents works too.")?;
+            }
+            Ok(())
+        }
+        // The engine takes the user for an agent, and has just tried that login.
+        Err(ClientError::Rpc(error)) if error.code == code::REFUSED => Ok(()),
+        Err(error) => {
+            let error = describe(error, "");
+            Err(format!("the login for AI agents doesn't work: {error}").into())
+        }
+    }
 }
 
 /// A file whose own list of readers can be used to write it again.

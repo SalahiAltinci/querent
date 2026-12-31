@@ -113,8 +113,98 @@ async fn the_password_of_the_user_says_nothing_about_the_one_for_agents() {
         kind(&rpc(open(&agent, "shop").await)),
         ErrorKind::Authentication
     );
+    // The user tries the login for agents itself, and sees what the server says.
+    let test = || {
+        let connection = "shop".to_owned();
+        let params = OpenParams { connection };
+        user.request::<TestAgentLogin>(params).unwrap()
+    };
+    engine.recorder.refuses.store(true, Ordering::SeqCst);
+    let error = rpc(test().await);
+    assert_eq!(
+        error.database_error().unwrap().message,
+        "wrong password",
+        "{error}"
+    );
+    rpc(open(&agent, "shop").await);
+    engine.recorder.refuses.store(false, Ordering::SeqCst);
+    rpc(open(&agent, "shop").await);
+    assert!(test().await.unwrap().exists);
+    open(&agent, "shop").await.unwrap();
     engine.store.change("shop", Some(login("right")));
     open(&agent, "shop").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_with_the_same_login_share_a_refusal_but_not_their_names() {
+    let names = ["secret", "shop", "copy", "test"];
+    let store = TestStore::new(names.map(|name| {
+        let agents = match name {
+            "secret" => AgentAccess::None,
+            _ => AgentAccess::Rows,
+        };
+        let database = Some(name.to_owned());
+        (
+            name,
+            Profile {
+                database,
+                ..watched(agents)
+            },
+        )
+    }));
+    let engine = TestEngine::with(store, Recorder::default(), LONG);
+    engine.recorder.refuses.store(true, Ordering::SeqCst);
+    let agent = engine.client(ClientKind::Agent).await;
+    for name in ["shop", "copy", "test", "shop"] {
+        let error = rpc(open(&agent, name).await);
+        assert_eq!(kind(&error), ErrorKind::Authentication);
+        let hint = error.database_error().unwrap().hint.unwrap();
+        assert!(hint.contains(&format!("test {name}`")), "{hint}");
+        let error = catalog(&agent, name, true).await.unwrap_err();
+        assert_eq!(kind(&error), ErrorKind::Authentication);
+    }
+    assert_eq!(count(&engine, "refuse"), 1);
+    // Whichever of them the user opens, the login works.
+    engine.recorder.refuses.store(false, Ordering::SeqCst);
+    let user = engine.client(ClientKind::Cli).await;
+    open(&user, "secret").await.unwrap();
+    for name in ["shop", "copy", "test"] {
+        open(&agent, name).await.unwrap();
+        catalog(&agent, name, false).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_answer_blocks_only_its_own_connections() {
+    let slow = Profile {
+        database: Some("unreachable".to_owned()),
+        host: Some("slow.example.com".to_owned()),
+        ..watched(AgentAccess::Rows)
+    };
+    let store = TestStore::new([("slow", slow), ("shop", watched(AgentAccess::Rows))]);
+    let recorder = Recorder {
+        silence: Duration::from_secs(2),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(store, recorder, LONG);
+    let agent = engine.client(ClientKind::Agent).await;
+    let started = Instant::now();
+    let connection = "slow".to_owned();
+    let waiting: Vec<_> = (0..20)
+        .map(|_| {
+            let connection = connection.clone();
+            agent.request::<Open>(OpenParams { connection }).unwrap()
+        })
+        .collect();
+    engine.recorder.wait_for("no answer").await;
+    open(&agent, "shop").await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    for answer in waiting {
+        assert_eq!(kind(&rpc(answer.await)), ErrorKind::Unreachable);
+    }
+    // They didn't all wait for a try of their own.
+    assert_eq!(count(&engine, "no answer"), 1);
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -249,9 +339,11 @@ async fn an_agent_cannot_stop_the_engine_or_open_the_key() {
     sleep(Duration::from_millis(50)).await;
     let status = agent.request::<Status>(Empty {}).unwrap().await.unwrap();
     assert!(status.agent.is_some());
+    assert_eq!(status.pid, 0);
     let user = engine.client(ClientKind::Editor).await;
     let status = user.request::<Status>(Empty {}).unwrap().await.unwrap();
     assert_eq!(status.agent, None);
+    assert_eq!(status.pid, std::process::id());
 }
 
 /// `/usr` isn't writable either, but the engine must not even try.

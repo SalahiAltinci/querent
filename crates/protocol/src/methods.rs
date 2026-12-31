@@ -43,6 +43,9 @@ methods! {
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
+    /// Signs in as agents do, if they have a login of their own, and tells the user what is wrong
+    /// with it. If it works, agents may use it again at once.
+    TestAgentLogin = "querent/testAgentLogin", OpenParams => TestAgentLoginResult;
 }
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
@@ -73,6 +76,7 @@ pub struct Empty {}
 #[serde(rename_all = "camelCase")]
 pub struct StatusResult {
     pub version: String,
+    /// 0 for an agent, which has no use for it.
     pub pid: u32,
     pub uptime_seconds: u64,
     /// Including the one that asks.
@@ -134,6 +138,13 @@ pub struct OpenParams {
 #[serde(rename_all = "camelCase")]
 pub struct OpenResult {
     pub session: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestAgentLoginResult {
+    /// False when there is none, so nothing was tried.
+    pub exists: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -158,7 +158,16 @@ mod tests {
         // As after a crash: the socket is still there, but nobody listens.
         drop(first);
         assert!(state.join(SOCKET_NAME).exists());
-        let _second = Listening::start(&state).unwrap().unwrap();
+        // Another test may start a program right now, which has the lock too until it runs.
+        let mut attempts = 0;
+        let _second = loop {
+            if let Some(second) = Listening::start(&state).unwrap() {
+                break second;
+            }
+            attempts += 1;
+            assert!(attempts < 200, "the lock is still taken");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
         UnixStream::connect(state.join(SOCKET_NAME)).await.unwrap();
     }
 

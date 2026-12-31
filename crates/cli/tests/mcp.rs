@@ -546,3 +546,46 @@ fn no_answer_contains_a_password_or_where_the_server_is() {
     let log = fs::read_to_string(home.path("state/engine.log")).unwrap();
     assert!(!log.contains("hunter2"));
 }
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn the_user_can_test_the_login_of_agents_and_make_it_work() {
+    let home = Home::new();
+    let database = Database::new(&home);
+    let name = &database.name;
+    let with_login = |user: &str, password: &str| {
+        let own = database.toml("rows", false, "only-a-test");
+        format!("{own}[agent-login]\nuser = \"{user}\"\npassword = \"{password}\"\n")
+    };
+    home.add("own", &with_login(&format!("{name}_x"), "for-agents"));
+    home.add("powerful", &with_login("querent", "querent"));
+    let mut agent = home.agent();
+    let test = |connection: &str| {
+        let mut command = home.command(common::person(), &["connection", "test", connection]);
+        let output = command.output().unwrap();
+        let all = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8(all).unwrap())
+    };
+    // The user doesn't exist yet.
+    let error = agent.query("own", "select 1").unwrap_err();
+    assert!(error.contains("querent connection test own"), "{error}");
+    let (works, output) = test("own");
+    assert!(!works && output.contains("Connected to `own`"), "{output}");
+    let real = format!("password authentication failed for user \"{name}_x\"");
+    assert!(output.contains(&real), "{output}");
+
+    home.sql(&format!("create role {name}_x login password 'for-agents'"));
+    let error = agent.query("own", "select 1").unwrap_err();
+    assert!(error.contains("ten minutes"), "{error}");
+    let (works, output) = test("own");
+    assert!(
+        works && output.contains("login for AI agents works"),
+        "{output}"
+    );
+    let rows = agent.query("own", "select current_user");
+    home.sql(&format!("drop role {name}_x"));
+    assert!(rows.unwrap().contains(&format!("{name}_x")));
+
+    let (works, output) = test("powerful");
+    assert!(!works && output.contains("is a superuser"), "{output}");
+}

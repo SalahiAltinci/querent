@@ -214,10 +214,18 @@ pub fn connecting_failed(connection: &str, profile: &Profile, error: &Error) -> 
         code: error.code.clone(),
         ..Error::new(error.kind, message)
     }
-    .hint(format!(
-        "Trying again won't help soon. The user can see more with `querent connection test \
-         {connection}` and correct it with `querent connection edit {connection}`."
-    ))
+    .hint(match error.kind {
+        ErrorKind::Authentication => format!(
+            "For ten minutes Querent doesn't try this login again for agents, so that the server \
+             doesn't lock it. The user can see more with `querent connection test {connection}`, \
+             which also ends the wait when it works, and correct the connection with `querent \
+             connection edit {connection}`."
+        ),
+        _ => format!(
+            "Trying again at once won't help. The user can see more with `querent connection test \
+             {connection}` and correct the connection with `querent connection edit {connection}`."
+        ),
+    })
 }
 
 /// Tells somebody who may be a person why they get less than they expect.
@@ -288,6 +296,7 @@ mod tests {
             "querent/unlock",
             "querent/shutdown",
             "querent/attach",
+            "querent/testAgentLogin",
             "textDocument/didOpen",
             "x",
         ] {
