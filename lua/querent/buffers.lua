@@ -539,8 +539,9 @@ end
 function M.run_while_typing(buffer)
   M.run_statement(buffer)
   if vim.fn.pumvisible() == 1 then
-    -- Closes the list and leaves the text as it was when the key came.
-    vim.api.nvim_feedkeys(vim.keycode('<C-e>'), 'n', false)
+    -- Closes the list and leaves the text as it was when the key came. Before all keys that are
+    -- waiting: without a list, this one takes a letter from the line below.
+    vim.api.nvim_feedkeys(vim.keycode('<C-e>'), 'ni', false)
   end
 end
 
@@ -616,7 +617,7 @@ function M.go_to_table(buffer)
   local state, window = M.state[buffer], vim.api.nvim_get_current_win()
   local cursor = vim.api.nvim_win_get_cursor(window)
   local function as_usual()
-    vim.api.nvim_feedkeys('gd', 'n', false)
+    vim.api.nvim_feedkeys('gd', 'ni', false)
   end
   if not state or state.problem or not client.is_running() then
     as_usual()

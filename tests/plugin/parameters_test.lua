@@ -138,6 +138,34 @@ return {
     end,
   },
   {
+    'typing on after the key gives no value and spoils no text',
+    function()
+      world.fill()
+      local editor = world.with('shop', 'delete from t where id = :id;\nabc\n', { env = world.fresh_home() })
+      editor:type('A')
+      editor:keys('<C-j>')
+      editor:sees('Values for shop')
+      -- Faster than anybody could read.
+      for _, key in ipairs({ '7', '7', '<CR>', '<CR>' }) do
+        editor:keys(key)
+        vim.wait(30)
+      end
+      vim.wait(500)
+      editor:sees('Values for shop')
+      editor:type('7')
+      editor:sees('where id = 7 ')
+      editor:type('<CR>')
+      editor:sees('1 row changed')
+      equal(world.count(), 9)
+      -- With a list of completion open, all keys at once.
+      editor:type('<Esc>Gccselect * from cust')
+      editor:until_true('return vim.fn.pumvisible() == 1')
+      editor:keys('<C-j>omers')
+      editor:until_true('return vim.api.nvim_get_current_line() == "select * from customers"')
+      editor:sees('relation "cust" does not exist')
+    end,
+  },
+  {
     'each database has its own parameters and gets its own texts',
     function()
       local function server(kind, port)

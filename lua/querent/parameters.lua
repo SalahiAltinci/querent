@@ -15,10 +15,6 @@ local marks = vim.api.nvim_create_namespace('querent.parameters')
 --- be anything.
 local last = {}
 
---- How long the window is there before Enter counts, in nanoseconds. Whoever presses it twice
---- hasn't read anything yet.
-local QUIET = 300 * 1000000
-
 local HELP = 'Text gets its quotes by itself. 42, null and true stay as they are, =now() is an expression.'
 
 --- One field for each parameter, and for each statement which fields its parameters are. The same
@@ -135,7 +131,6 @@ local function open(connection, statements, fields, uses, done)
   vim.bo[preview].syntax = 'sql'
   picker.no_completion(input)
 
-  local opened = vim.uv.hrtime()
   local current, first = fields[1], 1
   --- What is wrong with a value, by field.
   local problems = {}
@@ -316,9 +311,6 @@ local function open(connection, statements, fields, uses, done)
     end)
   end
 
-  local function is_too_early()
-    return vim.uv.hrtime() - opened < QUIET
-  end
   local function map(keys, work)
     for _, key in ipairs(keys) do
       vim.keymap.set({ 'i', 'n' }, key, work, { buffer = input, nowait = true })
@@ -335,19 +327,13 @@ local function open(connection, statements, fields, uses, done)
   map({ '<Tab>', '<Down>', '<C-n>' }, step(1))
   map({ '<S-Tab>', '<Up>', '<C-p>' }, step(-1))
   map({ '<CR>' }, function()
-    if is_too_early() then
-      return
-    elseif current.number < #fields then
+    if current.number < #fields then
       step(1)()
     else
       run()
     end
   end)
-  map({ '<C-CR>', '<C-j>' }, function()
-    if not is_too_early() then
-      run()
-    end
-  end)
+  map({ '<C-CR>', '<C-j>' }, run)
   for _, key in ipairs({ '<Right>', '<End>' }) do
     map({ key }, function()
       read()
@@ -356,7 +342,7 @@ local function open(connection, statements, fields, uses, done)
         read()
         draw()
       else
-        vim.api.nvim_feedkeys(vim.keycode(key), 'n', false)
+        vim.api.nvim_feedkeys(vim.keycode(key), 'ni', false)
       end
     end)
   end
@@ -382,6 +368,9 @@ local function open(connection, statements, fields, uses, done)
   draw()
   draw_preview()
   vim.cmd.startinsert()
+  -- Whoever types on, or presses Enter twice, hasn't read anything yet, and a value that comes that
+  -- way would run.
+  util.swallow()
 end
 
 --- Asks for the values of all parameters in some statements of an order. Returns the finished
