@@ -9,7 +9,7 @@ use crate::{
     index::Index,
     parse::{Clause, From, Parsed, Place, PlaceKind, Source, around, parse},
     resolve::{Column, Resolver, joins},
-    token::Kind,
+    token::{Kind, Token},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,9 +76,15 @@ pub fn complete(text: &str, cursor: usize, dialect: Dialect, index: Option<&Inde
         first.map_or("", |first| &text[first.start..first.end])
     };
     let upper = sample.chars().any(char::is_uppercase) && !sample.chars().any(char::is_lowercase);
+    let before = tokens
+        .iter()
+        .take_while(|token| token.kind != Kind::Cursor)
+        .map(|token| (*token, text[token.start..token.end].to_lowercase()))
+        .collect();
     let parsed = parse(text, tokens, dialect);
     let mut finder = Finder {
         text,
+        before,
         typed,
         wanted: lower(typed.trim_start_matches(['"', '`', '['])),
         quoted: around.quoted,
@@ -126,8 +132,13 @@ enum Group {
     System,
 }
 
+/// Two columns that have to be equal, each with the name of its table.
+type Pair = ((String, String), (String, String));
+
 struct Finder<'a> {
     text: &'a str,
+    /// The tokens in front of the word at the cursor, with their text in lower case.
+    before: Vec<(Token, String)>,
     /// As it stands in the text, maybe with a quote at the beginning.
     typed: &'a str,
     /// The same in lower case, without the quote.
@@ -150,20 +161,131 @@ impl Finder<'_> {
         match &place.kind {
             PlaceKind::Nothing => {}
             PlaceKind::Words(words) => self.keywords(words),
-            PlaceKind::Statement => self.keywords(STATEMENTS),
+            PlaceKind::Statement => {
+                self.keywords(STATEMENTS);
+                if self.word_before(1) == "explain" {
+                    self.keywords(match self.dialect {
+                        Dialect::Sqlite => &["query plan"],
+                        Dialect::Oracle => &["plan for"],
+                        Dialect::Postgres | Dialect::Mysql => &["analyze"],
+                    });
+                }
+            }
             PlaceKind::Relation { reads, joins } => self.relations(place, *reads, *joins),
             PlaceKind::Target(listed) => self.targets(place.scope, listed),
             PlaceKind::Using => self.using(place),
             PlaceKind::Type => self.types(),
             PlaceKind::AfterRelation => self.keywords(AFTER_RELATION),
-            PlaceKind::AfterValue(clause) => self.keywords(following(*clause)),
+            PlaceKind::AfterJoin => {
+                self.keywords(&["on", "using"]);
+                self.keywords(AFTER_RELATION);
+            }
+            PlaceKind::AfterValue(clause) => match self.open_case() {
+                Some(words) => {
+                    self.keywords(words);
+                    self.keywords(&["and", "or", "is null", "is not null", "in", "like"]);
+                }
+                None => {
+                    if *clause == Clause::On && self.before.iter().any(|(_, word)| word == "merge")
+                    {
+                        self.keywords(&["when matched", "when not matched"]);
+                    }
+                    self.keywords(following(*clause));
+                }
+            },
             PlaceKind::Value(clause) if place.path.is_empty() => self.value(place, *clause),
             PlaceKind::Value(clause) => self.behind_dot(place, *clause),
         }
     }
 
+    /// The word at this distance in front of the cursor.
+    fn word_before(&self, distance: usize) -> &str {
+        let at = self.before.len().checked_sub(distance);
+        at.map_or("", |at| self.before[at].1.as_str())
+    }
+
+    /// The words that go on with a `case` around the cursor.
+    fn open_case(&self) -> Option<&'static [&'static str]> {
+        let mut depth = 0_usize;
+        for (token, word) in self.before.iter().rev() {
+            match word.as_str() {
+                ")" | "end" => depth += 1,
+                // The parenthesis around the cursor.
+                "(" if depth == 0 => return None,
+                "(" | "case" if depth > 0 => depth -= 1,
+                _ if depth > 0 || token.kind != Kind::Word => {}
+                "case" => return Some(&["when"]),
+                "when" => return Some(&["then"]),
+                "then" => return Some(&["when", "else", "end"]),
+                "else" => return Some(&["end"]),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether a query can stand here in place of a value, and whether hardly anything else can.
+    fn query_fits(&self) -> Option<bool> {
+        if self.word_before(1) != "(" {
+            return None;
+        }
+        let (token, word) = match self.before.len().checked_sub(2) {
+            Some(at) => (&self.before[at].0, self.before[at].1.as_str()),
+            None => return Some(false),
+        };
+        match word {
+            "exists" | "in" | "any" | "some" | "all" | "lateral" => Some(true),
+            // Behind the name of a function, one would need more parentheses.
+            _ if matches!(token.kind, Kind::Word | Kind::Quoted)
+                && !self.dialect.is_reserved(word) =>
+            {
+                None
+            }
+            _ => Some(false),
+        }
+    }
+
     fn relations(&mut self, place: &Place, reads: bool, joined: bool) {
         let index = self.index;
+        if reads && place.path.is_empty() && !self.quoted {
+            if self.word_before(1) == "(" {
+                self.keywords(&["select"]);
+            }
+            let functions: &[&str] = match self.dialect {
+                Dialect::Postgres => &[
+                    "generate_series",
+                    "unnest",
+                    "jsonb_array_elements",
+                    "jsonb_each",
+                    "jsonb_to_recordset",
+                    "json_array_elements",
+                    "regexp_split_to_table",
+                    "string_to_table",
+                    "json_table",
+                ],
+                Dialect::Oracle => &["table", "json_table", "xmltable"],
+                Dialect::Mysql => &["json_table"],
+                Dialect::Sqlite => &[
+                    "json_each",
+                    "json_tree",
+                    "generate_series",
+                    "pragma_table_info",
+                ],
+            };
+            // They would hide the schemas in the whole list, where hardly anybody looks for them.
+            if !self.wanted.is_empty() {
+                for (at, name) in functions.iter().enumerate() {
+                    let insert = self.keyword_case(name);
+                    self.function(Group::System, at, name, insert, None);
+                }
+                self.routines(Group::System);
+            }
+            if place.kind == (PlaceKind::Relation { reads, joins: true })
+                || self.word_before(1) == ","
+            {
+                self.keywords(&["lateral"]);
+            }
+        }
         if let [.., schema] = place.path.as_slice() {
             // Only what is in this schema.
             let schema = index.and_then(|index| index.find_schema(&schema.key));
@@ -298,8 +420,67 @@ impl Finder<'_> {
         }
     }
 
+    /// Whether a whole condition can begin where these tokens end, and not only one side of it.
+    fn begins_condition(&self, before: &[(Token, String)]) -> bool {
+        let word = |distance: usize| {
+            let at = before.len().checked_sub(distance);
+            at.map_or("", |at| before[at].1.as_str())
+        };
+        match word(1) {
+            "on" | "or" | "not" => true,
+            // Not in `between 1 and`.
+            "and" => {
+                let mut words = before.iter().rev().skip(1).map(|(_, word)| word.as_str());
+                words.find(|word| matches!(*word, "between" | "and" | "or" | "on" | "("))
+                    != Some("between")
+            }
+            // Around a part of the condition, not around arguments.
+            "(" => matches!(word(2), "on" | "and" | "or" | "not" | "("),
+            _ => false,
+        }
+    }
+
+    /// The columns that a foreign key compares with what stands in front of the `=`, as the text
+    /// of both of its names.
+    fn partners(&self, place: &Place, before: &[(Token, String)]) -> Vec<(String, String)> {
+        let Some(((_, equal), left)) = before.split_last() else {
+            return Vec::new();
+        };
+        let begin = left
+            .iter()
+            .rposition(|(token, word)| {
+                matches!(token.kind, Kind::Symbol(symbol) if symbol != b'.')
+                    || token.kind == Kind::Word && self.dialect.is_reserved(word)
+            })
+            .map_or(0, |at| at + 1);
+        if equal != "=" || begin == left.len() {
+            return Vec::new();
+        }
+        let left: String = left[begin..]
+            .iter()
+            .map(|(_, word)| word.as_str())
+            .collect();
+        let is_left = |name: &str, column: &str| {
+            left == format!("{name}.{column}").to_lowercase() || left == column.to_lowercase()
+        };
+        let visible = self.visible(place);
+        let pairs = visible.rev().flat_map(|last| self.pairs(place, last));
+        pairs
+            .flatten()
+            .filter_map(|((new, a), (old, b))| {
+                if is_left(&new, &a) {
+                    Some((old, b))
+                } else if is_left(&old, &b) {
+                    Some((new, a))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     fn value(&mut self, place: &Place, clause: Clause) {
-        if clause == Clause::On {
+        if clause == Clause::On && self.begins_condition(&self.before) {
             for (at, (text, turned)) in self.conditions(place).into_iter().enumerate() {
                 // Either side can come first.
                 let text = if self.begins(&text) { text } else { turned };
@@ -308,6 +489,33 @@ impl Finder<'_> {
                     self.add(Group::Condition, at, &name, ItemKind::Condition, text, None);
                 }
             }
+        }
+        if matches!(clause, Clause::On | Clause::Where) {
+            let partners = self.partners(place, &self.before);
+            for (at, (table, column)) in partners.into_iter().enumerate() {
+                let text = format!("{table}.{column}");
+                let name = if self.begins(&text) { &text } else { &column };
+                let name = name.clone();
+                self.add(Group::Condition, at, &name, ItemKind::Column, text, None);
+            }
+        }
+        match self.query_fits() {
+            Some(true) => self.keywords_as(Group::Related, &["select"]),
+            Some(false) => self.keywords(&["select"]),
+            None => {}
+        }
+        if clause == Clause::Limit {
+            // Columns make no sense there.
+            if !self.quoted {
+                self.keywords(&["10", "100", "1000"]);
+                if self.dialect == Dialect::Postgres {
+                    self.keywords(&["all"]);
+                }
+            }
+            return;
+        }
+        if self.word_before(1) == "case" {
+            self.keywords_as(Group::Related, &["when"]);
         }
         let scopes: Vec<usize> = self.resolver.scopes(place.scope).collect();
         let mut nearer = HashSet::new();
@@ -325,11 +533,30 @@ impl Finder<'_> {
         }
         self.keywords(match clause {
             Clause::Select => &[
-                "distinct", "case", "from", "null", "not", "exists", "true", "false", "interval",
+                "distinct",
+                "case",
+                "from",
+                "null",
+                "not",
+                "exists",
+                "true",
+                "false",
+                "interval",
+                "current_date",
+                "current_timestamp",
             ],
-            Clause::Limit => &["all"],
             Clause::Values | Clause::Set => &["default", "null", "true", "false", "case"],
-            _ => &["not", "exists", "case", "null", "true", "false", "interval"],
+            _ => &[
+                "not",
+                "exists",
+                "case",
+                "null",
+                "true",
+                "false",
+                "interval",
+                "current_date",
+                "current_timestamp",
+            ],
         });
         self.functions();
     }
@@ -393,7 +620,23 @@ impl Finder<'_> {
             [] => return,
         };
         if let Some((scope, number)) = self.resolver.source(place.scope, schema, name) {
-            if clause == Clause::On {
+            // The tokens in front of the names with dots.
+            let from = self.before.partition_point(|(token, _)| {
+                place
+                    .path
+                    .first()
+                    .is_none_or(|first| token.start < first.at.start)
+            });
+            if matches!(clause, Clause::On | Clause::Where) {
+                let written = &self.text[name.at.clone()];
+                let partners = self.partners(place, &self.before[..from]).into_iter();
+                let fitting = partners.filter(|(table, _)| table.eq_ignore_ascii_case(written));
+                for (at, (_, column)) in fitting.enumerate() {
+                    let name = column.clone();
+                    self.add(Group::Condition, at, &name, ItemKind::Column, column, None);
+                }
+            }
+            if clause == Clause::On && self.begins_condition(&self.before[..from]) {
                 // Only the part behind the dot is still to be written.
                 let written = format!("{}.", &self.text[name.at.clone()]);
                 let conditions = self.conditions(place).into_iter();
@@ -439,29 +682,7 @@ impl Finder<'_> {
             let insert = self.keyword_case(name);
             self.function(Group::Function, at, name, insert, None);
         }
-        if let Some(index) = self.index {
-            for schema in index
-                .catalog()
-                .schemas
-                .iter()
-                .filter(|schema| !schema.system)
-            {
-                let visible = index.is_searched(schema);
-                for (at, routine) in schema.routines.iter().enumerate() {
-                    if !self.fits(&routine.name) {
-                        continue;
-                    }
-                    let mut insert = self.write(&routine.name);
-                    let mut group = Group::Function;
-                    if !visible {
-                        insert = format!("{}.{insert}", self.write(&schema.name));
-                        group = Group::OtherSchema;
-                    }
-                    let returns = routine.returns.as_deref();
-                    self.function(group, at, &routine.name, insert, returns);
-                }
-            }
-        }
+        self.routines(Group::Function);
         if self.wanted.len() >= 2 {
             // The rest of them, for those who know what they look for.
             let all = self.dialect.functions().iter().copied();
@@ -470,6 +691,28 @@ impl Finder<'_> {
             for (at, name) in names.into_iter().enumerate() {
                 let insert = self.keyword_case(name);
                 self.function(Group::System, at, name, insert, None);
+            }
+        }
+    }
+
+    /// The functions of the user.
+    fn routines(&mut self, group: Group) {
+        let Some(index) = self.index else { return };
+        let schemas = index.catalog().schemas.iter();
+        for schema in schemas.filter(|schema| !schema.system) {
+            let visible = index.is_searched(schema);
+            for (at, routine) in schema.routines.iter().enumerate() {
+                if !self.fits(&routine.name) {
+                    continue;
+                }
+                let mut insert = self.write(&routine.name);
+                let mut group = group;
+                if !visible {
+                    insert = format!("{}.{insert}", self.write(&schema.name));
+                    group = group.max(Group::OtherSchema);
+                }
+                let returns = routine.returns.as_deref();
+                self.function(group, at, &routine.name, insert, returns);
             }
         }
     }
@@ -493,6 +736,10 @@ impl Finder<'_> {
             "dense_rank",
             "curdate",
         ];
+        // `interval` and `exists` are both.
+        if self.seen.contains(&(ItemKind::Keyword, insert.clone())) {
+            return;
+        }
         let returns = returns.map(str::to_owned);
         let called = self.called;
         let added = self.add(group, order, name, ItemKind::Function, insert, returns);
@@ -506,30 +753,20 @@ impl Finder<'_> {
     }
 
     fn keywords(&mut self, words: &[&str]) {
+        self.keywords_as(Group::Keyword, words);
+    }
+
+    fn keywords_as(&mut self, group: Group, words: &[&str]) {
         if self.quoted {
             return;
         }
+        // Those of an earlier call come first.
+        let first = self.found.len();
         for (at, word) in words.iter().enumerate() {
-            let foreign = match self.dialect {
-                Dialect::Oracle => matches!(*word, "limit" | "explain" | "ilike" | "returning"),
-                Dialect::Mysql => {
-                    matches!(
-                        *word,
-                        "fetch first" | "full join" | "merge into" | "ilike" | "returning"
-                    )
-                }
-                Dialect::Sqlite => {
-                    matches!(
-                        *word,
-                        "fetch first" | "truncate" | "merge into" | "ilike" | "for update"
-                    )
-                }
-                Dialect::Postgres => false,
-            };
             // In the middle of a keyword nobody looks for it.
-            if !foreign && self.begins(word) {
+            if !is_foreign(word, self.dialect) && self.begins(word) {
                 let insert = self.keyword_case(word);
-                self.add(Group::Keyword, at, word, ItemKind::Keyword, insert, None);
+                self.add(group, first + at, word, ItemKind::Keyword, insert, None);
             }
         }
     }
@@ -560,11 +797,33 @@ impl Finder<'_> {
     /// The conditions that join the last visible table with those before it, each also with its
     /// sides turned around.
     fn conditions(&self, place: &Place) -> Vec<(String, String)> {
-        let sources = &self.parsed.scopes[place.scope].sources;
-        let visible = self.visible(place);
-        let (Some(index), Some(last)) = (self.index, visible.end.checked_sub(1)) else {
+        let and = self.keyword_case(" and ");
+        let written = |pairs: &Vec<Pair>, turned: bool| {
+            let equal = pairs.iter().map(|((new, a), (old, b))| {
+                if turned {
+                    format!("{old}.{b} = {new}.{a}")
+                } else {
+                    format!("{new}.{a} = {old}.{b}")
+                }
+            });
+            equal.collect::<Vec<_>>().join(&and)
+        };
+        let Some(last) = self.visible(place).end.checked_sub(1) else {
             return Vec::new();
         };
+        let conditions = self.pairs(place, last).into_iter();
+        conditions
+            .map(|pairs| (written(&pairs, false), written(&pairs, true)))
+            .collect()
+    }
+
+    /// What has to be equal for each way to join a table with those before it.
+    fn pairs(&self, place: &Place, last: usize) -> Vec<Vec<Pair>> {
+        let sources = &self.parsed.scopes[place.scope].sources;
+        let Some(index) = self.index else {
+            return Vec::new();
+        };
+        let visible = self.visible(place);
         let mut found = Vec::new();
         let mut guesses = Vec::new();
         for other in (visible.start..last).rev() {
@@ -574,17 +833,8 @@ impl Finder<'_> {
             ) else {
                 continue;
             };
-            let join = |pairs: &[(&str, &str)], turned: bool| {
-                let equal = pairs.iter().map(|(a, b)| {
-                    let a = format!("{new}.{}", self.write(a));
-                    let b = format!("{old}.{}", self.write(b));
-                    if turned {
-                        format!("{b} = {a}")
-                    } else {
-                        format!("{a} = {b}")
-                    }
-                });
-                equal.collect::<Vec<_>>().join(&self.keyword_case(" and "))
+            let pair = |(a, b): &(&str, &str)| {
+                ((new.clone(), self.write(a)), (old.clone(), self.write(b)))
             };
             let ids = (
                 self.resolver.relation(place.scope, &sources[last]),
@@ -600,13 +850,12 @@ impl Finder<'_> {
                 for column in &self.resolver.columns(place.scope, last).list {
                     let key = column.key.to_lowercase();
                     if key.len() > 2 && key.ends_with("id") && theirs.find(&column.key).is_some() {
-                        let pair = [(column.name.as_str(), column.name.as_str())];
-                        guesses.push((join(&pair, false), join(&pair, true)));
+                        guesses.push(vec![pair(&(&column.name, &column.name))]);
                     }
                 }
             }
             for key in keys {
-                found.push((join(&key.pairs, false), join(&key.pairs, true)));
+                found.push(key.pairs.iter().map(pair).collect());
             }
         }
         found.extend(guesses);
@@ -728,6 +977,25 @@ fn begins_with(text: &str, wanted: &[char]) -> bool {
     wanted.iter().all(|&wanted| text.next() == Some(wanted))
 }
 
+/// Whether a database doesn't have what these words begin.
+fn is_foreign(words: &str, dialect: Dialect) -> bool {
+    use Dialect::{Mysql, Oracle, Postgres, Sqlite};
+    let known: &[Dialect] = match words {
+        "limit" | "explain" => &[Postgres, Mysql, Sqlite],
+        "ilike" | "extension" => &[Postgres],
+        "returning" => &[Postgres, Sqlite],
+        "fetch first" | "merge into" | "materialized view" | "sequence" | "type" => {
+            &[Postgres, Oracle]
+        }
+        "full join" | "distinct from" | "not distinct from" => &[Postgres, Oracle, Sqlite],
+        "truncate" | "for update" | "lateral" | "function" | "procedure" | "schema" | "user"
+        | "role" | "database" | "or replace" => &[Postgres, Oracle, Mysql],
+        "synonym" => &[Oracle],
+        _ => return false,
+    };
+    !known.contains(&dialect)
+}
+
 const STATEMENTS: &[&str] = &[
     "select",
     "with",
@@ -746,18 +1014,18 @@ const STATEMENTS: &[&str] = &[
     "rollback",
     "merge into",
     "truncate",
+    "set",
+    "grant",
 ];
 
 const AFTER_RELATION: &[&str] = &[
     "join",
     "left join",
     "inner join",
-    "on",
     "where",
     "group by",
     "order by",
     "limit",
-    "using",
     "as",
     "right join",
     "full join",
@@ -820,6 +1088,8 @@ fn following(clause: Clause) -> &'static [&'static str] {
             "fetch first",
             "for update",
         ],
+        Clause::InnerOrder => &["desc", "asc", "nulls last", "nulls first", "rows", "range"],
+        Clause::Partition => &["order by"],
         Clause::Limit => &["offset", "for update"],
         Clause::Set => &["where", "from", "returning"],
         Clause::Returning => &["as", "into"],
@@ -833,18 +1103,8 @@ fn following(clause: Clause) -> &'static [&'static str] {
             "is not null",
             "separator",
         ],
-        Clause::Values | Clause::Other => &[
-            "and",
-            "or",
-            "is null",
-            "is not null",
-            "as",
-            "desc",
-            "asc",
-            "then",
-            "when",
-            "else",
-            "end",
-        ],
+        Clause::Values | Clause::Other => {
+            &["and", "or", "is null", "is not null", "as", "desc", "asc"]
+        }
     }
 }

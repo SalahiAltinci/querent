@@ -153,6 +153,8 @@ pub(crate) enum PlaceKind {
     AfterValue(Clause),
     /// Behind a table in `from`, where a join or the next clause can follow.
     AfterRelation,
+    /// Behind a joined table, whose condition is still missing.
+    AfterJoin,
     /// A column of the first source, without those that are there already.
     Target(Vec<String>),
     /// In `join ... using (`.
@@ -172,6 +174,9 @@ pub(crate) enum Clause {
     GroupBy,
     Having,
     OrderBy,
+    /// The `order by` of a window or an aggregate, which ends with a parenthesis.
+    InnerOrder,
+    Partition,
     Limit,
     Set,
     Values,
@@ -1026,6 +1031,7 @@ impl Parser<'_> {
                 }
                 self.sources(scope).push(excluded);
             }
+            self.cursor(scope, PlaceKind::Words(&["set"]));
             self.accept_word("set");
             self.assignments(scope);
             if self.accept_word("where") {
@@ -1210,6 +1216,9 @@ impl Parser<'_> {
         ]);
         let scope = self.scope(Some(root));
         self.target(scope, false);
+        if self.dialect != Dialect::Mysql {
+            self.cursor(scope, PlaceKind::Words(&["set"]));
+        }
         // More tables in MySQL.
         self.joins(scope, 0);
         while self.accept(b',') {
@@ -1310,8 +1319,17 @@ impl Parser<'_> {
                 both,
                 PlaceKind::Words(&["matched then", "not matched then"]),
             );
-            let unmatched = self.is_word("not");
-            self.accept_words(&["not", "matched", "by"]);
+            let unmatched = self.accept_word("not");
+            self.cursor(both, PlaceKind::Words(&["matched"]));
+            self.accept_words(&["matched", "by"]);
+            self.cursor(
+                both,
+                PlaceKind::Words(if unmatched {
+                    &["then", "and", "by source", "by target"]
+                } else {
+                    &["then", "and"]
+                }),
+            );
             let scope = match (unmatched, self.word()) {
                 (true, "source") => only_target,
                 (true, _) => only_source,
@@ -1333,6 +1351,7 @@ impl Parser<'_> {
             match self.word() {
                 "update" => {
                     self.at += 1;
+                    self.cursor(scope, PlaceKind::Words(&["set"]));
                     self.accept_word("set");
                     self.assignments(scope);
                     if self.accept_word("where") {
@@ -1350,6 +1369,7 @@ impl Parser<'_> {
                         self.target_columns(both);
                     }
                     self.accept_words(&["overriding", "system", "user", "value"]);
+                    self.cursor(scope, PlaceKind::Words(&["values", "default values"]));
                     if self.accept_word("default") {
                         self.accept_word("values");
                     } else if self.accept_word("values") && self.accept(b'(') {
@@ -1364,6 +1384,10 @@ impl Parser<'_> {
                 }
                 _ => self.accept_words(&["delete", "do", "nothing"]),
             }
+            self.cursor(
+                both,
+                PlaceKind::Words(&["when matched", "when not matched"]),
+            );
         }
         self.returning(scope);
     }
@@ -1385,6 +1409,36 @@ impl Parser<'_> {
             "force",
             "private",
         ]);
+        let kinds: &[&str] = match self.word_at(self.at - 1) {
+            "create" => &[
+                "table",
+                "view",
+                "index",
+                "unique index",
+                "materialized view",
+                "function",
+                "procedure",
+                "trigger",
+                "sequence",
+                "schema",
+                "type",
+                "temporary table",
+                "or replace",
+                "extension",
+                "user",
+                "role",
+                "database",
+                "synonym",
+            ],
+            "or" => &["replace"],
+            "replace" => &["view", "function", "procedure", "trigger", "synonym"],
+            "unique" => &["index"],
+            "materialized" => &["view"],
+            _ => &["table", "view"],
+        };
+        if self.cursor(root, PlaceKind::Words(kinds)) {
+            return;
+        }
         let object = self.word().to_owned();
         match object.as_str() {
             "view" | "table" => {
@@ -1566,6 +1620,8 @@ impl Parser<'_> {
         let scope = self.scope(Some(root));
         let mut last = String::new();
         let mut first = String::new();
+        // The word before the last one.
+        let mut earlier = String::new();
         while let Some(token) = self.peek() {
             if token.is(b';') {
                 return;
@@ -1575,6 +1631,12 @@ impl Parser<'_> {
                 first.clone_from(&word);
             }
             let has_table = !self.parsed.scopes[scope].sources.is_empty();
+            if token.kind == Kind::Cursor
+                && let Some(words) = self.words_of_other(&first, &earlier, &last, has_table)
+            {
+                self.cursor(scope, PlaceKind::Words(words));
+                continue;
+            }
             if first == "alter" && has_table && BEFORE_COLUMN.contains(&last.as_str()) {
                 if self.cursor(scope, PlaceKind::Target(Vec::new())) {
                     continue;
@@ -1597,6 +1659,7 @@ impl Parser<'_> {
                     self.sources(scope).push(source);
                 }
                 last.clear();
+                earlier.clear();
                 continue;
             }
             // A query inside, as in `declare c cursor for select`.
@@ -1624,8 +1687,112 @@ impl Parser<'_> {
                 continue;
             }
             self.at += 1;
+            earlier = last;
             last = word;
         }
+    }
+
+    /// What can follow the first words of a statement that [`Self::other`] reads. `last` is empty
+    /// right behind the name of a table.
+    fn words_of_other(
+        &self,
+        first: &str,
+        earlier: &str,
+        last: &str,
+        has_table: bool,
+    ) -> Option<&'static [&'static str]> {
+        use Dialect::{Mysql, Oracle, Postgres, Sqlite};
+        const OBJECTS: &[&str] = &[
+            "table",
+            "view",
+            "index",
+            "materialized view",
+            "function",
+            "procedure",
+            "trigger",
+            "sequence",
+            "schema",
+            "type",
+            "extension",
+            "user",
+            "role",
+            "database",
+            "synonym",
+        ];
+        let words: &[&str] = match (first, last) {
+            ("drop" | "alter", "drop" | "alter") if earlier.is_empty() && !has_table => OBJECTS,
+            ("drop", "table" | "view" | "index" | "sequence" | "schema" | "function") => {
+                // The names of tables come from the catalog.
+                return None;
+            }
+            ("drop", "if") => &["exists"],
+            ("drop", "") if has_table => match self.dialect {
+                Oracle => &["cascade constraints", "purge"],
+                Sqlite => &[],
+                _ => &["cascade", "restrict"],
+            },
+            ("alter", "") if has_table => match self.dialect {
+                Postgres => &[
+                    "add column",
+                    "alter column",
+                    "drop column",
+                    "rename column",
+                    "rename to",
+                    "add constraint",
+                    "drop constraint",
+                    "owner to",
+                    "set schema",
+                    "enable row level security",
+                ],
+                Mysql => &[
+                    "add column",
+                    "modify column",
+                    "change column",
+                    "drop column",
+                    "rename column",
+                    "rename to",
+                    "add constraint",
+                    "add index",
+                    "drop index",
+                    "engine",
+                ],
+                Sqlite => &["add column", "rename column", "rename to", "drop column"],
+                Oracle => &[
+                    "add",
+                    "modify",
+                    "drop column",
+                    "rename column",
+                    "rename to",
+                    "add constraint",
+                    "drop constraint",
+                ],
+            },
+            ("alter", "rename") if has_table => &["column", "to"],
+            ("alter", "alter" | "modify" | "change") if has_table && self.dialect == Mysql => {
+                &["column"]
+            }
+            ("alter", "add") if has_table => match self.dialect {
+                Sqlite => &["column"],
+                Oracle => &[
+                    "constraint",
+                    "primary key",
+                    "foreign key",
+                    "unique",
+                    "check",
+                ],
+                _ => &[
+                    "column",
+                    "constraint",
+                    "primary key",
+                    "foreign key",
+                    "unique",
+                    "check",
+                ],
+            },
+            ("truncate", "truncate") => return None,
+            _ => return None,
+        };
+        Some(words)
     }
 
     // Queries
@@ -1757,7 +1924,7 @@ impl Parser<'_> {
             holder = self.scope(Some(parent));
             self.with(holder);
         }
-        let first = self.term(holder);
+        let first = self.term(holder, false);
         let mut last = first;
         let mut combined = false;
         loop {
@@ -1766,8 +1933,9 @@ impl Parser<'_> {
                     break;
                 }
                 self.at += 1;
+                let bare = !matches!(self.word(), "all" | "distinct");
                 self.accept_words(&["all", "distinct"]);
-                last = self.term(holder);
+                last = self.term(holder, bare);
                 combined = true;
             }
             let stopped = self.at;
@@ -1826,8 +1994,13 @@ impl Parser<'_> {
         )
     }
 
-    fn term(&mut self, holder: usize) -> usize {
-        const BEGINNINGS: PlaceKind = PlaceKind::Words(&["select", "values"]);
+    /// `combines` right behind `union` and the like, where `all` can follow.
+    fn term(&mut self, holder: usize, combines: bool) -> usize {
+        let beginnings = PlaceKind::Words(if combines {
+            &["all", "select", "values"]
+        } else {
+            &["select", "values"]
+        });
         if self.is(b'(') {
             self.at += 1;
             let scope = self.query(holder, true);
@@ -1866,7 +2039,7 @@ impl Parser<'_> {
             _ => {
                 let scope = self.scope(Some(holder));
                 self.parsed.scopes[scope].outputs.push(Output::Unnamed);
-                if !self.cursor(scope, BEGINNINGS) {
+                if !self.cursor(scope, beginnings) {
                     if self.is_end() && self.at > 0 {
                         self.missing("A query");
                     } else {
@@ -2044,7 +2217,9 @@ impl Parser<'_> {
                 }
                 "for" => {
                     self.at += 1;
+                    self.cursor(scope, PlaceKind::Words(&["update", "share"]));
                     self.accept_words(&["no", "key", "update", "share", "read", "only"]);
+                    self.cursor(scope, PlaceKind::Words(&["skip locked", "nowait", "of"]));
                     if self.accept_word("of") {
                         // Aliases, but columns in Oracle.
                         let mode = Mode {
@@ -2142,7 +2317,11 @@ impl Parser<'_> {
                 mode.scope,
                 mode.visible.clone(),
                 Vec::new(),
-                PlaceKind::AfterValue(Clause::OrderBy),
+                PlaceKind::AfterValue(match mode.clause {
+                    // Of an index.
+                    Clause::Other => Clause::InnerOrder,
+                    clause => clause,
+                }),
             );
             if !self.accept(b',') {
                 return;
@@ -2169,7 +2348,12 @@ impl Parser<'_> {
         // `a join b join c on ... on ...` the first condition is between `b` and `c`.
         let mut waiting: Vec<usize> = Vec::new();
         loop {
-            if self.cursor(scope, PlaceKind::AfterRelation) {
+            let after = if waiting.is_empty() {
+                PlaceKind::AfterRelation
+            } else {
+                PlaceKind::AfterJoin
+            };
+            if self.cursor(scope, after) {
                 continue;
             }
             match self.word() {
@@ -2976,7 +3160,7 @@ impl Parser<'_> {
                     match word {
                         "is" => {
                             self.at += 1;
-                            open = self.is_test();
+                            open = self.is_test(mode.scope);
                         }
                         "isnull" | "notnull" => self.at += 1,
                         "not" if self.next_word() == "null" => self.at += 2,
@@ -3007,6 +3191,7 @@ impl Parser<'_> {
                         }
                         "filter" if self.is_symbol_at(self.at + 1, b'(') => {
                             self.at += 2;
+                            self.cursor(mode.scope, PlaceKind::Words(&["where"]));
                             self.accept_word("where");
                             let inner = Mode {
                                 arguments: false,
@@ -3032,7 +3217,7 @@ impl Parser<'_> {
                         "order" if mode.arguments && self.next_word() == "by" => {
                             self.at += 2;
                             let inner = Mode {
-                                clause: Clause::OrderBy,
+                                clause: Clause::InnerOrder,
                                 ..mode.clone()
                             };
                             self.order_by(&inner);
@@ -3045,6 +3230,11 @@ impl Parser<'_> {
                             self.at += 1;
                             if word == "not" && OPERATORS.contains(&self.word()) {
                                 self.at += 1;
+                            }
+                            if word == "at" && self.is_cursor() {
+                                self.cursor(mode.scope, PlaceKind::Words(&["time zone"]));
+                                open = false;
+                                continue;
                             }
                             if matches!(self.word(), "symmetric" | "asymmetric") {
                                 self.at += 1;
@@ -3228,9 +3418,24 @@ impl Parser<'_> {
     }
 
     /// Behind `is`. True when an operand has to follow.
-    fn is_test(&mut self) -> bool {
-        self.accept_word("not");
+    fn is_test(&mut self, scope: usize) -> bool {
+        const AFTER_IS: PlaceKind = PlaceKind::Words(&[
+            "null",
+            "not null",
+            "true",
+            "false",
+            "distinct from",
+            "not distinct from",
+        ]);
+        const AFTER_NOT: PlaceKind = PlaceKind::Words(&["null", "true", "false", "distinct from"]);
+        if self.cursor(scope, AFTER_IS) {
+            return false;
+        }
+        if self.accept_word("not") && self.cursor(scope, AFTER_NOT) {
+            return false;
+        }
         if self.accept_word("distinct") {
+            self.cursor(scope, PlaceKind::Words(&["from"]));
             self.accept_word("from");
             return true;
         }
@@ -3336,6 +3541,7 @@ impl Parser<'_> {
                     self.accept_word("by");
                     let mode = Mode {
                         arguments: false,
+                        clause: Clause::Partition,
                         ..inner.clone()
                     };
                     self.values(&mode);
@@ -3345,7 +3551,7 @@ impl Parser<'_> {
                     self.accept_word("by");
                     let mode = Mode {
                         arguments: false,
-                        clause: Clause::OrderBy,
+                        clause: Clause::InnerOrder,
                         ..inner.clone()
                     };
                     self.order_by(&mode);
@@ -3391,6 +3597,11 @@ impl Parser<'_> {
 
     fn bound(&mut self, mode: &Mode) {
         const DIRECTIONS: [&str; 2] = ["preceding", "following"];
+        const BOUNDS: PlaceKind =
+            PlaceKind::Words(&["unbounded preceding", "current row", "unbounded following"]);
+        if self.cursor(mode.scope, BOUNDS) {
+            return;
+        }
         if matches!(
             (self.word(), self.next_word()),
             ("current", "row") | ("unbounded", "preceding" | "following")

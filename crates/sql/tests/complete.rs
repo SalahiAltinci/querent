@@ -132,7 +132,7 @@ fn the_best_comes_first() {
         ("select * from orders order by pl|", &["placed_at"]),
         ("select * from orders where not |", &["id"]),
         ("select * from orders where id = 1 and |", &["id"]),
-        ("select * from orders where id in (|)", &["id"]),
+        ("select * from orders where id in (|)", &["select", "id"]),
         (
             "select | from orders o join customers c on c.id = o.customer_id",
             &[
@@ -274,7 +274,7 @@ fn the_best_comes_first() {
         ("select id |", &["from", "as"]),
         (
             "select * from orders |",
-            &["join", "left join", "inner join", "on", "where"],
+            &["join", "left join", "inner join", "where"],
         ),
         ("select * from orders w|", &["where"]),
         ("SELECT * FROM orders o WH|", &["WHERE"]),
@@ -312,6 +312,222 @@ fn the_best_comes_first() {
         ),
     ];
     expect(cases, Dialect::Postgres, &shop);
+}
+
+#[test]
+fn a_condition_is_offered_whole_only_where_one_begins() {
+    let shop = common::shop();
+    let cases: &[(&str, &[&str])] = &[
+        // Behind the `=` comes the column that belongs there.
+        (
+            "select * from orders o join customers c on c.id = |",
+            &["o.customer_id", "o.id"],
+        ),
+        (
+            "select * from orders o join customers c on c.id = o.|",
+            &["customer_id", "id"],
+        ),
+        (
+            "select * from orders o join customers c on c.id = o.cu|",
+            &["customer_id"],
+        ),
+        (
+            "select * from orders o join customers c on c.id = cu|",
+            &["o.customer_id"],
+        ),
+        (
+            "select * from orders o join customers c on o.customer_id = |",
+            &["c.id", "o.id"],
+        ),
+        (
+            "select * from orders o join customers c on o.customer_id = c.|",
+            &["id", "name"],
+        ),
+        (
+            "SELECT * FROM Orders O JOIN Customers C ON C.ID = O.|",
+            &["customer_id", "id"],
+        ),
+        (
+            "select * from orders o, customers c where c.id = |",
+            &["o.customer_id", "o.id"],
+        ),
+        (
+            "select * from order_lines l, orders o, products p where l.order_id = |",
+            &["o.id"],
+        ),
+        // Here one begins.
+        (
+            "select * from orders o join customers c on true and |",
+            &["c.id = o.customer_id"],
+        ),
+        (
+            "select * from orders o join customers c on (|",
+            &["c.id = o.customer_id"],
+        ),
+        (
+            "select * from orders o join customers c on not c.|",
+            &["id = o.customer_id"],
+        ),
+        // Here none does.
+        (
+            "select * from orders o join customers c on lower(|",
+            &["o.id"],
+        ),
+        (
+            "select * from orders o join customers c on c.id > |",
+            &["o.id"],
+        ),
+        (
+            "select * from orders o join customers c on o.id between 1 and |",
+            &["o.id"],
+        ),
+        (
+            "select * from orders o join customers c on o.id between 1 and 2 and |",
+            &["c.id = o.customer_id"],
+        ),
+    ];
+    expect(cases, Dialect::Postgres, &shop);
+}
+
+#[test]
+fn the_words_that_go_on_with_a_statement_are_offered() {
+    let shop = common::shop();
+    let cases: &[(&str, &[&str])] = &[
+        ("select case | from orders", &["when"]),
+        ("select case when shipped | from orders", &["then"]),
+        (
+            "select case when shipped then 1 | from orders",
+            &["when", "else", "end"],
+        ),
+        (
+            "select case when shipped then 1 else 2 | from orders",
+            &["end"],
+        ),
+        (
+            "select case when a then case when b then 1 end | from orders",
+            &["when", "else", "end"],
+        ),
+        ("select case when a then 1 end | from orders", &["from"]),
+        ("select * from orders where exists (|", &["select"]),
+        ("select * from (|", &["customers"]),
+        ("select * from (sel|", &["select"]),
+        ("update orders |", &["set"]),
+        (
+            "insert into orders (id) values (1) on conflict (id) do update |",
+            &["set"],
+        ),
+        (
+            "select * from orders o join customers c |",
+            &["on", "using"],
+        ),
+        ("select * from orders o cross join customers c |", &["join"]),
+        (
+            "select * from orders where id is |",
+            &["null", "not null", "true", "false", "distinct from"],
+        ),
+        (
+            "select * from orders where id is not |",
+            &["null", "true", "false", "distinct from"],
+        ),
+        ("create |", &["table", "view", "index"]),
+        ("create or |", &["replace"]),
+        ("create or replace |", &["view", "function"]),
+        ("drop |", &["table", "view", "index"]),
+        ("alter |", &["table", "view", "index"]),
+        (
+            "alter table orders |",
+            &["add column", "alter column", "drop column"],
+        ),
+        ("alter table orders add |", &["column", "constraint"]),
+        ("drop table orders |", &["cascade", "restrict"]),
+        ("select * from generate_s|", &["generate_series"]),
+        ("select * from lab|", &["label"]),
+        ("select id from orders union |", &["all", "select"]),
+        ("select id from orders union all |", &["select", "values"]),
+        (
+            "select * from orders limit |",
+            &["10", "100", "1000", "all"],
+        ),
+        (
+            "select sum(id) over (order by id |",
+            &["desc", "asc", "nulls last", "nulls first", "rows", "range"],
+        ),
+        ("select sum(id) over (partition by id |", &["order by"]),
+        ("select sum(id) filter (| from orders", &["where"]),
+        (
+            "select sum(id) over (order by id rows between |",
+            &["unbounded preceding", "current row", "unbounded following"],
+        ),
+        (
+            "select sum(id) over (order by id rows between unbounded preceding and cur|",
+            &["current row"],
+        ),
+        (
+            "merge into orders o using customers c on o.customer_id = c.id |",
+            &["when matched", "when not matched", "and"],
+        ),
+        ("select * from orders for |", &["update", "share"]),
+        ("select placed_at at | from orders", &["time zone"]),
+        ("explain ana|", &["analyze"]),
+        (
+            "merge into orders o using customers c on true when |",
+            &["matched then", "not matched then"],
+        ),
+        (
+            "merge into orders o using customers c on true when matched |",
+            &["then", "and"],
+        ),
+    ];
+    expect(cases, Dialect::Postgres, &shop);
+    let all = |marked| {
+        let found = at_cursor(marked, Dialect::Postgres, Some(&shop));
+        let items = found.items.into_iter();
+        items.map(|item| item.insert).collect::<Vec<_>>()
+    };
+    let words = all("select * from orders |");
+    assert!(!words.iter().any(|word| word == "on" || word == "using"));
+    let words = all("select inter| from orders");
+    assert_eq!(words, ["interval"]);
+}
+
+#[test]
+fn words_that_a_database_lacks_are_not_offered() {
+    let schema = "create table orders (id int);";
+    for (kind, dialect, marked, lacks) in [
+        (DatabaseKind::Mysql, Dialect::Mysql, "create |", "sequence"),
+        (
+            DatabaseKind::Mysql,
+            Dialect::Mysql,
+            "drop |",
+            "materialized view",
+        ),
+        (
+            DatabaseKind::Sqlite,
+            Dialect::Sqlite,
+            "create |",
+            "function",
+        ),
+        (
+            DatabaseKind::Oracle,
+            Dialect::Oracle,
+            "select * from orders |",
+            "limit",
+        ),
+        (
+            DatabaseKind::Sqlite,
+            Dialect::Sqlite,
+            "alter table orders |",
+            "alter column",
+        ),
+    ] {
+        let index = common::index(schema, kind, &["shop"]);
+        let found = at_cursor(marked, dialect, Some(&index));
+        assert!(!found.items.is_empty(), "{marked}");
+        assert!(
+            found.items.iter().all(|item| item.insert != lacks),
+            "{marked} offers {lacks}"
+        );
+    }
 }
 
 #[test]
