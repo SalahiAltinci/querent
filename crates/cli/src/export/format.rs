@@ -14,7 +14,7 @@ pub enum Format {
     Json,
     /// An object on each line
     Jsonl,
-    /// Statements that insert the rows
+    /// Statements that insert the rows, for `psql`, `mysql`, `sqlplus` or `sqlite3`
     Insert,
 }
 

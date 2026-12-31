@@ -122,7 +122,7 @@ querent import shop orders orders.csv
 querent import shop new_table orders.csv --create
 ```
 
-- The formats are `csv`, `tsv`, `json` and `jsonl`, and for an export also `insert` (`.sql`). A table can have any size: the rows go straight through.
+- The formats are `csv`, `tsv`, `json` and `jsonl`, and for an export also `insert` (`.sql`), which `psql`, `mysql`, `sqlplus` or `sqlite3` run. A table can have any size: the rows go straight through.
 - An import shows first what goes where, which values don't fit, and how many rows there are. Then it asks. All rows go in, or none.
 - Nothing is guessed. A file from Excel may need `--decimal-comma`, `--dates day-first` or `--encoding windows-1252`, and the message says so.
 - For Excel, export with `--bom`, and with `--separator ';'` where it expects a semicolon. A text that begins with `=` is a formula to a spreadsheet; `--no-formulas` prevents that.
