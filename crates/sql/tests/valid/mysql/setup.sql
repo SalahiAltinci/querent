@@ -28,5 +28,9 @@ create table `Report Data` (
     Id int primary key,
     `order` text
 );
+create table visits (
+    id int not null,
+    note text
+) partition by hash (id) partitions 2;
 create view customer_totals (customer_id, name, total) as
     select c.id, c.name, 0 from customers c;

@@ -1,8 +1,8 @@
--- What a reviewer tried, by the manuals.
+-- What a reviewer tried.
 select o.id from orders o join customers c on c.id = o.customer_id order by id;
 select o.id, c.name from orders o, customers c where c.id = o.customer_id(+) and c.name(+) = 'x' order by o.id;
 select * from (select o.*, rownum rn from orders o where rownum <= 10) where rn > 5;
-select id, prior id, level, sys_connect_by_path(name, '/') p, connect_by_root name r, connect_by_isleaf from customers start with referred_by is null connect by nocycle prior id = referred_by order siblings by name;
+select id, prior id, level, sys_connect_by_path(name, '/') p, connect_by_root name r, connect_by_isleaf from customers start with manager_id is null connect by nocycle prior id = manager_id order siblings by name;
 select ticket_seq.nextval, ticket_seq.currval from dual;
 insert into customers (id, name) values (ticket_seq.nextval, 'a') returning id into :x;
 insert all into customers (id, name) values (id, 'a') into products (id, name) values (id, 'b') select id from orders;
@@ -18,9 +18,9 @@ select decode(id, 1, 'a', 'b'), nvl(note, 'x'), nvl2(note, 1, 2), to_char(placed
 select listagg(note, ',' on overflow truncate '...' with count) within group (order by id) over (partition by customer_id) from orders;
 select max(note) keep (dense_rank first order by placed_at desc nulls last) from orders group by customer_id;
 select * from orders pivot (count(id) for shipped in ('Y' as y, 'N' as n));
-select * from orders unpivot include nulls (v for k in (note as 'n', shipped as 's'));
+select * from orders unpivot include nulls (v for k in (id as 'i', shipped as 's'));
 select id from orders sample (10) seed (1);
-select id from orders partition (p1) o where o.id = 1;
+select id from visits partition (p1) v where v.id = 1;
 select id from orders as of timestamp (systimestamp - interval '10' minute) o where o.id = 1;
 select id from orders versions between timestamp minvalue and maxvalue;
 select id from orders@remote where id = 1;
@@ -55,20 +55,22 @@ select grouping_id(id, note), group_id() from orders group by cube(id, note), ro
 select id from orders group by id having count(*) > 1 order by count(*) desc;
 select * from orders match_recognize (partition by customer_id order by id measures a.id as aid pattern (a b+) define b as b.id > prev(b.id));
 select a, b from (select 1 a, 2 b from dual) model dimension by (a) measures (b) rules (b[1] = 3);
-create table t1 (id number(10) generated always as identity, a varchar2(10 char) default on null 'x' not null, constraint pk primary key (id) using index tablespace x) organization index;
+create table t1 (id number(10) generated always as identity, a varchar2(10 char) default on null 'x' not null, constraint pk primary key (id)) organization index;
+create table t6 (id number, constraint pk6 primary key (id) using index tablespace users);
 create global temporary table t2 (a number) on commit preserve rows;
 create table t3 as select id from orders where 1 = 0;
 create or replace force editionable view v (a) as select id from orders with check option constraint c;
-create bitmap index i on orders (decode(note, 'x', 1)) local parallel;
+create bitmap index i on orders (decode(note, 'x', 1)) parallel;
 create sequence sq start with 1 increment by 1 nocache;
 alter table orders add (x number, y date);
-alter table orders modify (note varchar2(20)) enable row movement;
+alter table orders modify (shipped number(3)) enable row movement;
 alter session set current_schema = shop;
 comment on column orders.note is 'x';
 grant select on orders to public with grant option;
 explain plan set statement_id = 'x' for select id from orders;
 truncate table orders drop storage;
-flashback table orders to before drop;
+drop table t3;
+flashback table t3 to before drop;
 call p(1);
 select id from orders where note is not null and placed_at >= trunc(sysdate, 'MM') and placed_at < add_months(trunc(sysdate), 1);
 select json_object('a' value id, 'b' : note absent on null returning clob), json_object(*) from orders;
@@ -78,15 +80,14 @@ select to_number('1' default 0 on conversion error) from dual;
 select id size_, id "SIZE", id type, id value, id name from orders;
 select o.rowid, rowidtochar(o.rowid), ora_rowscn from orders o;
 select a.id from orders a, orders b where a.id = b.id and a.id != 1 and b.id ^= 2 and a.id <> 3;
-select distinct o.id from orders o join customers using (customer_id);
+select distinct o.id from orders o join customer_totals using (customer_id);
 select id from orders where exists (select null from dual) and not exists (select * from customers);
 select (select max(id) from orders) + 1 from dual;
 select 1;
 select * from orders, customers natural join products;
 select case when id = 1 then 'a' else 'b' end case_, -id, +id, id || note from orders;
 select id from orders where trunc(placed_at) between date '2020-01-01' and sysdate and to_date('x', 'YYYY') is not null;
-delete from orders partition (p) where id = 1;
-update orders set placed_at = default, note = null where current of c;
+delete from visits partition (p1) where id = 1;
 select unique id from orders;
 select count(unique id), stats_mode(id), median(id), cume_dist(1) within group (order by id) from orders;
 with function f (a number) return number is begin return a; end; select f(1) from dual;
@@ -95,3 +96,15 @@ begin update orders set note = 'x' where id = 1; commit; end;
 /
 declare v number; begin select id into v from orders; end;
 /
+declare
+  cursor c is select id from orders for update;
+begin
+  for r in c loop
+    update orders set placed_at = default, note = null where current of c;
+  end loop;
+end;
+/
+-- Whether these names mean an output or a table isn't in the manual, so a server was asked.
+select o.id id from orders o join customers c on 1 = 1 order by id;
+select o.id from orders o join customers c on 1 = 1 order by id;
+select o.id from orders o join customers c on 1 = 1 order by id + 1;

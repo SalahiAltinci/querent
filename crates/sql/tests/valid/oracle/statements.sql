@@ -1,5 +1,5 @@
 -- From the SQL Language Reference and the PL/SQL Language Reference of Oracle 23ai, in our own
--- words. They haven't run on a server.
+-- words. `tests/servers.rs` asks a server.
 select * from dual;
 select sysdate, systimestamp, user, rownum from dual;
 select 1 + 1 from dual;
@@ -33,7 +33,7 @@ select * from (select o.*, rownum rn from orders o) where rn between 1 and 10;
 select o.id, x.total from orders o cross apply (select sum(quantity) total from order_lines l where l.order_id = o.id) x;
 select o.id, x.total from orders o outer apply (select sum(quantity) total from order_lines l where l.order_id = o.id) x;
 select id from orders as of timestamp (systimestamp - interval '10' minute);
-select * from orders partition (p1) where id = 1;
+select * from visits partition (p1) where id = 1;
 select * from orders sample (10);
 select * from orders sample block (10) seed (1);
 select * from (select customer_id, shipped from orders) pivot (count(*) for shipped in (0 as open, 1 as done));
@@ -41,7 +41,7 @@ select * from orders@remote where id = 1;
 select column_value from table(sys.odcinumberlist(1, 2, 3));
 select t.column_value from table(my_package.split('a,b')) t;
 select order_seq.nextval, order_seq.currval from dual;
-select my_package.my_function(id), my_function, schema_x.pkg.f(1) from orders;
+select my_package.my_function(id), my_function, shop.my_package.my_function(1) from orders;
 select id from orders for update of shipped nowait;
 select id from orders for update skip locked;
 select id from orders where note like 'a%' escape '\' or regexp_like(note, '^a', 'i');
@@ -56,17 +56,16 @@ select x.a from xmltable('/r/a' passing xmltype('<r/>') columns a varchar2(10) p
 select rowid, ora_rowscn, o.rowid from orders o;
 select c.name from customers c where c.id in (select customer_id from orders) and exists (select null from orders where customer_id = c.id);
 select * from customers where (id, name) in (select id, name from products);
-select id || '-' || note as label, mod(id, 2), id ** 2 from orders;
+select id || '-' || note as label, mod(id, 2), id * 2 from orders;
 select id as "Order Number", note "Note" from orders;
 select unique customer_id from orders;
 select count(*) over () from orders where note is not null and shipped != 1 and id ^= 2 and id <> 3;
 select * from orders natural join customer_totals;
 select customer_id, total from orders join customer_totals using (customer_id) where total > 1;
-select customer_id, multiset(select quantity from order_lines) from orders;
 select cast(multiset(select quantity from order_lines l where l.order_id = o.id) as sys.odcinumberlist) from orders o;
 select cursor(select id from order_lines) from orders;
 select * from orders match_recognize (partition by customer_id order by placed_at measures first(a.id) as first_id one row per match pattern (a b+) define b as b.id > prev(b.id));
-select :id, :"b", ? from orders where id = :id;
+select :id, :"b" from orders where id = :id;
 insert into orders (id, customer_id, placed_at) values (order_seq.nextval, 1, sysdate);
 insert into orders values (1, 1, systimestamp, default, null) returning id into :new_id;
 insert into orders (id, customer_id, placed_at) select id, id, sysdate from customers;
@@ -82,30 +81,29 @@ delete from orders where id = 1;
 delete orders where id = 1;
 delete from orders o where o.placed_at < add_months(sysdate, -12);
 merge into customers c using (select 1 id, 'a' name from dual) s on (s.id = c.id) when matched then update set c.name = s.name where s.id > 0 delete where c.name is null when not matched then insert (id, name) values (s.id, s.name);
-create table t1 (id number generated always as identity primary key, name varchar2(10 char) not null, constraint c1 check (id > 0)) tablespace users;
-create global temporary table t2 on commit preserve rows as select * from orders;
+create table t4 (id number generated always as identity primary key, name varchar2(10 char) not null, constraint c1 check (id > 0)) tablespace users;
+create global temporary table t5 on commit preserve rows as select * from orders;
 create or replace view v1 as select id, note from orders with read only;
 create or replace force view v2 (a, b) as select id, name from customers;
 create index i1 on orders (customer_id, upper(note)) online;
 create sequence s1 start with 1 increment by 1 cache 20 nocycle;
 create synonym s for orders;
-create materialized view m1 refresh fast on commit as select id from orders;
+create materialized view m1 refresh complete on demand as select id from orders;
 alter table orders add (extra number, other date);
-alter table orders modify note varchar2(100) not null;
+alter table orders modify shipped number(2) not null;
 alter table orders drop column note;
 alter session set nls_date_format = 'YYYY-MM-DD';
-drop table orders cascade constraints purge;
 truncate table orders;
 comment on table orders is 'All orders; really';
-grant select on orders to somebody;
+grant select on orders to public;
 explain plan for select * from orders;
 lock table orders in exclusive mode;
 set transaction read only;
 savepoint a;
-commit;
 rollback to savepoint a;
+commit;
 begin
-  update orders set note = v_note where id = 1;
+  update orders set note = 'x' where id = 1;
   if sql%rowcount = 0 then
     raise_application_error(-20000, 'missing');
   end if;
@@ -129,6 +127,11 @@ begin
   return v + p_id;
 end f1;
 /
+create or replace package pkg as
+  procedure a;
+  function b return number;
+end pkg;
+/
 create or replace package body pkg as
   procedure a is begin null; end;
   function b return number is begin return 1; end;
@@ -141,3 +144,4 @@ end;
 /
 exec dbms_stats.gather_table_stats(user, 'ORDERS');
 call my_package.do_it(1);
+drop table orders cascade constraints purge;

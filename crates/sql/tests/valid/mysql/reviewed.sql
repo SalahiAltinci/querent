@@ -1,11 +1,11 @@
--- What a reviewer tried, by the manuals.
+-- What a reviewer tried.
 select o.id as id, count(*) n from orders o join customers c on c.id = o.customer_id group by o.id having id > 3 and n > 1;
 select o.id, count(*) n from orders o join customers c on c.id = o.customer_id group by o.id having id > 3;
 select o.id as id from orders o join customers c on c.id = o.customer_id group by id;
 select o.id from orders o join customers c on c.id = o.customer_id order by id;
 select o.id x from orders o having x > 1;
 select sql_calc_found_rows id from orders limit 5, 10;
-select id from orders force index (primary) use index for order by (a) where id = 1;
+select id from orders use index (primary) use index for order by (idx_a) where id = 1;
 select straight_join o.id from orders o straight_join customers c on c.id = o.customer_id;
 insert into customers (id, name) values (1, 'a') on duplicate key update name = values(name), email = concat(name, 'x');
 insert into customers (id, name) values (1, 'a') as new(a, b) on duplicate key update name = b;
@@ -31,14 +31,14 @@ select note collate utf8mb4_bin, _utf8mb4'x' collate utf8mb4_bin, convert(note u
 select @a := 1, @a, @@global.max_connections, @@session.sql_mode;
 select 1 from dual where not exists (select * from orders where id = 5);
 select max(id) from orders group by customer_id with rollup;
-select customer_id, count(*) from orders group by customer_id desc;
+select customer_id, count(*) from orders group by customer_id order by customer_id desc;
 select match (note) against ('x' in natural language mode) as score from orders where match(note) against ('+x -y' in boolean mode) order by score;
 select j.a from json_table('[{"a":1}]', '$[*]' columns (a int path '$.a')) as j;
 select attributes->'$.a', attributes->>"$.b", json_extract(attributes, '$.c') from products;
 select o.id from orders o natural join customers c;
 select ID, NOTE from orders;
 select o.id from orders as o where o.placed_at between '2020-01-01' and '2020-01-01' + interval 1 day;
-select * from orders partition (p0) o where id = 1;
+select * from visits partition (p0) v where id = 1;
 select * from (select id from orders) as t limit 1;
 select x.id from orders x, lateral (select max(id) m from customers where id = x.id) y where y.m > 1;
 with recursive c as (select 1 as n union all select n + 1 from c where n < 5) select n from c;
@@ -65,10 +65,10 @@ show index from orders where Key_name = 'x';
 explain format=json select id from orders;
 explain orders;
 load data local infile 'x' into table orders fields terminated by ',' (id, @x) set note = @x;
-set @a = 1, global x = 2;
+set @a = 1, session sort_buffer_size = 262144;
 set names utf8mb4;
 call p(1, @x);
-prepare s from 'select 1';
+prepare s from 'select ?';
 execute s using @a;
 truncate orders;
 rename table orders to o2;
@@ -97,3 +97,10 @@ select id from orders where id in (select customer_id from customers);
 select sum(id) as `sum` from orders having `sum` > 1;
 handler orders open;
 do sleep(0);
+-- Whether these names mean an output or a table isn't in the manual, so a server was asked.
+select o.id id from orders o join customers c on true order by id;
+select o.id from orders o join customers c on true order by id;
+select o.id from orders o join customers c on true group by id;
+select o.id as id from orders o join customers c on true group by id;
+select o.id from orders o join customers c on true group by o.id having id > 1;
+select o.id as id from orders o join customers c on true group by o.id having id > 1;

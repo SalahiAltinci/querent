@@ -1,4 +1,4 @@
--- From the reference manual of MySQL 8.4, in our own words. They haven't run on a server.
+-- From the reference manual of MySQL 8.4, in our own words. `tests/servers.rs` asks a server.
 select count(*) 'n' from orders;
 select o.id from orders o where o.placed_at >= curdate() - interval 7 day and o.placed_at < date_add(curdate(), interval 1 day);
 select c.name, count(o.id) as n from customers c left join orders o on o.customer_id = c.id group by c.id, c.name having n > 0 order by n desc, name limit 10;
@@ -22,7 +22,7 @@ select id, total from orders join customer_totals using (customer_id);
 select * from orders natural left outer join customer_totals;
 select * from orders use index (primary) where id = 1;
 select * from orders o force index for order by (idx_a) ignore index (idx_b) order by id;
-select * from orders partition (p0, p1) as o where o.id = 1;
+select * from visits partition (p0, p1) as v where v.id = 1;
 select customer_id, count(*) c from orders group by customer_id having c > 1 order by c desc;
 select customer_id, count(*) from orders group by customer_id with rollup;
 select group_concat(distinct name order by name desc separator ', ') from customers;
@@ -61,7 +61,7 @@ select * from orders o for share of o nowait;
 select id, note into @a, @b from orders limit 1;
 select * from orders into outfile '/tmp/x' fields terminated by ',' lines terminated by '\n';
 select char(77 using utf8mb4), trim(leading 'x' from note), substring(note from 2 for 3), position('a' in note), substring_index(note, ',', 1) from orders;
-select values, 1 from (select 1 as `values`) t;
+select `values`, 1 from (select 1 as `values`) t;
 select `order` from `Report Data` where `Report Data`.id = 1; # a comment; with a semicolon
 select case shipped when 1 then 'a' else 'b' end, case when id > 1 then 2 end from orders;
 select year(placed_at), month(placed_at), day(placed_at), date(placed_at), left(note, 1), right(note, 1), char_length(note) from orders;
@@ -88,7 +88,7 @@ delete from orders where id = 1 order by placed_at limit 1;
 delete o from orders o join customers c on c.id = o.customer_id where c.name = 'x';
 delete o, l from orders o inner join order_lines l on l.order_id = o.id where o.id = 1;
 delete from o using orders as o join customers c on c.id = o.customer_id;
-delete from orders partition (p0) where id = 1;
+delete from visits partition (p0) where id = 1;
 create table t1 (id int unsigned not null auto_increment primary key, name varchar(10) character set utf8mb4 default 'x' comment 'a; b', key idx (name(5)), constraint fk foreign key (id) references orders (id) on delete cascade) engine=InnoDB default charset=utf8mb4;
 create table t2 like orders;
 create table t3 as select * from orders;

@@ -28,6 +28,11 @@ create table "Mixed Case" (
     "Id" number(10) primary key,
     "date" date
 );
+create table VISITS (
+    ID number(10) not null,
+    NOTE varchar2(100)
+) partition by range (ID) (partition P1 values less than (maxvalue));
 create view CUSTOMER_TOTALS (CUSTOMER_ID, NAME, TOTAL) as
     select c.id, c.name, 0 from customers c;
 create sequence ORDER_SEQ;
+create sequence TICKET_SEQ;

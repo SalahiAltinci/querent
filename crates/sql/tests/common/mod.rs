@@ -2,7 +2,7 @@
 //! set up a real database.
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
-use std::sync::Arc;
+use std::{fs, path::Path, sync::Arc};
 
 use querent_core::{
     DatabaseKind,
@@ -68,6 +68,32 @@ pub fn index(sql: &str, kind: DatabaseKind, search: &[&str]) -> Index {
 /// The tables in `tests/valid/postgres/setup.sql`.
 pub fn shop() -> Index {
     index(SHOP, DatabaseKind::Postgres, &["public"])
+}
+
+/// The setup and the statements of a database, each with the file it comes from.
+pub fn statements(kind: DatabaseKind) -> (String, Vec<(String, String)>) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/valid");
+    let folder = folder.join(kind.to_string());
+    let mut statements = Vec::new();
+    let mut files: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "setup.sql" {
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        for piece in split(&text, Dialect::of(kind)) {
+            if !piece.is_empty() {
+                statements.push((name.clone(), text[piece.body].to_owned()));
+            }
+        }
+    }
+    let setup = fs::read_to_string(folder.join("setup.sql")).unwrap();
+    (setup, statements)
 }
 
 fn schema(name: &str) -> Schema {

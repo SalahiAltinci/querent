@@ -1023,6 +1023,8 @@ mod tests {
                 "table t",
                 "show search_path",
                 "explain delete from t",
+                "explain select a from t",
+                "explain (costs, format json) select a from t",
                 "explain (costs off) select 1",
                 "explain ((select 1))",
                 "explain (select 1)",
