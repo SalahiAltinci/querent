@@ -78,8 +78,33 @@ return {
         editor:keys('<CR>')
         editor:until_true([[return require('querent.client').is_running()]])
         editor:is_done()
-        editor:keys('Oselect a.b<Esc>jccselect * from orders o where o.')
+        editor:keys('Oselect 1;<CR>select 2;<CR><CR>select 3;<Esc>jccselect * from orders o where o.')
         editor:sees('customer_id')
+        editor:keys('<Esc>2Gddggyyjp')
+        editor:command('let g:typed = 1')
+        editor:until_true('return vim.g.typed == 1')
+        editor:lua('vim.g.typed = nil')
+        -- What it knows now has to be the buffer, line by line.
+        editor:lua([[
+          local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+          _G.wrong = nil
+          require('querent.async').go(function()
+            for number, line in ipairs(lines) do
+              if line:find(';$') then
+                local at = require('querent.client').request('querent/statementAt', {
+                  uri = vim.uri_from_bufnr(0),
+                  position = { line = number - 1, character = 0 },
+                }, { buffer = vim.api.nvim_get_current_buf() })
+                if not at or at.text ~= line:sub(1, -2) then
+                  _G.wrong = number .. ': ' .. vim.inspect({ line, at })
+                end
+              end
+            end
+            _G.wrong = _G.wrong or 'nothing'
+          end)
+        ]])
+        editor:until_true('return _G.wrong ~= nil')
+        equal(editor:lua('return _G.wrong'), 'nothing')
         editor:keys('<Esc>:%d<CR>')
       end
     end,
