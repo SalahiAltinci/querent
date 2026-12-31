@@ -1,0 +1,531 @@
+//! From a profile to a signed-in connection: finding the server, agreeing on TLS, the password,
+//! and the second connection that a request to cancel needs.
+
+use std::{net::SocketAddr, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
+
+use async_trait::async_trait;
+use querent_core::{Cancel, DatabaseKind, Error, ErrorKind, Profile, Purpose, Secret, TlsMode};
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
+use rustls::pki_types::ServerName;
+use tokio::{
+    net::{TcpStream, UnixStream, lookup_host},
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_rustls::TlsConnector;
+
+use crate::{
+    error::server_error,
+    tls,
+    wire::{Io, QUERY, Reader, Wire},
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+const LONG_PASSWORD: u32 = 1;
+const LONG_FLAG: u32 = 4;
+const CONNECT_WITH_DB: u32 = 8;
+const PROTOCOL_41: u32 = 0x200;
+const SSL: u32 = 0x800;
+const TRANSACTIONS: u32 = 0x2000;
+const SECURE_CONNECTION: u32 = 0x8000;
+/// For `call`, which answers with more than one result. Not the flag next to it, which would
+/// allow several statements in one text, and not the one for files of this computer.
+const MULTI_RESULTS: u32 = 0x2_0000;
+const PLUGIN_AUTH: u32 = 0x8_0000;
+const CONNECT_ATTRS: u32 = 0x10_0000;
+const LENENC_AUTH: u32 = 0x20_0000;
+const DEPRECATE_EOF: u32 = 0x100_0000;
+
+/// `utf8mb4_general_ci`, which MySQL and MariaDB both have.
+const UTF8MB4: u8 = 45;
+const MAX_PACKET: u32 = 1 << 30;
+
+const NATIVE: &str = "mysql_native_password";
+const CACHING: &str = "caching_sha2_password";
+
+#[derive(Debug, Clone)]
+enum Address {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(address) => address.fmt(f),
+            Self::Unix(path) => path.display().fmt(f),
+        }
+    }
+}
+
+/// `name` is what the certificate is checked against. It stays the host of the profile, also
+/// when the address is another one.
+#[derive(Clone)]
+struct Tls {
+    connector: TlsConnector,
+    host: String,
+    name: ServerName<'static>,
+}
+
+/// Whom to sign in as. User and password always come from the same place.
+#[derive(Clone)]
+struct Login {
+    user: String,
+    password: Option<Secret>,
+    database: Option<String>,
+}
+
+/// Reaches the server a second time to stop what the first connection is running.
+pub struct Canceler {
+    address: Address,
+    tls: Option<Tls>,
+    mode: TlsMode,
+    login: Login,
+    connection_id: u32,
+    unencrypted: bool,
+    /// Set by every request. A statement that is interrupted can end as if nothing happened,
+    /// such as `select sleep(10)`, so the driver has to know.
+    pub asked: AtomicBool,
+}
+
+impl Canceler {
+    pub fn user(&self) -> &str {
+        &self.login.user
+    }
+
+    pub fn database(&self) -> Option<&str> {
+        self.login.database.as_deref()
+    }
+
+    /// Over a network without TLS.
+    pub fn is_unencrypted_in_the_open(&self) -> bool {
+        self.unencrypted && matches!(self.address, Address::Tcp(a) if !a.ip().is_loopback())
+    }
+
+    /// Returns when the server has marked the statement, which it forgets when the next command
+    /// comes. So a request can't stop a later statement.
+    pub async fn kill_query(&self) -> Result<(), Error> {
+        let request = async {
+            let login = Login {
+                database: None,
+                ..self.login.clone()
+            };
+            let tls = self.tls.as_ref();
+            let (mut wire, _) = sign_in(&self.address, tls, self.mode, &login).await?;
+            // The number comes from the server, so it can't be anything but a number.
+            let kill = format!("kill query {}", self.connection_id);
+            let done = wire.simple(QUERY, kill.as_bytes()).await;
+            wire.close().await;
+            done.map(drop)
+        };
+        timeout(CANCEL_TIMEOUT, request)
+            .await
+            .unwrap_or_else(|_| Err(too_slow(CANCEL_TIMEOUT)))
+    }
+}
+
+#[async_trait]
+impl Cancel for Canceler {
+    async fn cancel(&self) -> Result<(), Error> {
+        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.kill_query().await
+    }
+}
+
+pub async fn connect(profile: &Profile, purpose: Purpose) -> Result<(Wire, Canceler), Error> {
+    timeout(CONNECT_TIMEOUT, connect_slowly(profile, purpose))
+        .await
+        .unwrap_or_else(|_| Err(too_slow(CONNECT_TIMEOUT)))
+}
+
+async fn connect_slowly(profile: &Profile, purpose: Purpose) -> Result<(Wire, Canceler), Error> {
+    let started = Instant::now();
+    let login = login(profile, purpose)?;
+    let host = profile
+        .host
+        .as_deref()
+        .ok_or_else(|| wrong_profile("the connection has no `host`"))?;
+    let port = profile
+        .port
+        .or(DatabaseKind::Mysql.default_port())
+        .unwrap_or_default();
+    let addresses = addresses(host, port).await?;
+    // A Unix socket needs no encryption.
+    let tls = match addresses.first() {
+        Some(Address::Tcp(_)) if profile.tls != TlsMode::Disable => {
+            Some(prepare_tls(host, profile).await?)
+        }
+        _ => None,
+    };
+    let mut failure = None;
+    for (index, address) in addresses.iter().enumerate() {
+        // An address that doesn't answer must not use up the time of the others.
+        let left = CONNECT_TIMEOUT.saturating_sub(started.elapsed());
+        let share = left / u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
+        let attempt = sign_in(address, tls.as_ref(), profile.tls, &login);
+        let result = timeout_at(Instant::now() + share, attempt)
+            .await
+            .unwrap_or_else(|_| Err(too_slow(share)));
+        match result {
+            // Another address may be another way to the same server.
+            Err(error) if error.kind == ErrorKind::Unreachable && error.code.is_none() => {
+                failure.get_or_insert(error);
+            }
+            Ok((wire, encrypted)) => {
+                let canceler = Canceler {
+                    address: address.clone(),
+                    tls: tls.clone(),
+                    mode: profile.tls,
+                    login,
+                    connection_id: wire.connection_id,
+                    unencrypted: !encrypted,
+                    asked: AtomicBool::new(false),
+                };
+                return Ok((wire, canceler));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(failure
+        .unwrap_or_else(|| Error::new(ErrorKind::Unreachable, format!("{host} has no address"))))
+}
+
+fn wrong_profile(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Profile, message)
+}
+
+fn too_slow(time: Duration) -> Error {
+    Error::new(
+        ErrorKind::Unreachable,
+        format!("no answer within {} seconds", time.as_secs().max(1)),
+    )
+}
+
+fn login(profile: &Profile, purpose: Purpose) -> Result<Login, Error> {
+    if profile.ssh.is_some() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "SSH tunnels don't work yet",
+        ));
+    }
+    if let Some(option) = profile.options.keys().next() {
+        return Err(wrong_profile(format!(
+            "connections to MySQL have no option `{option}`"
+        )));
+    }
+    let (user, password) = match (&profile.agent_login, purpose) {
+        (Some(login), Purpose::Agent) => (Some(&login.user), login.password.as_ref()),
+        _ => (profile.user.as_ref(), profile.password.as_ref()),
+    };
+    let user = user.ok_or_else(|| wrong_profile("the connection has no `user`"))?;
+    let database = profile.database.clone();
+    let nul = |text: &str| text.contains('\0');
+    if nul(user) || database.as_deref().is_some_and(nul) {
+        return Err(wrong_profile("a name can't contain a zero byte"));
+    }
+    Ok(Login {
+        user: user.clone(),
+        password: password.cloned(),
+        database,
+    })
+}
+
+async fn addresses(host: &str, port: u16) -> Result<Vec<Address>, Error> {
+    if host.starts_with('/') {
+        return Ok(vec![Address::Unix(PathBuf::from(host))]);
+    }
+    let found = lookup_host((host, port)).await.map_err(|error| {
+        Error::new(
+            ErrorKind::Unreachable,
+            format!("{host} can't be found: {error}"),
+        )
+    })?;
+    Ok(found.map(Address::Tcp).collect())
+}
+
+async fn prepare_tls(host: &str, profile: &Profile) -> Result<Tls, Error> {
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| {
+        wrong_profile(format!(
+            "{host} is not a name that a certificate can be made out to"
+        ))
+    })?;
+    let (mode, ca_file) = (profile.tls, profile.ca_file.clone());
+    // It reads files.
+    let connector = tokio::task::spawn_blocking(move || tls::connector(mode, ca_file.as_deref()))
+        .await
+        .map_err(|_| Error::new(ErrorKind::Internal, "preparing TLS failed"))??;
+    Ok(Tls {
+        connector,
+        host: host.to_owned(),
+        name,
+    })
+}
+
+/// What the server says before anything else.
+struct Greeting {
+    capabilities: u32,
+    nonce: Vec<u8>,
+    plugin: String,
+}
+
+fn greeting(wire: &mut Wire, packet: &[u8]) -> Result<Greeting, Error> {
+    if packet.first() == Some(&0xff) {
+        // Such as "too many connections", or a host that isn't allowed.
+        let mut error = server_error(packet);
+        if error.kind == ErrorKind::Statement {
+            error.kind = ErrorKind::Unreachable;
+        }
+        return Err(error);
+    }
+    let parsed = (|| {
+        let mut reader = Reader::new(packet);
+        if reader.u8()? != 10 {
+            return None;
+        }
+        let version = String::from_utf8_lossy(reader.text()?).into_owned();
+        let connection_id = reader.u32()?;
+        let mut nonce = reader.bytes(8)?.to_vec();
+        reader.u8()?;
+        let low = u32::from(reader.u16()?);
+        reader.u8()?;
+        reader.u16()?;
+        let capabilities = low | u32::from(reader.u16()?) << 16;
+        let length = usize::from(reader.u8()?);
+        reader.bytes(10)?;
+        let second = reader.bytes(length.saturating_sub(8).max(13))?;
+        nonce.extend_from_slice(second.strip_suffix(&[0]).unwrap_or(second));
+        let plugin = reader.rest();
+        let plugin = plugin.split(|&b| b == 0).next().unwrap_or_default();
+        let plugin = String::from_utf8_lossy(plugin).into_owned();
+        Some((version, connection_id, capabilities, nonce, plugin))
+    })();
+    let Some((version, connection_id, capabilities, nonce, plugin)) = parsed else {
+        return Err(Error::new(
+            ErrorKind::Unreachable,
+            "what answers here doesn't speak the protocol of MySQL",
+        ));
+    };
+    wire.mariadb = version.contains("MariaDB");
+    // MariaDB puts `5.5.5-` in front for clients that only know old versions.
+    let version = version.strip_prefix("5.5.5-").unwrap_or(&version);
+    wire.version = version.split('-').next().unwrap_or_default().to_owned();
+    wire.connection_id = connection_id;
+    let needed = PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH | DEPRECATE_EOF;
+    if capabilities & needed != needed {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "this server is too old: Querent needs MySQL 8 or MariaDB 10.4 or later",
+        ));
+    }
+    Ok(Greeting {
+        capabilities,
+        nonce,
+        plugin,
+    })
+}
+
+async fn open(address: &Address) -> Result<Box<dyn Io>, Error> {
+    let failed = |error: std::io::Error| {
+        Error::new(
+            ErrorKind::Unreachable,
+            format!("no connection to {address}: {error}"),
+        )
+    };
+    Ok(match address {
+        Address::Tcp(address) => {
+            let stream = TcpStream::connect(address).await.map_err(failed)?;
+            // Otherwise a short command can wait for the answer to the one before.
+            stream.set_nodelay(true).map_err(failed)?;
+            Box::new(stream)
+        }
+        Address::Unix(path) => Box::new(UnixStream::connect(path).await.map_err(failed)?),
+    })
+}
+
+/// Connects, encrypts, signs in and sets the character set.
+async fn sign_in(
+    address: &Address,
+    tls: Option<&Tls>,
+    mode: TlsMode,
+    login: &Login,
+) -> Result<(Wire, bool), Error> {
+    let mut wire = Wire::new(open(address).await?);
+    let packet = wire.read().await.map_err(unreachable)?;
+    let greeting = greeting(&mut wire, &packet)?;
+    let mut capabilities = LONG_PASSWORD
+        | LONG_FLAG
+        | PROTOCOL_41
+        | TRANSACTIONS
+        | SECURE_CONNECTION
+        | MULTI_RESULTS
+        | PLUGIN_AUTH
+        | DEPRECATE_EOF
+        | greeting.capabilities & (CONNECT_ATTRS | LENENC_AUTH);
+    if login.database.is_some() {
+        capabilities |= CONNECT_WITH_DB;
+    }
+
+    let mut encrypted = false;
+    let mut safe = matches!(address, Address::Unix(_));
+    if let Some(tls) = tls {
+        if greeting.capabilities & SSL != 0 {
+            capabilities |= SSL;
+            wire.write(&header(capabilities)).await?;
+            let sequence = wire.sequence();
+            let (mariadb, version, id) = (wire.mariadb, wire.version.clone(), wire.connection_id);
+            let stream = tls
+                .connector
+                .connect(tls.name.clone(), wire.into_stream())
+                .await
+                .map_err(|error| tls::handshake_error(&error, &tls.host))?;
+            wire = Wire::new(Box::new(stream));
+            (wire.mariadb, wire.version, wire.connection_id) = (mariadb, version, id);
+            wire.set_sequence(sequence);
+            safe = true;
+            encrypted = true;
+        } else if mode != TlsMode::Prefer {
+            return Err(Error::new(
+                ErrorKind::Tls,
+                format!("{} doesn't offer TLS", tls.host),
+            ));
+        }
+    }
+
+    let mut plugin = greeting.plugin;
+    if plugin != NATIVE && plugin != CACHING {
+        // The server asks for the right one when this one isn't it.
+        plugin = NATIVE.to_owned();
+    }
+    let password = login.password.as_ref().map_or("", Secret::expose);
+    let mut response = header(capabilities);
+    response.extend_from_slice(login.user.as_bytes());
+    response.push(0);
+    let proof = proof(&plugin, password, &greeting.nonce);
+    response.push(proof.len() as u8);
+    response.extend_from_slice(&proof);
+    if let Some(database) = &login.database {
+        response.extend_from_slice(database.as_bytes());
+        response.push(0);
+    }
+    response.extend_from_slice(plugin.as_bytes());
+    response.push(0);
+    if capabilities & CONNECT_ATTRS != 0 {
+        let attribute = b"\x0cprogram_name\x07querent";
+        response.push(attribute.len() as u8);
+        response.extend_from_slice(attribute);
+    }
+    wire.write(&response).await?;
+    authenticate(&mut wire, password, plugin, safe).await?;
+    // The server converts all texts to this, whatever the tables use.
+    wire.execute("set names utf8mb4").await?;
+    Ok((wire, encrypted))
+}
+
+/// Nothing was signed in yet, so a broken connection means that the server isn't there.
+fn unreachable(mut error: Error) -> Error {
+    error.kind = ErrorKind::Unreachable;
+    error
+}
+
+/// The beginning of the answer to the greeting, which is also the request for TLS.
+fn header(capabilities: u32) -> Vec<u8> {
+    let mut header = Vec::new();
+    header.extend_from_slice(&capabilities.to_le_bytes());
+    header.extend_from_slice(&MAX_PACKET.to_le_bytes());
+    header.push(UTF8MB4);
+    header.extend_from_slice(&[0; 23]);
+    header
+}
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Authentication, message)
+}
+
+async fn authenticate(
+    wire: &mut Wire,
+    password: &str,
+    mut plugin: String,
+    safe: bool,
+) -> Result<(), Error> {
+    let mut switched = false;
+    loop {
+        let packet = wire.read().await?;
+        match packet.first() {
+            Some(0x00) => {
+                wire.ok(&packet)?;
+                return Ok(());
+            }
+            Some(0xff) => return Err(server_error(&packet)),
+            // Another way to sign in, once.
+            Some(0xfe) if !switched => {
+                switched = true;
+                let mut reader = Reader::new(&packet[1..]);
+                let name = reader.text().ok_or_else(|| wire.garbage())?;
+                plugin = String::from_utf8_lossy(name).into_owned();
+                if plugin != NATIVE && plugin != CACHING {
+                    // The password itself never goes where the server merely asks for it.
+                    return Err(refused(format!(
+                        "this user signs in with `{plugin}`, which Querent doesn't know. It \
+                         knows `{CACHING}` and `{NATIVE}`"
+                    )));
+                }
+                let data = reader.rest();
+                let nonce = data.strip_suffix(&[0]).unwrap_or(data);
+                let proof = proof(&plugin, password, nonce);
+                wire.write(&proof).await?;
+            }
+            Some(0x01) if plugin == CACHING => match packet.get(1) {
+                // The server remembers the password, and an OK follows.
+                Some(3) => {}
+                // It doesn't, and wants to have it. The other way is to ask for the server's
+                // key and to encrypt with that, but whoever is in between could send theirs.
+                Some(4) if safe => {
+                    let mut clear = password.as_bytes().to_vec();
+                    clear.push(0);
+                    let sent = wire.write(&clear).await;
+                    clear.fill(0);
+                    sent?;
+                }
+                Some(4) => {
+                    return Err(Error::new(
+                        ErrorKind::Tls,
+                        "this server wants the password itself, which Querent only sends over \
+                         TLS or a Unix socket",
+                    )
+                    .hint("Use `tls = \"prefer\"` or stricter, or turn on TLS in the server."));
+                }
+                _ => return Err(wire.garbage()),
+            },
+            _ => return Err(wire.garbage()),
+        }
+    }
+}
+
+/// What proves that the password is known, without sending it.
+fn proof(plugin: &str, password: &str, nonce: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let algorithm = if plugin == CACHING {
+        &SHA256
+    } else {
+        &SHA1_FOR_LEGACY_USE_ONLY
+    };
+    let once = digest(algorithm, password.as_bytes());
+    let twice = digest(algorithm, once.as_ref());
+    let mut context = Context::new(algorithm);
+    if plugin == CACHING {
+        context.update(twice.as_ref());
+        context.update(nonce);
+    } else {
+        context.update(nonce);
+        context.update(twice.as_ref());
+    }
+    let mask = context.finish();
+    once.as_ref()
+        .iter()
+        .zip(mask.as_ref())
+        .map(|(a, b)| a ^ b)
+        .collect()
+}

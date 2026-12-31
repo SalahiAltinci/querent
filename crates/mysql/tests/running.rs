@@ -1,0 +1,546 @@
+//! Statements of the user: results, types, errors, limits, cancelling and transactions.
+
+#![allow(clippy::unwrap_used, reason = "a test")]
+
+mod common;
+
+use std::{process::Command, sync::Arc, time::Duration};
+
+use common::*;
+use querent_core::{
+    Cancel, Cell, ErrorKind, Limits, Output, Purpose, Session, TransactionState, ValueKind,
+};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep, timeout},
+};
+
+fn limit(rows: usize, may_write: bool) -> Limits {
+    Limits {
+        rows,
+        may_write,
+        ..Limits::default()
+    }
+}
+
+/// Ten to the power of `digits` rows, without a table of that size.
+fn numbers(digits: usize) -> String {
+    let ten = "(select 0 n union all select 1 union all select 2 union all select 3 union all \
+               select 4 union all select 5 union all select 6 union all select 7 union all \
+               select 8 union all select 9)";
+    let from: Vec<String> = (0..digits).map(|i| format!("{ten} d{i}")).collect();
+    let sum: Vec<String> = (0..digits)
+        .map(|i| format!("d{i}.n * {}", 10usize.pow(i as u32)))
+        .collect();
+    format!("select {} as n from {}", sum.join(" + "), from.join(", "))
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn one_statement_runs_and_never_two() {
+    in_database(async |s, _| {
+        run(s, "create table t (i int)").await;
+        for sql in ["select 1;", "select 1; -- the end", "select ';'"] {
+            run(s, sql).await;
+        }
+        for sql in [
+            "select 1; insert into t values (1)",
+            "insert into t values (1); insert into t values (2)",
+            "select 1;/**/insert into t values (1)",
+            "select 1 /*! ; insert into t values (1) */",
+        ] {
+            let error = fail(s, sql).await;
+            assert_eq!(error.code.as_deref(), Some("1064"), "{sql}: {error:?}");
+        }
+        let error = fail(s, "select 1; select 2").await;
+        assert_eq!(error.kind, ErrorKind::SeveralStatements);
+        assert_eq!(value(s, "select count(*) from t").await, "0");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn errors_carry_the_code_and_the_position() {
+    in_database(async |s, _| {
+        let error = fail(s, "select *\nfrom t where é =").await;
+        assert_eq!(error.code.as_deref(), Some("1064"));
+        assert_eq!(error.position, Some(25));
+        let error = fail(s, "select * from nothing").await;
+        assert_eq!(error.code.as_deref(), Some("1146"));
+        assert_eq!(error.kind, ErrorKind::Statement);
+        // The session goes on.
+        assert_eq!(value(s, "select 1").await, "1");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn affected_rows_and_warnings_are_reported() {
+    in_database(async |s, _| {
+        assert_eq!(run(s, "create table t (i tinyint)").await.0.affected, None);
+        let inserted = run(s, "insert into t values (1), (2), (3)").await.0;
+        assert_eq!(inserted.affected, Some(3));
+        let updated = run(s, "update t set i = i where i = 9").await.0;
+        assert_eq!(updated.affected, Some(0));
+        let (_, ran) = run(s, "insert ignore into t values (1000)").await;
+        assert_eq!(ran.notices.len(), 1, "{:?}", ran.notices);
+        assert_eq!(ran.notices[0].code.as_deref(), Some("1264"));
+        let (_, ran) = run(s, "select 1/0 as x").await;
+        assert_eq!(ran.notices[0].message, "Division by 0");
+        assert_eq!(ran.texts(), [["∅"]]);
+    })
+    .await;
+}
+
+/// What the `mysql` client in the container prints for each column.
+fn client_shows(database: &str, query: &str) -> Vec<String> {
+    let mariadb = port() == 33079;
+    let (container, program) = if mariadb {
+        ("querent-mariadb-1", "mariadb")
+    } else {
+        ("querent-mysql-1", "mysql")
+    };
+    let output = Command::new("docker")
+        .args(["exec", "-e", "MYSQL_PWD=querent", container, program])
+        .args(["-uroot", "--batch", "--raw", "--skip-column-names"])
+        .args(["--binary-as-hex", "--default-character-set=utf8mb4"])
+        .args([database, "-e", query])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.trim_end_matches('\n')
+        .split('\t')
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn every_type_is_written_as_the_client_of_the_server_writes_it() {
+    let columns: &[(&str, &str)] = &[
+        ("tinyint", "-128"),
+        ("tinyint unsigned", "255"),
+        ("boolean", "true"),
+        ("smallint", "-32768"),
+        ("mediumint unsigned", "16777215"),
+        ("int", "-2147483648"),
+        ("bigint", "-9223372036854775808"),
+        ("bigint unsigned", "18446744073709551615"),
+        ("decimal(65,30)", "-12345678901234567890.123456789"),
+        ("decimal(5,0) unsigned", "99999"),
+        ("float", "3.14159"),
+        ("double", "1e300"),
+        ("bit(1)", "b'1'"),
+        ("bit(12)", "b'101010101010'"),
+        ("date", "'0000-00-00'"),
+        ("datetime(6)", "'2026-01-02 03:04:05.000006'"),
+        ("timestamp", "'2026-01-02 03:04:05'"),
+        ("time(3)", "'-838:59:58.5'"),
+        ("year", "2026"),
+        ("char(5)", "'ab'"),
+        ("varchar(20)", "'é € 𝄞'"),
+        ("varchar(20) character set latin1", "'é ü'"),
+        ("varchar(20) character set utf16", "'é 𝄞'"),
+        ("binary(4)", "x'00ff'"),
+        ("varbinary(10)", "x'deadbeef'"),
+        ("tinyblob", "x'01'"),
+        ("blob", "'text in a blob'"),
+        ("mediumblob", "x''"),
+        ("longblob", "null"),
+        ("tinytext", "'a'"),
+        ("text", "'b'"),
+        ("mediumtext", "'c'"),
+        ("longtext", "''"),
+        ("enum('x','y y')", "'y y'"),
+        ("set('a','b')", "'a,b'"),
+        ("json", "'{\"k\": [1, 2.5, \"é\", null]}'"),
+        ("geometry", "st_geomfromtext('point(1 2)')"),
+        ("point", "st_geomfromtext('point(3 4)')"),
+        ("polygon", "st_geomfromtext('polygon((0 0,1 0,1 1,0 0))')"),
+    ];
+    in_database(async |s, database| {
+        let definitions: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, _))| format!("c{i} {kind} null"))
+            .collect();
+        run(s, &format!("create table t ({})", definitions.join(", "))).await;
+        let values: Vec<&str> = columns.iter().map(|(_, value)| *value).collect();
+        // Zero dates need another mode.
+        run(s, "set sql_mode = ''").await;
+        run(s, &format!("insert into t values ({})", values.join(", "))).await;
+        let query = "select * from t";
+        let (_, ran) = run(s, query).await;
+        let expected = client_shows(database, query);
+        let mariadb = port() == 33079;
+        let got: Vec<String> = ran.rows[0]
+            .iter()
+            .map(|cell| cell.as_str().unwrap_or("NULL").to_owned())
+            .collect();
+        for (i, (kind, _)) in columns.iter().enumerate() {
+            // The client of MariaDB writes NULL of bytes as if there were none.
+            if mariadb && got[i] == "NULL" && expected[i] == "0x" {
+                continue;
+            }
+            assert_eq!(got[i], expected[i], "{kind}");
+        }
+        let described = ran.columns.unwrap();
+        for (column, (kind, _)) in described.iter().zip(columns) {
+            let expected = match *kind {
+                "boolean" => "tinyint",
+                "varchar(20) character set latin1" | "varchar(20) character set utf16" => {
+                    "varchar(20)"
+                }
+                "point" | "polygon" => "geometry",
+                // MariaDB keeps JSON as text.
+                "json" if mariadb => "longtext",
+                kind if kind.starts_with("enum") => "enum",
+                kind if kind.starts_with("set") => "set",
+                kind => kind,
+            };
+            assert_eq!(column.type_name, expected, "{kind}");
+            let source = column.source.as_ref().unwrap();
+            assert_eq!(source.relation, "t");
+            assert_eq!(source.schema, database);
+        }
+        assert_eq!(described[0].kind, ValueKind::Number);
+        assert_eq!(described[12].kind, ValueKind::Binary);
+        assert_eq!(described[14].kind, ValueKind::Time);
+        // An expression comes from no table.
+        let (_, ran) = run(s, "select 1 + 1, binary 'a', 'x' as y").await;
+        assert!(
+            ran.columns
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|c| c.source.is_none())
+        );
+        assert_eq!(ran.texts(), [["2", "0x61", "x"]]);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn long_values_are_cut() {
+    in_database(async |s, _| {
+        let limits = Limits {
+            cell: 5,
+            ..Limits::default()
+        };
+        let (result, ran) =
+            run_with(s, "select repeat('é', 100), repeat(x'ab', 8000000)", limits).await;
+        result.unwrap();
+        assert_eq!(
+            ran.rows[0],
+            [
+                Cell::Cut {
+                    start: "ééééé".to_owned(),
+                    length: 100
+                },
+                Cell::Cut {
+                    start: "0xABA".to_owned(),
+                    length: 16_000_002
+                }
+            ]
+        );
+        // Longer than one packet.
+        let parts = ["repeat('a', 6000000)"; 3].join(", ");
+        let (result, ran) = run_with(s, &format!("select {parts}, 7"), limits).await;
+        result.unwrap();
+        assert_eq!(ran.rows[0][3], Cell::Text("7".to_owned()));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_million_rows_with_a_small_limit_are_quick() {
+    in_database(async |s, _| {
+        let sql = numbers(7);
+        let started = Instant::now();
+        let (result, ran) = run_with(s, &sql, limit(100, false)).await;
+        assert!(result.unwrap().truncated);
+        assert_eq!(ran.rows.len(), 100);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(value(s, "select 1").await, "1");
+
+        // All of them, in batches.
+        let (result, ran) = run_with(s, &numbers(6), limit(2_000_000, false)).await;
+        assert!(!result.unwrap().truncated);
+        assert_eq!(ran.rows.len(), 1_000_000);
+        assert!(ran.batches >= 2_000);
+
+        // A result just over the limit ends by itself.
+        let (result, ran) = run_with(s, &numbers(3), limit(999, false)).await;
+        assert!(result.unwrap().truncated);
+        assert_eq!(ran.rows.len(), 999);
+        let (result, _) = run_with(s, &numbers(3), limit(1_000, false)).await;
+        assert!(!result.unwrap().truncated);
+
+        // A statement that may write is never stopped.
+        let (result, ran) = run_with(s, &numbers(5), limit(3, true)).await;
+        assert!(result.unwrap().truncated);
+        assert_eq!(ran.rows.len(), 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_closed_channel_ends_the_statement() {
+    in_database(async |s, _| {
+        let (sender, receiver) = mpsc::channel::<Output>(1);
+        drop(receiver);
+        let summary = s
+            .run(&numbers(7), limit(5_000, false), sender)
+            .await
+            .unwrap();
+        assert!(summary.truncated);
+        assert_eq!(value(s, "select 1").await, "1");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn ending_a_long_result_keeps_the_open_transaction() {
+    in_database(async |s, _| {
+        run(s, "create table t (i int) engine = innodb").await;
+        run(s, "begin").await;
+        run(s, "insert into t values (1)").await;
+        let locking = format!("{} for update", numbers(7));
+        for sql in [numbers(7), locking] {
+            let (result, _) = run_with(s, &sql, limit(10, false)).await;
+            assert!(result.unwrap().truncated);
+            assert_eq!(s.transaction(), TransactionState::Open);
+            assert_eq!(value(s, "select count(*) from t").await, "1");
+        }
+        run(s, "commit").await;
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        assert_eq!(value(s, "select count(*) from t").await, "1");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_transaction_state_follows_the_server() {
+    in_database(async |s, _| {
+        run(s, "create table t (i int primary key) engine = innodb").await;
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        run(s, "start transaction").await;
+        assert_eq!(s.transaction(), TransactionState::Open);
+        run(s, "insert into t values (1)").await;
+        fail(s, "insert into t values (1)").await;
+        // An error undoes the statement only.
+        assert_eq!(s.transaction(), TransactionState::Open);
+        // This one commits.
+        run(s, "create table u (i int)").await;
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        run(s, "set autocommit = 0").await;
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        run(s, "insert into t values (2)").await;
+        assert_eq!(s.transaction(), TransactionState::Open);
+        run(s, "rollback").await;
+        assert_eq!(value(s, "select count(*) from t").await, "1");
+    })
+    .await;
+}
+
+/// Cancels after `delay`, and again until the statement ends, as the engine does.
+async fn cancel_while(
+    session: &mut dyn Session,
+    sql: &str,
+    limits: Limits,
+    delay: Duration,
+) -> Result<querent_core::Summary, querent_core::Error> {
+    let canceler: Arc<dyn Cancel> = session.canceler();
+    let mut work = Box::pin(run_with(session, sql, limits));
+    if let Ok((result, _)) = timeout(delay, &mut work).await {
+        return result;
+    }
+    loop {
+        canceler.cancel().await.unwrap();
+        if let Ok((result, _)) = timeout(Duration::from_millis(200), &mut work).await {
+            return result;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_statement_can_be_cancelled_at_any_time() {
+    in_database(async |s, _| {
+        run(s, "create table t (i int) engine = innodb").await;
+        run(s, "insert into t values (1), (2), (3)").await;
+        // Before it starts: the request has no effect on what comes later.
+        s.canceler().cancel().await.unwrap();
+        assert_eq!(value(s, "select sleep(0.2)").await, "0");
+
+        // While it runs. `sleep` ends as if nothing had happened.
+        let started = Instant::now();
+        let error = cancel_while(
+            s,
+            "select sleep(30)",
+            limit(10, false),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
+        let error = cancel_while(
+            s,
+            "update t set i = i + sleep(30)",
+            limit(10, true),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(value(s, "select sum(i) from t").await, "6");
+
+        // While rows stream, and right at the end.
+        for delay in [1, 20, 80, 200] {
+            let result = cancel_while(
+                s,
+                &numbers(6),
+                limit(2_000_000, false),
+                Duration::from_millis(delay),
+            )
+            .await;
+            if let Err(error) = result {
+                assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
+            }
+            assert_eq!(value(s, "select 1").await, "1");
+        }
+        for _ in 0..30 {
+            let canceler = s.canceler();
+            let (result, ()) = tokio::join!(
+                run_with(s, "select sleep(0.002)", limit(10, false)),
+                async {
+                    sleep(Duration::from_millis(2)).await;
+                    canceler.cancel().await.unwrap();
+                }
+            );
+            if let Err(error) = result.0 {
+                assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
+            }
+            assert_eq!(value(s, "select sleep(0.01)").await, "0");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_time_limit_ends_a_statement_and_the_session_goes_on() {
+    let limits = Limits {
+        time: Some(Duration::from_millis(500)),
+        may_write: false,
+        ..Limits::default()
+    };
+    in_database(async |s, database| {
+        for purpose in [Purpose::User, Purpose::Agent] {
+            with_login(database, &[READ], async |login| {
+                let mut session = connect(&profile_in(database, &login), purpose).await;
+                for sql in [
+                    "select sleep(30)",
+                    "select count(*) from information_schema.columns a, \
+                     information_schema.columns b, information_schema.columns c",
+                    "do sleep(30)",
+                ] {
+                    let started = Instant::now();
+                    let (result, _) = run_with(&mut *session, sql, limits).await;
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind, ErrorKind::Timeout, "{sql}: {error:?}");
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    assert_eq!(value(&mut *session, "select 1").await, "1");
+                }
+                session.close().await;
+            })
+            .await;
+        }
+        let _ = s;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_procedure_shows_its_first_result_and_says_that_there_are_more() {
+    in_database(async |s, _| {
+        run(s, "create table t (i int)").await;
+        run(
+            s,
+            "create procedure p() begin select 1 as a; select 2 as b, 3 as c; \
+             insert into t values (1); end",
+        )
+        .await;
+        let (_, ran) = run(s, "call p()").await;
+        assert_eq!(ran.texts(), [["1"]]);
+        assert!(ran.notices[0].message.contains("1 more result"), "{ran:?}");
+        assert_eq!(value(s, "select count(*) from t").await, "1");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn another_character_set_is_set_back() {
+    in_database(async |s, _| {
+        for sql in ["set names latin1", "set character_set_results = binary"] {
+            let (_, ran) = run(s, sql).await;
+            assert_eq!(ran.notices.len(), 1, "{ran:?}");
+            assert_eq!(value(s, "select 'é€'").await, "é€");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_killed_connection_is_lost() {
+    in_database(async |s, _| {
+        let id = value(s, "select connection_id()").await;
+        run(s, "begin").await;
+        let mut admin = admin().await;
+        run(&mut *admin, &format!("kill {id}")).await;
+        let error = fail(s, "select 1").await;
+        assert!(s.is_lost(), "{error:?}");
+        assert_eq!(s.transaction(), TransactionState::Idle);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_dropped_session_stops_its_statement() {
+    in_database(async |s, _| {
+        let mut other = admin().await;
+        let id = value(&mut *other, "select connection_id()").await;
+        let sleeping = run_with(&mut *other, "do sleep(60)", Limits::default());
+        assert!(timeout(Duration::from_millis(300), sleeping).await.is_err());
+        drop(other);
+        let busy = format!(
+            "select count(*) from information_schema.processlist where id = {id} \
+             and info is not null"
+        );
+        for _ in 0..50 {
+            if value(s, &busy).await == "0" {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the statement goes on");
+    })
+    .await;
+}

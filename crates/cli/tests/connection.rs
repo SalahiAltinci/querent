@@ -369,7 +369,8 @@ fn the_engine_uses_the_files_once_the_key_is_open() {
     // Files are read when they are needed, so a new one is there at once.
     good(&home.add("new", "kind = \"mysql\""));
     let error = bad(&home.run(&["connection", "test", "new"]));
-    assert!(error.contains("can't connect to mysql"), "{error}");
+    // The driver answers, so the engine has read the file.
+    assert!(error.contains("has no `user`"), "{error}");
     good(&home.run(&["connection", "remove", "new", "--yes"]));
     let error = bad(&home.run(&["connection", "test", "new"]));
     assert!(error.contains("no connection named `new`"), "{error}");

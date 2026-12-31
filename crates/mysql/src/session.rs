@@ -1,0 +1,585 @@
+//! A session: what surrounds a statement so that it obeys the time limit and can't write where
+//! it must not.
+//!
+//! In a session for an agent, the login must be able to do nothing but read, see `grants`.
+//! Every statement then runs between `start transaction read only` and `rollback`, and the
+//! connection is reset afterwards, which releases locks and forgets variables.
+//!
+//! In a session of the user with `access = "read-only"`, a statement outside of a transaction
+//! runs in the same way, but with a commit, and without the reset. Statements that can leave the
+//! transaction behind them, such as `call`, are refused there.
+
+use std::{
+    pin::pin,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use querent_core::{
+    Access, Cancel, Error, ErrorKind, Limits, Notice, Output, Purpose, Session, Summary,
+    TransactionState,
+    catalog::{Catalog, ObjectPath},
+};
+use tokio::{
+    runtime::Handle,
+    sync::mpsc,
+    time::{Instant, sleep, timeout},
+};
+
+use crate::{
+    catalog,
+    connect::Canceler,
+    definition,
+    error::{INTERRUPTED, TOO_LONG, not_run},
+    grants,
+    statement::{self, Ran},
+    wire::{IN_READ_ONLY_TRANSACTION, IN_TRANSACTION, INIT_DB, PING, RESET_CONNECTION, Wire},
+    words::{RUNS_MAYBE, first_words},
+};
+
+/// Time between two requests to cancel a statement that has taken too long.
+const CANCEL_AGAIN: Duration = Duration::from_millis(500);
+/// After this long without an effect the connection is given up.
+const CANCEL_PATIENCE: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A request to cancel can hit what the driver does after a statement. Then it tries again.
+const ATTEMPTS: usize = 5;
+const WARNINGS: usize = 1_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ReadWrite,
+    /// The user's own session with a profile that only allows reading.
+    ReadOnly,
+    Agent,
+}
+
+pub struct MysqlSession {
+    wire: Wire,
+    canceler: Arc<Canceler>,
+    mode: Mode,
+    /// Stays true when a call is dropped before it has ended.
+    busy: bool,
+    /// What goes out with the next statement.
+    notices: Vec<Notice>,
+}
+
+impl MysqlSession {
+    pub async fn new(
+        mut wire: Wire,
+        canceler: Canceler,
+        purpose: Purpose,
+        access: Access,
+    ) -> Result<Self, Error> {
+        let mode = match (purpose, access) {
+            (Purpose::Agent, _) => Mode::Agent,
+            (Purpose::User, Access::ReadOnly) => Mode::ReadOnly,
+            (Purpose::User, Access::ReadWrite) => Mode::ReadWrite,
+        };
+        if mode != Mode::ReadWrite {
+            wire.execute("set session transaction read only").await?;
+        }
+        let mut notices = Vec::new();
+        // An agent could do nothing about it.
+        if mode != Mode::Agent && canceler.is_unencrypted_in_the_open() {
+            notices.push(notice(
+                "WARNING",
+                "the server doesn't offer TLS, so this connection is not encrypted",
+            ));
+        }
+        Ok(Self {
+            wire,
+            canceler: Arc::new(canceler),
+            mode,
+            busy: false,
+            notices,
+        })
+    }
+
+    async fn guarded(
+        &mut self,
+        text: &str,
+        limits: Limits,
+        output: &mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        let words = first_words(text, 3);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        match self.mode {
+            Mode::ReadWrite => {
+                let result = self.statement(text, limits, output).await;
+                self.restore_encoding(&words).await;
+                result
+            }
+            Mode::Agent => {
+                refuse_for_agents(&words)?;
+                self.check_powers().await?;
+                self.begin_agent(limits.time).await?;
+                let result = self.statement(text, limits, output).await;
+                self.reset().await;
+                if result.is_ok() && matches!(words.first(), Some(&("set" | "use"))) {
+                    let _ = output
+                        .send(Output::Notice(notice(
+                            "WARNING",
+                            "in sessions of agents, settings end with the statement that makes them",
+                        )))
+                        .await;
+                }
+                result
+            }
+            Mode::ReadOnly => self.read_only(text, &words, limits, output).await,
+        }
+    }
+
+    async fn read_only(
+        &mut self,
+        text: &str,
+        words: &[&str],
+        limits: Limits,
+        output: &mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        refuse_for_read_only(words)?;
+        // The statement before may have made the session read-write.
+        self.wire
+            .execute("set session transaction read only")
+            .await
+            .map_err(not_run)?;
+        // `begin` has to stay open.
+        let wrap = self.wire.status & IN_TRANSACTION == 0
+            && !matches!(words.first(), Some(&("begin" | "start")));
+        if wrap {
+            self.wire
+                .execute("start transaction read only")
+                .await
+                .map_err(not_run)?;
+        }
+        let mut result = self.statement(text, limits, output).await;
+        self.restore_encoding(words).await;
+        if self.wire.status & IN_TRANSACTION == 0 {
+            return result;
+        }
+        if self.wire.status & IN_READ_ONLY_TRANSACTION == 0 {
+            self.end("rollback").await;
+            return result.and(Err(Error::new(
+                ErrorKind::ReadOnly,
+                "this connection is read-only, so the read-write transaction was rolled back",
+            )));
+        }
+        if wrap {
+            if result.is_ok()
+                && let Err(error) = self.wire.execute("commit").await
+            {
+                result = Err(error);
+            }
+            if result.is_err() {
+                self.end("rollback").await;
+            }
+        }
+        result
+    }
+
+    async fn check_powers(&mut self) -> Result<(), Error> {
+        let lines = grants::load(&mut self.wire, true).await.map_err(not_run)?;
+        match grants::power(&lines) {
+            None => Ok(()),
+            Some(reason) => Err(grants::too_powerful(
+                self.canceler.user(),
+                &reason,
+                self.canceler.database(),
+            )),
+        }
+    }
+
+    async fn begin_agent(&mut self, time: Option<Duration>) -> Result<(), Error> {
+        // The driver watches the time itself. This is for the case that the engine dies, because
+        // the server would go on with a query until it has something to send.
+        let time = time.map_or(Duration::from_secs(3_600), |time| {
+            time.saturating_add(Duration::from_secs(5))
+        });
+        let backstop = if self.wire.mariadb {
+            format!("max_statement_time = {}", time.as_secs().min(31_536_000))
+        } else {
+            format!(
+                "max_execution_time = {}",
+                time.as_millis().min(4_294_967_295)
+            )
+        };
+        let begun = async {
+            self.wire
+                .execute("set session transaction read only")
+                .await?;
+            self.wire
+                .execute(&format!("set session {backstop}"))
+                .await?;
+            self.wire.execute("start transaction read only").await
+        }
+        .await;
+        match begun {
+            Ok(done) if done.status & IN_READ_ONLY_TRANSACTION != 0 => Ok(()),
+            Ok(_) => {
+                self.reset().await;
+                Err(Error::new(
+                    ErrorKind::Internal,
+                    "the transaction could not be made read-only, so the statement was not run",
+                ))
+            }
+            Err(error) => {
+                self.reset().await;
+                Err(not_run(error))
+            }
+        }
+    }
+
+    /// Leaves nothing of an agent's statement behind. If that is impossible the session is lost,
+    /// because the next statement would run in the wrong state.
+    async fn reset(&mut self) {
+        for _ in 0..ATTEMPTS {
+            if self.wire.lost {
+                return;
+            }
+            let database = self.canceler.database().map(str::to_owned);
+            let done = async {
+                // Rolls back, and releases locks, variables, temporary tables and statements.
+                self.wire.simple(RESET_CONNECTION, &[]).await?;
+                self.wire.execute("set names utf8mb4").await?;
+                self.wire
+                    .execute("set session transaction read only")
+                    .await?;
+                if let Some(database) = database {
+                    self.wire.simple(INIT_DB, database.as_bytes()).await?;
+                }
+                Ok::<_, Error>(())
+            }
+            .await;
+            if done.is_ok() {
+                return;
+            }
+        }
+        self.wire.lost = true;
+    }
+
+    async fn end(&mut self, how: &str) {
+        for _ in 0..ATTEMPTS {
+            if self.wire.lost {
+                return;
+            }
+            let done = self.wire.execute(how).await;
+            if done.is_ok_and(|done| done.status & IN_TRANSACTION == 0) {
+                return;
+            }
+        }
+        self.wire.lost = true;
+    }
+
+    /// An error says nothing about the transaction, which some errors end, such as a deadlock.
+    async fn refresh_status(&mut self) {
+        if !self.wire.lost && self.wire.simple(PING, &[]).await.is_err() {
+            self.wire.lost = true;
+        }
+    }
+
+    async fn statement(
+        &mut self,
+        text: &str,
+        limits: Limits,
+        output: &mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        let result = statement::run(&mut self.wire, &self.canceler, text, limits, output).await;
+        let ran = match result {
+            Ok(ran) => ran,
+            Err(error) => {
+                self.refresh_status().await;
+                return Err(error);
+            }
+        };
+        if ran.stopped {
+            self.refresh_status().await;
+        }
+        self.tell(&ran, output).await;
+        // A statement that is interrupted can end like any other, with a wrong result.
+        if self.canceler.asked.load(Ordering::SeqCst) && !limits.may_write && !ran.stopped {
+            return Err(
+                Error::new(ErrorKind::Cancelled, "the statement was cancelled").code(INTERRUPTED),
+            );
+        }
+        Ok(ran.summary)
+    }
+
+    async fn tell(&mut self, ran: &Ran, output: &mpsc::Sender<Output>) {
+        if ran.warnings > 0 && !ran.stopped && !self.wire.lost {
+            let show = format!("show warnings limit {WARNINGS}");
+            for row in self.wire.query(&show).await.unwrap_or_default() {
+                let mut values = row.into_iter().map(Option::unwrap_or_default);
+                let (Some(severity), Some(code), Some(message)) =
+                    (values.next(), values.next(), values.next())
+                else {
+                    continue;
+                };
+                let mut warning = notice(&severity, &message);
+                warning.code = Some(code);
+                let _ = output.send(Output::Notice(warning)).await;
+            }
+        }
+        if ran.garbled {
+            let garbled = "some characters are not UTF-8 and are shown as \u{fffd}";
+            let _ = output
+                .send(Output::Notice(notice("WARNING", garbled)))
+                .await;
+        }
+        if ran.more_results > 0 {
+            let more = format!(
+                "the statement had {} more results, which Querent doesn't show",
+                ran.more_results
+            );
+            let _ = output.send(Output::Notice(notice("WARNING", &more))).await;
+        }
+    }
+
+    /// Texts are read and written as UTF-8 here. After `set names latin1` the server would take
+    /// them for something else, and nobody would notice that they are wrong.
+    async fn restore_encoding(&mut self, words: &[&str]) {
+        if self.wire.lost || !matches!(words.first(), Some(&("set" | "call" | RUNS_MAYBE))) {
+            return;
+        }
+        let ask = "select @@character_set_client, @@character_set_results";
+        let is_utf8 = |rows: Vec<Vec<Option<String>>>| {
+            rows.first()
+                .is_some_and(|row| row.iter().all(|value| value.as_deref() == Some("utf8mb4")))
+        };
+        if self.wire.query(ask).await.is_ok_and(is_utf8) {
+            return;
+        }
+        let back = "set character_set_client = utf8mb4, character_set_results = utf8mb4";
+        let restored = self.wire.execute(back).await.is_ok();
+        let mut warning = notice(
+            "WARNING",
+            "the statement changed the character set, and Querent only works with utf8mb4",
+        );
+        warning.detail = Some(if restored {
+            "It is utf8mb4 again.".to_owned()
+        } else {
+            self.wire.lost = true;
+            "It could not be set back, so this connection was given up.".to_owned()
+        });
+        self.notices.push(warning);
+    }
+
+    async fn send_notices(&mut self, output: &mpsc::Sender<Output>) {
+        for notice in std::mem::take(&mut self.notices) {
+            // Nobody may be listening any more.
+            let _ = output.send(Output::Notice(notice)).await;
+        }
+    }
+}
+
+fn notice(severity: &str, message: &str) -> Notice {
+    Notice {
+        severity: severity.to_owned(),
+        code: None,
+        message: message.to_owned(),
+        detail: None,
+        hint: None,
+    }
+}
+
+/// The first statements would only confuse an agent, whose transactions the driver controls.
+/// `kill` needs no right for one's own user, who may be the person at the other end. To refuse it
+/// prevents accidents and is no protection.
+fn refuse_for_agents(words: &[&str]) -> Result<(), Error> {
+    let message = match words.first() {
+        Some(&("begin" | "start" | "commit" | "rollback" | "savepoint" | "release" | "xa")) => {
+            "sessions of agents have no transactions of their own: every statement runs in a \
+             read-only transaction that is rolled back"
+        }
+        Some(&"kill") => "agents can only read, and `kill` ends what others are doing",
+        _ => return Ok(()),
+    };
+    Err(Error::new(ErrorKind::ReadOnly, message))
+}
+
+/// What can run in a transaction of the driver without getting out of it. A list of what is
+/// allowed, because MariaDB runs whole programs as one statement, which can begin with `if`,
+/// `while` or a label.
+fn refuse_for_read_only(words: &[&str]) -> Result<(), Error> {
+    const ALLOWED: [&str; 27] = [
+        "select",
+        "with",
+        "values",
+        "table",
+        "show",
+        "describe",
+        "desc",
+        "explain",
+        "analyze",
+        "set",
+        "use",
+        "begin",
+        "start",
+        "commit",
+        "rollback",
+        "savepoint",
+        "release",
+        "insert",
+        "update",
+        "delete",
+        "replace",
+        "create",
+        "alter",
+        "drop",
+        "do",
+        "help",
+        "kill",
+    ];
+    let first = words.first().copied().unwrap_or_default();
+    let second = words.get(1).copied();
+    let allowed = ALLOWED.contains(&first)
+        && match first {
+            "begin" => matches!(second, None | Some("work")),
+            "start" => second == Some("transaction"),
+            "set" => !matches!(second, Some("statement" | RUNS_MAYBE)),
+            _ => true,
+        };
+    if allowed {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::ReadOnly,
+        "this connection is read-only, and a statement like this one could write all the same",
+    )
+    .hint("Start it with the word that says what it does, such as `select` or `show`."))
+}
+
+/// Waits for the end of a statement and cancels it when the time is up. Nothing comes back when
+/// the statement ignores that.
+async fn in_time(
+    work: impl Future<Output = Result<Summary, Error>>,
+    time: Option<Duration>,
+    canceler: &Canceler,
+) -> Option<Result<Summary, Error>> {
+    let mut work = pin!(work);
+    let Some(time) = time else {
+        return Some(work.await);
+    };
+    if let Ok(result) = timeout(time, &mut work).await {
+        return Some(result);
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < CANCEL_PATIENCE {
+        // The first request can come before the statement. Waiting for the end of each one
+        // makes sure that none of them hits the next statement.
+        let _ = canceler.cancel().await;
+        if let Ok(result) = timeout(CANCEL_AGAIN, &mut work).await {
+            return Some(result.map_err(|error| too_long(error, time)));
+        }
+    }
+    None
+}
+
+fn too_long(error: Error, time: Duration) -> Error {
+    let ours = error
+        .code
+        .as_deref()
+        .is_some_and(|code| code == INTERRUPTED || TOO_LONG.contains(&code));
+    if !ours {
+        return error;
+    }
+    Error {
+        kind: ErrorKind::Timeout,
+        message: format!(
+            "the statement was cancelled because it took longer than {} seconds",
+            time.as_secs_f64()
+        ),
+        ..error
+    }
+}
+
+#[async_trait]
+impl Session for MysqlSession {
+    async fn run(
+        &mut self,
+        statement: &str,
+        limits: Limits,
+        output: mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        self.busy = true;
+        let canceler = Arc::clone(&self.canceler);
+        let work = async {
+            self.send_notices(&output).await;
+            let result = self.guarded(statement, limits, &output).await;
+            self.send_notices(&output).await;
+            result
+        };
+        let result = in_time(work, limits.time, &canceler).await;
+        let Some(result) = result else {
+            // Still busy, so dropping the session asks once more.
+            self.wire.lost = true;
+            return Err(Error::new(
+                ErrorKind::Lost,
+                "the statement took too long and did not react to cancelling, so its connection \
+                 was given up. Whether it took effect is unknown",
+            ));
+        };
+        self.busy = false;
+        result
+    }
+
+    fn canceler(&self) -> Arc<dyn Cancel> {
+        Arc::clone(&self.canceler) as Arc<dyn Cancel>
+    }
+
+    fn transaction(&self) -> TransactionState {
+        // When the connection is gone, the server rolls back what was open.
+        if !self.wire.lost && self.wire.status & IN_TRANSACTION != 0 {
+            TransactionState::Open
+        } else {
+            TransactionState::Idle
+        }
+    }
+
+    fn is_lost(&self) -> bool {
+        self.wire.lost
+    }
+
+    async fn catalog(&mut self) -> Result<Catalog, Error> {
+        self.busy = true;
+        let result = catalog::load(&mut self.wire, self.mode == Mode::Agent).await;
+        if result.is_err() {
+            self.refresh_status().await;
+        }
+        self.busy = false;
+        result
+    }
+
+    async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
+        self.busy = true;
+        let result = definition::load(&mut self.wire, object).await;
+        if result.is_err() {
+            self.refresh_status().await;
+        }
+        self.busy = false;
+        result
+    }
+
+    async fn close(mut self: Box<Self>) {
+        let _ = timeout(CLOSE_TIMEOUT, self.wire.close()).await;
+    }
+}
+
+impl Drop for MysqlSession {
+    /// The server notices the end of the connection only when it wants to send something. Until
+    /// then a long statement would go on and keep its locks.
+    fn drop(&mut self) {
+        if !self.busy {
+            return;
+        }
+        if let Ok(runtime) = Handle::try_current() {
+            let canceler = Arc::clone(&self.canceler);
+            runtime.spawn(async move {
+                let _ = canceler.cancel().await;
+                sleep(CANCEL_AGAIN).await;
+                let _ = canceler.cancel().await;
+            });
+        }
+    }
+}

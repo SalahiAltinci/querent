@@ -74,6 +74,25 @@ services:
       timeout: 3s
       retries: 60
 
+  # The MySQL driver works with MariaDB too. `scripts/check.sh` doesn't need it: run its tests
+  # with `QUERENT_TEST_MYSQL_PORT=33079 cargo test -p querent-mysql -- --include-ignored`.
+  mariadb:
+    image: mariadb:11
+    pull_policy: missing
+    profiles: [mariadb]
+    environment:
+      MARIADB_ROOT_PASSWORD: querent
+      MARIADB_USER: querent
+      MARIADB_PASSWORD: querent
+      MARIADB_DATABASE: querent
+    ports: ["127.0.0.1:33079:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: [CMD, healthcheck.sh, --connect, --innodb_initialized]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
   redis:
     image: redis:8
     pull_policy: missing

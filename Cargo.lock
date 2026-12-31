@@ -1622,6 +1622,7 @@ dependencies = [
  "querent-core",
  "querent-engine",
  "querent-mcp",
+ "querent-mysql",
  "querent-postgres",
  "querent-protocol",
  "querent-vault",
@@ -1677,6 +1678,23 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "querent-mysql"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "querent-core",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "x509-cert",
 ]
 
 [[package]]

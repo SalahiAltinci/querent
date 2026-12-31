@@ -3,8 +3,13 @@
 use std::sync::Arc;
 
 use querent_core::{Driver, demo::DemoDriver};
+use querent_mysql::MysqlDriver;
 use querent_postgres::PostgresDriver;
 
 pub fn all() -> Vec<Arc<dyn Driver>> {
-    vec![Arc::new(DemoDriver), Arc::new(PostgresDriver)]
+    vec![
+        Arc::new(DemoDriver),
+        Arc::new(PostgresDriver),
+        Arc::new(MysqlDriver),
+    ]
 }
