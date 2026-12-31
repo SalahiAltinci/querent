@@ -116,7 +116,7 @@ fn has_hidden_call(text: &str) -> bool {
         let columns = resolver.columns(scope, number);
         !columns.is_known() || columns.find(&name.key).is_some()
     };
-    parsed.columns.iter().any(|column| {
+    let hidden = parsed.columns.iter().any(|column| {
         const HARMLESS: [&str; 3] = ["DBTIMEZONE", "SESSIONTIMEZONE", "UID"];
         match column.path.as_slice() {
             [] => false,
@@ -144,7 +144,9 @@ fn has_hidden_call(text: &str) -> bool {
                         })
                 }),
         }
-    })
+    });
+    // What wasn't looked at could be one, too.
+    hidden || resolver.is_limited()
 }
 
 /// The scopes whose tables a column can belong to. A subquery in `from` sees no others.
@@ -1278,6 +1280,25 @@ mod tests {
                 "select listagg(a, ',' on overflow truncate) within group (order by a) from t",
                 "select a from t where a like ('x') escape ('y')",
                 "select a from (select t.*, u.b from t, u) where b = 1",
+                "with r (a) as (select 1 from dual union all select a + 1 from r where a < 5) \
+                 select a from r",
+            ],
+        );
+        // Nobody looks through this many queries, so the name could be a function.
+        let chain = |length: usize| {
+            let first = "with t0 as (select 1 a from dual)".to_owned();
+            let text = (1..length).fold(first, |text, at| {
+                text + &format!(", t{at} as (select * from t{})", at - 1)
+            });
+            format!("{text} select {{}} from t{}", length - 1)
+        };
+        check(kind, Read, &[&chain(40).replace("{}", "a")]);
+        check(
+            kind,
+            Unknown,
+            &[
+                &chain(40).replace("{}", "wipe"),
+                &chain(100).replace("{}", "wipe"),
             ],
         );
         check(
@@ -1338,6 +1359,8 @@ mod tests {
                 // No table has the column.
                 "select b from (select a from t)",
                 "with q as (select a from t) select q.b from q",
+                "with r (a) as (select 1 from dual union all select wipe from r) select a from r",
+                "with r as (select 1 a from dual union all select wipe from r) select a from r",
                 "select w from t, (select wipe w from dual)",
                 // Functions with the name of a word that means something elsewhere.
                 "select case(1) from dual",

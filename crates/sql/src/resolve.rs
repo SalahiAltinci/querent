@@ -75,6 +75,8 @@ pub(crate) struct Resolver<'a> {
     working: RefCell<Vec<usize>>,
     /// How many columns may still be worked out.
     left: Cell<usize>,
+    /// Some columns are missing only because of a limit.
+    limited: Cell<bool>,
 }
 
 impl<'a> Resolver<'a> {
@@ -86,7 +88,13 @@ impl<'a> Resolver<'a> {
             sources: RefCell::default(),
             working: RefCell::default(),
             left: Cell::new(MAX_COLUMNS),
+            limited: Cell::new(false),
         }
+    }
+
+    /// Whether the statement was too much to look at all of it.
+    pub fn is_limited(&self) -> bool {
+        self.limited.get()
     }
 
     /// The scopes in which a name is looked up, the innermost first.
@@ -168,6 +176,7 @@ impl<'a> Resolver<'a> {
         if columns.list.len() > left {
             columns.list.truncate(left);
             columns.complete = false;
+            self.limited.set(true);
         }
         self.left.set(left - columns.list.len());
     }
@@ -175,8 +184,12 @@ impl<'a> Resolver<'a> {
     /// The columns that a query returns.
     pub fn outputs(&self, scope: usize) -> Columns {
         let working = self.working.borrow();
-        if working.contains(&scope) || working.len() >= MAX_DEPTH {
-            // A recursive query is asked about itself, or the queries go too deep.
+        if working.contains(&scope) {
+            // A recursive query is asked about itself.
+            return Columns::default();
+        }
+        if working.len() >= MAX_DEPTH {
+            self.limited.set(true);
             return Columns::default();
         }
         drop(working);
@@ -216,7 +229,11 @@ impl<'a> Resolver<'a> {
                             found = true;
                             let more = self.columns(scope, number);
                             let room = self.left.get().saturating_sub(columns.list.len());
-                            columns.complete &= more.complete && more.list.len() <= room;
+                            if more.list.len() > room {
+                                self.limited.set(true);
+                                columns.complete = false;
+                            }
+                            columns.complete &= more.complete;
                             columns.list.extend(more.list.iter().take(room).cloned());
                         }
                     }
