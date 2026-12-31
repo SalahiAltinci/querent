@@ -155,7 +155,7 @@ return {
         editor:command('Querent rollback')
         editor:sees('the changes are undone')
         editor:keys('2G<CR>')
-        editor:sees(' five')
+        editor:sees('row 1 · five')
         editor:keys('<C-w>j')
         editor:command(how)
         editor:until_true([[return #require('querent.session').all[1].tabs == 0]])

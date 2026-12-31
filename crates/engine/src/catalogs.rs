@@ -193,6 +193,15 @@ impl Catalogs {
         self.entry(connection, purpose).cached().failure = None;
     }
 
+    /// Somebody has just signed in at an SSH server. Any connection may lead through it, and one
+    /// more attempt for the others does no harm.
+    pub fn forget_failures(&self) {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in entries.values() {
+            entry.cached().failure = None;
+        }
+    }
+
     pub fn version(&self, profile: &Profile) -> Version {
         let login = profile.agent_login.as_ref();
         let agent = login.and_then(|login| login.password.as_ref());

@@ -18,6 +18,7 @@ local FILES = {
   'tabs',
   'windows',
   'writing',
+  'databases',
 }
 
 --- Runs the tests of one file. Returns how many there were and how many have failed.

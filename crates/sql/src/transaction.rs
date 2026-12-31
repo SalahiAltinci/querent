@@ -33,6 +33,8 @@ pub fn transaction_step(statement: &str, kind: DatabaseKind) -> Option<Transacti
         ["exec", ..] => Some(Commit),
         ["discard", ..] => Some(Rollback),
         ["begin" | "start", ..] => Some(Begin),
+        // Elsewhere it only says how the next one shall be.
+        ["set", "transaction", ..] if kind == DatabaseKind::Oracle => Some(Begin),
         // Of two phases, by another session as a rule.
         ["commit" | "rollback", "prepared", ..] => None,
         ["commit" | "end", ..] => Some(Commit),
@@ -90,6 +92,8 @@ mod tests {
             ("rollback and chain", Postgres, Some(Rollback)),
             ("rollback to savepoint a", Postgres, None),
             ("rollback work to a", Oracle, None),
+            ("set transaction read only", Oracle, Some(Begin)),
+            ("set transaction isolation level serializable", Mysql, None),
             ("commit prepared 'x'", Postgres, None),
             ("savepoint a", Sqlite, None),
             ("release a", Sqlite, None),

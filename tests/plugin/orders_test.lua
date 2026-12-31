@@ -68,7 +68,7 @@ return {
       editor:keys('g<CR>')
       editor:sees('statement 3 of')
       editor:command('Querent connect next')
-      editor:sees('of 300 statements were not run')
+      editor:sees('has another connection now, so the last')
       editor:sees(' next ')
       editor:is_done()
       equal(editor:result().connection, 'shop')

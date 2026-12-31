@@ -56,7 +56,9 @@ end
 
 --- Neovim's own way to show messages. A plugin of the user may have another one, which has room.
 local function is_plain()
-  return debug.getinfo(vim.notify, 'S').source:find('^@vim/') ~= nil
+  local source = debug.getinfo(vim.notify, 'S').source
+  -- Compiled into Neovim, or from its runtime folder.
+  return source:find('^@?vim/_') ~= nil or source:find('/lua/vim/_', 1, true) ~= nil
 end
 
 local function tell(text, level)

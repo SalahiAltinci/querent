@@ -276,4 +276,59 @@ return {
       world.querent('connection', 'remove', 'small', '--yes')
     end,
   },
+  {
+    'a question about a new SSH server comes once for all who wait for it',
+    function()
+      local folder = world.folder .. '/c/ssh'
+      vim.fn.mkdir(folder, 'p', tonumber('700', 8))
+      world.file('known_hosts', '')
+      vim.uv.fs_copyfile(world.folder .. '/files/known_hosts', folder .. '/known_hosts')
+      -- Another port than in the test above, so that no tunnel is there already.
+      world.add_connection(
+        'gate',
+        '[ssh]\nhost = "localhost"\nport = 22229\nuser = "typed"',
+        { host = 'localhost', port = 5432 }
+      )
+      local editor = world.with('gate', 'select 8 as eight;\n', { width = 130, height = 40 })
+      editor:command('Querent')
+      editor:sees('gate via localhost')
+      editor:lua([[
+        -- As many as there can be at once: the tree, two windows, and a statement.
+        local client, async = require('querent.client'), require('querent.async')
+        _G.done = {}
+        for index = 1, 3 do
+          async.go(function()
+            local answer, err = client.request('querent/outline', { connection = 'gate' })
+            _G.done[index] = answer and 'worked' or err.message
+          end)
+        end
+        vim.fn.search('gate via')
+      ]])
+      editor:keys('<CR>')
+      editor:sees('Sign in at the SSH server')
+      editor:answers('s')
+      editor:sees('(yes/no')
+      editor:keys('yes<CR>')
+      editor:sees('password: ')
+      -- What ssh says about it stands above its question, and the cursor behind that.
+      editor:sees('ssh: Warning: Permanently added')
+      local warning, question
+      for index, line in ipairs(editor:lines()) do
+        warning = line:find('Permanently added', 1, true) and index or warning
+        question = line:find("'s password:", 1, true) and index or question
+      end
+      assert(warning < question, 'the warning is below the question')
+      equal(editor:lua([[
+        local cursor = vim.api.nvim_win_get_cursor(0)
+        return vim.api.nvim_get_current_line():sub(1, cursor[2]):find('password: ?$') ~= nil
+      ]]), true)
+      editor:keys('querent<CR>')
+      editor:until_true('return #_G.done == 3')
+      equal(editor:lua('return _G.done'), { 'worked', 'worked', 'worked' })
+      editor:sees('tables 2')
+      vim.wait(500)
+      equal(editor:screen():find('Sign in at', 1, true), nil)
+      world.querent('connection', 'remove', 'gate', '--yes')
+    end,
+  },
 }

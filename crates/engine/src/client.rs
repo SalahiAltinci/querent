@@ -498,6 +498,7 @@ impl Client {
                 })?;
                 work(async move {
                     client.engine.tunnels.finish_login(login).await?;
+                    client.engine.catalogs.forget_failures();
                     Ok(Empty {})
                 })
             }

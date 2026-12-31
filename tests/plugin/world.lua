@@ -259,6 +259,13 @@ end
 
 --- Runs Lua in it and returns the result.
 function Editor:lua(code, ...)
+  -- A Neovim that waits for a key would never answer.
+  local ok = vim.wait(PATIENCE, function()
+    return not vim.rpcrequest(self.channel, 'nvim_get_mode').blocking
+  end, 20)
+  if not ok then
+    error('Neovim waits for a key', 2)
+  end
   return vim.rpcrequest(self.channel, 'nvim_exec_lua', code, { ... })
 end
 

@@ -337,4 +337,84 @@ return {
       editor:sees_no('Tx')
     end,
   },
+  {
+    'the hint for the keys is the last to go when it gets narrow',
+    function()
+      for _, case in ipairs({ { 130, 'Tab next column' }, { 100, 'Enter whole value' }, { 64, 'g? keys' } }) do
+        local editor = world.with('shop', 'select g from generate_series(1, 9000) g;\n', { width = case[1] })
+        editor:keys('<CR>')
+        editor:sees('first 5,000 rows')
+        editor:keys('<C-w>j')
+        editor:sees(case[2])
+        local first = editor:lua([[
+          local window = require('querent.results').window()
+          return vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(window), 0, 1, false)[1]
+        ]])
+        assert(vim.trim(first):find('g%? keys$'), first)
+        assert(case[1] < 100 or vim.api.nvim_strwidth(vim.trim(first)) < case[1], first)
+        world.close_all()
+      end
+    end,
+  },
+  {
+    'no message makes Neovim wait for enter',
+    function()
+      local editor = world.with('shop', 'begin;\ncommit;\nselect 1;\n', { width = 80 })
+      editor:keys('<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      world.querent('stop')
+      editor:sees('the engine has ended')
+      equal(editor:lua('return vim.api.nvim_get_mode().blocking'), false)
+      editor:keys('2G<CR>')
+      editor:sees('the transaction was lost, its changes are undone')
+      -- One that is long, as from a database.
+      editor:lua([[require('querent.util').warn(('a long message '):rep(20) .. 'with its end')]])
+      editor:sees('with its end')
+      equal(editor:lua('return vim.api.nvim_get_mode()'), { mode = 'n', blocking = false })
+      editor:keys('3G<CR>')
+      editor:sees('1 row')
+      editor:sees_no('with its end')
+    end,
+  },
+  {
+    'the message about a running statement goes when that has ended',
+    function()
+      local editor = world.with('shop', 'select pg_sleep(60);\n')
+      editor:keys('<CR>')
+      editor:sees('running')
+      editor:keys('<CR>')
+      editor:sees('is still running')
+      editor:keys('<C-c>')
+      editor:sees('cancelled')
+      editor:sees_no('is still running')
+    end,
+  },
+  {
+    'enter in a file without a connection asks for one and then runs',
+    function()
+      local editor = world.editor({ file = world.file('asks.sql', 'select 9 as nine;\n') })
+      editor:sees('no connection')
+      editor:keys('<CR>')
+      editor:sees('Connection for asks.sql')
+      editor:keys('shop<CR>')
+      editor:sees('row 1 · nine')
+    end,
+  },
+  {
+    'the right mouse button shows no menu in the windows of the plugin',
+    function()
+      local editor = world.with('shop', 'select 1;\n', { before = 'vim.o.mouse = "a"', width = 120 })
+      editor:keys('<CR>')
+      editor:sees('1 row')
+      editor:command('Querent')
+      editor:sees('shop PostgreSQL')
+      for _, place in ipairs({ { 6, 5 }, { 24, 60 } }) do
+        vim.rpcrequest(editor.channel, 'nvim_input_mouse', 'right', 'press', '', 0, place[1], place[2])
+        vim.rpcrequest(editor.channel, 'nvim_input_mouse', 'right', 'release', '', 0, place[1], place[2])
+        vim.wait(200)
+        equal(editor:screen():find('Inspect', 1, true), nil)
+      end
+    end,
+  },
 }
