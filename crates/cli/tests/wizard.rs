@@ -8,7 +8,7 @@ use std::fs;
 
 use common::{
     CTRL_C, Terminal,
-    home::{Home, good},
+    home::{Home, bad, good},
     screen::screen,
 };
 
@@ -604,4 +604,102 @@ fn a_long_answer_stays_on_one_line() {
     let screen = screen(&seen, 40);
     assert_eq!(screen.wrapped, 0, "{}", screen.text);
     assert!(screen.text.contains("example.com"), "{}", screen.text);
+}
+
+/// A connection whose login for agents has a password of its own.
+fn with_agent_login(home: &Home, name: &str, port: u16, agents: &str) {
+    good(&home.add(
+        name,
+        &format!(
+            "kind = \"redis\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"querent\"\n\
+             password = \"querent\"\nagents = \"{agents}\"\n\
+             agent-login = {{ user = \"robot\", password = \"agent-secret\" }}"
+        ),
+    ));
+}
+
+/// With `agents = none` nobody asks for the password of agents at a new server, so it doesn't go
+/// there.
+#[test]
+fn a_login_for_agents_that_see_nothing_does_not_move_to_another_server() {
+    let home = Home::new("");
+    for (name, host, agents) in [
+        ("port", "127.0.0.1:2", "none"),
+        ("host", "other.example.com:1", "none"),
+        // Set while editing, after the connection had another rule.
+        ("rule", "127.0.0.1:2", "schema"),
+    ] {
+        with_agent_login(&home, name, 1, agents);
+        let mut terminal = Terminal::sized(home.command(&["connection", "edit", name]), 100);
+        answer(
+            &mut terminal,
+            &[
+                ("Database (", ""),
+                ("SSH server", ""),
+                ("Host", host),
+                ("Number", ""),
+                ("User", ""),
+                ("Password for querent", ""),
+                ("TLS (", ""),
+                ("Your own", ""),
+                ("AI agents see", "none"),
+                ("Production", ""),
+                ("Test it now?", "n"),
+            ],
+        );
+        let text = finish(terminal, 100);
+        assert!(text.contains("login isn't kept"), "{text}");
+        let plain = home.plain(name);
+        assert!(!plain.contains("agent-"), "{plain}");
+    }
+    // At the same server it stays, for when agents may see the connection again.
+    with_agent_login(&home, "same", 1, "none");
+    let mut terminal = Terminal::sized(home.command(&["connection", "edit", "same"]), 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("SSH server", ""),
+            ("Host", ""),
+            ("Port", ""),
+            ("Number", ""),
+            ("User", ""),
+            ("Password for querent", ""),
+            ("TLS (", ""),
+            ("Your own", "read-only"),
+            ("AI agents see", ""),
+            ("Production", ""),
+            ("Test it now?", "n"),
+        ],
+    );
+    finish(terminal, 100);
+    assert!(home.plain("same").contains("agent-secret"));
+}
+
+/// Also `edit --stdin`, for a password that the text doesn't mention.
+#[test]
+fn a_text_that_names_another_server_leaves_the_password_of_blind_agents() {
+    let home = Home::new("");
+    with_agent_login(&home, "shop", 1, "none");
+    let text = "kind = \"redis\"\nhost = \"127.0.0.1\"\nport = 2\nuser = \"querent\"\n\
+                agents = \"none\"\nagent-login = { user = \"robot\" }";
+    let said = good(&home.run_with(&["connection", "edit", "shop", "--stdin"], text));
+    assert!(said.contains("login isn't kept"), "{said}");
+    assert!(!home.plain("shop").contains("agent-secret"));
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_test_does_not_use_a_login_that_agents_cannot_use() {
+    let home = Home::new("");
+    with_agent_login(&home, "shop", 63799, "none");
+    let said = good(&home.run(&["connection", "test", "shop"]));
+    assert!(
+        said.contains("Connected to `shop`") && !said.contains("AI agents"),
+        "{said}"
+    );
+    // Where agents may see it, their login is tried.
+    with_agent_login(&home, "seen", 63799, "schema");
+    let said = bad(&home.run(&["connection", "test", "seen"]));
+    assert!(said.contains("login for AI agents doesn't work"), "{said}");
 }

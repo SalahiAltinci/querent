@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use querent_core::{Profile, ProfileStore, SshTunnel, StoreError, paths};
+use querent_core::{AgentAccess, Profile, ProfileStore, SshTunnel, StoreError, paths};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
@@ -389,7 +389,17 @@ fn replace(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
                 .into(),
         );
     }
-    let kept = changes::keep_secrets(&file.profile, &mut content.profile);
+    let mut kept = changes::keep_secrets(&file.profile, &mut content.profile);
+    // A password that the text doesn't name must not follow to a server that nobody will be
+    // asked about.
+    let was_kept = kept.iter().position(|what| what == changes::AGENT_PASSWORD);
+    if let Some(at) = was_kept
+        && questions::drops_agent_login(&content.profile, Some(&file.profile))
+    {
+        kept.remove(at);
+        content.profile.agent_login = None;
+        tell(questions::BLIND_AGENT_LOGIN)?;
+    }
     questions::check(&content.profile)?;
     if !yes && let Some(origin) = doubts(vault, name, &file)? {
         note!("{origin}");
@@ -609,7 +619,15 @@ fn test(name: String) -> Result<(), Failure> {
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
         tell(&format!("Connected to `{name}` in {elapsed} ms."))?;
-        if caller::sign().is_none() {
+        // A login that agents can't use stays where it is: nothing sends its password.
+        let found = client.request::<Connections>(Empty {})?.await?.connections;
+        let is_blind = found.iter().any(|found| {
+            found.name == name
+                && found
+                    .rules
+                    .is_some_and(|rules| rules.agents == AgentAccess::None)
+        });
+        if caller::sign().is_none() && !is_blind {
             test_agent_login(&client, name).await?;
         }
         Ok(())

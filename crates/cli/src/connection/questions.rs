@@ -296,10 +296,36 @@ pub fn ask(console: &mut Console, old: Option<&Profile>) -> Result<Profile, Fail
             Err(Stop::Failed(error)) => return Err(error),
         }
     }
+    wizard.drop_blind_agent_login(old);
     Ok(wizard.new)
 }
 
+/// The machine and port that a password is sent to.
+fn server_of(profile: &Profile) -> (Option<String>, Option<u16>, Option<(String, u16)>) {
+    let host = profile.host.as_ref().map(|host| host.to_ascii_lowercase());
+    let port = profile.port.or(profile.kind.default_port());
+    (host, port, way_of(profile))
+}
+
+/// With `agents = none` there is no question about the login for agents. So nothing says where
+/// its password would go after a change of the server, and it isn't kept.
+pub fn drops_agent_login(new: &Profile, old: Option<&Profile>) -> bool {
+    new.agents == AgentAccess::None
+        && new.agent_login.is_some()
+        && old.is_none_or(|old| server_of(old) != server_of(new))
+}
+
+pub const BLIND_AGENT_LOGIN: &str = "AI agents don't see this connection, so their login isn't \
+     kept for another server. `querent connection edit` asks for one when they may see it.";
+
 impl Wizard<'_> {
+    fn drop_blind_agent_login(&mut self, old: Option<&Profile>) {
+        if drops_agent_login(&self.new, old) {
+            self.new.agent_login = None;
+            say(BLIND_AGENT_LOGIN);
+        }
+    }
+
     fn applies(&self, step: Step) -> bool {
         let new = &self.new;
         let server = has_server(new.kind);
