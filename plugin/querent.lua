@@ -29,6 +29,18 @@ vim.api.nvim_create_autocmd('ColorScheme', {
 })
 require('querent.colors').set()
 
+-- An update changes the files, and the program has to follow.
+vim.api.nvim_create_autocmd('PackChanged', {
+  group = group,
+  callback = function(event)
+    local data = event.data
+    local own = vim.uv.fs_realpath(require('querent.program').root)
+    if data.kind == 'update' and vim.uv.fs_realpath(data.path) == own then
+      vim.schedule(require('querent.install').updated)
+    end
+  end,
+})
+
 --- Loads the rest for a file with SQL, and for one that has had a connection before.
 local function opened(buffer, is_sql)
   if not vim.api.nvim_buf_is_valid(buffer) or vim.bo[buffer].buftype ~= '' then

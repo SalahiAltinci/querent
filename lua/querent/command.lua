@@ -247,16 +247,22 @@ M.commands = {
   build = {
     text = 'Build the program in the folder of the plugin. Needs Rust',
     run = function()
-      local program = require('querent.program')
-      async.go(function()
-        require('querent.terminal').run(program.build, { title = 'Build Querent', cwd = program.root })
-      end)
+      require('querent.install').build()
     end,
   },
   install = {
     text = 'Download the finished program for this version of the plugin',
+    complete = function()
+      return { 'cancel' }
+    end,
+    run = function(what)
+      require('querent.install').run(what)
+    end,
+  },
+  stop = {
+    text = 'End the engine, with all its sessions',
     run = function()
-      require('querent.install').run()
+      require('querent.stop').run()
     end,
   },
   keys = {

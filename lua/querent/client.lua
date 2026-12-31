@@ -305,7 +305,7 @@ end
 
 function M.outdated()
   return 'the program or the engine that runs is older than the plugin. `:Querent install` or '
-    .. '`:Querent build` gets the new program, then run `querent stop` in a terminal'
+    .. '`:Querent build` gets the new program, then `:Querent stop` ends the old engine'
 end
 
 --- Sends a request and waits. Starts the engine, and when the SSH key is locked, lets the user

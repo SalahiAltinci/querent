@@ -6,29 +6,21 @@ local M = {}
 --- The folder of the plugin, which is the whole repository.
 M.root = vim.fs.normalize(vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h:h'))
 
-M.build = { 'cargo', 'build', '--release', '--locked', '--package', 'querent' }
+M.build = { 'cargo', 'build', '--release', '--locked', '--package', 'querent', '--target-dir', 'target' }
 
---- Where `:Querent install` puts the program, and where `:Querent build` does.
+--- Where the program of the plugin is, from `:Querent install` or `:Querent build`.
 M.installed = M.root .. '/bin/querent'
+--- Where `cargo build` leaves it, also for somebody who has built it by hand.
 M.built = M.root .. '/target/release/querent'
-
---- The one of the two in the folder of the plugin that was made last: whoever has installed or
---- built again wants that one.
-local function own()
-  local newest, when
-  for _, path in ipairs({ M.installed, M.built }) do
-    local its = vim.fn.executable(path) == 1 and vim.uv.fs_stat(path)
-    if its and (not when or its.mtime.sec > when) then
-      newest, when = path, its.mtime.sec
-    end
-  end
-  return newest
-end
 
 local function missing()
   local build = 'That takes some minutes and needs Rust, from https://rustup.rs.'
+  local install = require('querent.install')
+  local unavailable, newer = install.unavailable()
   local lines
-  if require('querent.install').unavailable() then
+  if newer then
+    lines = { 'the program `querent` is missing.', unavailable .. '.', install.instead(true) }
+  elseif unavailable then
     lines = { 'the program `querent` is missing. `:Querent build` builds it in the folder of the plugin.', build }
   else
     lines = {
@@ -50,13 +42,12 @@ function M.find()
     end
     return nil, ('the option `program` names `%s`, which is not a program'):format(wanted)
   end
-  local path = vim.fn.exepath('querent')
-  if path ~= '' then
-    return path
-  end
-  path = own()
-  if path then
-    return path
+  -- The one of the plugin first: it is what `install` and `build` renew.
+  for _, place in ipairs({ M.installed, 'querent', M.built }) do
+    local path = vim.fn.exepath(place)
+    if path ~= '' then
+      return path
+    end
   end
   return nil, missing()
 end

@@ -20,13 +20,15 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 
 ## Install
 
-You need Neovim 0.12 or later, macOS or Linux, and an SSH key of the type Ed25519 or RSA, which protects your passwords. If you have none, `ssh-keygen -t ed25519` makes one.
+You need Neovim 0.12 or later, `git`, with which Neovim's plugin manager fetches plugins, macOS or Linux, and an SSH key of the type Ed25519 or RSA, which protects your passwords. If you have none, `ssh-keygen -t ed25519` makes one.
 
 Put this into your `init.lua`, which is usually `~/.config/nvim/init.lua`:
 
+<!-- install-line -->
 ```lua
 vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
 ```
+<!-- /install-line -->
 
 Start Neovim again, agree to the installation of the plugin if it asks, and run:
 
@@ -34,16 +36,16 @@ Start Neovim again, agree to the installation of the plugin if it asks, and run:
 :Querent install
 ```
 
-This downloads the finished program for your computer, for macOS and Linux on ARM and Intel processors, checks it against the SHA-256 sum that came with the plugin, and keeps it in the folder of the plugin. It needs `curl`, `tar`, and `sha256sum` or `shasum`, and downloads about 8 MB.
+This downloads the finished program for your computer, for macOS and Linux on ARM and Intel processors, checks it against the SHA-256 sum that came with the plugin, and keeps it as `bin/querent` in the folder of the plugin. It needs `curl`, `tar`, and `sha256sum` or `shasum`, and downloads about 8 MB.
 
+<!-- no-release-yet -->
 > [!NOTE]
 > There is no release yet. Until there is one, use `:Querent build`, which builds the program on your computer. It needs [Rust](https://rustup.rs) and takes some minutes.
-
-`:checkhealth querent` says what is missing.
+<!-- /no-release-yet -->
 
 ## The first ten minutes
 
-**Look around without a database.** Start Neovim with `QUERENT_DEMO=1 nvim`. It has a small database called `demo`, kept in memory.
+**Look around without a database.** Quit Neovim and start it with `QUERENT_DEMO=1 nvim`. It has a small database called `demo`, kept in memory. Do this first: the program in the background keeps running, and one that was started without the demo has none. `:Querent stop` ends it.
 
 1. `:Querent` shows the list of connections at the left.
 2. Go to `demo` and press `Enter` to see its tables, and `c` to open a file in which to write SQL for it.
@@ -52,7 +54,7 @@ This downloads the finished program for your computer, for macOS and Linux on AR
 
 **Connect to your own database.** In the list of connections press `a`. A small window asks for the kind of database, the host, the user and the password, and what AI agents may see. Instead of the host you can paste an address such as `postgres://me@db:5432/shop`. At the end it offers to test the connection. Then `Enter` and `c` as above. A connection that you mark as production has a red bar, and asks before each statement that may change something.
 
-The demo stays in the list while the program in the background still runs with it. It ends by itself after 30 minutes without a Neovim, or with `querent stop`.
+The demo stays in the list while the program in the background still runs with it. It ends by itself after 30 minutes without a Neovim, or with `:Querent stop`. If something doesn't work, `:checkhealth querent` says what is missing.
 
 **Use it in the shell too.** The same program is a command line. Link it into a folder that is on your `PATH`:
 
@@ -62,9 +64,14 @@ ln -s ~/.local/share/nvim/site/pack/core/opt/querent/bin/querent ~/.local/bin/qu
 querent run shop "select 1"        # `shop` is the name that you gave your connection
 ```
 
-With `:Querent build`, the program is in `target/release` of that folder instead of `bin`. For AI agents, see [below](#let-an-ai-agent-look-into-a-database): `claude mcp add --scope user querent -- ~/.local/bin/querent mcp`.
+`:Querent build` puts the program into the same place. For AI agents, see [below](#let-an-ai-agent-look-into-a-database): `claude mcp add --scope user querent -- ~/.local/bin/querent mcp`.
 
-**Update.** `:lua vim.pack.update({ 'querent' })`, then `:Querent install` again. A program from before keeps running in the background until it ends. `querent stop` ends it, which also rolls back the open transactions of everybody who uses it.
+**Update.**
+
+1. `:lua vim.pack.update({ 'querent' })`. A window shows what would change. Run `:write` there to agree, or `:quit` to leave everything as it is.
+2. Start Neovim again.
+3. `:Querent install`, or `:Querent build` if you build the program yourself.
+4. A program from before keeps running in the background. `:Querent stop` ends it, after saying what ends with it: the open transactions of everybody who uses it are rolled back.
 
 ## Status
 
@@ -173,7 +180,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ## Use it in Neovim
 
-[Install](#install) it first. With a copy of the repository instead of `vim.pack`, `vim.opt.runtimepath:prepend('/path/to/querent')` does the same.
+[Install](#install) it first. With a copy of the repository instead of `vim.pack`, use `vim.opt.runtimepath:prepend('/path/to/querent')`. Then `vim.pack` doesn't make the index of the help: `:Querent install` and `:Querent build` do, or run `:helptags /path/to/querent/doc`.
 
 `:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
 
