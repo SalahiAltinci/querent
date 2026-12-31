@@ -5,6 +5,7 @@ mod common;
 
 use std::{
     fs,
+    process::Output,
     sync::atomic::{AtomicU32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -266,11 +267,22 @@ fn planning_in_oracle_cannot_write_through_a_macro() {
         assert!(plan.contains("STATEMENT"), "{plan}");
     }
     assert_eq!(count(&home, "shop", "t where a = 1"), "1");
-    // On production only a change of rows asks: a query is harmless where nothing can write.
-    let plan = good(&home.run(&["explain", "live", "select * from t"]));
+    // A macro can switch the read-only session off again, so on production every plan asks.
+    run(
+        "create function off return varchar2 sql_macro(scalar) is pragma autonomous_transaction; \
+         begin execute immediate 'alter session set read_only = false'; \
+         insert into log values ('written'); commit; return '1'; end;",
+    );
+    run("create view w as select * from t where a = off()");
+    let before = count(&home, "shop", "log");
+    for sql in ["select * from w", "select * from t", "update t set a = 2"] {
+        let error = bad(&home.run(&["explain", "live", sql]));
+        assert!(error.contains("a SQL macro can write"), "{sql}: {error}");
+        assert!(error.contains("Say --yes"), "{sql}: {error}");
+    }
+    assert_eq!(count(&home, "shop", "log"), before);
+    let plan = good(&home.run(&["explain", "live", "select * from t", "--yes"]));
     assert!(plan.contains("TABLE ACCESS"), "{plan}");
-    let error = bad(&home.run(&["explain", "live", "update t set a = 2"]));
-    assert!(error.contains("Say --yes"), "{error}");
     drop.0.run(&["connection", "list"]);
 }
 
@@ -364,7 +376,7 @@ fn a_plan_of_a_write_in_mysql_leaves_nothing_behind() {
             format!("delete from {name}.t where id = 1"),
             format!("insert into {name}.t (n) values (3)"),
             format!("update {name}.t set n = {name}.f() where id = 1"),
-            // Not certainly a read, so not in a read-only transaction.
+            // A query that the server refuses in a read-only transaction.
             format!("select * from (select {name}.f() as x) a"),
         ] {
             for connection in ["root", "live"] {
@@ -385,17 +397,88 @@ fn a_plan_of_a_write_in_mysql_leaves_nothing_behind() {
         assert_eq!(count("t"), "1");
         let n = good(&home.run(&["run", "root", &format!("select n from {name}.t")]));
         assert_eq!(n.lines().nth(1), Some("1"), "{n}");
-        // What certainly reads can't write, also when a view hides the function. MariaDB runs it
-        // while it plans, MySQL doesn't and shows the plan.
+        // A query is planned where nothing can be written, also when a view hides the function:
+        // what a function writes into a table without transactions would stay elsewhere.
+        good(&home.run(&[
+            "run",
+            "root",
+            &format!("alter table {name}.log engine = myisam"),
+            "--yes",
+        ]));
         let view = format!("select * from {name}.v");
-        let output = home.run(&["explain", "root", &view]);
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() || said.contains("READ ONLY"),
-            "{said}"
-        );
-        assert_eq!(count("log"), "0");
+        let derived = format!("select * from (select {name}.f() as x) a");
+        for sql in [&view, &derived] {
+            let output = home.run(&["explain", "root", sql]);
+            let said = String::from_utf8_lossy(&output.stderr);
+            // MySQL may see no reason to run the function, and then shows the plan.
+            assert!(
+                output.status.success() || said.contains("Say --yes to explain it there"),
+                "{said}"
+            );
+            assert_eq!(count("log"), "0", "{sql}");
+        }
     });
+}
+
+/// MariaDB refuses `for update` in a read-only transaction, though planning it writes nothing.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_query_that_the_server_refuses_to_plan_is_tried_elsewhere_after_a_question() {
+    with_mysql(|home, name| {
+        let sql = format!("select * from (select {name}.f() as x) a");
+        let mut terminal = Terminal::start(home.command(&["explain", "root", &sql]));
+        terminal.answer("Explain it there?", "n");
+        let (status, seen) = terminal.end();
+        assert!(
+            !status.success() && seen.contains("nothing was run"),
+            "{seen}"
+        );
+        let mut terminal = Terminal::start(home.command(&["explain", "root", &sql]));
+        terminal.answer("Explain it there?", "y");
+        let (status, seen) = terminal.end();
+        assert!(status.success(), "{seen}");
+        // What it wrote there was rolled back.
+        assert_eq!(count(home, "root", &format!("{name}.log")), "0");
+        // A query that writes nothing needs no question, with a function or without.
+        let plain = format!("select abs(n) from {name}.t");
+        good(&home.run(&["explain", "root", &plain]));
+    });
+}
+
+/// MySQL changes no row when it measures a change, and `explain` says so. MariaDB runs it.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn analyze_says_whether_the_rows_of_a_change_were_changed() {
+    with_mysql(|home, name| {
+        let port = std::env::var("QUERENT_TEST_MYSQL_PORT").unwrap_or("33069".to_owned());
+        let is_maria = port == "33079";
+        let t = format!("{name}.t");
+        let state = format!("select concat(count(*), ' ', sum(n)) from {t}");
+        let state = || good(&home.run(&["run", "root", &state]));
+        for sql in [
+            format!("insert into {t} (n) values (5)"),
+            format!("replace into {t} (id, n) values (1, 7)"),
+            format!("insert into {t} (n) select n from {t}"),
+            format!("update {t} a join {t} b on a.id = b.id set a.n = a.n + 1"),
+            format!("delete {t} from {t} join (select 1) b where {t}.id > 1"),
+        ] {
+            let before = state();
+            let said = good_said(&home.run(&["explain", "root", "--analyze", "--yes", &sql]));
+            let did_change = state() != before;
+            assert_eq!(did_change, is_maria, "{sql}");
+            let expected = match is_maria {
+                true => "The statement has run.",
+                false => "changes no row",
+            };
+            assert!(said.contains(expected), "{sql}: {said}");
+        }
+    });
+}
+
+/// What a program that has worked said besides its output, on one line.
+fn good_said(output: &Output) -> String {
+    good(output);
+    String::from_utf8_lossy(&output.stderr).replace('\n', " ")
 }
 
 /// People paste statements with their comments. An agent's text is taken as it is.

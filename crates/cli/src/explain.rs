@@ -25,6 +25,9 @@ use crate::{
 /// run.
 const NOT_RUN: &str = "-> <not executable by iterator executor>";
 
+/// What MySQL and MariaDB answer to a write in a read-only transaction.
+const READ_ONLY_TRANSACTION: &str = "1792";
+
 /// Before version 23 Oracle has no sessions that can't write: these are its errors then.
 const NO_READ_ONLY_SESSIONS: [&str; 2] = ["ORA-02248", "ORA-02096"];
 
@@ -95,8 +98,9 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
         Some(dialect) if !is_agent => without_comments(sql, dialect),
         _ => sql,
     };
+    let is_maria =
+        args.analyze && kind == DatabaseKind::Mysql && is_maria(&client, session).await?;
     let statement = if args.analyze {
-        let is_maria = kind == DatabaseKind::Mysql && is_maria(&client, session).await?;
         plan::measured(kind, &sql, is_maria)?
     } else {
         plan::statement(kind, &sql)?
@@ -136,36 +140,32 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
     // nothing that is written stays. What agents do is made that way by their driver, which
     // refuses these statements of them.
     let guard = (!args.analyze && !is_agent)
-        .then(|| guard(kind, class, rules.access))
+        .then(|| guard(kind, &sql, class, rules.access))
         .flatten();
-    let mut is_guarded = guard.is_some();
     if let Some(guard) = &guard {
         for statement in guard.before {
             // It only restricts, so there is nothing to ask about on production.
             match send(&client, params(statement, true)).await {
                 Ok(_) => {}
-                Err(error) if is_too_old(&error) => {
-                    is_guarded = false;
-                    break;
-                }
+                Err(error) if is_too_old(&error) => break,
                 Err(error) => return Err(describe(error, statement)),
             }
         }
     }
-    // The engine takes every plan of Oracle for a write, because it goes into a table. In a
-    // read-only session the plan of a query is certainly harmless.
-    let is_harmless = kind == DatabaseKind::Oracle && is_guarded && !may_write;
-    let mut request = params(&statement, args.analyze || args.yes || is_harmless);
+    let mut request = params(&statement, args.analyze || args.yes);
     let mut result = execute(&client, request.clone()).await;
     if let Err(ClientError::Rpc(error)) = &result
         && error.code == code::NEEDS_CONFIRMATION
     {
-        // Planning can compute functions, which Querent can't tell apart from writing.
-        let doubt = format!(
-            "`{}` is a production database, and Querent isn't certain that planning this \
-             statement changes nothing",
-            args.connection
-        );
+        // Planning can compute functions, which Querent can't tell apart from writing. In Oracle
+        // that holds for every statement: a SQL macro with a transaction of its own can make the
+        // session read-write again, and write.
+        let why = if kind == DatabaseKind::Oracle {
+            "and a SQL macro can write while Oracle plans a statement, also in a read-only session"
+        } else {
+            "and Querent isn't certain that planning this statement changes nothing"
+        };
+        let doubt = format!("`{}` is a production database, {why}", args.connection);
         if !terminal::can_ask() {
             return Err(format!("{doubt}. Say --yes to explain it").into());
         }
@@ -173,6 +173,27 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
             return Err("nothing was run".into());
         }
         request.confirmed = true;
+        result = execute(&client, request.clone()).await;
+    }
+    // MariaDB refuses a read-only transaction for some queries that write nothing, such as
+    // `select ... for update`. The same answer comes from a function that writes, which only a
+    // person can tell apart.
+    if guard.as_ref().is_some_and(|guard| guard.may_retry) && is_refused_read_only(&result) {
+        let why = "The server refuses to plan this in a read-only transaction. In a normal one a \
+                   function can write while it is planned, and what it writes into a table \
+                   without transactions, such as MyISAM, stays";
+        if !args.yes {
+            if !terminal::can_ask() {
+                return Err(format!("{why}. Say --yes to explain it there").into());
+            }
+            if !terminal::confirm(&format!("{why}. Explain it there?"))? {
+                return Err("nothing was run".into());
+            }
+        }
+        for statement in ["rollback", "start transaction"] {
+            let sent = send(&client, params(statement, true)).await;
+            sent.map_err(|error| describe(error, statement))?;
+        }
         result = execute(&client, request.clone()).await;
     }
     if let Some(after) = guard.and_then(|guard| guard.after) {
@@ -193,17 +214,50 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
             .iter()
             .flatten()
             .filter_map(|cell| cell.as_str());
-        let first = cells.next().map(str::trim);
-        if kind == DatabaseKind::Mysql && first == Some(NOT_RUN) && cells.next().is_none() {
+        let first = cells.next().map_or("", str::trim);
+        // MariaDB runs what it measures. MySQL reads what a change would read, and stops there.
+        if kind != DatabaseKind::Mysql || is_maria {
+            note!("The statement has run.");
+        } else if first == NOT_RUN && cells.next().is_none() {
             note!(
                 "MySQL can only measure queries and changes of several tables. The statement did \
                  not run."
+            );
+        } else if is_change(&sql, first) {
+            note!(
+                "MySQL changes no row when it measures a change. Functions that the statement \
+                 calls may have run."
             );
         } else {
             note!("The statement has run.");
         }
     }
     Ok(())
+}
+
+/// The first word of a statement that has no comment in front, in small letters.
+fn first_word(sql: &str) -> String {
+    let start = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+    let word = start.chars().take_while(char::is_ascii_alphabetic);
+    word.collect::<String>().to_ascii_lowercase()
+}
+
+/// Whether a measured statement of MySQL changes rows, by its words or by what its plan, which
+/// begins the answer, says: `with` can stand in front of a change too.
+fn is_change(sql: &str, plan: &str) -> bool {
+    let changes = ["insert", "replace", "update", "delete"];
+    changes.contains(&&*first_word(sql))
+        || ["-> Insert", "-> Replace", "-> Update", "-> Delete"]
+            .iter()
+            .any(|start| plan.starts_with(start))
+}
+
+fn is_refused_read_only(result: &Result<RunResult, ClientError>) -> bool {
+    let Err(ClientError::Rpc(error)) = result else {
+        return false;
+    };
+    let code = error.database_error().and_then(|error| error.code);
+    code.as_deref() == Some(READ_ONLY_TRANSACTION)
 }
 
 /// A single statement without the comments around it. A text with several stays as it is, for the
@@ -226,20 +280,24 @@ struct Guard {
     before: &'static [&'static str],
     /// Ends a transaction, and with it whatever was written all the same.
     after: Option<&'static str>,
+    /// Whether a normal transaction that is rolled back can be tried when the server refuses the
+    /// plan in this one.
+    may_retry: bool,
 }
 
-fn guard(kind: DatabaseKind, class: StatementClass, access: Access) -> Option<Guard> {
+fn guard(kind: DatabaseKind, sql: &str, class: StatementClass, access: Access) -> Option<Guard> {
     // A read-only connection can't begin any other transaction, and refuses the plan of a write.
     let is_read_only = access == Access::ReadOnly;
+    let is_query = ["select", "with", "table", "values"].contains(&&*first_word(sql));
     let (before, after): (&[&str], _) = match kind {
         // After a query, nothing can make the transaction read-write again.
         DatabaseKind::Postgres => (
             &["begin transaction read only", "select 1"],
             Some("rollback"),
         ),
-        // MySQL and MariaDB refuse the plan of a write in a read-only transaction. So only what
-        // certainly reads gets one, and the rest a transaction that is rolled back.
-        DatabaseKind::Mysql if is_read_only || !class.may_write() => {
+        // MySQL and MariaDB refuse the plan of a write in a read-only transaction. So a query
+        // gets one, and a change of rows a transaction that is rolled back.
+        DatabaseKind::Mysql if is_read_only || is_query || !class.may_write() => {
             (&["start transaction read only"], Some("rollback"))
         }
         DatabaseKind::Mysql => (&["start transaction"], Some("rollback")),
@@ -248,12 +306,19 @@ fn guard(kind: DatabaseKind, class: StatementClass, access: Access) -> Option<Gu
             (&["set transaction read write"], Some("rollback"))
         }
         // Not a read-only transaction: the plan is written into a temporary table, which only a
-        // read-only session allows.
+        // read-only session allows. A SQL macro with a transaction of its own can switch that
+        // off and write, so production databases are asked about all the same.
         DatabaseKind::Oracle => (&["alter session set read_only = true"], None),
         // SQLite computes nothing of a statement while it plans, and Redis has no plans.
         DatabaseKind::Sqlite | DatabaseKind::Redis | DatabaseKind::Demo => return None,
     };
-    Some(Guard { before, after })
+    let may_retry =
+        kind == DatabaseKind::Mysql && !is_read_only && before[0] != "start transaction";
+    Some(Guard {
+        before,
+        after,
+        may_retry,
+    })
 }
 
 /// Whether the database can't be made read-only because of its age.
