@@ -398,3 +398,51 @@ async fn no_kind_of_blank_or_comment_gets_a_block_through_a_read_only_connection
     })
     .await;
 }
+
+/// The login here has no right to any of this, so nothing happens on the server even if the
+/// driver lets one through. What it must not do is leave the refusal to the server.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_read_only_connection_changes_no_settings_of_the_server() {
+    in_database(async |_, database| {
+        with_login(database, &[READ], async |login| {
+            let profile = Profile {
+                user: Some(login.user.clone()),
+                password: login.password.clone(),
+                agent_login: None,
+                ..read_only(database)
+            };
+            let mut user = connect(&profile, Purpose::User).await;
+            for sql in [
+                "set global max_connections = 1000",
+                "set persist max_connections = 1000",
+                "set persist_only max_connections = 1000",
+                "set @@GLOBAL . max_connections = 1000",
+                "set @@persist.max_connections = 1000",
+                "set @a = 1, global max_connections = 1000",
+                "set session sql_mode = '', persist max_connections = 1000",
+                "set password = 'another'",
+                "set default role all to current_user()",
+            ] {
+                let error = fail(&mut *user, sql).await;
+                assert_eq!(error.kind, ErrorKind::ReadOnly, "{sql:?}: {error:?}");
+            }
+            for sql in [
+                "set @a = 1",
+                "set @a := concat('global', ','), @b = (select 2), autocommit = 0",
+                "set session sql_mode = 'ANSI', @@session.time_zone = '+00:00'",
+                "set names utf8mb4 collate utf8mb4_general_ci",
+                "set session transaction isolation level read committed, read only",
+                "set role none",
+                "begin work",
+                "rollback",
+                "start transaction with consistent snapshot, read only",
+                "commit",
+            ] {
+                run(&mut *user, sql).await;
+            }
+        })
+        .await;
+    })
+    .await;
+}
