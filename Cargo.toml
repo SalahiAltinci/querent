@@ -15,6 +15,7 @@ publish = false
 querent-core = { path = "crates/core" }
 querent-engine = { path = "crates/engine" }
 querent-mcp = { path = "crates/mcp" }
+querent-mysql = { path = "crates/mysql" }
 querent-postgres = { path = "crates/postgres" }
 querent-protocol = { path = "crates/protocol" }
 querent-redis = { path = "crates/redis" }
@@ -35,6 +36,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
 postgres-protocol = "0.6.13"
 proptest = "1.12"
+# Only for the hashes of MySQL's passwords. It is what rustls uses underneath.
+ring = "0.17"
 rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
 rpassword = "8"
 # "bundled" builds SQLite from source, so no library has to be installed.

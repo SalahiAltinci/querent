@@ -45,6 +45,9 @@ const KEEP_LOGIN: Duration = Duration::from_secs(30 * 60);
 const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
 /// `ssh` gets this long to say goodbye.
 const END_TIMEOUT: Duration = Duration::from_secs(2);
+/// And this long to add a socket. It starts `ASKPASS` for that, and macOS looks at every new script
+/// before it runs for the first time. On a busy computer that alone can take 3 seconds.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Before a tunnel is used again, the server has to answer within this time. A computer that has
 /// slept has lost its connections, and `ssh` takes a while to notice.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -625,9 +628,22 @@ impl Keeper {
                 () = self.mux.ended() => break "ssh has ended",
                 () = end.cancelled() => break "the engine ends",
                 Some(forward) = self.asked.recv() => {
+                    let mut others = usage.clone();
                     let socket = self.forward(&forward.host, forward.port);
                     // Without its answer, the next one can't be told from this one.
-                    let Ok(socket) = timeout(END_TIMEOUT, socket).await else {
+                    let socket = tokio::select! {
+                        socket = timeout(FORWARD_TIMEOUT, socket) => socket,
+                        () = end.cancelled() => break "the engine ends",
+                        _ = others.wait_for(|usage| usage.is_closed && usage.users == 0) => {
+                            break "nobody waits for it";
+                        }
+                    };
+                    let Ok(socket) = socket else {
+                        let words = format!(
+                            "ssh hasn't reacted for {} seconds",
+                            FORWARD_TIMEOUT.as_secs()
+                        );
+                        let _ = self.tunnel.last_words.set(words);
                         break "ssh hangs";
                     };
                     let _ = forward.answer.send(socket);
@@ -721,6 +737,34 @@ mod tests {
             .current_dir(folder)
             .status();
         assert!(signed_in.await.unwrap().success());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs scripts/test-db.sh up"]
+    async fn a_busy_computer_does_not_break_a_tunnel() {
+        let (home, server) = ssh::way_to_test_server().await;
+        let state = home.path().join("s");
+        let tunnels = Tunnels::new(&state, Files::Only(home.path().to_owned()));
+        let first = tunnels.reach(&server, "localhost", 5432, Eager::Yes);
+        let first = first.await.unwrap();
+        let tunnel = &first.lease.0;
+        // As when macOS takes its time to look at the script.
+        let script = tunnel.folder.path().join("ask");
+        let text = std::fs::read_to_string(&script).unwrap();
+        std::fs::write(&script, text.replacen('\n', "\nsleep 3\n", 1)).unwrap();
+        let socket = tunnel.forward("localhost", Some(5433)).await.unwrap();
+        assert!(socket.exists());
+
+        // The end of the engine doesn't wait for it.
+        let asked = tunnel.forward("localhost", Some(5434));
+        let started = Instant::now();
+        let stopped = async {
+            sleep(Duration::from_millis(300)).await;
+            tunnels.close().await;
+        };
+        let (refused, ()) = tokio::join!(asked, stopped);
+        assert!(refused.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

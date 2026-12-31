@@ -70,6 +70,8 @@ impl<S: ProfileStore> WithDemo<S> {
             // The other databases of `compose.yaml` follow with their drivers.
             let postgres = test_database(DatabaseKind::Postgres, 54329);
             extra.insert("test-postgres".to_owned(), postgres);
+            let mysql = test_database(DatabaseKind::Mysql, 33069);
+            extra.insert("test-mysql".to_owned(), mysql);
         }
         Self { store, extra }
     }
