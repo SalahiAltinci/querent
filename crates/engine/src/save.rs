@@ -31,6 +31,7 @@ use crate::{
 const AT_ONCE: usize = 50;
 /// More than the statement can find, unless something is wrong.
 const MOST_ROWS: usize = 1_000;
+const MOST_NOTES: usize = 5;
 const SAVEPOINT: &str = "savepoint querent_rows";
 /// A table that can't undo changes was changed, by a trigger for example.
 const NOT_UNDONE: &str = "1196";
@@ -52,6 +53,7 @@ pub struct Saved {
     /// The result as it is now, if anything in it is different.
     pub result: Option<StoredResult>,
     pub incomplete: bool,
+    pub notes: Vec<String>,
     pub notices: Vec<Notice>,
     pub transaction: TransactionState,
     pub usable: bool,
@@ -91,6 +93,7 @@ struct Saving<'a> {
     /// A row wasn't there any more after it was written.
     vanished: HashSet<usize>,
     incomplete: bool,
+    notes: Vec<String>,
 }
 
 pub async fn save(database: &mut dyn Database, order: &Order, cancel: &CancellationToken) -> Saved {
@@ -107,6 +110,7 @@ pub async fn save(database: &mut dyn Database, order: &Order, cancel: &Cancellat
         new: Vec::new(),
         vanished: HashSet::new(),
         incomplete: false,
+        notes: Vec::new(),
     };
     let (outcome, failure) = match before {
         TransactionState::Failed => {
@@ -136,6 +140,7 @@ pub async fn save(database: &mut dyn Database, order: &Order, cancel: &Cancellat
         } else {
             TransactionState::Idle
         },
+        notes: saving.notes,
         notices: saving.notices,
         usable,
     }
@@ -338,14 +343,7 @@ impl Saving<'_> {
 
     fn difference(&self, column: usize, old: &Row, new: &Row) -> String {
         let name = &self.order.result.columns[column].name;
-        let show = |row: &Row| match row.get(column).and_then(Cell::as_str) {
-            None => "null".to_owned(),
-            Some(text) => {
-                let line: String = text.chars().take(40).collect();
-                let dots = if line.len() < text.len() { "…" } else { "" };
-                format!("'{}{dots}'", line.replace(['\r', '\n', '\t'], " "))
-            }
-        };
+        let show = |row: &Row| row.get(column).map_or_else(String::new, shown);
         format!(
             "`{name}` is now {} in the database, and was {} here",
             show(new),
@@ -462,6 +460,9 @@ impl Saving<'_> {
                 Some(condition) => self.ask(&plan.reading(&[&condition], false)).await?.rows,
                 None => Vec::new(),
             };
+            if let [row] = found.as_slice() {
+                self.note_differences(step, row);
+            }
             match (found.as_slice(), step.row) {
                 ([row], Some(at)) => {
                     let old = order.result.rows(at, 1).first();
@@ -476,6 +477,30 @@ impl Saving<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A type can round a number, and a trigger can do anything.
+    fn note_differences(&mut self, step: &Step, row: &Row) {
+        for (column, given) in &step.given {
+            let place = self.order.plan.own.iter().position(|own| own == column);
+            let Some(stored) = place.and_then(|at| row.get(at)) else {
+                continue;
+            };
+            let text = stored.as_str().unwrap_or_default();
+            // `1.50` for `1.5`, and `ab   ` for `ab`.
+            let same_number = |text: &str| -> Option<bool> {
+                Some(text.parse::<f64>().ok()? == given.parse::<f64>().ok()?)
+            };
+            let is_cut = matches!(stored, Cell::Cut { .. });
+            if is_cut || text.trim_end() == given.trim_end() || same_number(text) == Some(true) {
+                continue;
+            }
+            let name = &self.order.result.columns[*column].name;
+            let note = format!("`{name}` is {} and not {}", shown(stored), quoted(given));
+            if self.notes.len() < MOST_NOTES {
+                self.notes.push(note);
+            }
+        }
     }
 
     /// After the changes were undone, this says so, if it is certain.
@@ -546,6 +571,17 @@ impl Saving<'_> {
         let changed = std::mem::take(&mut self.changed);
         Some(result.with(changed, &deleted, std::mem::take(&mut self.new)))
     }
+}
+
+fn shown(cell: &Cell) -> String {
+    cell.as_str().map_or_else(|| "null".to_owned(), quoted)
+}
+
+/// The beginning of a value, on one line.
+fn quoted(text: &str) -> String {
+    let line: String = text.chars().take(40).collect();
+    let dots = if line.len() < text.len() { "…" } else { "" };
+    format!("'{}{dots}'", line.replace(['\r', '\n', '\t'], " "))
 }
 
 fn is_not_undone(answer: &Answer) -> bool {

@@ -72,6 +72,11 @@ return {
       local editor = rows_of(PEOPLE)
       editor:keys('<Tab>aX<CR>')
       editor:sees('*AdaX')
+      -- The hints can be clicked.
+      editor:click('undoes')
+      editor:sees_no('not saved')
+      editor:keys('<C-r>')
+      editor:sees('*AdaX')
       editor:keys('jVjd')
       editor:sees('1 changed, 2 deleted')
       editor:keys('yp')
@@ -87,7 +92,7 @@ return {
       editor:keys('<C-r><C-r>')
       editor:sees('1 changed, 1 new, 2 deleted')
       -- The same value again is no change.
-      editor:keys('uugg<Tab>a<BS><CR>')
+      editor:keys('uugg0<Tab>a<BS><CR>')
       editor:sees_no('not saved')
       equal(rows(), BEFORE)
     end,
@@ -211,6 +216,28 @@ return {
     end,
   },
   {
+    'somebody who is faster than the answer of the engine changes nothing that can not be changed',
+    function()
+      local editor = rows_of('select name from customers', { is_fixed = true })
+      editor:until_true([[return require('querent.buffers').current_session().current.origin ~= nil]])
+      editor:lua([[
+        local tab = require('querent.buffers').current_session().current
+        local client = require('querent.client')
+        local request = client.request
+        client.request = function(method, ...)
+          if method == 'querent/origin' then require('querent.async').sleep(700) end
+          return request(method, ...)
+        end
+        tab.origin = nil
+      ]])
+      editor:keys('iquick<CR>')
+      editor:sees('add `id` to the statement')
+      editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+      equal(editor:lua([[return require('querent.buffers').current_session().current.unsaved]]), 0)
+      equal(editor:screen():find('quick', 1, true), nil)
+    end,
+  },
+  {
     'in a join the columns of one table can be changed',
     function()
       local editor = rows_of(
@@ -308,11 +335,11 @@ return {
   {
     'leaving saves or throws away and then neovim ends',
     function()
-      for _, case in ipairs({ { 's', 'AdaX' }, { 'd', 'Ada' } }) do
+      for _, case in ipairs({ { 's', 'AdaX', 'qa' }, { 'd', 'Ada', 'qa' }, { 's', 'AdaX', 'wqa' } }) do
         people()
         local editor = rows_of(PEOPLE)
         editor:keys('<Tab>aX<CR>')
-        editor:command('qa')
+        editor:command(case[3])
         editor:sees('Leave Neovim')
         editor:answers(case[1])
         if case[1] == 's' then

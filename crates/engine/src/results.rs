@@ -95,6 +95,7 @@ impl Collector {
         StoredResult {
             statement: statement.to_owned(),
             schema,
+            may_hide: false,
             columns: self.columns.unwrap_or_default(),
             rows: self.rows,
             size: self.size,
@@ -109,6 +110,8 @@ pub struct StoredResult {
     pub statement: String,
     /// Where the statement has looked for tables without a schema, if only the session knows it.
     pub schema: Option<String>,
+    /// The rows can be those of a temporary table with the name of another one.
+    pub may_hide: bool,
     pub columns: Vec<Column>,
     rows: Vec<Row>,
     size: usize,
@@ -189,6 +192,7 @@ impl StoredResult {
         Self {
             statement: self.statement.clone(),
             schema: self.schema.clone(),
+            may_hide: self.may_hide,
             columns: self.columns.clone(),
             size: rows.iter().map(memory).sum(),
             rows,

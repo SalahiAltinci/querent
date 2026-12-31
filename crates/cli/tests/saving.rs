@@ -597,6 +597,49 @@ async fn what_somebody_else_has_changed_is_never_overwritten() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
+async fn no_change_is_lost_when_several_programs_save_at_once() {
+    const PROGRAMS: usize = 4;
+    const TIMES: usize = 10;
+    let home = Home::new().await;
+    for kind in KINDS {
+        let shop = home.open(kind).await;
+        let table = shop.fill().await;
+        let select = format!("select * from {table} order by id");
+        shop.run(&format!("update {table} set points = 0 where id = 1"))
+            .await;
+        // Each adds one to the number that it sees, as often as it takes.
+        let count = async || {
+            let shop = home.open(kind).await;
+            let mut read = shop.run(&select).await;
+            let (mut result, mut rows) = (read.result.unwrap(), std::mem::take(&mut read.rows));
+            let mut done = 0;
+            while done < TIMES {
+                let seen: usize = rows[0][2].as_str().unwrap().parse().unwrap();
+                let next = (seen + 1).to_string();
+                let saved = shop.save(result, &[update(0, &[(2, Some(&next))])]).await;
+                if saved.outcome == SaveOutcome::Saved {
+                    done += 1;
+                }
+                match saved.result {
+                    Some(new) => (result, rows) = (new, saved.rows),
+                    // Such as a deadlock, or a file that is locked for too long.
+                    None => {
+                        assert!(saved.error.is_some() || !saved.problems.is_empty());
+                        read = shop.run(&select).await;
+                        (result, rows) = (read.result.unwrap(), std::mem::take(&mut read.rows));
+                    }
+                }
+            }
+        };
+        tokio::join!(count(), count(), count(), count());
+        let rows = shop.rows(&select).await;
+        assert_eq!(rows[0][2], (PROGRAMS * TIMES).to_string(), "{kind}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
 async fn all_changes_are_saved_or_none() {
     let home = Home::new().await;
     for kind in KINDS {
@@ -767,6 +810,39 @@ async fn a_statement_that_would_change_something_else_does_not_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
+async fn agents_cannot_change_rows() {
+    let home = Home::new().await;
+    let stream = UnixStream::connect(home.folder.path().join("s/engine.sock")).await;
+    let agent = Client::initialize(stream.unwrap(), ClientKind::Agent)
+        .await
+        .unwrap();
+    let origin = OriginParams {
+        result: 1,
+        hold: false,
+    };
+    let changes = ChangesParams {
+        result: 1,
+        changes: Vec::new(),
+    };
+    let save = SaveParams {
+        session: 1,
+        result: 1,
+        changes: Vec::new(),
+        statements: Vec::new(),
+        confirmed: true,
+        connection: "postgres".to_owned(),
+        version: ProfileVersion::default(),
+    };
+    let codes = [
+        rpc(agent.request::<GetOrigin>(origin).unwrap().await).code,
+        rpc(agent.request::<Changes>(changes).unwrap().await).code,
+        rpc(agent.request::<Save>(save).unwrap().await).code,
+    ];
+    assert_eq!(codes, [code::REFUSED; 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
 async fn mysql_never_stores_something_else_in_silence() {
     let home = Home::new().await;
     for kind in ["mysql", "mariadb"] {
@@ -796,7 +872,26 @@ async fn mysql_never_stores_something_else_in_silence() {
         );
         let saved = shop.save(result, &[update(0, &[(1, Some("it's"))])]).await;
         assert_eq!(saved.outcome, SaveOutcome::Saved);
+        // Rounding is no warning for the server, but the user hears of it.
+        let result = saved.result.unwrap();
+        let saved = shop.save(result, &[update(0, &[(2, Some("7.6"))])]).await;
+        assert_eq!(saved.notes, ["`points` is '8' and not '7.6'"], "{kind}");
         assert_ne!(shop.rows(&select).await, before);
+        // A temporary table hides the real one, and a new session would have only that.
+        let hidden = home.open(kind).await;
+        let result = hidden.run(&select).await.result.unwrap();
+        hidden
+            .run(&format!(
+                "create temporary table {table} as select * from {table}"
+            ))
+            .await;
+        let error = rpc(hidden
+            .save_as(result, &[update(0, &[(1, Some("x"))])], |_| {})
+            .await);
+        assert_eq!(error.code, code::REFUSED, "{error}");
+        let result = hidden.run(&select).await.result.unwrap();
+        let origin = hidden.origin(result).await;
+        assert!(origin.problem.unwrap().contains("temporary"), "{kind}");
         // A table that can't undo anything.
         shop.run(&format!("alter table {table} engine = MyISAM"))
             .await;

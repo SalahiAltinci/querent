@@ -56,6 +56,9 @@ pub struct Step {
     pub before: Option<String>,
     /// The columns of the result that must not have changed since.
     pub compared: Vec<usize>,
+    /// Numbers and texts that the user has given, by the column of the result. Other types have
+    /// several ways to write the same value.
+    pub given: Vec<(usize, String)>,
     pub after: After,
 }
 
@@ -332,6 +335,7 @@ impl<'a> Writer<'a> {
             text: format!("delete from {} where {condition}", self.table),
             before: Some(condition),
             compared: self.plan.own.clone(),
+            given: Vec::new(),
             after: After::Gone,
         }))
     }
@@ -433,6 +437,7 @@ impl<'a> Writer<'a> {
             ),
             before: Some(before),
             compared,
+            given: self.given(values),
             after: self
                 .plan
                 .with_key(&key)
@@ -494,8 +499,27 @@ impl<'a> Writer<'a> {
             text,
             before: None,
             compared: Vec::new(),
+            given: self.given(values),
             after,
         })
+    }
+
+    fn given(&self, values: &[NewValue]) -> Vec<(usize, String)> {
+        let is_plain = |class| {
+            matches!(
+                class,
+                Class::Integer | Class::Decimal | Class::Float | Class::Text | Class::National
+            )
+        };
+        let given = values.iter().filter_map(|value| {
+            let column = self.column(value.column)?;
+            let text = value
+                .value
+                .clone()
+                .filter(|_| is_plain(self.class(column)))?;
+            Some((value.column, text))
+        });
+        given.collect()
     }
 
     fn after_insert(&self, values: &[NewValue]) -> After {

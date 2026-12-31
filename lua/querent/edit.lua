@@ -201,9 +201,15 @@ local function refuse(why)
   util.warn('this can\'t be changed: ' .. why)
 end
 
---- Whether there is room for another result with changes. The engine throws the oldest away, and
---- one with changes must not be among them.
+--- Whether rows can change now. Not while they are saved: nobody would know whether the change was
+--- a part of it. And there has to be room for another result with changes, because the engine throws
+--- the oldest away.
 local function may_begin(tab)
+  if tab.is_saving then
+    local key = keys.first('results', 'cancel')
+    util.warn('these rows are just being saved.' .. (key and (' %s cancels that'):format(key) or ''))
+    return false
+  end
   if tab.unsaved > 0 or tab.kept then
     return true
   end
@@ -261,6 +267,7 @@ local function remember(tab)
   end
   table.insert(tab.undo, vim.deepcopy(tab.edits))
   tab.redo = {}
+  tab.turn = tab.turn + 1
 end
 
 --- Forgets what was wrong with a row, because the user is about to correct it.
@@ -329,8 +336,8 @@ local function is_deleted(tab, row)
   return false
 end
 
---- Opens a value to be changed as text. Returns whether it did. `options` has `at_end`, and `large` for the window that
---- shows a value in full.
+--- Opens a value to be changed as text. Returns whether it did. `options` has `at_end`, and `large`
+--- for the window that shows a value in full.
 function M.change(options)
   util.clear_message()
   local place = results().place()
@@ -388,7 +395,15 @@ function M.change(options)
     is_document = shown.type == 'jsonb' or shown.type:lower() == 'json' and (kind == 'mysql' or kind == 'oracle'),
     at_end = options.at_end,
     large = options.large,
-    done = function(new, next_step)
+    done = async.starts(function(new, next_step)
+      -- Somebody who types fast can be done before the engine has said whether this can change.
+      local its = learn(tab)
+      if not its or cell_problem(tab, its, column) then
+        if cell.is_typing() then
+          cell.stop_typing(vim.api.nvim_get_current_win())
+        end
+        return
+      end
       if tab.closed or tab.id ~= id then
         if new then
           util.warn('the rows have changed meanwhile, so this value was not taken: ' .. util.shorten(util.one_line(new), 60))
@@ -403,7 +418,7 @@ function M.change(options)
       elseif next_step then
         M.go_on(tab, row, column, next_step)
       end
-    end,
+    end),
   })
   async.go(function()
     local origin, problem = learn(tab)
@@ -592,6 +607,9 @@ local function step(from, to, none)
     return
   end
   local tab = place.tab
+  if not may_begin(tab) then
+    return
+  end
   local state = table.remove(tab[from])
   if not state then
     util.say(none)
@@ -599,6 +617,7 @@ local function step(from, to, none)
   end
   table.insert(tab[to], vim.deepcopy(tab.edits or nothing()))
   tab.edits, tab.problems = state, nil
+  tab.turn = tab.turn + 1
   refresh(tab)
 end
 
@@ -675,6 +694,7 @@ local function note_problems(tab, list, rows)
   refresh(tab)
   if first then
     results().go_to_cell(tab, first.row, first.column)
+    results().make_room(tab, #tab.problems[first.row])
   end
   return first and first.message or 'the engine doesn\'t say why'
 end
@@ -751,7 +771,7 @@ local function carry_out(order, tab)
     util.warn(('%s rows are too many to save at once. The most is %s'):format(util.count(#list), util.count(MOST)))
     return false
   end
-  local id, edits = tab.id, tab.edits
+  local id, turn = tab.id, tab.turn
   local found, err = client.request('querent/changes', { result = id, changes = list })
   if not found then
     local text = err.code == client.NOT_FOUND
@@ -792,11 +812,12 @@ local function carry_out(order, tab)
     return false
   end
   local why = stopped(order)
-  if why or tab.closed or tab.id ~= id or tab.edits ~= edits then
+  if why or tab.closed or tab.id ~= id or tab.turn ~= turn then
     util.warn((why or 'the rows have changed meanwhile') .. ', so nothing was saved')
     return false
   end
   session.lost = nil
+  tab.is_saving = true
   local answer
   answer, err = save_in_engine(order, {
     result = id,
@@ -842,6 +863,9 @@ local function carry_out(order, tab)
   local commit = '`:Querent commit` keeps the changes, `:Querent rollback` undoes them'
   local text = util.many(#found.statements, 'row')
     .. (answer.outcome == 'saved' and ' saved' or (' changed in the open transaction. ' .. commit))
+  if answer.notes then
+    text = text .. '. The database has made something else of what you typed: ' .. table.concat(answer.notes, ', ')
+  end
   if answer.incomplete and tab.class ~= 'read' then
     text = text .. '. Values from elsewhere are as they were: run the statement again to see them'
   end
@@ -872,6 +896,7 @@ function M.save(tab, within)
     return false
   end
   local ok, worked, again = xpcall(carry_out, debug.traceback, order, tab)
+  tab.is_saving = false
   if not within then
     -- Whatever happens, the next statement can run.
     sessions.finish(order)
@@ -939,7 +964,12 @@ function M.write(tab, file)
   elseif vim.api.nvim_get_current_buf() ~= tab.buffer then
     util.warn(('the changes in the result `%s` aren\'t saved. `:w` there saves them'):format(tab.title))
   else
-    async.go(M.save, tab)
+    vim.schedule(function()
+      -- After `:wqall` the question about leaving says the same and more.
+      if not require('querent.leave').is_asking() then
+        async.go(M.save, tab)
+      end
+    end)
   end
 end
 

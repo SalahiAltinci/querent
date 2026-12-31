@@ -456,7 +456,7 @@ An editor changes rows of a result as text, and the engine turns that into state
 - A row is found by the primary key, or else by a unique constraint or index whose columns can't be null, all of it in the result. If there is none, the message names the missing columns.
 - Two different values of a key must never look the same. That leaves out floating point numbers, times that are shown without their zone (`timestamp` of MySQL, `with local time zone`), and types that the engine doesn't know. Single values are refused too: dates in PostgreSQL that aren't in the ISO form, because `datestyle` decides what they mean; texts with U+FFFD, which stands for anything; numbers with a fraction, and what looks like bytes, in SQLite, where any column can hold anything.
 - In a join, one table can be changed: the one whose key comes only once in the result, else the first one with a key. Only its values can, and no rows can be added or deleted.
-- Catalogs know neither temporary tables nor those of an open transaction. Such tables can't be changed.
+- Catalogs know neither temporary tables nor those of an open transaction. Such tables can't be changed. MySQL names a temporary table like the one that it hides, so once a session may have made one, its rows can't be changed at all.
 
 **Statements.** One for each row, with only the columns that have changed. Values are part of the text, written by the rules of the database, and not parameters: only so is what the user reads exactly what runs. What a value means must not depend on a setting of the session. So a text with a backslash is an `E'...'` in PostgreSQL, and dates in Oracle carry their format. An `update` names the key and the old values. Old values over 200 characters and those that a database can't compare, such as `clob`, are left out there, because the next point covers them. Bytes and shapes that can't be written, computed columns, and columns of SQLite without a type, in which `1` and `'1'` look the same, can't be changed.
 
@@ -464,7 +464,7 @@ An editor changes rows of a result as text, and the engine turns that into state
 
 1. It reads each row by its key alone and locks it (`for update`; SQLite locks the file with `begin immediate`). There has to be exactly one, and its key and the changed values have to be shown exactly as they were on the screen. For a deleted row, all values count. This catches what `=` doesn't: other capitals in a collation without case, blanks at the end, `1.0` for `1.00`.
 2. It runs the statements: first what is deleted, last what is new. Each has to change exactly one row. In MySQL, a warning that the value was stored differently counts as an error.
-3. It reads the rows again, with defaults, generated keys and what triggers have done. The key of a new row comes from `returning`, `last_insert_id()`, or in Oracle from the place of the row (`Session::last_row`).
+3. It reads the rows again, with defaults, generated keys and what triggers have done. Where a number or a text isn't what the user has typed, the answer says so. The key of a new row comes from `returning`, `last_insert_id()`, or in Oracle from the place of the row (`Session::last_row`).
 4. It commits, unless the transaction is the user's. That one stays open, and a savepoint takes back a save that fails.
 
 - If anything goes wrong, all of it is undone, and the answer says for each change why. Rows that somebody else has changed come back as they are now. So the user sees both, and the next attempt compares with what they have seen.

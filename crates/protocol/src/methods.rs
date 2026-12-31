@@ -516,6 +516,9 @@ pub struct SaveResult {
     /// Some values couldn't be read again, because the statement computes them or takes them from
     /// another table. Only running it again shows them.
     pub incomplete: bool,
+    /// Where the database has stored something else than it was given, in words for people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub elapsed_ms: u64,
     pub notices: Vec<Notice>,
     pub transaction: TransactionState,
@@ -674,7 +677,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "e0984e0f78cc6e43"),
+            (3, "bbea19497f3b241c"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

@@ -13,7 +13,8 @@ use std::{
 
 use futures_util::{FutureExt, future::BoxFuture};
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, Notice, Session as Database, TransactionState,
+    Access, Cancel, DatabaseKind, Error, ErrorKind, Limits, Notice, Session as Database,
+    TransactionState,
 };
 use querent_protocol::{
     RpcError, code,
@@ -242,6 +243,8 @@ impl Worker {
         let mut unseen = Unseen::default();
         let mut closing = None;
         let mut usable = true;
+        // Whether a temporary table can stand in front of another one of the same name.
+        let mut may_hide = false;
         while let Some(job) = jobs.recv().await {
             let (params, limits, cancel, room, check, answer) = match job {
                 Job::Close(answer) => {
@@ -256,7 +259,10 @@ impl Worker {
                     check,
                     answer,
                 } => {
-                    let checked = cancel.run_until_cancelled(check).await;
+                    let mut checked = cancel.run_until_cancelled(check).await;
+                    if may_hide {
+                        checked = Some(Err(RpcError::new(code::REFUSED, MAY_HIDE)));
+                    }
                     if let Some(Err(error)) = checked {
                         let _ = answer.send((Err(error), None));
                         continue;
@@ -294,7 +300,8 @@ impl Worker {
                 let _ = answer.send((Err(error), None));
                 continue;
             }
-            let executed = self.execute(&mut *database, &params, limits, &cancel, &room);
+            may_hide |= can_hide_tables(&params.sql, self.rules.kind);
+            let executed = self.execute(&mut *database, &params, limits, &cancel, &room, may_hide);
             let result;
             (result, usable) = AssertUnwindSafe(executed)
                 .catch_unwind()
@@ -380,6 +387,7 @@ impl Worker {
             rows: Vec::new(),
             row_count: 0,
             incomplete: saved.incomplete,
+            notes: saved.notes,
             elapsed_ms,
             notices: saved.notices,
             transaction: saved.transaction,
@@ -417,6 +425,7 @@ impl Worker {
         limits: Limits,
         cancel: &CancellationToken,
         room: &Room,
+        may_hide: bool,
     ) -> (RunAnswer, bool) {
         let started = Instant::now();
         let mut collector = Collector::default();
@@ -440,8 +449,9 @@ impl Worker {
                 let notices_size = collector.notices_size;
                 let notices = collector.take_notices();
                 let truncated = summary.truncated || collector.full;
-                let stored =
+                let mut stored =
                     collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
+                stored.may_hide = may_hide;
                 let stored = Arc::new(stored);
                 let result = columns.is_some().then(|| {
                     let id = self.engine.next_id();
@@ -519,6 +529,22 @@ fn shortened(mut error: Error) -> Error {
     error
 }
 
+/// For whoever wants to change rows in such a session.
+pub const MAY_HIDE: &str = "something that ran before in this session can have made a temporary table, which hides another \
+     one of the same name. Read the rows in another file";
+
+/// Only in MySQL, where the server names a temporary table like any other. A procedure can make
+/// one too.
+fn can_hide_tables(sql: &str, kind: DatabaseKind) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    let first = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next();
+    kind == DatabaseKind::Mysql
+        && (sql.contains("temporary") || matches!(first, Some("call" | "execute")))
+}
+
 /// Nobody knows how far it had come.
 fn crashed_while_saving() -> SaveResult {
     SaveResult {
@@ -532,6 +558,7 @@ fn crashed_while_saving() -> SaveResult {
         rows: Vec::new(),
         row_count: 0,
         incomplete: false,
+        notes: Vec::new(),
         elapsed_ms: 0,
         notices: Vec::new(),
         transaction: TransactionState::Idle,

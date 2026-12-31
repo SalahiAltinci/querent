@@ -112,7 +112,8 @@ return {
       people()
       local editor = open('live')
       editor:keys('<Tab>aX<CR>')
-      editor:keys(':w<CR>')
+      editor:sees(':w saves')
+      editor:click('saves')
       editor:sees('PRODUCTION: live')
       editor:sees('This changes the production database')
       editor:answers('<CR>')
@@ -220,9 +221,14 @@ return {
       editor:keys('<Tab>aX<CR>')
       save(editor)
       editor:sees('running')
+      -- A change now would be part of nothing.
+      editor:keys('a')
+      editor:sees('just being saved')
+      editor:keys('dd')
       editor:keys('<C-c>')
       editor:sees('not saved')
       editor:sees('*AdaX')
+      equal(editor:screen():find('deleted', 1, true), nil)
       equal(names(), 'Ada Eva Bo')
     end,
   },

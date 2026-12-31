@@ -862,6 +862,7 @@ end
 ---
 --- - `database`: the kind of it
 --- - `unsaved`: how many rows have changes. These are in `edits`, see `edit.lua`
+--- - `turn`: grows with each change of them
 --- - `undo`, `redo`: earlier and later states of `edits`
 --- - `problems`: by row, why it couldn't be saved
 local function new_tab(order, statement, options)
@@ -873,6 +874,7 @@ local function new_tab(order, statement, options)
     production = order.rules.production,
     database = order.rules.kind,
     unsaved = 0,
+    turn = 0,
     undo = {},
     redo = {},
     title = title(statement.text),
@@ -1390,6 +1392,15 @@ function M.go_to_cell(tab, row, column, window)
   if column then
     local byte = vim.fn.virtcol2col(window, line, grid.start_of(tab.grid, column))
     vim.api.nvim_win_set_cursor(window, { line, math.max(0, byte - 1) })
+    vim.api.nvim_win_call(window, function()
+      -- All of the value, if it fits, and not only its first letter.
+      local start = grid.start_of(tab.grid, column)
+      local view, width = vim.fn.winsaveview(), vim.api.nvim_win_get_width(window)
+      local wanted = math.min(start - 2, start + tab.grid.widths[column] - width)
+      if view.leftcol < wanted then
+        vim.fn.winrestview({ leftcol = wanted })
+      end
+    end)
   else
     vim.api.nvim_win_set_cursor(window, { line, vim.api.nvim_win_get_cursor(window)[2] })
   end
@@ -1629,6 +1640,20 @@ function M.go_to_row(tab, row)
     vim.api.nvim_win_set_cursor(window, { TOP + math.max(1, math.min(row, lines)), column })
   end
   visible(tab)
+end
+
+--- Scrolls until so many lines below the cursor are on the screen.
+function M.make_room(tab, lines)
+  local window = vim.fn.bufwinid(tab.buffer)
+  if window == -1 then
+    return
+  end
+  vim.api.nvim_win_call(window, function()
+    local below = vim.fn.winheight(0) - vim.fn.winline()
+    if below < lines then
+      vim.cmd.normal({ (lines - below) .. vim.keycode('<C-e>'), bang = true })
+    end
+  end)
 end
 
 --- Copies the selected rows as CSV, or a part of a value that is selected within one column.

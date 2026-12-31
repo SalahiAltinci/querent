@@ -14,6 +14,10 @@ local bring_back
 --- Whether a question about leaving is open, or about to be.
 local asking = false
 
+function M.is_asking()
+  return asking
+end
+
 local function stay()
   asking = false
   if bring_back then

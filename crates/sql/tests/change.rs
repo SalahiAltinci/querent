@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use proptest::prelude::*;
 use querent_core::{
     Cell, Column, ColumnSource, DatabaseKind, NewValue, Origin, Row, RowChange, ValueKind,
     catalog::{
@@ -10,7 +11,9 @@ use querent_core::{
         RelationColumn, RelationKind, Schema,
     },
 };
-use querent_sql::{Index, Plan, origin, plan};
+use querent_sql::{
+    Dialect, Index, Plan, StatementClass, changes_every_row, classify, origin, plan, split,
+};
 
 use DatabaseKind::{Mysql, Oracle, Postgres, Sqlite};
 
@@ -474,6 +477,40 @@ fn each_row_becomes_one_statement_with_only_what_has_changed() {
             "insert into SHOP.CUSTOMERS (NAME) values ('Bo')",
         ]
     );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// Whatever is in a value or a key, it stays a value.
+    #[test]
+    fn no_value_breaks_out_of_its_quotes(
+        key in "['\"\\\\;\n/$E`xü -]{1,12}",
+        value in "['\"\\\\;\n/$E`xü -]{1,12}",
+        number in 0..4_usize,
+    ) {
+        let kind = [Postgres, Mysql, Sqlite, Oracle][number];
+        let index = shop(kind);
+        let columns = shown(kind, "codes.code codes.alias codes.note");
+        let origin = origin(&columns, "select * from codes", &index, true, |_| true);
+        let rows = [row(&[Some(&key), None, Some(&key)])];
+        let changes = [
+            update(0, &[(0, Some(&value)), (2, Some(&value))]),
+            insert(&[(0, Some(&value)), (2, Some(&key))]),
+        ];
+        let plan = plan(&index, &origin, &changes, |at| rows.get(at)).unwrap();
+        for step in &plan.steps {
+            let pieces = split(&step.text, Dialect::of(kind));
+            let bodies: Vec<&str> = pieces
+                .iter()
+                .map(|piece| &step.text[piece.body.clone()])
+                .filter(|body| !body.is_empty())
+                .collect();
+            prop_assert_eq!(bodies, [step.text.as_str()]);
+            prop_assert_eq!(classify(&step.text, kind), StatementClass::Write);
+            prop_assert!(!changes_every_row(&step.text, kind), "{}", step.text);
+        }
+    }
 }
 
 #[test]

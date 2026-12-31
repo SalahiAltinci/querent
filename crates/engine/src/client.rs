@@ -62,7 +62,7 @@ use crate::{
     results::StoredResult,
     room::{Room, Taken},
     save::Order,
-    session::{Session, limits},
+    session::{MAY_HIDE, Session, limits},
     tunnel::{self, Login},
 };
 
@@ -1290,6 +1290,7 @@ async fn changeable(
     }
     let catalog = host.catalog(name, false).await?;
     let result = Arc::clone(result);
+    let may_hide = result.may_hide;
     let found = tokio::task::spawn_blocking(move || {
         let mut index = Index::new(catalog, kind)?;
         if let Some(schema) = &result.schema {
@@ -1308,12 +1309,17 @@ async fn changeable(
     });
     let found = found.await.map_err(|_| crashed())?;
     let (index, mut origin) = found.ok_or_else(crashed)?;
-    if session.rules.access == Access::ReadOnly {
+    let problem = if session.rules.access == Access::ReadOnly {
+        Some(format!(
+            "`{name}` is set to read-only. `:Querent edit {name}` changes that"
+        ))
+    } else {
+        may_hide.then(|| MAY_HIDE.to_owned())
+    };
+    if problem.is_some() {
         origin.table = None;
         origin.key.clear();
-        origin.problem = Some(format!(
-            "`{name}` is set to read-only. `:Querent edit {name}` changes that"
-        ));
+        origin.problem = problem;
     }
     Ok((Some(index), origin))
 }
