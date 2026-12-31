@@ -18,7 +18,6 @@ mod room;
 mod session;
 mod signins;
 mod startup;
-mod temporary;
 mod tunnel;
 
 use std::{
@@ -56,8 +55,8 @@ use self::{
 };
 
 pub use origin::Origin;
+pub use querent_core::is_temporary;
 pub use startup::{StartError, is_engine_of};
-pub use temporary::is_temporary;
 pub use tunnel::end_login;
 
 pub const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
@@ -132,6 +131,18 @@ struct Engine {
     farewell: Mutex<Vec<OwnedWriteHalf>>,
 }
 
+/// Whose configuration, keys and ssh-agent the tunnels use. Whoever keeps the connection files among
+/// temporary ones is trying something out, and what belongs to the user has no part in that.
+fn ssh_files(files: Option<&Files>, trust_clients: bool) -> tunnel::Files {
+    match files {
+        Some(files) if trust_clients || is_temporary(&files.config_dir) => {
+            tunnel::Files::Only(files.config_dir.join("ssh"))
+        }
+        None if trust_clients => tunnel::Files::None,
+        _ => tunnel::Files::OfUser,
+    }
+}
+
 /// Runs until somebody stops the engine or nobody has used it for a while.
 pub async fn run(options: Options) -> Result<Outcome, StartError> {
     if options.trust_clients && !is_temporary(&options.state_dir) {
@@ -148,11 +159,7 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
     let mut engine = Engine::new(options.store, options.drivers, |_| None);
-    let ssh_files = match (&options.files, options.trust_clients) {
-        (_, false) => tunnel::Files::OfUser,
-        (Some(files), true) => tunnel::Files::Only(files.config_dir.join("ssh")),
-        (None, true) => tunnel::Files::None,
-    };
+    let ssh_files = ssh_files(options.files.as_ref(), options.trust_clients);
     engine.tunnels = Tunnels::new(&options.state_dir, ssh_files);
     engine.files = options.files;
     engine.approvals = Approvals::new(Presence::new(options.trust_clients, &options.state_dir));
@@ -388,4 +395,25 @@ fn store_error(error: StoreError, name: &str) -> RpcError {
 
 fn internal(message: &str) -> RpcError {
     RpcError::new(code::INTERNAL_ERROR, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnels_of_an_engine_with_temporary_files_leave_the_ssh_folder_of_the_user_alone() {
+        let files = |folder: &str| Files {
+            config_dir: folder.into(),
+            ssh_key: "/usr/me/.ssh/id_ed25519".into(),
+        };
+        let usual = files("/usr/me/.config/querent");
+        assert_eq!(ssh_files(Some(&usual), false), tunnel::Files::OfUser);
+        assert_eq!(ssh_files(None, false), tunnel::Files::OfUser);
+        let own = tunnel::Files::Only("/tmp/q/ssh".into());
+        for trust_clients in [false, true] {
+            assert_eq!(ssh_files(Some(&files("/tmp/q")), trust_clients), own);
+        }
+        assert_eq!(ssh_files(None, true), tunnel::Files::None);
+    }
 }
