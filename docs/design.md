@@ -214,6 +214,41 @@ What an agent can still do, because a rollback doesn't undo it or it isn't a wri
 
 So the login of agents should only be able to read. That also keeps them away from the user's sessions.
 
+### MySQL and MariaDB
+
+`crates/mysql` serves both, for MySQL 8 and MariaDB 10.4 or later. The kind is `mysql` for both.
+
+- The driver speaks the protocol itself. `mysql_async` always tells the server that a text may hold several statements and that it may ask for files of this computer. The driver says neither, so the server refuses a second statement, and a server that asks for a file all the same gets nothing and loses the connection. `call` needs the flag for several results. Only the first one is shown, with a notice about the others.
+- Values are the text that the server sends, which is what `mysql` prints. Columns of bytes, `bit` and geometry are hexadecimal, as with `mysql --binary-as-hex`.
+- A MySQL database is a schema. `database` of the profile may be left out. A `host` that begins with `/` is a Unix socket; `localhost` is TCP, unlike in `mysql`.
+- `prefer`, `require`, `verify-ca` and `verify-full` mean what they mean for PostgreSQL, checked by the same code. The certificate that MySQL makes for itself names no host, so it passes `verify-ca` with its `ca-file` and not `verify-full`.
+- Sign-in works with `caching_sha2_password` and `mysql_native_password`. A server that asks for any other way gets nothing. Until it remembers a password, `caching_sha2_password` needs the password itself. It only goes over TLS or a Unix socket: the other way, asking the server for its public key, would let somebody in between send their own. With `prefer` and `require` nobody checks who is at the other end of the TLS, so somebody in between can get the password, as with `mysql`. `verify-ca` and `verify-full` prevent that.
+- A request to cancel is `kill query` from a second connection, which signs in again. The server forgets the mark with the next command, so it can't hit a later statement. An interrupted `sleep` ends as if nothing had happened, so a statement that was asked to stop and may not write is reported as cancelled.
+- At the limit of rows a read is stopped the same way, after up to 2,000 more rows have been read and thrown away. In an open transaction this undoes nothing: an interrupted statement is rolled back alone.
+- An error says nothing about the transaction, so the driver asks with a ping afterwards. There is no failed state.
+- A statement that leaves another character set behind, such as `set names latin1`, is undone with a warning.
+- A syntax error only quotes what follows it. The position is found from that.
+- The catalog comes from `information_schema`. Without the `trigger` right there are no triggers in it, and without rights on routines no functions and procedures; `missing` says so. Definitions come from `show create`. An index is shown as the `alter table` that adds it.
+
+A read-only transaction of these servers is easy to leave: a procedure can `start transaction read write`, `set session transaction read write; commit` inside of one does the same, MariaDB runs whole blocks and `set statement ... for` as one statement, and `create` commits first. So **agents only run statements with a login that can do nothing but read**: `usage`, `select`, `show view`, `show databases` and `show_routine`. Every other privilege, on any object, also through a role or `public`, and the right to pass one on, refuses the login. A list of what is allowed, because there are dozens of rights and more with every version. The usual user of an application has too many, and agents need a login of their own:
+
+```sql
+create user 'querent_agent'@'%' identified by '...';
+grant select, show view on your_database.* to 'querent_agent'@'%';
+```
+
+The rights are read before every statement, with all roles switched on. The statement runs after `set session transaction read only` and `start transaction read only`, with `max_execution_time` (MariaDB: `max_statement_time`) as a second limit, and then the connection is reset, which rolls back and releases locks, variables, temporary tables and prepared statements. As a second line, agents can only run statements that begin with a usual word, as described below for read-only connections.
+
+What an agent can still do:
+
+- End other sessions of its own database user with `kill`, also the user's if there is no login of their own for agents. The driver refuses it by its first word, which prevents accidents only.
+- Take named locks and keep a query busy until its time is up. MySQL only applies `max_execution_time` to `select`, so if the engine dies, anything else goes on until the server notices.
+- Use rights that `show grants` doesn't list, such as those that old installations give everybody on databases named `test`. The read-only transaction still holds there.
+- Whatever a loadable function does that the administrator has installed, such as one that runs programs. No right controls who may call it.
+- Read all that `select` covers, which includes what other users run if it has `select` on `performance_schema` or `*.*`, and password hashes with `select` on `mysql`.
+
+With `access = "read-only"` the user's statements also run in a read-only transaction, which is committed. Since that doesn't hold what can leave it, only statements that begin with a usual word run there (`select`, `show`, `set`, `explain` and so on, not `call`, `prepare` or MariaDB's blocks), and a read-write transaction that shows up is rolled back. It is no protection against a login with the `file` right, which can still write files of the server with `select ... into outfile`, and it doesn't stop what `kill` or `flush` do. For that, the login itself has to be limited.
+
 ## Catalog
 
 The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables. The default schemas include those that the database searches without being told, such as `pg_catalog`, which PostgreSQL searches first. The first one is therefore not always where a new table goes.
@@ -318,4 +353,4 @@ So the recognition is a help against accidents, not a wall. What protects even w
 ## Testing
 
 - The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker. An engine that runs with `QUERENT_DEMO=1` has the connection `demo`. With `QUERENT_DEMO=test` it also has `test-postgres`, and later one for each of the other test databases.
-- Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, Redis 63799, Oracle 15219. The user, password and database are all `querent`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.
+- Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, MariaDB 33079, Redis 63799, Oracle 15219. The user, password and database are all `querent`. `scripts/check.sh` doesn't need MariaDB; the tests of `querent-mysql` run against it with `QUERENT_TEST_MYSQL_PORT=33079`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.

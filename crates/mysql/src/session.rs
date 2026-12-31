@@ -3,7 +3,8 @@
 //!
 //! In a session for an agent, the login must be able to do nothing but read, see `grants`.
 //! Every statement then runs between `start transaction read only` and `rollback`, and the
-//! connection is reset afterwards, which releases locks and forgets variables.
+//! connection is reset afterwards, which releases locks and forgets variables. As a second
+//! line, only statements that begin with a usual word run.
 //!
 //! In a session of the user with `access = "read-only"`, a statement outside of a transaction
 //! runs in the same way, but with a commit, and without the reset. Statements that can leave the
@@ -393,7 +394,8 @@ fn refuse_for_agents(words: &[&str]) -> Result<(), Error> {
              read-only transaction that is rolled back"
         }
         Some(&"kill") => "agents can only read, and `kill` ends what others are doing",
-        _ => return Ok(()),
+        // The login can't write anyway. This also holds for what `show grants` doesn't list.
+        _ => return refuse_for_read_only(words),
     };
     Err(Error::new(ErrorKind::ReadOnly, message))
 }
@@ -402,7 +404,7 @@ fn refuse_for_agents(words: &[&str]) -> Result<(), Error> {
 /// allowed, because MariaDB runs whole programs as one statement, which can begin with `if`,
 /// `while` or a label.
 fn refuse_for_read_only(words: &[&str]) -> Result<(), Error> {
-    const ALLOWED: [&str; 27] = [
+    const ALLOWED: [&str; 30] = [
         "select",
         "with",
         "values",
@@ -430,6 +432,9 @@ fn refuse_for_read_only(words: &[&str]) -> Result<(), Error> {
         "do",
         "help",
         "kill",
+        "handler",
+        "check",
+        "checksum",
     ];
     let first = words.first().copied().unwrap_or_default();
     let second = words.get(1).copied();
@@ -445,7 +450,7 @@ fn refuse_for_read_only(words: &[&str]) -> Result<(), Error> {
     }
     Err(Error::new(
         ErrorKind::ReadOnly,
-        "this connection is read-only, and a statement like this one could write all the same",
+        "only reading is allowed here, and a statement like this one could write all the same",
     )
     .hint("Start it with the word that says what it does, such as `select` or `show`."))
 }
