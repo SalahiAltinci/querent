@@ -2,7 +2,10 @@
 //! and let new files be writable for it (umask 002), which then means nothing. OpenSSH on Debian
 //! and Ubuntu looks at its own files in the same way.
 
-use std::fs;
+use std::{
+    ffi::{CStr, c_char},
+    fs,
+};
 
 /// What is unclear counts as somebody else.
 pub fn is_private(group: u32, user: u32) -> bool {
@@ -12,13 +15,63 @@ pub fn is_private(group: u32, user: u32) -> bool {
             fs::read_to_string("/etc/passwd"),
             fs::read_to_string("/etc/group"),
         ) {
-            (Ok(users), Ok(groups)) => has_only(group, user, &users, &groups),
+            (Ok(users), Ok(groups)) => {
+                let system = known_to_system(group);
+                both_have_only(group, user, &users, &groups, system.as_deref())
+            }
             _ => false,
         }
 }
 
-/// `users` and `groups` are the texts of `/etc/passwd` and `/etc/group`. Groups of a directory
-/// service such as LDAP aren't there, and nobody can tell who else is in one.
+/// The files and the system have to agree.
+fn both_have_only(group: u32, user: u32, users: &str, groups: &str, system: Option<&str>) -> bool {
+    has_only(group, user, users, groups)
+        && system.is_some_and(|line| has_only(group, user, users, line))
+}
+
+/// The group as a line of `/etc/group`, but from the system, which also asks a directory service
+/// such as LDAP: that can add members to a group of the files. A program with musl reads only
+/// the file. Users whose main group this is, but only in the directory, stay unknown.
+fn known_to_system(group: u32) -> Option<String> {
+    let mut buffer = vec![0_u8; 4096];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut found = std::ptr::null_mut();
+        // SAFETY: all pointers are valid, and the buffer has the length that is given.
+        let result = unsafe {
+            libc::getgrgid_r(
+                group,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if result == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 4, 0);
+            continue;
+        }
+        if result != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: the call has worked, so `found` points to the filled entry. Its texts end with a
+        // zero byte and its list of members with a null pointer, all of them in the buffer.
+        return unsafe {
+            let text = |start: *const c_char| CStr::from_ptr(start).to_str().ok();
+            let mut line = format!("{}:x:{group}:", text((*found).gr_name)?);
+            let mut member = (*found).gr_mem;
+            // macOS doesn't align the list.
+            while !member.read_unaligned().is_null() {
+                line += text(member.read_unaligned())?;
+                line.push(',');
+                member = member.add(1);
+            }
+            Some(line)
+        };
+    }
+}
+
+/// `users` and `groups` are the texts of `/etc/passwd` and `/etc/group`.
 fn has_only(group: u32, user: u32, users: &str, groups: &str) -> bool {
     let id = |field: Option<&&str>| field.and_then(|field| field.parse::<u32>().ok());
     // name:password:id:group:...
@@ -77,6 +130,26 @@ mod tests {
         let more = format!("{USERS}mallory:x:1003:1000::/:/bin/sh\n");
         assert!(!has_only(1000, 1000, &more, GROUPS));
         assert!(!has_only(1000, 1000, "", ""));
+    }
+
+    #[test]
+    fn a_member_that_only_a_directory_service_knows_counts() {
+        let private = |system| both_have_only(1000, 1000, USERS, GROUPS, system);
+        assert!(private(Some("ada:x:1000:")));
+        assert!(private(Some("ada:x:1000:ada,")));
+        assert!(!private(Some("ada:x:1000:ada,zoe,")));
+        assert!(!private(None));
+    }
+
+    #[test]
+    fn the_system_names_the_members_of_a_group() {
+        // `daemon` has members on macOS, and at least a name everywhere.
+        let line = known_to_system(1).unwrap();
+        assert!(line.starts_with("daemon:x:1:"), "{line}");
+        if cfg!(target_os = "macos") {
+            assert!(line.contains("root,"), "{line}");
+        }
+        assert_eq!(known_to_system(3_999_999_999), None);
     }
 
     #[cfg(target_os = "macos")]
