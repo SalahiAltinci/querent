@@ -1,0 +1,30 @@
+[package]
+name = "querent-oracle"
+description = "Oracle driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+cbc.workspace = true
+libc.workspace = true
+md-5.workspace = true
+querent-core.workspace = true
+querent-tls.workspace = true
+ring.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

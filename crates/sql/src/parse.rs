@@ -97,6 +97,8 @@ pub(crate) struct ColumnRef {
     pub outputs: OutputNames,
     /// There is nothing else in the expression, except for parentheses.
     pub alone: bool,
+    /// Columns are rare or impossible here, as in `table(a)` or `fetch first a rows`.
+    pub rare: bool,
 }
 
 /// Where the names of the outputs count too, besides those of the columns. Each database has
@@ -375,6 +377,8 @@ struct Mode {
     outputs: OutputNames,
     /// Directly among the outputs of a query, where a name can follow without `as`.
     label: bool,
+    /// See [`ColumnRef::rare`].
+    rare: bool,
 }
 
 /// Which clauses of a query to read.
@@ -2554,6 +2558,7 @@ impl Parser<'_> {
         Mode {
             visible: 0..self.parsed.scopes[scope].sources.len(),
             sure: false,
+            rare: true,
             ..self.mode(scope, Clause::Other)
         }
     }
@@ -2977,6 +2982,7 @@ impl Parser<'_> {
             from: false,
             outputs: OutputNames::No,
             label: false,
+            rare: clause == Clause::Limit,
         }
     }
 
@@ -3789,6 +3795,7 @@ impl Parser<'_> {
             visible: mode.visible.clone(),
             outputs: mode.outputs,
             alone: false,
+            rare: mode.rare,
         });
         Operand::Column(Some(self.parsed.columns.len() - 1))
     }

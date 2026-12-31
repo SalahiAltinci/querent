@@ -3,7 +3,9 @@
 
 mod common;
 
-use querent_core::DatabaseKind;
+use std::sync::Arc;
+
+use querent_core::{DatabaseKind, catalog::Routine};
 use querent_sql::{Completions, Dialect, Index, ItemKind, complete};
 
 fn at_cursor(marked: &str, dialect: Dialect, index: Option<&Index>) -> Completions {
@@ -640,4 +642,30 @@ fn without_a_catalog_there_is_what_the_statement_says() {
         Some("a")
     );
     assert_eq!(first("select * from |"), None);
+}
+
+/// `kit.f`, and next to it a function of the same name outside of the package.
+#[test]
+fn members_of_a_package_come_behind_its_name() {
+    let mut catalog = common::catalog(
+        "create table ORDERS (ID int)",
+        DatabaseKind::Oracle,
+        &["SHOP"],
+    );
+    for (package, name) in [(Some("KIT"), "PRICE"), (Some("KIT"), "Odd"), (None, "TAX")] {
+        catalog.schemas[0].routines.push(Routine {
+            name: name.to_owned(),
+            package: package.map(str::to_owned),
+            ..Routine::default()
+        });
+    }
+    let oracle = Index::new(Arc::new(catalog), DatabaseKind::Oracle).unwrap();
+    let cases: &[(&str, &[&str])] = &[
+        ("select kit.| from orders", &["price", "\"Odd\""]),
+        ("select shop.kit.| from orders", &["price", "\"Odd\""]),
+        ("select shop.| from orders", &["tax"]),
+        ("select pric| from orders", &["kit.price"]),
+        ("select kit| from orders", &["kit.price", "kit.\"Odd\""]),
+    ];
+    expect(cases, Dialect::Oracle, &oracle);
 }

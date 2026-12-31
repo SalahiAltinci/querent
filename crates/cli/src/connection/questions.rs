@@ -47,7 +47,7 @@ pub fn name_of<T: PartialEq>(names: &[(&'static str, T)], value: T) -> &'static 
 }
 
 /// Asks for a new connection, or for what to change in an old one. Values that have no
-/// question, such as `options`, stay as they are.
+/// question, such as most `options`, stay as they are.
 pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
     note!("Enter takes the value in brackets, `-` stands for no value, Ctrl-C ends this.");
     let mut new = old.cloned().unwrap_or_else(|| Profile {
@@ -115,6 +115,26 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
     Ok(new)
 }
 
+fn ask_database(new: &mut Profile) -> Result<(), Failure> {
+    let old = new.database.as_deref();
+    match new.kind {
+        DatabaseKind::Redis => new.database = ask_database_number(old)?,
+        DatabaseKind::Oracle => {
+            let label = "Service name of the database, or `-` for one that has a SID";
+            new.database = ask_text(label, old, Needed::No, anything)?;
+            // Only one of the two can name the database.
+            let sid = new.options.remove("sid");
+            if new.database.is_none()
+                && let Some(sid) = ask_text("SID", sid.as_deref(), Needed::Yes, anything)?
+            {
+                new.options.insert("sid".to_owned(), sid);
+            }
+        }
+        _ => new.database = ask_text("Name of the database", old, Needed::No, anything)?,
+    }
+    Ok(())
+}
+
 fn ask_server(new: &mut Profile) -> Result<(), Failure> {
     let old = new.clone();
     ask_ssh(new)?;
@@ -135,12 +155,7 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
     };
     new.host = ask_text(label, new.host.as_deref(), Needed::Yes, check_host)?;
     new.port = ask_port(new.port, new.kind.default_port())?;
-    new.database = if new.kind == DatabaseKind::Redis {
-        ask_database_number(new.database.as_deref())?
-    } else {
-        let database = new.database.as_deref();
-        ask_text("Name of the database", database, Needed::No, anything)?
-    };
+    ask_database(new)?;
     new.user = ask_text("User", new.user.as_deref(), Needed::No, anything)?;
     let place = place(new);
     new.password = ask_password(new.user.as_deref(), &place, new.password.take())?;

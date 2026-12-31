@@ -21,7 +21,7 @@ mod unlimited;
 mod words;
 mod write;
 
-pub use classify::classify;
+pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
