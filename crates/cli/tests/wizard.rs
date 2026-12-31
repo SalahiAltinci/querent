@@ -1001,3 +1001,100 @@ fn a_failed_test_of_a_change_offers_to_put_the_old_values_back() {
     let text = finish(terminal, 100);
     assert!(text.contains("Connected to `shop`"), "{text}");
 }
+
+/// Whatever refuses a line, and whatever is printed about it: what was typed is blanked first.
+#[test]
+fn a_refused_line_is_blanked_before_anything_is_said_about_it() {
+    let home = Home::new("");
+    let file = home.path("x.db").display().to_string();
+    fs::write(&file, "").unwrap();
+    good(&home.add(
+        "old",
+        &format!("kind = \"sqlite\"\ndatabase = \"{file}\"\noptions = {{ x = \"y\" }}"),
+    ));
+    // Each command, the answers up to the question, the question, and what is typed there.
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str, &'a [u8]);
+    const PASTED: &[u8] = b"postgres://app:Hunter2x\r";
+    const BROKEN: &[u8] = b"postgres://app:Hunter2x\rzz@db/shop\r";
+    const NOT_UTF8: &[u8] = b"postgres://app:\xfcHunter2x\r";
+    const SERVER: [(&str, &str); 2] = [("Database (", ""), ("SSH server", "")];
+    let add: &[&str] = &["connection", "add", "new"];
+    let edit: &[&str] = &["connection", "edit", "old"];
+    let cases: [Case<'_>; 12] = [
+        (edit, &[], "Is all of this right?", PASTED),
+        (edit, &[], "Is all of this right?", BROKEN),
+        (edit, &[], "Is all of this right?", NOT_UTF8),
+        (add, &[], "Database (", BROKEN),
+        (add, &[], "Database (", NOT_UTF8),
+        (add, &SERVER, "Host", BROKEN),
+        (add, &SERVER, "Host", NOT_UTF8),
+        (
+            add,
+            &[("Database (", ""), ("SSH server", ""), ("Host", "")],
+            "Port",
+            PASTED,
+        ),
+        (add, &[("Database (", "")], "SSH server", PASTED),
+        (add, &[("Database (", "sqlite")], "File", NOT_UTF8),
+        (
+            add,
+            &[("Database (", "sqlite"), ("File", &file)],
+            "Your own",
+            PASTED,
+        ),
+        (
+            add,
+            &[
+                ("Database (", "sqlite"),
+                ("File", &file),
+                ("Your own", ""),
+                ("AI agents see", ""),
+                ("Production", ""),
+            ],
+            "Test it now?",
+            BROKEN,
+        ),
+    ];
+    for (command, before, question, keys) in cases {
+        let mut terminal = Terminal::sized(home.command(command), 100);
+        answer(&mut terminal, before);
+        press(&mut terminal, question, keys);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        terminal.press(ESC);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        terminal.press(ESC);
+        let (_, seen) = terminal.end();
+        let text = screen(&seen, 100).text;
+        let typed = String::from_utf8_lossy(keys);
+        for part in ["Hunter", "zz@"] {
+            assert!(!text.contains(part), "{question} {typed:?}\n{text}");
+        }
+        // The one connection that was added has been removed for the next round.
+        home.run(&["connection", "remove", "new", "--yes"]);
+    }
+}
+
+/// A whole address is no user name, and no name of anything else.
+#[test]
+fn an_address_is_refused_where_one_value_is_asked_for() {
+    let home = Home::new("");
+    let mut terminal = add(&home, "shop", 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("SSH server", ""),
+            ("Host", "db"),
+            ("Port", ""),
+            ("Name of the database", "postgres://app:Hunter2x"),
+            ("whole address", "shop"),
+            ("User", "postgres://app@db/shop"),
+            ("whole address", "app"),
+        ],
+    );
+    press(&mut terminal, "Password", ESC);
+    let (_, seen) = terminal.end();
+    let text = screen(&seen, 100).text;
+    assert!(!text.contains("Hunter"), "{text}");
+    assert!(!text.contains("app@db"), "{text}");
+}

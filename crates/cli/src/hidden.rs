@@ -15,7 +15,7 @@ use std::{
 use libc::{c_int, sigaction, termios};
 use querent_core::Secret;
 
-use crate::terminal::{NOT_UTF8, end_of_input};
+use crate::terminal::{self, NOT_UTF8, end_of_input};
 
 /// Bracketed paste: the terminal then says where a pasted text begins and ends, so that its line
 /// breaks don't answer questions.
@@ -108,6 +108,7 @@ impl Hidden {
     }
 
     fn ask_once(&mut self, question: &str) -> io::Result<Secret> {
+        terminal::blank_now();
         self.hide()?;
         self.terminal.write_all(question.as_bytes())?;
         let config = rpassword::ConfigBuilder::new()
@@ -146,6 +147,7 @@ impl Hidden {
     }
 
     pub fn say(&mut self, line: &str) -> io::Result<()> {
+        terminal::blank_now();
         writeln!(self.terminal, "{line}")
     }
 

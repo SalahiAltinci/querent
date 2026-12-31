@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use super::address;
 use crate::{
     hidden::Hidden,
-    terminal::{end_of_input, note_wrapped, printable, width, wrap_label},
+    terminal::{self, end_of_input, note_wrapped, printable, width, wrap_label},
 };
 
 /// The room that an answer needs next to its question, or it goes into the line below: a free
@@ -24,22 +24,33 @@ const ESCAPE: i32 = 100;
 /// How long a pasted text can pause.
 const PASTE: i32 = 2000;
 
-/// What the person did instead of, or with, an answer.
-pub enum Reply {
-    /// The line, when Enter was pressed.
-    Line(Zeroizing<String>),
+/// What the person did at a question.
+pub enum Reply<T> {
+    /// What their line was taken for.
+    Answer(T),
     /// Up: the question before, please.
     Back,
     /// Esc or Ctrl-C.
     Leave,
 }
 
+/// How a line that was being typed has ended.
+enum Entered {
+    /// With Enter. `is_text` is false for bytes that are no UTF-8.
+    Line {
+        text: Zeroizing<String>,
+        is_text: bool,
+    },
+    Back,
+    Leave,
+}
+
+const LEFT_OUT: &str = "  the rest of what came with it was left out";
+
 /// Holds the terminal from the first question to the last, so that nothing that is typed ahead
 /// gets lost or shown.
 pub struct Console {
     terminal: Hidden,
-    /// The line that was typed last, for blanking it when it is refused.
-    last: Option<Typed>,
     /// Between the two sequences around what is pasted.
     is_pasting: bool,
 }
@@ -75,6 +86,13 @@ fn blank_above(last: &Typed) -> io::Result<()> {
     let (part, _) = window(&chars, 0, room(now, &last.prefix));
     let mut out = io::stderr();
     writeln!(out, "\r\x1b[{rows}A\x1b[J{}{part}", last.prefix)
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        // Also when an error ends the questions.
+        terminal::blank_now();
+    }
 }
 
 /// The line that is being typed.
@@ -312,76 +330,107 @@ impl Console {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             terminal: Hidden::for_editing()?,
-            last: None,
             is_pasting: false,
         })
     }
 
-    /// Says why the line that was just typed can't be taken, and blanks what of it could be a
-    /// part of a password.
-    pub fn refuse(&mut self, problem: &str) {
-        if let Some(last) = self.last.take() {
-            // There is nothing to do when the terminal is gone.
-            let _ = blank_above(&last);
-        }
-        say(&format!("  {problem}"));
-    }
-
-    /// Asks for one line. `mask` changes what stays on the screen afterwards.
-    pub fn ask(&mut self, label: &str, mask: impl Fn(&str) -> Option<String>) -> io::Result<Reply> {
-        self.line(label, ROOM, &mask)
+    /// Asks until `judge` takes the line, and returns what it makes of it. `mask` changes what
+    /// stays on the screen. `judge` only looks, and whatever is to be said about an answer is said
+    /// afterwards.
+    pub fn ask<T>(
+        &mut self,
+        label: &str,
+        mask: impl Fn(&str) -> Option<String>,
+        judge: impl FnMut(&str) -> Result<T, String>,
+    ) -> io::Result<Reply<T>> {
+        self.judged(label, ROOM, &mask, judge)
     }
 
     /// Asks for one of a few short answers.
-    pub fn ask_short(&mut self, label: &str) -> io::Result<Reply> {
-        self.line(label, SHORT, &|_| None)
+    pub fn ask_short<T>(
+        &mut self,
+        label: &str,
+        judge: impl FnMut(&str) -> Result<T, String>,
+    ) -> io::Result<Reply<T>> {
+        self.judged(label, SHORT, &|_| None, judge)
     }
 
     /// Asks for one line without showing what is typed.
-    pub fn ask_secret(&mut self, label: &str) -> io::Result<Reply> {
-        self.line(label, HIDDEN, &|_| None)
+    pub fn ask_secret(&mut self, label: &str) -> io::Result<Reply<Zeroizing<String>>> {
+        let taken = |line: &str| Ok(Zeroizing::new(line.to_owned()));
+        self.judged(label, HIDDEN, &|_| None, taken)
+    }
+
+    /// The one place where a typed line is taken. Until then it counts as refused, and is blanked
+    /// before anything else is printed, so that nobody has to remember to do that.
+    fn judged<T>(
+        &mut self,
+        label: &str,
+        needed: usize,
+        mask: &dyn Fn(&str) -> Option<String>,
+        mut judge: impl FnMut(&str) -> Result<T, String>,
+    ) -> io::Result<Reply<T>> {
+        loop {
+            let (text, is_text) = match self.line(label, needed, mask)? {
+                Entered::Line { text, is_text } => (text, is_text),
+                Entered::Back => return Ok(Reply::Back),
+                Entered::Leave => return Ok(Reply::Leave),
+            };
+            let judged = match is_text {
+                true => judge(&text),
+                false => Err("this is not UTF-8 text, please type it again".to_owned()),
+            };
+            if judged.is_ok() {
+                terminal::keep_line();
+            }
+            // Without bracketed paste, the rest of a pasted text that was broken into lines is
+            // not taken as the answers to the next questions.
+            let is_address = needed != HIDDEN && address::is_address(text.trim());
+            let is_cut = (is_address || judged.is_err()) && self.drop_typed_ahead()?;
+            let problem = match judged {
+                Ok(value) => {
+                    if is_cut {
+                        say(LEFT_OUT);
+                    }
+                    return Ok(Reply::Answer(value));
+                }
+                Err(problem) => problem,
+            };
+            say(&format!("  {problem}"));
+            if is_cut {
+                say(LEFT_OUT);
+            }
+        }
     }
 
     /// Asks a question that takes yes or no. `None` for Up, and `Some(None)` for leaving.
     pub fn confirm(&mut self, question: &str, is_yes: bool) -> io::Result<Option<Option<bool>>> {
         let choices = if is_yes { "[Y/n]" } else { "[y/N]" };
-        loop {
-            let answer = match self.ask_short(&format!("{question} {choices}"))? {
-                Reply::Line(answer) => answer,
-                Reply::Back => return Ok(None),
-                Reply::Leave => return Ok(Some(None)),
-            };
-            match answer.trim().to_ascii_lowercase().as_str() {
-                "" => return Ok(Some(Some(is_yes))),
-                "y" | "yes" => return Ok(Some(Some(true))),
-                "n" | "no" => return Ok(Some(Some(false))),
-                _ => say("  please answer with yes or no"),
-            }
-        }
+        let judge = |answer: &str| match answer.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(is_yes),
+            "y" | "yes" => Ok(true),
+            "n" | "no" => Ok(false),
+            _ => Err("please answer with yes or no".to_owned()),
+        };
+        Ok(
+            match self.ask_short(&format!("{question} {choices}"), judge)? {
+                Reply::Answer(answer) => Some(Some(answer)),
+                Reply::Back => None,
+                Reply::Leave => Some(None),
+            },
+        )
     }
 
-    /// Asks until the line is a text.
+    /// Reads one line. It stays on the screen only if `terminal::keep_line` is called before
+    /// anything else is printed.
     fn line(
         &mut self,
         label: &str,
         needed: usize,
         mask: &dyn Fn(&str) -> Option<String>,
-    ) -> io::Result<Reply> {
-        loop {
-            if let Some(reply) = self.line_once(label, needed, mask)? {
-                return Ok(reply);
-            }
-            say("  this is not UTF-8 text, please type it again");
-        }
-    }
-
-    /// `None` when what was typed is no text.
-    fn line_once(
-        &mut self,
-        label: &str,
-        needed: usize,
-        mask: &dyn Fn(&str) -> Option<String>,
-    ) -> io::Result<Option<Reply>> {
+    ) -> io::Result<Entered> {
+        // A question is output too.
+        terminal::blank_now();
         let shown = needed != HIDDEN;
         let width = width();
         let mut out = io::stderr();
@@ -425,19 +474,32 @@ impl Console {
             shown,
             out: &mut out,
         };
-        let mut is_invalid = false;
+        let mut is_text = true;
         let mut typed = Zeroizing::new(String::new());
-        let reply = loop {
-            match self.key()? {
+        let entered = loop {
+            let key = match self.key() {
+                Ok(key) => key,
+                // What is half typed goes too, before the error is printed.
+                Err(error) => {
+                    let text: Zeroizing<String> = Zeroizing::new(line.text.iter().collect());
+                    line.end_with(blanked(&text).filter(|_| shown))?;
+                    writeln!(line.out)?;
+                    return Err(error);
+                }
+            };
+            match key {
                 Key::Char(c) => line.insert(c)?,
                 Key::Invalid => {
-                    is_invalid = true;
+                    is_text = false;
                     line.insert(char::REPLACEMENT_CHARACTER)?;
                 }
                 Key::Enter => {
                     typed = Zeroizing::new(line.text.iter().collect());
                     line.end_with(mask(&typed))?;
-                    break Reply::Line(typed.clone());
+                    break Entered::Line {
+                        text: typed.clone(),
+                        is_text,
+                    };
                 }
                 Key::Backspace if line.cursor > 0 => {
                     line.remove(line.before_cursor(), line.cursor)?;
@@ -467,8 +529,8 @@ impl Console {
                         key => {
                             line.end_with(blanked(&text).filter(|_| shown))?;
                             break match key {
-                                Key::Up => Reply::Back,
-                                _ => Reply::Leave,
+                                Key::Up => Entered::Back,
+                                _ => Entered::Leave,
                             };
                         }
                     }
@@ -476,24 +538,18 @@ impl Console {
                 _ => {}
             }
         };
-        self.last = (shown && matches!(reply, Reply::Line(_))).then(|| Typed {
+        let typed = (shown && matches!(entered, Entered::Line { .. })).then(|| Typed {
             prefix: line.prefix.clone(),
             text: typed.clone(),
             part: line.part.clone(),
             width: line.width,
         });
         writeln!(out)?;
-        // Without bracketed paste, the rest of a pasted text that was broken into lines is not
-        // taken as the answers to the next questions.
-        if shown && address::is_address(typed.trim()) && self.drop_typed_ahead()? {
-            say("  the rest of what came with it was left out");
-            self.last = None;
+        if let Some(typed) = typed {
+            // There is nothing to do when the terminal is gone.
+            terminal::blank_before_output(move || drop(blank_above(&typed)));
         }
-        if is_invalid && matches!(reply, Reply::Line(_)) {
-            self.last = None;
-            return Ok(None);
-        }
-        Ok(Some(reply))
+        Ok(entered)
     }
 
     /// Reads away what has arrived already. Returns whether there was something.

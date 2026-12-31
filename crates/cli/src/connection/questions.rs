@@ -80,23 +80,26 @@ impl From<io::Error> for Stop {
 
 pub type Asked<T> = Result<T, Stop>;
 
-fn line(reply: Reply) -> Asked<zeroize::Zeroizing<String>> {
+fn asked<T>(reply: Reply<T>) -> Asked<T> {
     match reply {
-        Reply::Line(line) => Ok(line),
+        Reply::Answer(answer) => Ok(answer),
         Reply::Back => Err(Stop::Back),
         Reply::Leave => Err(Stop::Leave),
     }
 }
 
-/// Asks one question and returns the line without the blanks around it.
-pub fn answer(console: &mut Console, label: &str) -> Asked<String> {
-    let line = line(console.ask(label, address::mask)?)?;
-    Ok(line.trim().to_owned())
+/// Asks one question until `judge` takes the line, which it gets without the blanks around it.
+pub fn answer<T>(
+    console: &mut Console,
+    label: &str,
+    mut judge: impl FnMut(&str) -> Result<T, String>,
+) -> Asked<T> {
+    asked(console.ask(label, address::mask, |line| judge(line.trim()))?)
 }
 
 /// Asks for something that is not shown.
 pub fn secret(console: &mut Console, label: &str) -> Asked<Secret> {
-    let line = line(console.ask_secret(label)?)?;
+    let line = asked(console.ask_secret(label)?)?;
     Ok(Secret::new(line.to_string()))
 }
 
@@ -108,6 +111,8 @@ pub enum Needed {
 
 const SECRET_HERE: &str = "this looks like it holds a password, which has no place here. \
      Leave it out, it has a question of its own";
+const ADDRESS_HERE: &str = "this looks like a whole address, which the question for the \
+     database or the host takes. Only one value goes here";
 
 /// Enter takes the old value, `-` none.
 pub fn text(
@@ -129,28 +134,26 @@ fn line_of_text(
     check: impl Fn(&str) -> Result<(), String>,
     holds_no_path: bool,
 ) -> Asked<Option<String>> {
-    loop {
-        let shown = old.map(|old| format!(" [{}]", in_brackets(old)));
-        let answer = answer(console, &format!("{label}{}", shown.unwrap_or_default()))?;
-        let value = match &*answer {
+    let shown = old.map(|old| format!(" [{}]", in_brackets(old)));
+    let label = format!("{label}{}", shown.unwrap_or_default());
+    answer(console, &label, |answer| {
+        let value = match answer {
             "" => old,
             "-" => None,
             answer => Some(answer),
         };
         // A value that Enter keeps is not one that somebody has just typed.
-        let typed = (!matches!(&*answer, "" | "-")).then_some(&*answer);
-        let problem = problem_of(value, needed, &check).and_then(|()| {
-            match typed.and_then(address::mask) {
-                // It would be on the screen, and in the file, where nothing hides it.
-                Some(_) if holds_no_path => Err(SECRET_HERE.to_owned()),
-                _ => Ok(()),
-            }
-        });
-        match problem {
-            Ok(()) => return Ok(value.map(ToOwned::to_owned)),
-            Err(problem) => console.refuse(&problem),
+        let typed = Some(answer).filter(|answer| !matches!(*answer, "" | "-"));
+        if typed.is_some_and(|typed| typed.contains("://")) {
+            return Err(ADDRESS_HERE.to_owned());
         }
-    }
+        problem_of(value, needed, &check)?;
+        // It would be on the screen, and in the file, where nothing hides it.
+        if holds_no_path && typed.and_then(address::mask).is_some() {
+            return Err(SECRET_HERE.to_owned());
+        }
+        Ok(value.map(ToOwned::to_owned))
+    })
 }
 
 /// An old value can be wrong too, in a file that was made by hand.
@@ -190,18 +193,16 @@ pub fn choose<T: Copy + PartialEq>(
     old: T,
 ) -> Asked<T> {
     let all = choices(names);
-    loop {
-        let old_name = name_of(names, old);
-        let answer = line(console.ask_short(&format!("{label} ({all}) [{old_name}]"))?)?;
-        let answer = answer.trim();
-        if answer.is_empty() {
-            return Ok(old);
-        }
-        match matching(names, answer) {
-            Some(value) => return Ok(value),
-            None => console.refuse(&format!("please answer with one of: {all}")),
-        }
-    }
+    let old_name = name_of(names, old);
+    asked(console.ask_short(
+        &format!("{label} ({all}) [{old_name}]"),
+        |answer| match answer.trim() {
+            "" => Ok(old),
+            answer => {
+                matching(names, answer).ok_or_else(|| format!("please answer with one of: {all}"))
+            }
+        },
+    )?)
 }
 
 fn anything(_: &str) -> Result<(), String> {
@@ -458,66 +459,49 @@ impl Wizard<'_> {
     }
 
     fn kind(&mut self) -> Asked<()> {
-        loop {
-            let old = self.new.kind;
-            let label = format!(
-                "Database ({}) or a whole address [{}]",
-                choices(&KINDS),
-                name_of(&KINDS, old)
-            );
-            let answer = answer(self.console, &label)?;
+        let old = self.new.kind;
+        let label = format!(
+            "Database ({}) or a whole address [{}]",
+            choices(&KINDS),
+            name_of(&KINDS, old)
+        );
+        let all: Vec<(&str, DatabaseKind)> = KINDS.iter().chain(&MORE_KINDS).copied().collect();
+        let taken = answer(self.console, &label, |answer| {
             if answer.is_empty() {
-                return Ok(());
+                return Ok(Named::Nothing);
             }
-            if address::is_address(&answer) {
-                match self.address(&answer) {
-                    Ok(()) => return Ok(()),
-                    Err(problem) => self.console.refuse(&problem),
-                }
-                continue;
+            if address::is_address(answer) {
+                return read_address(answer, old).map(Named::Address);
             }
-            let all: Vec<(&str, DatabaseKind)> = KINDS.iter().chain(&MORE_KINDS).copied().collect();
-            match matching(&all, &answer) {
-                Some(kind) => {
-                    // What an address has answered for another kind may not hold here.
-                    if kind != old {
-                        self.given.clear();
-                    }
-                    self.set_kind(kind);
-                    return Ok(());
-                }
-                None => self.console.refuse(&format!(
+            matching(&all, answer).map(Named::Kind).ok_or_else(|| {
+                format!(
                     "please answer with one of: {}, or an address such as \
                      postgres://user@host/database",
                     choices(&KINDS)
-                )),
+                )
+            })
+        })?;
+        match taken {
+            Named::Nothing | Named::Value(_) => {}
+            Named::Address(found) => self.address(found),
+            Named::Kind(kind) => {
+                // What an address has answered for another kind may not hold here.
+                if kind != old {
+                    self.given.clear();
+                }
+                self.set_kind(kind);
             }
         }
+        Ok(())
     }
 
     /// Takes what an address says, and tells what was understood.
-    fn address(&mut self, text: &str) -> Result<(), String> {
-        let mut found = address::parse(text)?;
-        if let Some(host) = &found.host {
-            check_host(host)?;
-            if host.starts_with('/') {
-                return Err("the host in an address is no path".to_owned());
-            }
-        }
-        let kind = found.kind.unwrap_or(self.new.kind);
-        if kind == DatabaseKind::Sqlite && found.host.is_some() {
-            return Err("a SQLite database is a file, so it has a path and no host".to_owned());
-        }
-        if let Some(path) = found.database.take_if(|_| kind == DatabaseKind::Sqlite) {
-            let path = absolute_text(&path).map_err(|error| error.to_string())?;
-            found.database = Some(path);
-        }
+    fn address(&mut self, (found, kind): (Address, DatabaseKind)) {
         self.set_kind(kind);
         // Only what this address says counts as answered.
         self.given = BTreeSet::from([Step::Kind]);
         understood(&found, kind);
         self.take(found, kind);
-        Ok(())
     }
 
     fn take(&mut self, found: Address, kind: DatabaseKind) {
@@ -627,27 +611,21 @@ impl Wizard<'_> {
     }
 
     fn host(&mut self) -> Asked<()> {
-        loop {
-            let label = if self.new.ssh.is_some() {
-                "Host as the SSH server sees it, or a whole address"
-            } else {
-                "Host or a whole address"
-            };
-            let old = self.new.host.clone();
-            let shown = old.as_deref().map(|old| format!(" [{}]", in_brackets(old)));
-            let answer = answer(
-                self.console,
-                &format!("{label}{}", shown.unwrap_or_default()),
-            )?;
+        let label = if self.new.ssh.is_some() {
+            "Host as the SSH server sees it, or a whole address"
+        } else {
+            "Host or a whole address"
+        };
+        let old = self.new.host.clone();
+        let kind = self.new.kind;
+        let shown = old.as_deref().map(|old| format!(" [{}]", in_brackets(old)));
+        let label = format!("{label}{}", shown.unwrap_or_default());
+        let taken = answer(self.console, &label, |answer| {
             // Only what somebody types now is an address, never what a file says.
-            if address::is_address(&answer) {
-                match self.address(&answer) {
-                    Ok(()) => return Ok(()),
-                    Err(problem) => self.console.refuse(&problem),
-                }
-                continue;
+            if address::is_address(answer) {
+                return read_address(answer, kind).map(Named::Address);
             }
-            let value = match &*answer {
+            let value = match answer {
                 "" => old.as_deref(),
                 "-" => None,
                 answer => Some(answer),
@@ -662,14 +640,15 @@ impl Wizard<'_> {
                     false => Ok(()),
                 }
             };
-            match problem_of(value, Needed::Yes, check) {
-                Ok(()) => {
-                    self.new.host = value.map(ToOwned::to_owned);
-                    return Ok(());
-                }
-                Err(problem) => self.console.refuse(&problem),
-            }
+            problem_of(value, Needed::Yes, check)?;
+            Ok(Named::Value(value.map(ToOwned::to_owned)))
+        })?;
+        match taken {
+            Named::Address(found) => self.address(found),
+            Named::Value(host) => self.new.host = host,
+            Named::Nothing | Named::Kind(_) => {}
         }
+        Ok(())
     }
 
     fn port(&mut self) -> Asked<()> {
@@ -761,35 +740,31 @@ impl Wizard<'_> {
     }
 
     fn file(&mut self) -> Asked<()> {
-        loop {
-            let old = self.new.database.clone();
-            let shown = old.as_deref().map(|old| format!(" [{}]", in_brackets(old)));
-            let answer = answer(self.console, &format!("File{}", shown.unwrap_or_default()))?;
-            if address::is_address(&answer) {
-                match self.address(&answer) {
-                    Ok(()) => return Ok(()),
-                    Err(problem) => self.console.refuse(&problem),
-                }
-                continue;
+        let old = self.new.database.clone();
+        let kind = self.new.kind;
+        let shown = old.as_deref().map(|old| format!(" [{}]", in_brackets(old)));
+        let label = format!("File{}", shown.unwrap_or_default());
+        let taken = answer(self.console, &label, |answer| {
+            if address::is_address(answer) {
+                return read_address(answer, kind).map(Named::Address);
             }
-            let value = match &*answer {
+            let value = match answer {
                 "" => old.as_deref(),
                 "-" => None,
                 answer => Some(answer),
             };
-            if let Err(problem) = problem_of(value, Needed::Yes, anything) {
-                self.console.refuse(&problem);
-                continue;
+            problem_of(value, Needed::Yes, anything)?;
+            value.map(absolute_text).transpose().map(Named::Value)
+        })?;
+        match taken {
+            Named::Address(found) => self.address(found),
+            Named::Value(path) => {
+                self.new.database = path;
+                self.note_missing_file();
             }
-            match value.map(absolute_text).transpose() {
-                Ok(path) => {
-                    self.new.database = path;
-                    self.note_missing_file();
-                    return Ok(());
-                }
-                Err(error) => self.console.refuse(&error),
-            }
+            Named::Nothing | Named::Kind(_) => {}
         }
+        Ok(())
     }
 
     /// Only its name is looked at: opening the file is for SQLite alone.
@@ -805,13 +780,10 @@ impl Wizard<'_> {
     }
 
     fn path(&mut self, label: &str, old: Option<&str>, needed: Needed) -> Asked<Option<String>> {
-        loop {
-            let path = line_of_text(self.console, label, old, needed, anything, false)?;
-            match path.as_deref().map(absolute_text).transpose() {
-                Ok(path) => return Ok(path),
-                Err(error) => self.console.refuse(&error),
-            }
-        }
+        let usable = |path: &str| absolute_text(path).map(drop);
+        let path = line_of_text(self.console, label, old, needed, usable, false)?;
+        let path = path.as_deref().map(absolute_text).transpose();
+        path.map_err(|error| Stop::Failed(error.into()))
     }
 
     fn agents(&mut self) -> Asked<()> {
@@ -870,6 +842,34 @@ impl Wizard<'_> {
         }
         Ok(())
     }
+}
+
+/// What a line at a question that also takes an address is.
+enum Named {
+    Nothing,
+    Kind(DatabaseKind),
+    Value(Option<String>),
+    Address((Address, DatabaseKind)),
+}
+
+/// What an address says, or why it can't be taken. `kind` is the one of the connection, for an
+/// address that names none.
+fn read_address(text: &str, kind: DatabaseKind) -> Result<(Address, DatabaseKind), String> {
+    let mut found = address::parse(text)?;
+    if let Some(host) = &found.host {
+        check_host(host)?;
+        if host.starts_with('/') {
+            return Err("the host in an address is no path".to_owned());
+        }
+    }
+    let kind = found.kind.unwrap_or(kind);
+    if kind == DatabaseKind::Sqlite && found.host.is_some() {
+        return Err("a SQLite database is a file, so it has a path and no host".to_owned());
+    }
+    if let Some(path) = found.database.take_if(|_| kind == DatabaseKind::Sqlite) {
+        found.database = Some(absolute_text(&path)?);
+    }
+    Ok((found, kind))
 }
 
 /// Says what an address says, without the password.

@@ -4,6 +4,7 @@ use std::{
     fmt,
     fs::File,
     io::{self, BufRead, IsTerminal, Write},
+    sync::{Mutex, PoisonError},
 };
 
 use querent_core::text::escape;
@@ -37,7 +38,36 @@ macro_rules! note {
 
 pub(crate) use {note, out};
 
+/// What has to be done before anything else is printed: a line that somebody has typed, and that
+/// nothing has taken yet, is blanked. Every function here that prints does it first, so no message
+/// can stand below such a line, whoever prints it and why.
+static BEFORE_OUTPUT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// Runs `blank` before the next output, unless `keep_line` is called before that.
+pub fn blank_before_output(blank: impl FnOnce() + Send + 'static) {
+    *BEFORE_OUTPUT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(blank));
+}
+
+/// The line that was typed may stay as it is.
+pub fn keep_line() {
+    BEFORE_OUTPUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+}
+
+pub fn blank_now() {
+    let blank = BEFORE_OUTPUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(blank) = blank {
+        blank();
+    }
+}
+
 pub fn write_out(text: fmt::Arguments<'_>) -> io::Result<()> {
+    blank_now();
     match writeln!(io::stdout(), "{text}") {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
@@ -45,6 +75,7 @@ pub fn write_out(text: fmt::Arguments<'_>) -> io::Result<()> {
 }
 
 pub fn write_note(text: fmt::Arguments<'_>) {
+    blank_now();
     let _ = writeln!(io::stderr(), "{text}");
 }
 
@@ -65,6 +96,7 @@ pub fn confirm(question: &str) -> io::Result<bool> {
         Some(width) => wrap(&question, width),
         None => question,
     };
+    blank_now();
     write!(io::stderr(), "{question} ")?;
     let mut answer = Vec::new();
     io::stdin().lock().read_until(b'\n', &mut answer)?;
@@ -100,6 +132,7 @@ pub fn columns() -> usize {
 
 /// Without a line break at the end, for a text that moves the cursor itself.
 pub fn write_as_is(text: &str) {
+    blank_now();
     let mut error = io::stderr().lock();
     let _ = error.write_all(text.as_bytes());
     let _ = error.flush();

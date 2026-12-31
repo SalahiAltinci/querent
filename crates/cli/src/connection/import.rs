@@ -520,26 +520,29 @@ fn ask(vault: &Vault, drafts: &[Draft]) -> Result<Vec<(usize, Answers)>, Failure
             let also = if is_all_new { "" } else { ", new" };
             let label =
                 format!("Which ones? Numbers such as 1 3 5-7, all{also} or none [{selection}]");
-            let answer = match questions::answer(&mut console, &label) {
-                Ok(answer) if answer.is_empty() => selection.clone(),
-                Ok(answer) => answer,
-                Err(Stop::Back) => {
-                    say("  this is the first question");
-                    continue;
-                }
-                Err(Stop::Leave) => return Err("nothing was added".into()),
-                Err(Stop::Failed(error)) => return Err(error),
-            };
-            match numbers(&answer, drafts.len(), &new) {
-                Some(chosen) if chosen.is_empty() => return Err("nothing was added".into()),
-                Some(chosen) => {
+            let taken = questions::answer(&mut console, &label, |answer| {
+                let answer = if answer.is_empty() {
+                    &selection
+                } else {
+                    answer
+                };
+                let chosen = numbers(answer, drafts.len(), &new).ok_or_else(|| {
+                    format!(
+                        "please answer with numbers from 1 to {}, all or none",
+                        drafts.len()
+                    )
+                })?;
+                Ok((chosen, answer.to_owned()))
+            });
+            match taken {
+                Ok((chosen, _)) if chosen.is_empty() => return Err("nothing was added".into()),
+                Ok((chosen, answer)) => {
                     selection = answer;
                     break chosen;
                 }
-                None => console.refuse(&format!(
-                    "please answer with numbers from 1 to {}, all or none",
-                    drafts.len()
-                )),
+                Err(Stop::Back) => say("  this is the first question"),
+                Err(Stop::Leave) => return Err("nothing was added".into()),
+                Err(Stop::Failed(error)) => return Err(error),
             }
         };
         let steps: Vec<(usize, Step)> = (0..chosen.len())
@@ -657,34 +660,39 @@ fn question(
         name.unwrap_or_else(|| drafts[chosen[other]].name.clone())
     };
     match step {
-        Step::Name => loop {
+        Step::Name => {
             let old = chosen_name(answers, index);
             let label = "Name for it, or `-` to skip this one";
-            let shown = if answers[index].skip { "-" } else { &old };
-            let answer = questions::answer(console, &format!("{label} [{shown}]"))?;
-            let name = match &*answer {
-                "" if answers[index].skip => "-",
-                "" => &old,
-                answer => answer,
-            };
-            answers[index].skip = name == "-";
-            if answers[index].skip {
-                return Ok(());
+            let is_skipped = answers[index].skip;
+            let shown = if is_skipped { "-" } else { &old };
+            let label = format!("{label} [{shown}]");
+            let name = questions::answer(console, &label, |answer| {
+                let name = match answer {
+                    "" if is_skipped => "-",
+                    "" => &old,
+                    answer => answer,
+                };
+                if name == "-" {
+                    return Ok(None);
+                }
+                let is_taken = (0..answers.len()).any(|other| {
+                    other != index
+                        && !answers[other].skip
+                        && chosen_name(answers, other).eq_ignore_ascii_case(name)
+                });
+                if is_taken {
+                    return Err("another one of these gets this name".to_owned());
+                }
+                let checked = vault.check_new_name(name, None);
+                checked.map_err(|error| error.to_string())?;
+                Ok(Some(name.to_owned()))
+            })?;
+            answers[index].skip = name.is_none();
+            if name.is_some() {
+                answers[index].name = name;
             }
-            let is_taken = (0..answers.len()).any(|other| {
-                other != index
-                    && !answers[other].skip
-                    && chosen_name(answers, other).eq_ignore_ascii_case(name)
-            });
-            if is_taken {
-                console.refuse("another one of these gets this name");
-            } else if let Err(error) = vault.check_new_name(name, None) {
-                console.refuse(&error.to_string());
-            } else {
-                answers[index].name = Some(name.to_owned());
-                return Ok(());
-            }
-        },
+            Ok(())
+        }
         Step::User => {
             let old = answers[index].user.clone();
             let check = |user: &str| match user.contains(char::is_whitespace) {
