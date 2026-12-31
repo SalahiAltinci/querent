@@ -206,6 +206,17 @@ impl Line<'_> {
         self.out.flush()
     }
 
+    /// Draws the line again without the password, if there is one to see, before it stays.
+    fn hide_password(&mut self, mask: &dyn Fn(&str) -> Option<String>) -> io::Result<()> {
+        let text = Zeroizing::new(self.text.iter().collect::<String>());
+        if let Some(masked) = mask(&text) {
+            self.text = Zeroizing::new(printable(&masked).chars().collect());
+            self.cursor = self.text.len();
+            self.draw()?;
+        }
+        Ok(())
+    }
+
     fn insert(&mut self, c: char) -> io::Result<()> {
         self.text.insert(self.cursor, c);
         self.cursor += 1;
@@ -380,11 +391,7 @@ impl Console {
                 }
                 Key::Enter => {
                     let text = Zeroizing::new(line.text.iter().collect::<String>());
-                    if let Some(masked) = mask(&text) {
-                        line.text = Zeroizing::new(printable(&masked).chars().collect());
-                        line.cursor = line.text.len();
-                        line.draw()?;
-                    }
+                    line.hide_password(mask)?;
                     break Reply::Line(text);
                 }
                 Key::Backspace if line.cursor > 0 => {
@@ -400,8 +407,14 @@ impl Console {
                 Key::ClearBefore => line.remove(0, line.cursor)?,
                 Key::ClearAfter => line.remove(line.cursor, line.text.len())?,
                 Key::DeleteWord => line.remove(line.word_start(), line.cursor)?,
-                Key::Up => break Reply::Back,
-                Key::Escape | Key::Interrupt => break Reply::Leave,
+                Key::Up => {
+                    line.hide_password(mask)?;
+                    break Reply::Back;
+                }
+                Key::Escape | Key::Interrupt => {
+                    line.hide_password(mask)?;
+                    break Reply::Leave;
+                }
                 Key::EndOfInput if line.text.is_empty() => {
                     writeln!(line.out)?;
                     return Err(end_of_input());

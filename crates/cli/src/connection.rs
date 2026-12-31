@@ -313,12 +313,13 @@ fn offer_test(vault: &Vault, name: &str, mut file: ConnectionFile) -> Result<(),
         let Err(error) = test(name.to_owned()) else {
             return Ok(());
         };
-        say(&format!(
-            "It didn't work:\n{}",
-            printable_lines(&message(error))
-        ));
+        // The engine doesn't say the name in its advice.
+        let why = message(error).replace("<name>", name);
+        say(&format!("It didn't work:\n{}", printable_lines(&why)));
+        // With an SSH server that only wants to be signed in, the answers are fine.
+        let is_right = why.contains("querent connection login");
         let mut console = Console::new()?;
-        if console.confirm("Change the answers?", true)? != Some(Some(true)) {
+        if console.confirm("Change the answers?", !is_right)? != Some(Some(true)) {
             say(&kept);
             return Ok(());
         }

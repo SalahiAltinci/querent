@@ -252,6 +252,51 @@ fn going_back_from_an_address_asks_what_it_had_answered() {
     assert!(home.plain("shop").contains("password = \"other\""));
 }
 
+/// An address answers for its kind of database only.
+#[test]
+fn another_kind_after_an_address_asks_again() {
+    let home = Home::new("");
+    let mut terminal = add(&home, "shop", 100);
+    let address = "postgres://app:secret@db.example.com:5433/shop";
+    answer(
+        &mut terminal,
+        &[("Database (", address), ("SSH server", "")],
+    );
+    // All the way back to the first question.
+    for question in [
+        "TLS (",
+        "Password",
+        "User",
+        "Name of the database",
+        "Port",
+        "Host",
+        "SSH server",
+    ] {
+        press(&mut terminal, question, UP);
+    }
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", "mysql"),
+            ("SSH server", ""),
+            ("Host", ""),
+            ("Port [3306]", ""),
+            ("Name of the database [shop]", ""),
+            ("User [app]", ""),
+            ("Password for app at db.example.com (Enter keeps it", ""),
+            ("TLS (", ""),
+        ],
+    );
+    answer(&mut terminal, &REST);
+    answer(&mut terminal, &[("Test it now?", "n")]);
+    finish(terminal, 100);
+    let plain = home.plain("shop");
+    assert!(
+        plain.contains("kind = \"mysql\"") && !plain.contains("port"),
+        "{plain}"
+    );
+}
+
 #[test]
 fn esc_and_ctrl_c_leave_without_adding_anything() {
     let home = Home::new("");
@@ -527,6 +572,22 @@ fn the_line_can_be_edited_before_enter() {
     ] {
         assert!(plain.contains(expected), "{expected}\n{plain}");
     }
+}
+
+/// Whatever ends the line, a password in it doesn't stay on the screen.
+#[test]
+fn a_typed_password_is_overwritten_also_when_the_person_leaves() {
+    let home = Home::new("");
+    let mut terminal = add(&home, "shop", 100);
+    press(
+        &mut terminal,
+        "Database (",
+        b"postgres://app:hunter2@db/shop\x1b",
+    );
+    let (_, seen) = terminal.end();
+    let screen = screen(&seen, 100);
+    assert!(screen.text.contains("app:***@db"), "{}", screen.text);
+    assert!(!screen.text.contains("hunter"), "{}", screen.text);
 }
 
 #[test]

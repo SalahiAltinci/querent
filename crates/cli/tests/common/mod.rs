@@ -13,7 +13,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock, PoisonError},
 };
 
 /// The program that takes its caller for a person, also when an agent runs the tests. Builds it,
@@ -59,6 +59,10 @@ impl Terminal {
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
         size.ws_col = columns;
         size.ws_row = if columns == 0 { 0 } else { 50 };
+        // One at a time until the program runs: `openpty` of macOS can fail when two threads call
+        // it, and a program that another test starts meanwhile would keep this terminal open.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the two numbers are valid for writing, the size for reading, and the other
         // arguments may be null.
         let opened =
@@ -66,15 +70,18 @@ impl Terminal {
         assert_eq!(opened, 0);
         // SAFETY: `openpty` has just created both, and nobody else owns them.
         let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-        // The program must not get this end, or it would keep its own terminal open.
-        // SAFETY: only sets a flag of a descriptor that is open.
-        unsafe {
-            libc::fcntl(
-                std::os::fd::AsRawFd::as_raw_fd(&ours),
-                libc::F_SETFD,
-                libc::FD_CLOEXEC,
-            )
-        };
+        // The program must not get these, or it would keep its own terminal open. Its standard
+        // streams are copies of the second one.
+        for end in [&ours, &theirs] {
+            // SAFETY: only sets a flag of a descriptor that is open.
+            unsafe {
+                libc::fcntl(
+                    std::os::fd::AsRawFd::as_raw_fd(end),
+                    libc::F_SETFD,
+                    libc::FD_CLOEXEC,
+                )
+            };
+        }
         command
             .stdin(theirs.try_clone().unwrap())
             .stdout(theirs.try_clone().unwrap())

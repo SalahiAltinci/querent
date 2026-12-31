@@ -430,6 +430,10 @@ impl Wizard<'_> {
             let all: Vec<(&str, DatabaseKind)> = KINDS.iter().chain(&MORE_KINDS).copied().collect();
             match matching(&all, &answer) {
                 Some(kind) => {
+                    // What an address has answered for another kind may not hold here.
+                    if kind != old {
+                        self.given.clear();
+                    }
                     self.set_kind(kind);
                     return Ok(());
                 }
@@ -460,7 +464,8 @@ impl Wizard<'_> {
             found.database = Some(path);
         }
         self.set_kind(kind);
-        self.given.insert(Step::Kind);
+        // Only what this address says counts as answered.
+        self.given = BTreeSet::from([Step::Kind]);
         understood(&found, kind);
         self.take(found, kind);
         Ok(())
