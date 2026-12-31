@@ -23,11 +23,11 @@ use querent_protocol::{
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
         CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
-        DefinitionResult, Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation,
-        InitializationOptions, Open, OpenResult, Outline, ReadKey, ReadKeyResult, RelationResult,
-        Release, Rows, Run, RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone,
-        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TestAgentLogin,
-        TestAgentLoginResult, Unlock,
+        DefinitionResult, Empty, EndTransaction, Export, Fill, FillResult, GetCatalog, GetCell,
+        GetRelation, InitializationOptions, Open, OpenResult, Outline, ReadKey, ReadKeyResult,
+        RelationResult, Release, Rows, Run, RunParams, Shutdown, SshCommand, SshLogin,
+        SshLoginDone, SshLoginResult, Statements, StatementsResult, Status, StatusResult,
+        TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
 use querent_sql::{Dialect, ending, redis::read_key, select_all};
@@ -56,7 +56,7 @@ use crate::{
     export::export,
     host::{Host, rules},
     internal,
-    language::{Answer, Language, statements},
+    language::{Answer, Language, filled, statements},
     policy::{self, Need, Role},
     results::StoredResult,
     room::{Room, Taken},
@@ -526,6 +526,25 @@ impl Client {
                         .await
                         .map_err(|_| crashed())?;
                     Ok(StatementsResult {
+                        statements,
+                        rules,
+                        version,
+                    })
+                })
+            }
+            Fill::NAME => {
+                let params = read::<Fill>(params)?;
+                let encoding = self.hello.get().ok_or_else(crashed)?.language.encoding();
+                work(async move {
+                    let engine = &client.engine;
+                    let profile = engine.profile(role, &params.connection, Need::Rows).await?;
+                    let version = engine.catalogs.version(&profile);
+                    let fill = move || filled(params.statements, encoding, profile.kind);
+                    let rules = rules(&profile);
+                    let statements = tokio::task::spawn_blocking(fill)
+                        .await
+                        .map_err(|_| crashed())?;
+                    Ok(FillResult {
                         statements,
                         rules,
                         version,

@@ -68,7 +68,7 @@ pub fn changes_every_row(statement: &str, kind: DatabaseKind) -> bool {
 
 /// MySQL and MariaDB run what is in `/*! ... */` and `/*M! ... */`, maybe with the number of a
 /// version in front. Each byte that goes becomes a space.
-fn without_disguise(statement: &str, dialect: Dialect) -> Cow<'_, str> {
+pub(crate) fn without_disguise(statement: &str, dialect: Dialect) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(statement);
     // One can be inside of another, but nobody means that.
     for _ in 0..3 {
