@@ -458,6 +458,7 @@ async fn open(address: &Address) -> Result<Box<dyn Io>, Error> {
             let stream = TcpStream::connect(address).await.map_err(failed)?;
             // Otherwise a short command can wait for the answer to the one before.
             stream.set_nodelay(true).map_err(failed)?;
+            querent_tls::keep_alive(&stream).map_err(failed)?;
             Box::new(stream)
         }
         Address::Unix(path) => Box::new(UnixStream::connect(path).await.map_err(failed)?),

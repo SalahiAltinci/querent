@@ -516,6 +516,11 @@ impl Session for PostgresSession {
         self.wire.lost
     }
 
+    fn keeps_failed_schema_changes(&self) -> bool {
+        // Every one of them is a part of the transaction.
+        false
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.busy = true;
         let result = self.describe_all().await;

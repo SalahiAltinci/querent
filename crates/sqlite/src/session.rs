@@ -432,6 +432,10 @@ impl Session for SqliteSession {
         self.lost
     }
 
+    fn keeps_failed_schema_changes(&self) -> bool {
+        false
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.call(|worker| {
             worker.limited(Some(CATALOG), |worker| {

@@ -12,6 +12,7 @@ querent-core.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 tokio-rustls.workspace = true
 x509-cert.workspace = true
 

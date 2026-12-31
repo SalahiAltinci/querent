@@ -246,6 +246,10 @@ impl Session for Recorded {
         self.inner.is_lost()
     }
 
+    fn keeps_failed_schema_changes(&self) -> bool {
+        self.inner.keeps_failed_schema_changes()
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.events.lock().unwrap().push("catalog".to_owned());
         if let Some(catalogs) = &self.catalogs {

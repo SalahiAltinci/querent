@@ -636,6 +636,12 @@ impl Session for MysqlSession {
         self.wire.lost
     }
 
+    fn keeps_failed_schema_changes(&self) -> bool {
+        // MySQL has made them all or nothing with version 8, the oldest that is let in. MariaDB
+        // hasn't: `drop table a, b` drops `a` and then finds that there is no `b`.
+        self.wire.mariadb
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.settle().await?;
         self.busy = true;

@@ -57,6 +57,12 @@ pub trait Session: Send {
     /// the session.
     fn is_lost(&self) -> bool;
 
+    /// Whether a statement that creates, changes or drops objects can fail and leave a part of its
+    /// work behind, also after a rollback. Only a database that certainly undoes all of it says no.
+    fn keeps_failed_schema_changes(&self) -> bool {
+        true
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error>;
 
     /// SQL that would create the object again.

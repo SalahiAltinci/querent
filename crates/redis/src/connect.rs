@@ -3,7 +3,7 @@
 use std::{net::IpAddr, time::Duration};
 
 use querent_core::{Error, ErrorKind, Profile, Purpose, Secret, TlsMode};
-use querent_tls::{connector, handshake_error};
+use querent_tls::{connector, handshake_error, keep_alive};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -173,6 +173,7 @@ async fn transport(endpoint: &Endpoint) -> Result<Box<dyn Stream>, Error> {
         .await
         .map_err(|e| unreachable(endpoint, e))?;
     let _ = stream.set_nodelay(true);
+    let _ = keep_alive(&stream);
     Ok(Box::new(stream))
 }
 

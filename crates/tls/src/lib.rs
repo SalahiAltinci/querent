@@ -4,6 +4,8 @@
 //! servers have. So this module checks some of them itself: a self-signed one that is
 //! trusted by name, one of version 1, and one with the host only in its common name.
 
+mod alive;
+
 use std::{net::IpAddr, path::Path, sync::Arc};
 
 use querent_core::{Error, ErrorKind, TlsMode};
@@ -26,6 +28,8 @@ use x509_cert::{
     der::{AnyRef, Decode, Encode},
     ext::pkix::{SubjectAltName, name::GeneralName},
 };
+
+pub use alive::keep_alive;
 
 type Certificate = CertificateInner<Raw>;
 

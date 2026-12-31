@@ -1896,6 +1896,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "sha2",
+ "socket2",
  "tokio-rustls",
  "x509-cert",
 ]
