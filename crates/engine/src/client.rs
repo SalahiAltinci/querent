@@ -14,16 +14,21 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use querent_core::{DatabaseKind, Limits, Purpose};
+use querent_core::{
+    DatabaseKind, Error, ErrorKind, Limits, Purpose,
+    catalog::{Catalog, Relation, Schema},
+};
 use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, RequestId,
     Response, RpcError, VERSION, code, encode,
     methods::{
-        Close, ConnectionInfo, Connections, ConnectionsResult, Definition, DefinitionResult, Empty,
-        GetCatalog, InitializationOptions, Open, OpenResult, Release, Rows, Run, Shutdown, Status,
+        CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
+        DefinitionResult, Empty, Export, GetCatalog, GetCell, GetRelation, InitializationOptions,
+        Open, OpenResult, Outline, RelationResult, Release, Rows, Run, Shutdown, Status,
         StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
+use querent_sql::{Dialect, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value, json,
@@ -46,10 +51,12 @@ use crate::{
     Engine, Look,
     caller::Sign,
     catalogs::Change,
+    export::export,
     host::{Host, rules},
     internal,
     language::{Answer, Language},
     policy::{self, Need, Role},
+    results::StoredResult,
     room::{Room, Taken},
     session::{Session, limits},
 };
@@ -522,13 +529,7 @@ impl Client {
             }
             Rows::NAME => {
                 let params = read::<Rows>(params)?;
-                let (id, session, result) = lock(&self.sessions)
-                    .iter()
-                    .find_map(|(id, session)| {
-                        let result = session.results().get(params.result)?;
-                        Some((*id, Arc::clone(session), result))
-                    })
-                    .ok_or_else(|| no_result(params.result))?;
+                let (id, session, result) = self.result(params.result)?;
                 Box::pin(async move {
                     if let Err(error) = client.check_again(role, id, &session).await {
                         return Err(error).into();
@@ -545,6 +546,38 @@ impl Client {
                              it, or run the statement with a smaller `maxCell`",
                         ))
                     });
+                    Reply { answer, room }
+                })
+            }
+            GetCell::NAME => {
+                let params = read::<GetCell>(params)?;
+                let (_, _, result) = self.result(params.result)?;
+                Box::pin(async move {
+                    let row = result.rows(params.row, 1).first();
+                    let Some(cell) = row.and_then(|row| row.get(params.column)) else {
+                        let error = "this result has no such row or column";
+                        return Err(RpcError::new(code::INVALID_PARAMS, error)).into();
+                    };
+                    let size = cell.as_str().map_or(0, str::len);
+                    let room = client.room.take(size).await;
+                    let value = cell.clone();
+                    let answer = raw(&CellResult { value });
+                    Reply { answer, room }
+                })
+            }
+            Export::NAME => {
+                let params = read::<Export>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let kind = session.rules.kind;
+                Box::pin(async move {
+                    // One at a time, because nobody knows the size before.
+                    let _alone = client.writing.lock().await;
+                    let exported = tokio::task::spawn_blocking(move || {
+                        export(&result, &params, kind).and_then(|exported| raw(&exported))
+                    });
+                    let answer = exported.await.unwrap_or_else(|_| Err(crashed()));
+                    let size = answer.as_ref().map_or(0, |json| json.get().len());
+                    let room = client.room.take(size).await;
                     Reply { answer, room }
                 })
             }
@@ -569,6 +602,36 @@ impl Client {
                     let size = answer.as_ref().map_or(0, |json| json.get().len());
                     let room = client.room.take(size).await;
                     Reply { answer, room }
+                })
+            }
+            Outline::NAME => {
+                let params = read::<Outline>(params)?;
+                let host = self.host()?;
+                work(async move {
+                    let catalog = host.catalog(&params.connection, params.refresh).await?;
+                    Ok(outline(&catalog, params.schema.as_deref()))
+                })
+            }
+            GetRelation::NAME => {
+                let params = read::<GetRelation>(params)?;
+                let host = self.host()?;
+                work(async move {
+                    let kind = host.rules(&params.connection).await?.kind;
+                    let catalog = host.catalog(&params.connection, false).await?;
+                    let schema = catalog.schemas.iter().find(|s| s.name == params.schema);
+                    let mut relations = schema.iter().flat_map(|schema| &schema.relations);
+                    let relation = relations.find(|relation| relation.name == params.name);
+                    let (relation, dialect) = relation.zip(Dialect::of(kind)).ok_or_else(|| {
+                        let message = format!(
+                            "there is no table or view `{}` in `{}` any more. Refresh the list",
+                            params.name, params.schema
+                        );
+                        RpcError::from(Error::new(ErrorKind::NotFound, message))
+                    })?;
+                    Ok(RelationResult {
+                        relation: relation.clone(),
+                        select: select_all(&params.schema, &params.name, dialect),
+                    })
                 })
             }
             Definition::NAME => {
@@ -597,6 +660,16 @@ impl Client {
                 }
             }
         })
+    }
+
+    /// A result that the engine still has, with its session.
+    fn result(&self, wanted: u64) -> Result<(u64, Arc<Session>, Arc<StoredResult>), RpcError> {
+        let sessions = lock(&self.sessions);
+        let mut found = sessions.iter().filter_map(|(id, session)| {
+            let result = session.results().get(wanted)?;
+            Some((*id, Arc::clone(session), result))
+        });
+        found.next().ok_or_else(|| no_result(wanted))
     }
 
     fn host(&self) -> Result<Host, RpcError> {
@@ -883,6 +956,44 @@ impl Client {
             // Closed means that the connection has just ended, which the reader notices too.
             Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
         }
+    }
+}
+
+/// The names in a catalog, or in one of its schemas.
+fn outline(catalog: &Catalog, wanted: Option<&str>) -> Catalog {
+    let schemas = catalog
+        .schemas
+        .iter()
+        .filter(|schema| wanted.is_none_or(|wanted| wanted == schema.name))
+        .map(|schema| {
+            let mut short = Schema {
+                name: schema.name.clone(),
+                system: schema.system,
+                comment: schema.comment.clone(),
+                ..Schema::default()
+            };
+            if wanted.is_none() && schema.system {
+                return short;
+            }
+            let relation = |relation: &Relation| Relation {
+                name: relation.name.clone(),
+                kind: relation.kind,
+                row_estimate: relation.row_estimate,
+                partition_of: relation.partition_of.clone(),
+                ..Relation::default()
+            };
+            short.relations = schema.relations.iter().map(relation).collect();
+            short.routines = schema.routines.clone();
+            short.sequences = schema.sequences.clone();
+            short.types = schema.types.clone();
+            short
+        })
+        .collect();
+    Catalog {
+        server: catalog.server.clone(),
+        default_schemas: catalog.default_schemas.clone(),
+        missing: catalog.missing.clone(),
+        schemas,
     }
 }
 

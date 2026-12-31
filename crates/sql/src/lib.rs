@@ -17,6 +17,7 @@ mod resolve;
 mod split;
 mod token;
 mod words;
+mod write;
 
 pub use classify::classify;
 pub use complete::{Completions, Item, ItemKind, complete};
@@ -27,3 +28,4 @@ pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
 pub use querent_core::StatementClass;
 pub use split::{Piece, piece_at, split};
+pub use write::{Insert, select_all};

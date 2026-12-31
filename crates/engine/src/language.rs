@@ -17,7 +17,7 @@ use querent_protocol::{
     Method, RpcError, code,
     methods::{
         Attach, AttachParams, Empty, Position, Range, StatementAt, StatementAtParams,
-        StatementAtResult,
+        StatementAtResult, Statements, StatementsParams,
     },
 };
 use querent_sql::{
@@ -281,6 +281,11 @@ impl Language {
                 let inner = Arc::clone(inner);
                 Box::pin(async move { inner.statement_at(snapshot?).await })
             }
+            Statements::NAME => {
+                let part = read(params).and_then(|params| inner.part(&params));
+                let inner = Arc::clone(inner);
+                Box::pin(async move { inner.statements(part?).await })
+            }
             "textDocument/completion" => {
                 let snapshot = read(params).and_then(|params| inner.snapshot(&params));
                 let inner = Arc::clone(inner);
@@ -377,6 +382,14 @@ struct Whole {
 }
 
 type StatementAtAnswer = Option<StatementAtResult>;
+
+/// A copy of a document or of a part of it, to look for all statements.
+struct Part {
+    connection: Option<String>,
+    text: String,
+    /// Where it begins in the document.
+    start: Position,
+}
 
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -690,6 +703,61 @@ impl Inner {
             self.encoding,
             kind,
         ))
+    }
+
+    fn part(&self, params: &StatementsParams) -> Result<Part, RpcError> {
+        let state = self.state();
+        let document = &state.document(&params.uri)?.document;
+        let (start, range) = match params.range {
+            Some(range) => {
+                let start = offset(document, range.start, self.encoding);
+                let end = offset(document, range.end, self.encoding);
+                (start, start..end.max(start))
+            }
+            None => (0, 0..document.text().len()),
+        };
+        Ok(Part {
+            connection: state.attached.get(&params.uri).cloned(),
+            text: document.text()[range].to_owned(),
+            start: position(document.position(start, self.encoding)),
+        })
+    }
+
+    async fn statements(self: Arc<Self>, part: Part) -> Answer {
+        let kind = match &part.connection {
+            Some(connection) => self.learn_kind(connection).await?,
+            None => WITHOUT_CONNECTION,
+        };
+        let document = Document::new(part.text, Dialect::of(kind));
+        let place = |at| {
+            let Position { line, character } = position(document.position(at, self.encoding));
+            Position {
+                line: part.start.line + line,
+                // Only the first line of the part can begin in the middle of one.
+                character: if line == 0 {
+                    part.start.character + character
+                } else {
+                    character
+                },
+            }
+        };
+        let statements = document
+            .pieces()
+            .iter()
+            .filter(|numbered| !numbered.piece.is_empty())
+            .map(|numbered| {
+                let body = numbered.piece.body.clone();
+                let text = &document.text()[body.clone()];
+                StatementAtResult {
+                    range: Range {
+                        start: place(body.start),
+                        end: place(body.end),
+                    },
+                    text: text.to_owned(),
+                    class: classify(text, kind),
+                }
+            });
+        raw(&statements.collect::<Vec<_>>())
     }
 
     async fn completion(self: Arc<Self>, snapshot: Snapshot) -> Answer {

@@ -783,3 +783,150 @@ async fn garbage_ends_one_connection_and_nothing_else() {
     }
     client.request::<Status>(Empty {}).unwrap().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_values_arrive_short_and_can_be_read_whole() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "demo").await.unwrap();
+    let params = RunParams {
+        max_cell: Some(15_000),
+        show_cell: Some(10),
+        ..RunParams::new(session, "select text(20000)")
+    };
+    let answer = client.request::<Run>(params).unwrap().await.unwrap();
+    let result = answer.result.unwrap();
+    let rows = RowsParams {
+        result,
+        offset: 0,
+        limit: 1,
+    };
+    let again = client.request::<Rows>(rows).unwrap().await.unwrap();
+    for rows in [answer.rows, again.rows] {
+        let Cell::Cut { start, length } = &rows[0][0] else {
+            panic!("not cut");
+        };
+        assert_eq!((start.len(), *length), (10, 20_000));
+    }
+    let cell = |row, column| {
+        let params = CellParams {
+            result,
+            row,
+            column,
+        };
+        client.request::<GetCell>(params).unwrap()
+    };
+    let Cell::Cut { start, length } = cell(0, 0).await.unwrap().value else {
+        panic!("not cut");
+    };
+    assert_eq!((start.len(), length), (15_000, 20_000));
+    for (row, column) in [(1, 0), (0, 1)] {
+        assert_eq!(rpc(cell(row, column).await).code, code::INVALID_PARAMS);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_can_be_exported_in_three_formats() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "demo").await.unwrap();
+    let result = async |sql: &str| {
+        let params = RunParams {
+            show_cell: Some(3),
+            ..RunParams::new(session, sql)
+        };
+        let answer = client.request::<Run>(params).unwrap().await.unwrap();
+        answer.result.unwrap()
+    };
+    let export = async |result, format, offset, limit| {
+        let params = ExportParams {
+            result,
+            format,
+            offset,
+            limit,
+            without_header: offset > 0,
+        };
+        client.request::<Export>(params).unwrap().await
+    };
+    let customers = result("select * from customers").await;
+    let csv = export(customers, ExportFormat::Csv, 0, None).await.unwrap();
+    assert_eq!((csv.rows, csv.cut), (4, 0));
+    let lines: Vec<&str> = csv.text.lines().collect();
+    assert_eq!(lines[0], "id,name,email,created_at");
+    assert_eq!(lines[3], "3,Åsa Öberg,,2026-02-02 11:00:05");
+    assert_eq!(lines[4], "4,李 小龙,\"\",2026-03-21 08:30:00");
+    let last = export(customers, ExportFormat::Csv, 3, Some(1)).await;
+    assert_eq!(last.unwrap().text, format!("{}\n", lines[4]));
+
+    let orders = result("select * from orders").await;
+    let insert = export(orders, ExportFormat::Insert, 2, Some(1)).await;
+    assert_eq!(
+        insert.unwrap().text,
+        "insert into shop.orders (id, customer_id, placed_at, shipped, note) values (3, 1, \
+         '2026-02-11 18:05:44', true, 'A gift.\nPlease wrap it.');\n"
+    );
+
+    let products = result("select * from products").await;
+    let exported = export(products, ExportFormat::Json, 0, None).await.unwrap();
+    let json: Value = serde_json::from_str(&exported.text).unwrap();
+    assert_eq!(json[0]["attributes"]["grams"], 100);
+    assert_eq!(json[3]["attributes"], Value::Null);
+    // The digits stay as the database has written them.
+    assert!(
+        exported.text.contains("\"price\": 7.50"),
+        "{}",
+        exported.text
+    );
+    let none = export(products, ExportFormat::Json, 9, None).await.unwrap();
+    assert_eq!((none.text.as_str(), none.rows), ("[]\n", 0));
+
+    let cut = result("select text(10001)").await;
+    assert_eq!(
+        export(cut, ExportFormat::Csv, 0, None).await.unwrap().cut,
+        1
+    );
+    let params = RunParams {
+        max_rows: Some(1_000_000),
+        ..RunParams::new(session, "select rows(500000)")
+    };
+    let many = client.request::<Run>(params).unwrap().await.unwrap();
+    let error = rpc(export(many.result.unwrap(), ExportFormat::Insert, 0, None).await);
+    assert!(error.message.contains("too much to copy"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_gets_names_first_and_details_when_it_asks() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let outline = |schema: Option<&str>| {
+        let params = OutlineParams {
+            connection: "demo".to_owned(),
+            refresh: false,
+            schema: schema.map(str::to_owned),
+        };
+        client.request::<Outline>(params).unwrap()
+    };
+    let whole = outline(None).await.unwrap();
+    assert_eq!(whole.server, "Querent demo");
+    let shop = &whole.schemas[0];
+    assert_eq!((shop.relations.len(), shop.routines.len()), (5, 6));
+    assert_eq!(shop.relations[0].row_estimate, Some(4));
+    assert!(shop.relations.iter().all(|found| found.columns.is_empty()));
+    assert_eq!(outline(Some("shop")).await.unwrap().schemas[0], *shop);
+    assert!(outline(Some("nope")).await.unwrap().schemas.is_empty());
+
+    let relation = |name: &str| {
+        let params = RelationParams {
+            connection: "demo".to_owned(),
+            schema: "shop".to_owned(),
+            name: name.to_owned(),
+        };
+        client.request::<GetRelation>(params).unwrap()
+    };
+    let orders = relation("orders").await.unwrap();
+    assert_eq!(orders.select, "select * from shop.orders");
+    assert_eq!(orders.relation.columns.len(), 5);
+    assert_eq!(orders.relation.foreign_keys.len(), 1);
+    let error = rpc(relation("nope").await).database_error().unwrap();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+}

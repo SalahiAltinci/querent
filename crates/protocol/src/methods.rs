@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use querent_core::{
-    Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
+    Access, AgentAccess, Cell, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
     TransactionState,
-    catalog::{Catalog, ObjectPath},
+    catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -39,12 +39,22 @@ methods! {
     Close = "querent/close", CloseParams => Empty;
     Run = "querent/run", RunParams => RunResult;
     Rows = "querent/rows", RowsParams => RowsResult;
+    /// One whole value, for a client that asked for short ones with `show_cell`.
+    GetCell = "querent/cell", CellParams => CellResult;
+    /// Rows as a text that other programs understand.
+    Export = "querent/export", ExportParams => ExportResult;
     Release = "querent/release", ReleaseParams => Empty;
     GetCatalog = "querent/catalog", CatalogParams => Catalog;
+    /// The catalog with only the names of its objects, for a tree that shows them. What each
+    /// relation has inside comes with `querent/relation`.
+    Outline = "querent/outline", OutlineParams => Catalog;
+    GetRelation = "querent/relation", RelationParams => RelationResult;
     Definition = "querent/definition", DefinitionParams => DefinitionResult;
     Attach = "querent/attach", AttachParams => Empty;
     /// `None` when there is no statement at the position.
     StatementAt = "querent/statementAt", StatementAtParams => Option<StatementAtResult>;
+    /// All statements of a buffer or of a part of it, in their order.
+    Statements = "querent/statements", StatementsParams => Vec<StatementAtResult>;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
@@ -179,6 +189,10 @@ pub struct RunParams {
     /// How many characters of a cell the engine keeps at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cell: Option<usize>,
+    /// How many characters of a cell go into an answer, here and in `querent/rows`. The rest
+    /// stays in the engine, for `querent/cell` and `querent/export`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_cell: Option<usize>,
     /// The user has agreed to this statement on a production database.
     #[serde(default)]
     pub confirmed: bool,
@@ -191,6 +205,7 @@ impl RunParams {
             sql: sql.into(),
             max_rows: None,
             max_cell: None,
+            show_cell: None,
             confirmed: false,
         }
     }
@@ -234,6 +249,57 @@ pub struct RowsResult {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CellParams {
+    pub result: u64,
+    /// Both count from 0.
+    pub row: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CellResult {
+    /// Still cut when it was longer than `max_cell` of the statement.
+    pub value: Cell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportFormat {
+    /// NULL is nothing at all, and an empty text is `""`.
+    Csv,
+    /// An array with an object for each row.
+    Json,
+    /// One `insert` for each row.
+    Insert,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportParams {
+    pub result: u64,
+    pub format: ExportFormat,
+    #[serde(default)]
+    pub offset: usize,
+    /// Missing means up to the last row that the engine keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Leaves out the line with the names of the columns in CSV.
+    #[serde(default)]
+    pub without_header: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub text: String,
+    pub rows: usize,
+    /// How many values in the text lack their end, because they were longer than `max_cell`.
+    pub cut: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReleaseParams {
     pub result: u64,
 }
@@ -245,6 +311,35 @@ pub struct CatalogParams {
     /// Ask the database again instead of using what the engine remembers.
     #[serde(default)]
     pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineParams {
+    pub connection: String,
+    /// Ask the database again instead of using what the engine remembers.
+    #[serde(default)]
+    pub refresh: bool,
+    /// Only this schema. Without it, the schemas that belong to the database itself come without
+    /// their objects, which can be thousands that nobody looks at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationParams {
+    pub connection: String,
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationResult {
+    pub relation: Relation,
+    /// A statement that reads all of it.
+    pub select: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +381,15 @@ pub struct Range {
 pub struct StatementAtParams {
     pub uri: String,
     pub position: Position,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementsParams {
+    pub uri: String,
+    /// Only the text in here, as if there was nothing else. Without it, the whole buffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<Range>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
