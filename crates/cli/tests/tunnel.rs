@@ -104,6 +104,10 @@ impl Home {
         line.unwrap().trim().parse().unwrap()
     }
 
+    fn engine_starts(&self) {
+        good(&self.run(&["connection", "list"]));
+    }
+
     fn assert_nothing_is_left(&self, tunnels: &[i32]) {
         wait_until("ssh ends", || {
             !tunnels.iter().any(|process| is_alive(*process))
@@ -360,6 +364,26 @@ fn a_new_server_that_wants_a_password_is_reached_with_a_login_at_a_terminal() {
         !status.success() && seen.contains("Permission denied"),
         "{seen}"
     );
+    home.assert_nothing_is_left(&[]);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_engine_ends_the_ssh_of_a_login_that_the_one_before_did_not_live_to_see() {
+    let home = Home::new();
+    home.add("typed", "host = \"localhost\"", &server("typed"));
+    let mut terminal = Terminal::start(home.command(&["connection", "login", "typed"]));
+    terminal.wait_for("password: ");
+    kill(home.engine());
+    terminal.press(b"querent\n");
+    let (status, seen) = terminal.end();
+    assert!(!status.success(), "{seen}");
+    let folder = fs::read_dir(home.path("state/ssh")).unwrap().next();
+    let control = folder.unwrap().unwrap().path().join("c");
+    let is_there = || std::os::unix::net::UnixStream::connect(&control).is_ok();
+    assert!(is_there(), "ssh has to be in the background by now");
+    home.engine_starts();
+    wait_until("ssh ends", || !is_there());
     home.assert_nothing_is_left(&[]);
 }
 

@@ -1,6 +1,6 @@
 //! The requests that the engine knows, with the types of their parameters and results.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
     Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
@@ -186,6 +186,8 @@ pub struct SshCommand {
     pub login: u64,
     pub program: PathBuf,
     pub arguments: Vec<String>,
+    /// Variables to set.
+    pub environment: BTreeMap<String, String>,
     /// Where it has to run. It also writes a file `log` there.
     pub folder: PathBuf,
 }

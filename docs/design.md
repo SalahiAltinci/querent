@@ -96,13 +96,13 @@ A profile with `ssh` reaches its database through that machine. The engine start
 
 - Connections with the same `ssh` values share one. It ends 60 seconds after its last session, and with the engine. Two names in `~/.ssh/config` for the same server count as two.
 - It has a folder `ssh/<4 letters>` in the state folder, mode 0700, with a configuration, a log of at most 10 MB, and a Unix socket for each database (`f0`, `f1`). The driver gets such a socket as `tunnel_socket`. A port on 127.0.0.1 would be open to every user of the computer.
-- The engine adds these sockets over the control socket of `ssh` (`PROTOCOL.mux` in OpenSSH), so no host of a database appears in a command line. It deletes the control socket as soon as it is connected, because every program of the user could otherwise run commands on the server through it.
+- The engine adds these sockets over the control socket of `ssh` (`PROTOCOL.mux` in OpenSSH), so no host of a database appears in a command line. Every program of the user can connect to that control socket until the engine has deleted it, right after connecting. So `ssh` asks before it does anything for somebody there (`-M` twice), and a small script in the folder answers: it allows a socket in this folder that leads to a port, and refuses commands, shells and everything else. The engine ends `ssh` with a signal, because the request for that is refused too.
 - `ssh` asks after 5 seconds of silence whether the server is still there, and gives up after three times without an answer. The configuration of the user can change that. When `ssh` has ended, its sessions are lost and say so with the last words of `ssh`. The next connection starts a new one, also when the old one turns out to be dead only then.
 - A small shell next to each `ssh` waits until the engine is gone and then ends `ssh` and deletes the folder. That also works when the engine is killed. If both are killed, the next engine cleans up.
 
 **Nothing is asked in the dark, and nothing is trusted silently**
 
-- `ssh` runs without a terminal, in a session of its own, with `BatchMode`, and never opens a window.
+- `ssh` runs without a terminal, in a session of its own, with `BatchMode`, also for jump hosts, and never opens a window. The script above says no to whatever else it asks.
 - The rules of the engine come before the user's configuration, so they win: `StrictHostKeyChecking yes`, no forwarding of ports, agents or X11, no `LocalCommand`, no use of keys that only DNS vouches for. They hold for the servers of `ProxyJump` too. They don't hold for an `ssh` that a `ProxyCommand` of the user starts; that one follows the user's configuration alone.
 - The configuration of the user can name programs, such as `ProxyCommand` and `Match exec`, and `ssh` runs them. `ssh` refuses such a file when others can write to it, but doesn't look when another file includes it, as here. So the engine asks `ssh` about it separately first.
 - `querent connection login <name>` is the way on when a server is unknown, or wants a password, a code or the passphrase of a key. It runs `ssh` in the user's terminal, so Querent never sees what is typed. Then the engine takes over that `ssh`, and keeps it for 30 minutes after its last use. It isn't possible through `QUERENT_SOCKET`, see "Use from a server".
@@ -118,8 +118,8 @@ A profile with `ssh` reaches its database through that machine. The engine start
 
 **What remains**
 
-- Programs of the same user, and root, can connect to `f0` and reach the port of the database. They still need a login for it. They could also run `ssh` themselves.
-- The administrator of the SSH server sees which hosts and ports are used and when, and can send the connection to another machine. The password and the rows are safe from them only with `tls = "verify-full"` (or `verify-ca`), because the encryption of SSH ends at that server. The default, `prefer`, accepts any certificate and also none. Then a notice says that the last part of the way isn't encrypted, unless `host` is the SSH server itself.
+- Programs of the same user, and root, can connect to `f0` and reach the port of the database. They still need a login for it. In the moment before the control socket is deleted, they can also add a socket for another port that the SSH server reaches. A program that changes the files of the tunnel or `~/.ssh/config` in time can do more, and one that can use the ssh-agent can sign in by itself. Nothing here protects from a program of the same user that sets out to do harm.
+- The administrator of the SSH server sees which hosts and ports are used and when, and can send the connection to another machine. The password and the rows are safe from them only with `tls = "verify-full"` (or `verify-ca`), because the encryption of SSH ends at that server. The default, `prefer`, accepts any certificate and also none. Then a notice says that the last part of the way isn't encrypted, unless `host` is a loopback address. The database is then on the SSH server as a rule, but something there can also pass the port on to another machine, for example a tunnel of its own. Querent can't see that and says nothing.
 - Somebody on the way sees that there is a connection and how much it carries. They can't take the place of the server as long as its key was right the first time.
 
 ## Use from a server
@@ -151,7 +151,7 @@ Requests, all with camelCase fields:
 | `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
 | `querent/open` | `connection` | `session` |
 | `querent/testAgentLogin` | `connection` | `exists`: whether agents have a login of their own. If so, it has worked. Only for the user. |
-| `querent/sshLogin` | `connection` | `server`, and `command` with `login`, `program`, `arguments` and `folder`: what to run in a terminal to sign in at the SSH server. `command` is null when the tunnel is open already. Only for the user, on the machine of the engine. |
+| `querent/sshLogin` | `connection` | `server`, and `command` with `login`, `program`, `arguments`, `environment` and `folder`: what to run in a terminal to sign in at the SSH server. `command` is null when the tunnel is open already. Only for the user, on the machine of the engine. |
 | `querent/sshLoginDone` | `login` | The command has ended well, and the engine takes over. Only for the user. |
 | `querent/close` | `session` | |
 | `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `confirmed?` | see below |

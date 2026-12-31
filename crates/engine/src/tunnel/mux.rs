@@ -1,4 +1,4 @@
-//! Talks to a running `ssh` over its control socket: adds forwardings, ends it, and notices when
+//! Talks to a running `ssh` over its control socket: adds forwardings, and notices when
 //! it is gone. This is what `ssh -O forward` does, described in `PROTOCOL.mux` of OpenSSH. Doing
 //! it here means that paths and host names never pass through a command line, and that the socket
 //! can be deleted as soon as the engine is connected.
@@ -6,17 +6,20 @@
 use std::{
     io::{self, ErrorKind},
     path::Path,
+    time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    time::timeout,
 };
+
+use super::{END_TIMEOUT, ssh::end_group};
 
 const HELLO: u32 = 0x0000_0001;
 const VERSION: u32 = 4;
 const ALIVE_CHECK: u32 = 0x1000_0004;
-const TERMINATE: u32 = 0x1000_0005;
 const OPEN_FORWARD: u32 = 0x1000_0006;
 const OK: u32 = 0x8000_0001;
 const IS_ALIVE: u32 = 0x8000_0005;
@@ -79,9 +82,18 @@ impl Mux {
         }
     }
 
-    /// Asks `ssh` to end. It hangs up without an answer.
-    pub async fn terminate(&mut self) {
-        let _ = self.request(TERMINATE, &[]).await;
+    /// Ends `ssh`. With a signal, because it refuses the request for that, see `ASKPASS`.
+    pub async fn end(&mut self) {
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            // While it hasn't hung up, the number is still its own.
+            if timeout(Duration::ZERO, self.ended()).await.is_ok() {
+                return;
+            }
+            end_group(self.process, signal);
+            if timeout(END_TIMEOUT, self.ended()).await.is_ok() {
+                return;
+            }
+        }
     }
 
     /// Returns when `ssh` is gone. It says nothing without being asked, so the future can be

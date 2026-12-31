@@ -503,9 +503,14 @@ fn login(name: String) -> Result<(), Failure> {
             out!("The connection to the SSH server `{server}` is open already.")?;
             return Ok(());
         };
+        // A program that the user's configuration names may need the real display.
+        let environment = command.environment.iter().filter(|(name, _)| {
+            name.as_str() != "DISPLAY" || std::env::var_os("DISPLAY").is_none_or(|it| it.is_empty())
+        });
         // It goes on in the background once it is connected.
         let status = std::process::Command::new(&command.program)
             .args(&command.arguments)
+            .envs(environment)
             .current_dir(&command.folder)
             .status()?;
         if !status.success() {

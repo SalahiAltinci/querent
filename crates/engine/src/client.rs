@@ -53,7 +53,7 @@ use crate::{
     policy::{self, Need, Role},
     room::{Room, Taken},
     session::{Session, limits},
-    tunnel::Login,
+    tunnel::{self, Login},
 };
 
 /// Messages that wait for a client that is slow to read. Large answers also need [`Room`],
@@ -892,10 +892,17 @@ impl Client {
             return Ok(SshLoginResult { server, command });
         };
         let id = engine.next_id();
+        let environment = |folder: &Path| {
+            let variables = tunnel::askpass(folder).into_iter();
+            variables
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect()
+        };
         let command = SshCommand {
             login: id,
             program: login.program.clone(),
             arguments: login.arguments.clone(),
+            environment: login.folder().map(environment).unwrap_or_default(),
             folder: login.folder().map(Path::to_owned).unwrap_or_default(),
         };
         lock(&self.logins).insert(id, login);

@@ -44,6 +44,17 @@ const FOLDERS: [&str; 9] = [
 pub const CONTROL: &str = "c";
 const CONFIG: &str = "config";
 const LOG: &str = "log";
+/// Answers when `ssh` asks whether somebody may use the control socket. Every program of the user
+/// can connect there until the engine deletes it. They get no shell or command on the server, only
+/// what the engine itself does: sockets in the folder that lead to a port.
+const ASKPASS: &str = "ask";
+const ASKPASS_SCRIPT: &str = "\
+#!/bin/sh
+case $1 in
+\"Open local forward ${0%/*}/f\"*) echo yes ;;
+*) exit 1 ;;
+esac
+";
 /// Names the process for the next engine, should this one and its watcher be killed.
 const PROCESS: &str = "pid";
 
@@ -105,9 +116,10 @@ pub enum Asking {
 
 impl Files {
     fn configuration(&self, asking: Asking, rules: &[&str]) -> Result<String, Error> {
+        // Both also hold for the `ssh` that connects to a jump host.
         let mut text = String::from(match asking {
-            Asking::Yes => "StrictHostKeyChecking ask\n",
-            Asking::No => "StrictHostKeyChecking yes\n",
+            Asking::Yes => "StrictHostKeyChecking ask\nBatchMode no\n",
+            Asking::No => "StrictHostKeyChecking yes\nBatchMode yes\n",
         });
         text += RULES;
         for rule in rules {
@@ -249,13 +261,21 @@ fn find_ssh() -> Result<PathBuf, Error> {
         })
 }
 
+/// Makes `ssh` start [`ASKPASS`] for the control socket, and never a window. It asks for passwords
+/// at the terminal nevertheless, if there is one. `DISPLAY` only has to be there: without it, `ssh`
+/// takes the answer for no.
+pub fn askpass(folder: &Path) -> [(&'static str, String); 3] {
+    [
+        ("SSH_ASKPASS", folder.join(ASKPASS).display().to_string()),
+        ("SSH_ASKPASS_REQUIRE", String::new()),
+        ("DISPLAY", "none:0".to_owned()),
+    ]
+}
+
 /// All that `ssh` gets to know from the engine.
-fn environment(agent: Option<&Path>) -> Vec<(&'static str, OsString)> {
-    let mut variables = vec![
-        ("PATH", FOLDERS.join(":").into()),
-        // It must not open a window either.
-        ("SSH_ASKPASS_REQUIRE", "never".into()),
-    ];
+fn environment(agent: Option<&Path>, folder: &Path) -> Vec<(&'static str, OsString)> {
+    let mut variables = vec![("PATH", FOLDERS.join(":").into())];
+    variables.extend(askpass(folder).map(|(name, value)| (name, value.into())));
     variables.extend(home().map(|home| ("HOME", home)));
     variables.extend(agent.map(|agent| ("SSH_AUTH_SOCK", agent.as_os_str().to_owned())));
     variables
@@ -302,7 +322,7 @@ pub async fn prepare(
         .map_err(|error| Error::new(ErrorKind::Profile, error))?;
     let program = find_ssh()?;
     if *files == Files::OfUser {
-        check_permissions(&program, &ssh.host).await?;
+        check_permissions(&program, &ssh.host, parent).await?;
     }
     let mut rules = Vec::new();
     for rule in NEWER_RULES {
@@ -322,15 +342,20 @@ pub async fn prepare(
     let log = folder.path().join(LOG);
     write_private(&log, "").map_err(|error| no_folder(&log, &error))?;
 
+    let askpass = folder.path().join(ASKPASS);
+    write_private(&askpass, ASKPASS_SCRIPT)
+        .and_then(|()| fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)))
+        .map_err(|error| no_folder(&askpass, &error))?;
+
     let mut arguments: Vec<OsString> = vec!["-F".into(), config.into()];
     let mut add = |texts: &[&str]| arguments.extend(texts.iter().map(OsString::from));
     // Not in the configuration, because the user's jump hosts must not get these.
-    add(&["-o", "ClearAllForwardings=yes", "-M", "-S", CONTROL]);
+    // The second `-M` makes it ask before anybody uses the control socket.
+    add(&["-o", "ClearAllForwardings=yes", "-M", "-M", "-S", CONTROL]);
     add(&["-N", "-T"]);
-    match asking {
-        Asking::No => add(&["-o", "BatchMode=yes"]),
+    if asking == Asking::Yes {
         // It goes to the background once it is connected, and must not write to the terminal then.
-        Asking::Yes => add(&["-o", "BatchMode=no", "-f", "-E", LOG]),
+        add(&["-f", "-E", LOG]);
     }
     if let Some(port) = ssh.port {
         add(&["-p", &port.to_string()]);
@@ -355,11 +380,11 @@ fn no_folder(path: &Path, error: &io::Error) -> Error {
 
 /// `ssh` refuses a configuration that others can write to, because it can name programs to run. It
 /// doesn't look when another file includes that one, as here, so this asks it without ours.
-async fn check_permissions(program: &Path, host: &str) -> Result<(), Error> {
+async fn check_permissions(program: &Path, host: &str, folder: &Path) -> Result<(), Error> {
     let output = Command::new(program)
         .args(["-G", "--", host])
         .env_clear()
-        .envs(environment(None))
+        .envs(environment(None, folder))
         .stdin(Stdio::null())
         .output()
         .await;
@@ -493,7 +518,7 @@ impl Call {
             .args(&self.arguments)
             .current_dir(self.folder.path())
             .env_clear()
-            .envs(environment(agent))
+            .envs(environment(agent, self.folder.path()))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(log)
@@ -521,22 +546,9 @@ pub fn clean_up(parent: &Path) -> io::Result<()> {
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(parent)?.flatten() {
         let folder = Folder(entry.path());
-        // From a sign-in at a terminal that the engine has not lived to see the end of.
-        if folder.control().exists()
-            && let Ok(program) = find_ssh()
-        {
-            let _ = std::process::Command::new(program)
-                .args(["-F", "none", "-O", "exit", "-S"])
-                .arg(folder.control())
-                .arg("localhost")
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
         let process = fs::read_to_string(folder.path().join(PROCESS)).ok();
         let process = process.and_then(|text| text.trim().parse::<i32>().ok());
+        let process = process.or_else(|| process_behind(&folder.control()));
         let config = folder.path().join(CONFIG);
         // The number can belong to something else by now.
         let is_ours = |process: i32| {
@@ -550,6 +562,25 @@ pub fn clean_up(parent: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// For a sign-in at a terminal that the engine has not lived to see the end of.
+fn process_behind(control: &Path) -> Option<i32> {
+    if !control.exists() {
+        return None;
+    }
+    let output = std::process::Command::new(find_ssh().ok()?)
+        .args(["-F", "none", "-O", "check", "-S"])
+        .arg(control)
+        .arg("localhost")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    // Master running (pid=123)
+    let printed = String::from_utf8_lossy(&output.stderr).into_owned();
+    let (_, rest) = printed.split_once("pid=")?;
+    rest.split(')').next()?.parse().ok()
 }
 
 /// What went wrong, from what `ssh` has printed. Its words go into the details, because some of
@@ -651,7 +682,7 @@ mod tests {
             .args(&call.arguments)
             .current_dir(call.folder.path())
             .env_clear()
-            .envs(environment(None))
+            .envs(environment(None, call.folder.path()))
             .output()
             .await
             .unwrap();
@@ -714,6 +745,76 @@ mod tests {
             }
             assert!(!settings.contains_key("remotecommand"));
         }
+    }
+
+    /// Until the engine deletes it, every program of the user can connect to the control socket.
+    #[tokio::test]
+    #[ignore = "needs scripts/test-db.sh up"]
+    async fn whoever_gets_to_the_control_socket_can_run_nothing_on_the_server() {
+        let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let key = home.path().join("key");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        assert!(made.await.unwrap().success());
+        let scan = Command::new("ssh-keyscan")
+            .args(["-p", "22229", "127.0.0.1"])
+            .output();
+        fs::write(home.path().join("known_hosts"), scan.await.unwrap().stdout).unwrap();
+        fs::write(home.path().join("config"), "").unwrap();
+        let ssh = SshTunnel {
+            port: Some(22229),
+            user: Some("querent".to_owned()),
+            ..server("127.0.0.1")
+        };
+        let files = Files::Only(home.path().to_owned());
+        let call = prepare(home.path(), &files, &ssh, Asking::No)
+            .await
+            .unwrap();
+        let running = call.start(None).await.unwrap();
+        while !call.folder.control().exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let try_it = async |arguments: &[&str]| {
+            // It has no key, so it gets nowhere on its own.
+            let output = Command::new(&call.program)
+                .args([
+                    "-F",
+                    "none",
+                    "-o",
+                    "IdentityAgent=none",
+                    "-o",
+                    "BatchMode=yes",
+                ])
+                .args(["-o", "IdentitiesOnly=yes", "-o", "IdentityFile=/nowhere"])
+                .args(["-o", "UserKnownHostsFile=/dev/null", "-S"])
+                .arg(call.folder.control())
+                .args(arguments)
+                .env_clear()
+                .stdin(Stdio::null())
+                .output();
+            String::from_utf8_lossy(&output.await.unwrap().stderr).into_owned()
+        };
+        let own = call.folder.path().join("f0").display().to_string() + ":localhost:5432";
+        let other = home.path().join("x").display().to_string() + ":localhost:5432";
+        for (arguments, is_allowed) in [
+            (&["localhost", "id"][..], false),
+            (
+                &["-O", "forward", "-R", "0:localhost:1", "localhost"],
+                false,
+            ),
+            (&["-O", "forward", "-L", &other, "localhost"], false),
+            (&["-O", "forward", "-L", &own, "localhost"], true),
+        ] {
+            let printed = try_it(arguments).await;
+            assert_eq!(
+                !printed.contains("refused"),
+                is_allowed,
+                "{arguments:?}: {printed}"
+            );
+        }
+        running.end().await;
     }
 
     #[test]

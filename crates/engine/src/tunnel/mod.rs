@@ -29,7 +29,7 @@ use self::{
 };
 
 pub use session::Tunneled;
-pub use ssh::Files;
+pub use ssh::{Files, askpass};
 
 /// In the state folder.
 const FOLDER: &str = "ssh";
@@ -427,7 +427,7 @@ impl Drop for Login {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if let Ok(mut mux) = Mux::connect(&folder.control()).await {
-                    let _ = timeout(END_TIMEOUT, mux.terminate()).await;
+                    mux.end().await;
                 }
                 drop(folder);
             });
@@ -576,10 +576,7 @@ impl Keeper {
         }
         self.tunnel.ended.cancel();
         info!(process = self.mux.process, reason, "SSH tunnel closed");
-        if timeout(END_TIMEOUT, self.mux.terminate()).await.is_err() {
-            // The connection to it is still open, so the number is still its own.
-            ssh::end_group(self.mux.process, libc::SIGTERM);
-        }
+        self.mux.end().await;
         if let Some(child) = self.child {
             let running = Running {
                 watcher: self.watcher,
