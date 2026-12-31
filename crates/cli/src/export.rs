@@ -25,9 +25,10 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 
+pub use self::format::Format;
 use self::{
     file::NewFile,
-    format::{Format, Options, Writer},
+    format::{Options, Writer},
 };
 use crate::{
     Failure, caller,
@@ -174,7 +175,9 @@ async fn export(
         read = &mut answer => read,
         () = stop.wait() => {
             answer.cancel();
-            answer.await
+            // It can have been faster, and must not go on all the same.
+            answer.await.map_err(|error| failed(error, &order.sql))?;
+            return Err("cancelled".into());
         }
     };
     let read = read.map_err(|error| failed(error, &order.sql))?;

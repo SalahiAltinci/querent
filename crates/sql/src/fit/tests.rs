@@ -1,0 +1,412 @@
+#![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
+
+use querent_core::catalog::{Schema, Type};
+
+use super::*;
+
+fn field(dialect: Dialect, type_name: &str) -> Field {
+    let catalog = Catalog {
+        schemas: vec![Schema {
+            name: "shop".to_owned(),
+            types: vec![
+                Type {
+                    name: "mood".to_owned(),
+                    kind: TypeKind::Enum,
+                    values: vec!["happy".to_owned(), "sad face".to_owned()],
+                    ..Type::default()
+                },
+                Type {
+                    name: "zip".to_owned(),
+                    kind: TypeKind::Domain,
+                    base: Some("character varying(5)".to_owned()),
+                    ..Type::default()
+                },
+            ],
+            ..Schema::default()
+        }],
+        ..Catalog::default()
+    };
+    Field::new(&catalog, dialect, type_name).unwrap()
+}
+
+/// The text, and the note behind a `|`.
+fn fit(field: &Field, value: &str, reading: &Reading) -> Result<String, String> {
+    field.fit(Given::Text(value), reading).map(|fitted| {
+        let text = fitted.text.map_or("null".to_owned(), Cow::into_owned);
+        match fitted.note {
+            None => text,
+            Some(note) => format!("{text}|{note:?}"),
+        }
+    })
+}
+
+fn check(dialect: Dialect, reading: Reading, cases: &[(&str, &str, Option<&str>)]) {
+    for (type_name, value, expected) in cases {
+        let found = fit(&field(dialect, type_name), value, &reading);
+        match expected {
+            Some(expected) => {
+                assert_eq!(found.as_deref(), Ok(*expected), "{type_name}: {value}");
+            }
+            None => assert!(found.is_err(), "{type_name}: {value} became {found:?}"),
+        }
+    }
+}
+
+#[test]
+fn postgresql_gets_only_what_it_keeps_as_it_is() {
+    check(
+        Dialect::Postgres,
+        Reading::default(),
+        &[
+            ("integer", "2147483647", Some("2147483647")),
+            ("integer", "2147483648", None),
+            ("integer", " 5 ", Some("5")),
+            ("integer", "5.00", Some("5")),
+            ("integer", "5.5", None),
+            ("integer", "007", Some("007|ZerosInFront")),
+            ("integer", "", None),
+            ("bigint", "1.23457E+11", None),
+            (
+                "numeric",
+                "12345678901234567890.123456789",
+                Some("12345678901234567890.123456789"),
+            ),
+            ("numeric", "NaN", Some("NaN")),
+            ("numeric(10,2)", "1.50", Some("1.50")),
+            ("numeric(10,2)", "1.500", Some("1.500")),
+            ("numeric(10,2)", "1.505", None),
+            ("numeric(10,2)", "123456789", None),
+            ("numeric(10,2)", "1,5", None),
+            ("numeric(10,2)", "1e3", Some("1e3")),
+            ("real", "0.1", Some("0.1")),
+            ("real", "0.10000000149011612", Some("0.10000000149011612")),
+            ("real", "0.123456789", Some("0.123456789|Digits")),
+            ("real", "1e39", None),
+            (
+                "double precision",
+                "9007199254740993",
+                Some("9007199254740993|Digits"),
+            ),
+            ("double precision", "-Infinity", Some("-Infinity")),
+            ("double precision", "1e-400", None),
+            ("double precision", "0", Some("0")),
+            ("double precision", "-0.0", Some("-0.0")),
+            ("character varying(3)", "äöü", Some("äöü")),
+            ("character varying(3)", "ab  ", None),
+            ("shop.zip", "123456", None),
+            ("zip", "12345", Some("12345")),
+            ("mood", "sad face", Some("sad face")),
+            ("mood", "Happy", None),
+            ("text", "", Some("")),
+            ("text", "a\0b", None),
+            ("boolean", "TRUE", Some("true")),
+            ("boolean", "0", Some("false")),
+            ("boolean", "2", None),
+            ("date", "2024-02-29", Some("2024-02-29")),
+            ("date", "2024-02-29 00:00:00", Some("2024-02-29")),
+            ("date", "2024-02-29 10:00:00", None),
+            ("date", "2023-02-29", None),
+            ("date", "03/02/2024", None),
+            ("date", "infinity", Some("infinity")),
+            ("date", "0044-03-15 BC", Some("0044-03-15 BC")),
+            (
+                "timestamp without time zone",
+                "2024-01-31",
+                Some("2024-01-31 00:00:00"),
+            ),
+            (
+                "timestamp without time zone",
+                "2024-01-31 12:00:00+01",
+                None,
+            ),
+            (
+                "timestamp(3) without time zone",
+                "2024-01-31 12:00:00.1234",
+                None,
+            ),
+            ("timestamp with time zone", "2024-01-31 12:00:00", None),
+            (
+                "timestamp with time zone",
+                "2024-01-31T12:00:00.5Z",
+                Some("2024-01-31 12:00:00.5+00:00"),
+            ),
+            ("time without time zone", "12:30:00", Some("12:30:00")),
+            ("time without time zone", "1:30 PM", None),
+            ("bytea", "0x0aFF", Some("\\x0aFF")),
+            ("bytea", "0aff", None),
+            ("bytea", "\\x0af", None),
+            ("json", "{\"a\": 1}", Some("{\"a\": 1}")),
+            ("json", "{a: 1}", None),
+            ("money", "$1,234.50", Some("$1,234.50")),
+            ("money", "1,50", None),
+            ("integer[]", "{1,2}", Some("{1,2}")),
+        ],
+    );
+}
+
+#[test]
+fn options_say_what_can_mean_two_things() {
+    let reading = Reading {
+        decimal_comma: true,
+        dates: Some(DayOrder::DayFirst),
+        zone: Some(3600),
+        round: true,
+    };
+    check(
+        Dialect::Postgres,
+        reading,
+        &[
+            ("numeric(10,2)", "1.234,505", Some("1234.51|Rounded")),
+            ("numeric(10,2)", "1.5", None),
+            ("integer", "2,5", Some("3|Rounded")),
+            ("date", "03/02/2024", Some("2024-02-03")),
+            (
+                "timestamp with time zone",
+                "3.2.2024 08:15",
+                Some("2024-02-03 08:15:00+01:00"),
+            ),
+            (
+                "timestamp(0) with time zone",
+                "2024-12-31 23:59:59.5Z",
+                Some("2025-01-01 00:00:00+00:00|Rounded"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn mysql_gets_moments_in_utc_and_nothing_that_it_would_cut() {
+    check(
+        Dialect::Mysql,
+        Reading::default(),
+        &[
+            ("tinyint(1)", "true", Some("1")),
+            ("tinyint(1)", "5", Some("5")),
+            ("tinyint(4)", "true", None),
+            ("tinyint(4)", "128", None),
+            (
+                "bigint unsigned",
+                "18446744073709551615",
+                Some("18446744073709551615"),
+            ),
+            ("int unsigned", "-1", None),
+            ("int(5) unsigned zerofill", "00007", Some("00007")),
+            ("decimal(5,2) unsigned", "-1.00", None),
+            ("decimal(5,2)", "1.234", None),
+            ("float", "0.1", Some("0.10000000149011612")),
+            ("float", "3.4028235e38", Some("3.4028234663852886e38")),
+            ("float(7,3)", "3.1415", None),
+            ("double", "NaN", None),
+            ("year", "2024", Some("2024")),
+            ("year", "24", None),
+            ("date", "0000-00-00", None),
+            ("time(3)", "-838:59:58.5", Some("-838:59:58.5")),
+            ("time", "12:00:00.5", None),
+            (
+                "datetime",
+                "2024-01-31 12:00:00",
+                Some("2024-01-31 12:00:00"),
+            ),
+            (
+                "timestamp(6)",
+                "2024-01-01 00:30:00.123456+01:00",
+                Some("2023-12-31 23:30:00.123456"),
+            ),
+            ("timestamp", "1950-01-01 00:00:00Z", None),
+            ("char(3)", "a ", Some("a |Blanks")),
+            ("varchar(3)", "abc ", None),
+            ("tinytext", "é", Some("é")),
+            ("enum('a','it''s')", "it's", Some("it's")),
+            ("enum('a','b')", "A", None),
+            ("enum('a','b')", "1", None),
+            ("set('x','y')", "y,x", Some("y,x")),
+            ("set('x','y')", "x,z", None),
+            ("binary(3)", "0x0A", Some("0x0A|Filled")),
+            ("varbinary(1)", "0x0A0B", None),
+            ("bit(9)", "0x0155", Some("0x0155")),
+            ("bit(9)", "5", Some("0x05")),
+            ("bit(2)", "4", None),
+            ("json", "[1]", Some("[1]")),
+        ],
+    );
+    let long = "é".repeat(128);
+    assert!(
+        fit(
+            &field(Dialect::Mysql, "tinytext"),
+            &long,
+            &Reading::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn sqlite_gets_what_its_types_say_although_it_would_take_anything() {
+    check(
+        Dialect::Sqlite,
+        Reading::default(),
+        &[
+            (
+                "integer",
+                "9223372036854775807",
+                Some("9223372036854775807"),
+            ),
+            ("integer", "9223372036854775808", None),
+            ("integer", "abc", None),
+            ("real", "0.1", Some("0.1")),
+            ("numeric(20,2)", "12.50", Some("12.50")),
+            ("numeric(20,2)", "12345678901234567.89", None),
+            ("numeric(20,2)", "1.505", Some("1.505|Longer")),
+            ("numeric(20,2)", "1,5", None),
+            ("decimal", "abc", None),
+            ("string", "007", None),
+            ("string", "x7", Some("x7")),
+            ("string", "7", Some("7")),
+            ("varchar(3)", "abcd", Some("abcd|Longer")),
+            ("boolean", "true", Some("1")),
+            ("boolean", "2", None),
+            ("date", "2024-01-31", Some("2024-01-31")),
+            ("date", "31.01.2024", None),
+            ("datetime", "1700000000", Some("1700000000")),
+            (
+                "datetime",
+                "2024-01-31T12:00:00Z",
+                Some("2024-01-31T12:00:00Z"),
+            ),
+            ("blob", "0x0aff", Some("X'0AFF'")),
+            ("blob", "text", None),
+            ("", "text", Some("text")),
+            ("json", "{", None),
+        ],
+    );
+}
+
+#[test]
+fn oracle_gets_a_form_for_each_type_and_knows_no_empty_text() {
+    check(
+        Dialect::Oracle,
+        Reading::default(),
+        &[
+            ("NUMBER", "1e-100", Some("1e-100")),
+            ("NUMBER", "123456789012345678901234567890123456789012", None),
+            ("NUMBER(10,2)", "0.055", None),
+            ("NUMBER(10,-2)", "150", None),
+            ("NUMBER(10,-2)", "100", Some("100")),
+            ("NUMBER(*,0)", "5.5", None),
+            ("FLOAT(20)", "3.14159", Some("3.14159")),
+            ("FLOAT(20)", "3.1415926", None),
+            ("BINARY_DOUBLE", "Nan", Some("nan")),
+            ("BINARY_FLOAT", "Inf", Some("inf")),
+            ("VARCHAR2(3)", "éa", Some("éa")),
+            ("VARCHAR2(3)", "éé", None),
+            ("VARCHAR2(3 CHAR)", "ééé", Some("ééé")),
+            ("NVARCHAR2(2)", "👩a", None),
+            ("VARCHAR2(3)", "", Some("null|EmptyIsNull")),
+            ("DATE", "2024-01-31", Some("2024-01-31 00:00:00")),
+            ("DATE", "-0044-03-15 00:00:00", Some("-0044-03-15 00:00:00")),
+            ("DATE", "2024-01-31 12:00:00.5", None),
+            (
+                "TIMESTAMP(6) WITH TIME ZONE",
+                "2024-07-01 12:00:00.000000 +02:00 EUROPE/BERLIN",
+                Some("2024-07-01 12:00:00 EUROPE/BERLIN"),
+            ),
+            (
+                "TIMESTAMP(6) WITH LOCAL TIME ZONE",
+                "2024-07-01 12:00:00+02",
+                Some("2024-07-01 12:00:00 +02:00"),
+            ),
+            ("RAW(2)", "0AFF", Some("0AFF")),
+            ("RAW(2)", "0x0AFF", Some("0AFF")),
+            ("BLOB", "0x", Some("null|EmptyIsNull")),
+            ("BOOLEAN", "TRUE", Some("true")),
+        ],
+    );
+    let catalog = Catalog::default();
+    assert!(Field::new(&catalog, Dialect::Oracle, "SDO_GEOMETRY").is_err());
+}
+
+#[test]
+fn a_text_of_a_json_file_is_a_json_text_in_a_column_for_json() {
+    let reading = Reading::default();
+    let json = field(Dialect::Postgres, "jsonb");
+    let fitted = json.fit_json_text("a\"b", &reading).unwrap();
+    assert_eq!(fitted.text.as_deref(), Some("\"a\\\"b\""));
+    let text = field(Dialect::Postgres, "text");
+    let fitted = text.fit_json_text("a\"b", &reading).unwrap();
+    assert_eq!(fitted.text.as_deref(), Some("a\"b"));
+}
+
+#[test]
+fn a_new_column_gets_the_narrowest_type_that_changes_nothing() {
+    let guess = |values: &[&str], dialect| {
+        let mut guess = Guess::default();
+        for value in values {
+            guess.add(Given::Text(value), false, &Reading::default());
+        }
+        guess.type_name(dialect, 23)
+    };
+    for (values, postgres, mysql, oracle, sqlite) in [
+        (
+            &["1", "-20"][..],
+            "bigint",
+            "bigint",
+            "number(19)",
+            "integer",
+        ),
+        (&["1", "2.50"], "numeric", "decimal(16,1)", "number", "real"),
+        (
+            &["9223372036854775808"],
+            "numeric",
+            "decimal(19,0)",
+            "number",
+            "text",
+        ),
+        (&["01234", "5"], "text", "text", "varchar2(4000)", "text"),
+        (&["+49123"], "text", "text", "varchar2(4000)", "text"),
+        (
+            &["true", "FALSE"],
+            "boolean",
+            "boolean",
+            "boolean",
+            "boolean",
+        ),
+        (&["true", "0"], "text", "text", "varchar2(4000)", "text"),
+        (&["2024-01-31"], "date", "date", "date", "date"),
+        (
+            &["2024-01-31", "2024-01-31 12:00:00.5"],
+            "timestamp",
+            "datetime(3)",
+            "timestamp(6)",
+            "datetime",
+        ),
+        (
+            &["2024-01-31 12:00:00Z"],
+            "timestamp with time zone",
+            "timestamp null",
+            "timestamp(6) with time zone",
+            "datetime",
+        ),
+        (
+            &["2024-01-31 12:00:00Z", "2024-01-31 12:00:00"],
+            "text",
+            "text",
+            "varchar2(4000)",
+            "text",
+        ),
+        (&["03/02/2024"], "text", "text", "varchar2(4000)", "text"),
+        (
+            &["0.1", "0.12345678901234567890"],
+            "numeric",
+            "decimal(34,19)",
+            "number",
+            "text",
+        ),
+        (&["1,5"], "text", "text", "varchar2(4000)", "text"),
+        (&[], "text", "text", "varchar2(4000)", "text"),
+    ] {
+        assert_eq!(guess(values, Dialect::Postgres), postgres, "{values:?}");
+        assert_eq!(guess(values, Dialect::Mysql), mysql, "{values:?}");
+        assert_eq!(guess(values, Dialect::Oracle), oracle, "{values:?}");
+        assert_eq!(guess(values, Dialect::Sqlite), sqlite, "{values:?}");
+    }
+}

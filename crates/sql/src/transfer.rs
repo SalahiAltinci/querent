@@ -107,6 +107,62 @@ fn path(text: &str, dialect: Dialect) -> Option<Vec<Part>> {
     }
 }
 
+/// The schema and name of a table that isn't there yet. The schema is empty when nobody has named
+/// one.
+pub fn new_table(text: &str, dialect: Dialect) -> Option<(String, String)> {
+    let text = text.trim();
+    let fold = |(name, is_quoted): Part| match dialect {
+        Dialect::Mysql | Dialect::Sqlite => name,
+        _ => dialect.key(&name, is_quoted),
+    };
+    let mut path = path(text, dialect)
+        .unwrap_or_else(|| vec![(text.to_owned(), true)])
+        .into_iter();
+    let found = match (path.next(), path.next(), path.next()) {
+        (Some(name), None, _) => (String::new(), fold(name)),
+        (Some(schema), Some(name), None) => (fold(schema), fold(name)),
+        _ => return None,
+    };
+    (!found.1.is_empty()).then_some(found)
+}
+
+/// How a new column gets its name from a file: as it is, but Oracle keeps names in capitals that
+/// were written without quotes.
+pub fn new_column(name: &str, dialect: Dialect) -> String {
+    let is_plain = name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if dialect == Dialect::Oracle && is_plain {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// `columns` are names and types.
+pub fn create_table(
+    schema: &str,
+    relation: &str,
+    columns: &[(String, String)],
+    dialect: Dialect,
+) -> String {
+    let lines: Vec<String> = columns
+        .iter()
+        .map(|(name, type_name)| format!("  {} {type_name}", dialect.written(name)))
+        .collect();
+    // Otherwise the server can have one that lacks most letters.
+    let end = match dialect {
+        Dialect::Mysql => ") default character set utf8mb4",
+        _ => ")",
+    };
+    format!(
+        "create table {} (\n{}\n{end}",
+        written_table(schema, relation, dialect),
+        lines.join(",\n")
+    )
+}
+
 /// By the rules of the database for a name in a statement. Never by a guess: MySQL compares by a
 /// setting of the server, so there only the same letters count.
 fn is_meant(part: &Part, name: &str, dialect: Dialect) -> bool {
@@ -272,6 +328,27 @@ mod tests {
         assert!(error.ends_with("There is `other.hidden`"), "{error}");
         assert!(find("nothing", Dialect::Postgres).is_err());
         assert!(find("\"unfinished", Dialect::Postgres).is_err());
+    }
+
+    #[test]
+    fn a_new_table_gets_the_name_that_a_statement_would_give_it() {
+        for (text, dialect, schema, name) in [
+            ("Orders", Dialect::Postgres, "", "orders"),
+            ("shop.\"Orders\"", Dialect::Postgres, "shop", "Orders"),
+            ("Order Lines", Dialect::Postgres, "", "Order Lines"),
+            ("orders", Dialect::Oracle, "", "ORDERS"),
+            ("Orders", Dialect::Mysql, "", "Orders"),
+        ] {
+            let found = new_table(text, dialect);
+            assert_eq!(found, Some((schema.to_owned(), name.to_owned())));
+        }
+        assert_eq!(new_table("a.b.c", Dialect::Postgres), None);
+        let columns = ["id", "First Name", "order"]
+            .map(|name| (new_column(name, Dialect::Oracle), "date".to_owned()));
+        assert_eq!(
+            create_table("", "T", &columns, Dialect::Oracle),
+            "create table T (\n  ID date,\n  \"First Name\" date,\n  \"ORDER\" date\n)"
+        );
     }
 
     #[test]

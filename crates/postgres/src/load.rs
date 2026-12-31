@@ -44,18 +44,13 @@ pub async fn load(
     wire.send().await?;
     let mut answers = 2;
     let mut failure = None;
-    let mut taken = 0;
+    let mut taken = None;
     loop {
         match wire.receive().await? {
             Message::CopyInResponse(_) => send_rows(wire, rows).await?,
             Message::CommandComplete(body) => {
                 let count = body.tag().ok().and_then(|tag| tag.strip_prefix("COPY "));
-                taken = count.and_then(|count| count.parse().ok()).ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Internal,
-                        "the database doesn't say how many rows it has taken",
-                    )
-                })?;
+                taken = count.and_then(|count| count.parse().ok()).or(taken);
             }
             Message::ErrorResponse(body) if failure.is_none() => {
                 failure = Some(explain(Report::read(body.fields()), target));
@@ -69,7 +64,13 @@ pub async fn load(
             _ => {}
         }
     }
-    failure.map_or(Ok(taken), Err)
+    match failure {
+        Some(failure) => Err(failure),
+        None => taken.ok_or_else(|| {
+            let message = "the database doesn't say how many rows it has taken";
+            Error::new(ErrorKind::Internal, message).into()
+        }),
+    }
 }
 
 async fn send_rows(wire: &mut Wire, rows: &[LoadRow]) -> Result<(), Error> {

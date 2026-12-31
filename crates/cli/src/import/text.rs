@@ -1,0 +1,231 @@
+//! A file as text, piece by piece, whatever encoding it has.
+
+use std::{
+    fs::File,
+    io::{self, Read, Seek},
+    path::Path,
+};
+
+use encoding_rs::{Decoder, DecoderResult, Encoding, UTF_8, UTF_16BE, UTF_16LE};
+
+use crate::{Failure, terminal::quoted};
+
+/// To read at once. More when a single row needs it.
+const PIECE: usize = 256 * 1024;
+/// Of one row. More than that is a quote without an end.
+const MOST: usize = 64 * 1024 * 1024;
+
+pub struct Text {
+    file: File,
+    encoding: &'static Encoding,
+    decoder: Decoder,
+    /// Decoded, and from `at` on nobody has used it yet.
+    text: String,
+    at: usize,
+    /// Of the first character that nobody has used yet, counted from 1.
+    pub line: u64,
+    is_over: bool,
+    pub bytes: u64,
+    pub length: u64,
+    /// Of all bytes that were read, to notice when the file changes between two times.
+    mark: u64,
+}
+
+impl Text {
+    pub fn open(path: &Path, encoding: Option<&'static Encoding>) -> Result<Self, Failure> {
+        let shown = quoted(&path.display().to_string());
+        let wrong = |error: io::Error| format!("{shown} can't be read: {error}");
+        let known = std::fs::metadata(path).map_err(wrong)?;
+        // Anything else can be read only once, and an import reads its file first to check it.
+        if !known.is_file() {
+            return Err(format!("{shown} is no file. An import reads its file twice").into());
+        }
+        let mut file = File::open(path).map_err(wrong)?;
+        let mut start = [0; 4096];
+        let mut length = 0;
+        while length < start.len() {
+            match file.read(&mut start[length..]).map_err(wrong)? {
+                0 => break,
+                more => length += more,
+            }
+        }
+        let start = &start[..length];
+        let marked = Encoding::for_bom(start).map(|(encoding, _)| encoding);
+        let kind = |what: &str, help: &str| {
+            Err::<Self, Failure>(format!("{shown} is {what}, not text. {help}").into())
+        };
+        if start.starts_with(b"PK\x03\x04") {
+            return kind(
+                "an Excel file or an archive",
+                "Save the sheet as \"CSV UTF-8\" and import that",
+            );
+        } else if start.starts_with(&[0x1f, 0x8b]) {
+            return kind("compressed", "Unpack it with gunzip first");
+        }
+        let encoding = match (marked, encoding) {
+            (Some(marked), Some(wanted)) if marked != wanted => {
+                return Err(format!(
+                    "{shown} says at its beginning that it is {}. Leave out --encoding",
+                    marked.name()
+                )
+                .into());
+            }
+            (Some(encoding), _) | (None, Some(encoding)) => encoding,
+            (None, None) if start.contains(&0) => {
+                // Letters of English have a zero as their other byte.
+                let is_little = start.iter().skip(1).step_by(2).filter(|b| **b == 0).count()
+                    >= start.iter().step_by(2).filter(|b| **b == 0).count();
+                let name = if is_little { UTF_16LE } else { UTF_16BE };
+                return Err(format!(
+                    "{shown} has zeros between its letters, so it isn't UTF-8. It looks like \
+                     --encoding {}",
+                    name.name().to_lowercase()
+                )
+                .into());
+            }
+            (None, None) => UTF_8,
+        };
+        let mut text = Self {
+            file,
+            encoding,
+            decoder: encoding.new_decoder_with_bom_removal(),
+            text: String::new(),
+            at: 0,
+            line: 1,
+            is_over: false,
+            bytes: 0,
+            length: known.len(),
+            mark: 0,
+        };
+        text.again()?;
+        Ok(text)
+    }
+
+    pub fn encoding(&self) -> &'static str {
+        self.encoding.name()
+    }
+
+    /// Back to the beginning.
+    pub fn again(&mut self) -> io::Result<()> {
+        self.file.rewind()?;
+        self.decoder = self.encoding.new_decoder_with_bom_removal();
+        self.text.clear();
+        self.at = 0;
+        self.line = 1;
+        self.is_over = false;
+        self.bytes = 0;
+        self.mark = 0xcbf2_9ce4_8422_2325;
+        Ok(())
+    }
+
+    /// Of everything that was read. Two equal ones at the end mean that the file was the same.
+    pub fn mark(&self) -> (u64, u64) {
+        (self.bytes, self.mark)
+    }
+
+    /// What is there and nobody has used yet.
+    pub fn rest(&self) -> &str {
+        &self.text[self.at..]
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.is_over
+    }
+
+    /// Goes on behind these bytes of the rest.
+    pub fn used(&mut self, length: usize) {
+        let used = &self.text[self.at..self.at + length];
+        self.line += lines(used);
+        self.at += length;
+    }
+
+    /// Reads on. Does nothing at the end of the file.
+    pub fn more(&mut self) -> Result<(), Failure> {
+        if self.is_over {
+            return Ok(());
+        }
+        self.text.drain(..self.at);
+        self.at = 0;
+        if self.text.len() > MOST {
+            return Err(format!(
+                "the row that begins in line {} has more than {} MB. A quote may lack its end there",
+                self.line,
+                MOST / 1024 / 1024
+            )
+            .into());
+        }
+        // Twice as much each time, because whoever needs more begins again with the row.
+        let mut raw = vec![0; PIECE.max(self.text.len())];
+        let mut length = 0;
+        while length < raw.len() {
+            match self.file.read(&mut raw[length..])? {
+                0 => {
+                    self.is_over = true;
+                    break;
+                }
+                more => length += more,
+            }
+        }
+        let raw = &raw[..length];
+        self.bytes += raw.len() as u64;
+        for byte in raw {
+            self.mark = (self.mark ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.decode(raw)
+    }
+
+    fn decode(&mut self, mut raw: &[u8]) -> Result<(), Failure> {
+        let before = self.text.len();
+        loop {
+            let room = self
+                .decoder
+                .max_utf8_buffer_length_without_replacement(raw.len());
+            self.text.reserve(room.unwrap_or(raw.len() * 3 + 16));
+            let (result, read) = self.decoder.decode_to_string_without_replacement(
+                raw,
+                &mut self.text,
+                self.is_over,
+            );
+            raw = &raw[read..];
+            match result {
+                DecoderResult::InputEmpty => break,
+                DecoderResult::OutputFull => {}
+                DecoderResult::Malformed(..) => {
+                    return Err(self.not_in_encoding(self.text.len()));
+                }
+            }
+        }
+        // The old encodings of Windows have a few bytes that mean nothing, and these come out.
+        let is_unicode = [UTF_8, UTF_16LE, UTF_16BE].contains(&self.encoding);
+        let odd = |c: char| ('\u{80}'..='\u{9f}').contains(&c);
+        if !is_unicode && let Some(at) = self.text[before..].find(odd) {
+            return Err(self.not_in_encoding(before + at));
+        }
+        Ok(())
+    }
+
+    fn not_in_encoding(&self, at: usize) -> Failure {
+        let line = self.line + lines(&self.text[..at]);
+        let name = self.encoding.name();
+        let help = if self.encoding == UTF_8 {
+            ". Excel on Windows often writes --encoding windows-1252"
+        } else {
+            ""
+        };
+        format!("line {line} has a character that isn't {name}{help}").into()
+    }
+}
+
+/// Line breaks of all three kinds: `\n`, `\r\n` and `\r`.
+fn lines(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'\n' => count += 1,
+            b'\r' if bytes.get(at + 1) != Some(&b'\n') => count += 1,
+            _ => {}
+        }
+    }
+    count
+}

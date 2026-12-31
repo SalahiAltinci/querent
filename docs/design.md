@@ -211,6 +211,11 @@ Requests, all with camelCase fields:
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/statementAt` | `uri`, `position` | `range`, `text` and `class` (`read`, `write`, `schema`, `transaction` or `unknown`) of the statement at a position in a buffer, or null |
 | `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where` or there is a `truncate`, with `mayCommit` when it could commit the open transaction or a part of it, and with `step` (`begin`, `commit` or `rollback`) when it does that to the transaction; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
+| `querent/read` | `session`, `sql` | `reading` and `columns`: a statement that reads, for a file, see "Export and import". Only for the user, as the next four. |
+| `querent/more` | `reading` | The next `rows` with all of their values, and `done` with the last ones. The database waits until somebody asks. |
+| `querent/import` | `session`, `connection`, `version`, `table`, `columns` with `name` and `type`, `create?`, `confirmed?` | `import`: the transaction has begun |
+| `querent/importRows` | `import`, `rows` | `rows` so far, or a `failure` with the `error`, the `row`, the `column`, and what is `left`: `nothing`, `emptyTable`, `something` or `unknown` |
+| `querent/importEnd` | `import`, `rows` | Commits, if this many rows have arrived. `rows`, `failure`, `notices` |
 | `querent/shutdown` | | |
 
 `querent/run` returns `result`, `columns`, `table` when each row is a row of one table or a part of it, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
@@ -253,6 +258,10 @@ pub trait Session: Send {
     fn is_lost(&self) -> bool;
     async fn catalog(&mut self) -> Result<Catalog, Error>;
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error>;
+    /// From here on, values are written without loss, whatever the settings of the session were.
+    async fn for_files(&mut self) -> Result<(), Error>;
+    /// Writes many rows into a table, in the open transaction.
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError>;
     /// Rolls back and disconnects.
     async fn close(self: Box<Self>);
 }
@@ -488,6 +497,52 @@ The engine is a language server for editors: buffers with incremental changes, c
 - A wrong mark is worse than a missing one. The parser is our own, because it must read unfinished statements and must know when it doesn't understand one. Such a statement gets no marks at all. The same holds beyond the limits for nesting and for the columns of queries that use each other, which keep a statement from using up the stack or the memory of the engine. Names that the catalog may lack aren't marked either: those of the system, of unknown schemas, of tables that the same file creates, and in Oracle all tables, because of synonyms.
 - Marks appear 250 ms after the last change. Before something is called missing, the engine loads the catalog again, at most every five minutes per connection and for all clients together, because other programs can create tables too. That happens over a session of the engine's own, which sees neither temporary tables nor those of an open transaction. So the engine notes the tables that its sessions create, change or drop, and leaves their names alone in all buffers of the connection: until the transaction ends, and temporary ones until the session ends. Completion doesn't know them.
 - A changed letter splits only the statement around it again, and only that one is checked again. Completion reads one statement.
+
+## Export and import
+
+`querent export` writes a table or the rows of a statement into a file, and `querent import` the rows of a file into a table. Both are only for the user: agents have `query`. Redis has neither, because it has no tables; `querent run` prints what a command returns. The code is in `transfer.rs` of the engine, `export` and `import` of the command line, `fit` of `querent-sql`, and `load.rs` of each driver.
+
+**Export**
+
+- `querent/run` keeps rows, at most 64 MB. `querent/read` keeps none: the client asks for the next rows with `querent/more`, and until then the database waits. So a slow disk or pipe slows down the database, and memory stays the same for any number of rows. A single row can have about 60 MB, in MySQL 32 MB. A larger one is an error that names the row and column, never a cut value.
+- The session gets settings of its own (`for_files`): dates in the ISO form, numbers with all digits, `timestamp` of MySQL in UTC. So it has no other use afterwards.
+- A statement that writes is refused. One that calls a function which nobody knows runs in a read-only transaction (PostgreSQL, MySQL); on a production database it is refused, because export asks nothing.
+- The file is written under a hidden name next to its place, with mode 0600, and gets its name when it is complete and on the disk. A file that is there is replaced only after a question or with `--force`; one that appears meanwhile stays. Ctrl-C, SIGTERM and SIGHUP delete the unfinished file and stop the statement; `kill -9` leaves a `.name.number.part`.
+
+How values are written:
+
+| | CSV | TSV | JSON, JSONL |
+|---|---|---|---|
+| NULL | nothing | `\N` | `null` |
+| empty text | `""` | nothing | `""` |
+| numbers | as the database writes them, all digits | the same | the same, `NaN` as a text |
+| booleans | `true`, `false`; MySQL and SQLite have 1 and 0 | the same | `true`, `false` |
+| JSON | as a text | as a text | as it is, in JSONL with blanks for its line breaks; SQLite as a text |
+
+- Bytes are what the database shows, except in Oracle, which gets a `0x` in front. Then every form can be told from a number.
+- `timestamp` of MySQL has `+00:00` behind it. Without a zone, the file would mean another moment on another server, and one hour of each year would mean two.
+- MySQL shows six digits of a `float`. An export of a table reads `x + 0e0` instead and writes the shortest number that is the same. For a statement a note says which columns are rounded.
+- **Cells that begin with `=`, `+`, `-` or `@`** are written as they are, although a spreadsheet may compute them. A `'` in front would be wrong for every other program, and for the way back. A note counts them, and `--no-formulas` adds the `'`.
+- Lost are: in JSON files the difference between a JSON value `null` and NULL, which is counted in a note; in SQLite the difference between the number 1 and the text `1`, or bytes and a text `X'0A'`, in one column, also with a note.
+
+**Import**
+
+Everything that can go wrong is looked for before anything is written:
+
+1. The file is read once. Each value is compared with the type of its column in a catalog that was just loaded. The user sees which column goes where, the first rows as they would be written, how many rows there are, what the table has that the file lacks, and what doesn't fit, with line, column and value. If anything doesn't fit, it ends here.
+2. It asks on every connection, and says so on a production one. Without a terminal it needs `--yes`.
+3. The file is read again, from the same descriptor, and goes into the database in one transaction. At the end the number of rows and a checksum of the file have to be those of the first time, the database has to have taken as many rows as it got (a trigger can refuse some), and only then `querent/importEnd` commits.
+
+- Nothing is guessed. A column is matched by its name, also with other capitals when that means one column only. A name that is only alike is asked about, or refused with the `--map` that would help. The separator is the only one of `,` `;` tab `|` in the first line, or it has to be said. `03/02/2024`, `1,5` and a time without a zone for a column with one are refused until `--dates`, `--decimal-comma` or `--time-zone` says what they mean. A year with two digits is always refused, and so is `1.2E+11` in a column for whole numbers, because spreadsheets write that after they have lost digits.
+- **What a database would change silently** is an error: cut texts, more digits than a `numeric(10,2)` has, unless `--round` allows it, a zone in a column without one, a time in a `date`, `0000-00-00`, a word that an `enum` doesn't have, and in SQLite whatever isn't of the declared type. It is a note where the value is the same for people or the type can't do better: `007` as a number, more digits than a floating point number holds, an empty text in Oracle, blanks at the end of a `char` and a short `binary` in MySQL. MySQL runs with a strict `sql_mode` and `no_auto_value_on_zero`, or a 0 would become the next number, and its warnings about changed values are errors.
+- **The way in** is `copy` in PostgreSQL, `insert` with many rows in MySQL, a prepared statement in SQLite, and one statement with an array of values in Oracle. Never `load data local infile`, see "MySQL and MariaDB".
+- An error of the database names the line of the file. Where the database doesn't say which row it is about, such as for a foreign key, the engine goes back to a savepoint and looks for the shortest beginning of the rows that fails.
+- "Nothing was imported" is only said when it is certain: no `commit` was sent, or the database has refused it. After the `commit` nothing can be cancelled, and when the connection ends then, the answer is that nobody knows. When the client goes away before, the engine rolls back.
+- Tables of MySQL without transactions are refused. Views are too.
+- `--create` makes the table. A column gets the narrowest type that keeps all values: whole numbers `bigint`, others `numeric` or `decimal`, a floating point type only in SQLite, dates only in the ISO form, everything else a text, also numbers with zeros in front. No keys, and every column can be null. In PostgreSQL and SQLite this is part of the transaction. MySQL and Oracle commit it at once, so an import that fails drops the table again; if the connection is gone, the empty table stays and the message says so.
+- Encodings: UTF-8, UTF-16 with a byte order mark, and any other by `--encoding`. A byte that means nothing in it is an error with its line, never a `\ufffd`.
+- What isn't checked before: arrays, ranges and other types of PostgreSQL that only the server can read, keys, and constraints. The server refuses these during the import. Sequences don't move, so a later row can get a number that the file has used; a note says it.
+- During an import, notices of PostgreSQL are switched off, because a trigger can write one for each row while nobody reads.
 
 ## Rules for agents
 
