@@ -86,7 +86,13 @@ services:
       - --requirepass
       - querent
       - --user
-      - querent on >querent ~* &* +@all
+      # One word each, or Redis takes all of it for the name.
+      - querent
+      - "on"
+      - ">querent"
+      - "~*"
+      - "&*"
+      - "+@all"
     ports: ["127.0.0.1:63799:6379"]
     healthcheck:
       test: [CMD-SHELL, "redis-cli --user querent --pass querent --no-auth-warning ping | grep -q PONG"]
