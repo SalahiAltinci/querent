@@ -1768,6 +1768,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "querent-core",
+ "querent-sql",
  "querent-tls",
  "tempfile",
  "tokio",

@@ -242,6 +242,7 @@ What an agent can still do:
 
 ### Redis
 
+- "Cancelled" means that nothing happened. Once the answer of a command that may write has begun, the command has run: the session keeps its rows, up to the row limit, and says so in a notice. Without an answer, the error says that it may have run.
 - The session signs in as the user that the profile names, also without a password, which works where the server needs none. It never signs in as `default` in that user's place.
 - The driver speaks the protocol itself (version 3, or 2 with servers before 6). So it keeps only the beginning of a long string and handles one element of a long list at a time, whatever the size of an answer.
 - A statement is one command on one line, with the quotes and escapes of `redis-cli`. Lines that begin with `#` are comments. A semicolon is part of an argument. The arguments go to the server one by one, so a text can't hide a second command.

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::{connect, profile, refusal, run, run_with, user, value, with_keys, with_login};
 use querent_core::{
-    Access, Cell, ErrorKind, Limits, Purpose, Secret, Session, TransactionState, ValueKind,
+    Access, Cell, ErrorKind, Limits, Output, Purpose, Secret, Session, TransactionState, ValueKind,
 };
 use tokio::{sync::mpsc, time::sleep};
 
@@ -278,6 +278,73 @@ async fn a_user_without_a_password_is_not_replaced_by_the_default_user() {
         profile.password = None;
         let refused = connect(&profile, Purpose::User).await.err().unwrap();
         assert_eq!(refused.kind, ErrorKind::Authentication, "{refused:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_cancel_keeps_what_a_command_has_already_removed() {
+    with_keys(async |s, p| {
+        let values: Vec<String> = (0..3000).map(|n| n.to_string()).collect();
+        run(s, &format!("rpush {p}:l {}", values.join(" "))).await;
+        let (sender, mut receiver) = mpsc::channel(1);
+        let limits = Limits {
+            rows: 10_000,
+            ..Limits::default()
+        };
+        let cancel = s.canceler();
+        let statement = format!("lpop {p}:l 3000");
+        let running = s.run(&statement, limits, sender);
+        let receiving = async {
+            // Nothing is taken until the cancel has arrived, so the answer is still coming.
+            sleep(Duration::from_millis(200)).await;
+            cancel.cancel().await.unwrap();
+            let (mut rows, mut notices) = (0, Vec::new());
+            while let Some(output) = receiver.recv().await {
+                match output {
+                    Output::Rows(found) => rows += found.len(),
+                    Output::Notice(notice) => notices.push(notice.message),
+                    Output::Columns(_) => {}
+                }
+            }
+            (rows, notices)
+        };
+        let (summary, (rows, notices)) = tokio::join!(running, receiving);
+        assert!(!summary.unwrap().truncated);
+        assert_eq!(rows, 3000);
+        assert!(notices[0].contains("had run"), "{notices:?}");
+        assert_eq!(value(s, &format!("exists {p}:l")).await, "0");
+    })
+    .await;
+}
+
+/// Wherever the cancel lands, the answer says what happened, and the next command works.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_cancel_around_the_end_of_a_command_says_what_happened() {
+    with_keys(async |s, p| {
+        let values: Vec<String> = (0..500).map(|n| n.to_string()).collect();
+        let fill = format!("rpush {p}:l {}", values.join(" "));
+        for round in 0..150_u64 {
+            run(s, &format!("unlink {p}:l")).await;
+            run(s, &fill).await;
+            let cancel = s.canceler();
+            let statement = format!("lpop {p}:l 500");
+            let (result, ()) = tokio::join!(run_with(s, &statement, Limits::default()), async {
+                sleep(Duration::from_micros(round % 50 * 60)).await;
+                cancel.cancel().await.unwrap();
+            });
+            let left = value(s, &format!("llen {p}:l")).await;
+            match result {
+                Ok(outcome) => assert_eq!((outcome.rows.len(), left.as_str()), (500, "0")),
+                Err(error) => {
+                    assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
+                    let unknown = error.message.contains("unknown");
+                    assert!(unknown || left == "500", "{left} left after: {error:?}");
+                }
+            }
+        }
     })
     .await;
 }

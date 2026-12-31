@@ -193,6 +193,9 @@ pub struct Table<'a> {
     pub limits: Limits,
     pub output: &'a mpsc::Sender<Output>,
     pub cancelled: watch::Receiver<bool>,
+    /// Whether a cancel leaves out the rest of the rows. Not for a command that may write:
+    /// its answer can be all that is left of what it has removed.
+    pub stoppable: bool,
     pub open: bool,
     pub sent: usize,
     pub truncated: bool,
@@ -212,6 +215,7 @@ impl<'a> Table<'a> {
             limits,
             output,
             cancelled,
+            stoppable: true,
             open: true,
             sent: 0,
             truncated: false,
@@ -239,7 +243,8 @@ impl<'a> Table<'a> {
     }
 
     fn takes_more(&self) -> bool {
-        self.open && self.sent < self.limits.rows && !*self.cancelled.borrow()
+        let cancelled = self.stoppable && *self.cancelled.borrow();
+        self.open && self.sent < self.limits.rows && !cancelled
     }
 
     async fn columns(&mut self, columns: Vec<Column>) {

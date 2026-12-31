@@ -1,11 +1,17 @@
 //! A session: one connection, with the state of `multi`, and what stops a command.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, Notice, Output, Profile, Purpose, Session, Summary,
-    TransactionState,
+    Access, Cancel, DatabaseKind, Error, ErrorKind, Limits, Notice, Output, Profile, Purpose,
+    Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{
@@ -125,9 +131,22 @@ fn stopped_error(why: ErrorKind, ran_on: bool) -> Error {
         _ => "cancelled".to_owned(),
     };
     if ran_on {
-        message += ". The server may still carry it out, so whether it took effect is unknown";
+        message += ". The command may have run, or may still run, so whether it took effect \
+                    is unknown";
     }
     Error::new(why, message)
+}
+
+/// A notice on the way to a caller who may have stopped reading.
+async fn notify(output: &mpsc::Sender<Output>, message: &str) {
+    let notice = Notice {
+        severity: "WARNING".to_owned(),
+        code: None,
+        message: message.to_owned(),
+        detail: None,
+        hint: None,
+    };
+    let _ = timeout(GRACE, output.send(Output::Notice(notice))).await;
 }
 
 struct Canceler(Arc<watch::Sender<bool>>);
@@ -178,6 +197,11 @@ impl Session for RedisSession {
         // Until the answer has been read, the connection is in the middle of it.
         self.lost = true;
         let id = self.connection.id;
+        // A command that may write has taken effect once its answer comes.
+        let reading = self.who != Who::User
+            || !querent_sql::classify(statement, DatabaseKind::Redis).may_write();
+        let sent = AtomicBool::new(false);
+        let answered = AtomicBool::new(false);
         let (result, stop, gone) = {
             let connection = &mut self.connection;
             let commands = &self.commands;
@@ -189,9 +213,12 @@ impl Session for RedisSession {
                 if *receiver.borrow() {
                     return Err(stopped_error(ErrorKind::Cancelled, false));
                 }
+                sent.store(true, Ordering::Relaxed);
                 connection.send(&arguments).await?;
                 let head = resp::head(&mut connection.stream).await?;
+                answered.store(true, Ordering::Relaxed);
                 let mut table = Table::new(&mut connection.stream, limits, &output, receiver);
+                table.stoppable = reading;
                 table.answer(head, shape).await?;
                 Ok(Summary {
                     affected: None,
@@ -203,12 +230,18 @@ impl Session for RedisSession {
                 biased;
                 result = &mut exchange => (result, None, false),
                 why = stopped(cancelled, deadline) => {
-                    let ended = timeout(GRACE, async {
-                        tokio::join!(unblock(target, id), &mut exchange).1
+                    let mut ended = None;
+                    let both = timeout(GRACE, async {
+                        tokio::join!(unblock(target, id), async {
+                            ended = Some((&mut exchange).await);
+                        });
                     });
-                    match ended.await {
-                        Ok(result) => (result, Some(why), false),
-                        Err(_) => (Err(stopped_error(why, true)), Some(why), true),
+                    // A request to unblock that was given up halfway could still arrive and
+                    // wake the next command, so then the connection has to go.
+                    let gave_up = both.await.is_err();
+                    match ended {
+                        Some(result) => (result, Some(why), gave_up),
+                        None => (Err(stopped_error(why, false)), Some(why), true),
                     }
                 }
             }
@@ -217,16 +250,38 @@ impl Session for RedisSession {
         self.lost = gone || broken;
         let failed = result.is_err();
         self.follow(&name, failed);
-        // Rows that were left out because of a cancel must not pass for the whole answer, also
-        // when the rest was read before anybody noticed.
-        let cut = *self.cancel.borrow() && result.as_ref().is_ok_and(|s| s.truncated);
-        match (result, stop) {
-            (Ok(_), _) if cut => Err(stopped_error(ErrorKind::Cancelled, false)),
-            (Err(error), Some(why)) if error.code.as_deref() == Some("UNBLOCKED") => {
+        let why = stop.or_else(|| self.cancel.borrow().then_some(ErrorKind::Cancelled));
+        let Some(why) = why else {
+            return result;
+        };
+        let answered = answered.load(Ordering::Relaxed);
+        // Without an answer the command may still be on its way through the server.
+        let unknown = gone && !answered && sent.load(Ordering::Relaxed) && !reading;
+        match result {
+            // Nothing happened: the server has woken it, or it changes nothing.
+            Err(error) if error.code.as_deref() == Some("UNBLOCKED") => {
                 Err(stopped_error(why, false))
             }
-            (Ok(summary), Some(why)) if summary.truncated => Err(stopped_error(why, false)),
-            (result, _) => result,
+            Ok(summary) if reading && summary.truncated => Err(stopped_error(why, false)),
+            Ok(summary) if reading => Ok(summary),
+            Ok(summary) => {
+                let message = "the command had run before it could be stopped, so what it has \
+                               changed stays changed";
+                notify(&output, message).await;
+                Ok(summary)
+            }
+            // The answer had begun, and the rest of it is lost with the connection.
+            Err(_) if gone && answered && !reading => {
+                let message = "the command has run, so what it has changed stays changed, but \
+                               the rest of its answer is lost";
+                notify(&output, message).await;
+                Ok(Summary {
+                    affected: None,
+                    truncated: true,
+                })
+            }
+            Err(_) if gone => Err(stopped_error(why, unknown)),
+            Err(error) => Err(error),
         }
     }
 
