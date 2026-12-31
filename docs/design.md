@@ -27,7 +27,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
-| `crates/mcp` | `querent-mcp` | Tools for agents. A client of the engine. |
+| `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
 | `nvim` | | The Neovim plugin. |
 
@@ -224,7 +224,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 - It depends on `agents` in the profile. With `none` the connection doesn't exist for it. An agent can't tell such a connection from a missing one by any answer: while the key is locked every name is answered with `-32002`, and a file that can't be read counts as missing. Decrypting takes time, so a refusal and the list of connections come after a multiple of 100 ms.
 - `schema` covers the catalog and definitions. The bodies of functions and views are part of that, so a password that somebody has written into a function is visible.
 - `rows` is needed for every statement, also for `explain`: PostgreSQL runs some functions while it plans, and their errors can quote rows.
-- When connecting fails, an agent gets a general text for the kind of error and the code of the database. The drivers name hosts, users and files in these errors.
+- When connecting fails, an agent gets a general text for the kind of error and the code of the database. The drivers name hosts, users and files in these errors. This is about not handing them out by accident: with `rows`, an agent can ask the database who and where it is, and the refusal of a login that is too powerful names that login, because the user has to know which.
 
 **What an agent can do**
 
@@ -241,7 +241,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
   1. The name, the program file, the name it was called by, or the script of node, bun, deno or python is one of aider, claude, codex, copilot, crush, cursor-agent, gemini, goose, opencode, qwen. Some are recognized by the folder of their program, because the file is called `node` or `2.1.358`.
   2. It has a variable that one of these agents sets for its commands. `caller.rs` has the list. Each was found in the documentation, change log or source of the agent; for `CURSOR_AGENT` there is only the word of its developers in their forum. `AGENT` and `AI_AGENT` count only if the value names one of these agents. `CLAUDECODE` alone doesn't count in the terminal of VS Code or a JetBrains editor, because the extensions of Claude Code set it there for the user too; the agent's own commands also have `CLAUDE_CODE_CHILD_SESSION`.
   3. The client itself is `ssh`, `sshd`, `socat`, `nc` or similar. The person may be at the other end, or not. This holds until task 9 finds something better. A person who works on a server through SSH is no such case: there `querent` is the client, and `sshd` is only above it.
-  4. There is nothing but shells between the client and the first process of the system. Whoever started it is gone.
+  4. There is nothing but shells between the client and the first process of the system. Whoever started it is gone. A job of launchd or systemd looks the same.
 - When the process or one above it can't be read at all, or this takes more than 3 seconds, the client counts as an agent. A variable that can't be read is normal on both systems and means nothing.
 - `querent` looks at itself in the same way, and then says that it is an agent. On Linux nobody else can read the variables of a program that has turned off core dumps.
 - A refusal says what has led to it and what a person can do, and so does `querent status`.
@@ -253,6 +253,25 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 - Below an agent only `run`, `status`, `connection list`, `connection test`, `mcp`, `lsp` and `engine` work. The others refuse before they look at a name or ask for anything.
 - `querent run` tells an agent on stderr that the rows are data.
 - No variable, flag or feature of the `querent` program turns the recognition off. The tests, which an agent may run, use `crates/cli/examples/person.rs`, which believes its callers and refuses to work outside of the folder for temporary files. In the engine this is `Options::trust_clients`.
+
+## Tools for agents
+
+`querent mcp` is a server of the Model Context Protocol on stdin and stdout. It is a thin client of the engine: all rules are there, and nothing in `crates/mcp` protects anything.
+
+| Tool | What it does |
+|---|---|
+| `list_connections` | Names, kinds, and whether rows are allowed. |
+| `list_objects` | Tables, views, functions and types, with columns, keys and estimated rows. `search` looks at names, columns and comments. When it gets too long, only names, then pages. |
+| `describe_object` | The SQL definition, and which tables point to it. |
+| `query` | One statement. 100 rows by default and at most 1,000; 500 characters of a value by default and at most 10,000. |
+| `explain` | The plan without running the statement. Only PostgreSQL so far. It sends `explain (costs on) <statement>`: behind the parentheses PostgreSQL takes `analyze` for a syntax error. |
+
+- The descriptions of the tools and their parameters are the whole manual for an agent. Try a change to them with a real one.
+- Each call opens a connection to the engine of its own. An agent that does nothing keeps neither the engine nor the open key alive.
+- An answer has at most about 30,000 characters of data. It says what is missing and how to ask for less.
+- First come Querent's own words, then everything from the database between two tags with a random number: rows, names, comments, definitions, notices and errors. A row is a JSON array on one line. Characters that nobody can see are written as `\uXXXX`. So a text in a table can't pretend to be the end of the data. It can still be believed by an agent; the tags only make it possible to tell.
+- Nothing from a database goes into Querent's own words, and nothing is returned as structured content, which agents would see without the tags.
+- `list_connections` recommends a login of its own for agents, once per server.
 
 ## Testing
 

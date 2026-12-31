@@ -1,12 +1,14 @@
-//! `querent mcp`: tools for AI agents. Task 5 fills this in.
+//! `querent mcp`: tools for AI agents, on stdin and stdout.
 
-use querent_mcp as _;
+use querent_protocol::Connector;
 
-use crate::Failure;
+use crate::{Failure, client::block_on};
 
+/// The agent starts this program itself. For Claude Code: `claude mcp add querent -- querent mcp`
 #[derive(clap::Args)]
 pub struct Args {}
 
 pub fn run(_args: Args) -> Result<(), Failure> {
-    Err("the tools for agents are not built yet".into())
+    let connector = Connector::from_environment()?;
+    Ok(block_on(querent_mcp::serve(connector))??)
 }

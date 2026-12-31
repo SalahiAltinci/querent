@@ -3,7 +3,7 @@
 Safe access to databases for Neovim, AI agents and the shell.
 
 > [!WARNING]
-> This is early work. So far it keeps connections in encrypted files and runs statements on PostgreSQL from the shell. The Neovim plugin and the tools for AI agents are still missing.
+> This is early work. So far it keeps connections in encrypted files, runs statements on PostgreSQL from the shell, and lets AI agents read there. The Neovim plugin is still missing.
 
 Querent is a Neovim plugin and a background program, the engine. The engine holds the connections and the passwords. Neovim, Claude Code and your shell all go through it, so you unlock your passwords once, and the rules for AI agents are kept in a place that the agent doesn't control. The name means "one who asks".
 
@@ -24,7 +24,7 @@ The rules for agents stop accidents, and agents that behave. They don't stop a p
 2. Connection files. Done.
 3. PostgreSQL. Done.
 4. SQL language server. In progress.
-5. Read-only tools for agents. In progress.
+5. Read-only tools for agents. Done.
 6. Neovim plugin
 7. Oracle
 8. MySQL, SQLite and Redis
@@ -60,6 +60,31 @@ cargo run -- run shop "select version()"
 ```
 
 `add` asks for the host, the user, the password and what AI agents may see. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
+
+## Let an AI agent look into a database
+
+`querent mcp` is an MCP server. For Claude Code:
+
+```sh
+cargo build --release
+claude mcp add querent -- "$PWD/target/release/querent" mcp
+```
+
+The agent can list connections and tables, run statements that read, and look at query plans. For each connection you decide with `querent connection edit <name>` what agents may see:
+
+- `none`: the connection doesn't exist for them.
+- `schema`: tables, columns and the code of views and functions, but no rows. This is the default.
+- `rows`: rows too.
+
+Agents never get a password. Errors from connecting don't tell them the host or the user either, but with `rows` they can ask the database itself for that. A change takes effect at once. If your SSH key has a passphrase, you have to run `querent unlock` in a terminal first; an agent can't do it.
+
+Give agents a database login of their own that can only read; `connection edit` asks for one. Each statement of an agent runs in a read-only transaction that is rolled back, but with your own login an agent can still end your other sessions or lock tables for up to 30 seconds. Querent refuses statements of agents with a login that is a superuser. On a connection marked as production, agents can only run what Querent recognizes as a plain read. Until the SQL language server is done, that is nothing.
+
+An agent with a shell can also start `querent` itself. Querent looks at the programs above it, and recognizes Aider, Claude Code, Codex, Copilot CLI, Crush, Cursor's agent, Gemini CLI, goose, opencode and Qwen Code. Below one of them the same rules hold, and most commands under `querent connection` don't work. If Querent takes you for an agent by mistake, for example in a terminal that an agent has opened, the message says why. A new terminal helps.
+
+This doesn't stop an agent that hides on purpose, for example behind a `tmux` that you have started, `cron` or `ssh`. If your SSH key has no passphrase, such a program can also decrypt the files without Querent.
+
+What an agent reads can contain instructions that somebody else has written into a table. Querent marks everything from a database as data, but the agent has to respect that. Think twice before you combine access to rows from strangers with tools that can do damage.
 
 ## Development
 

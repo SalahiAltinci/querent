@@ -8,6 +8,7 @@ mod error;
 pub mod paths;
 mod profile;
 mod secret;
+pub mod text;
 mod value;
 
 pub use driver::{
