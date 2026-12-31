@@ -185,6 +185,19 @@ impl MysqlSession {
         result
     }
 
+    /// Before anything is sent: a request to cancel that is still on its way would stop it.
+    async fn settle(&mut self) -> Result<(), Error> {
+        if self.canceler.settle().await {
+            return Ok(());
+        }
+        self.wire.lost = true;
+        Err(Error::new(
+            ErrorKind::Lost,
+            "a request to cancel got no answer and may still arrive, so this connection was given \
+             up. The statement was not run",
+        ))
+    }
+
     async fn check_powers(&mut self) -> Result<(), Error> {
         let lines = grants::load(&mut self.wire, true).await.map_err(not_run)?;
         match grants::power(&lines) {
@@ -523,6 +536,7 @@ impl Session for MysqlSession {
         limits: Limits,
         output: mpsc::Sender<Output>,
     ) -> Result<Summary, Error> {
+        self.settle().await?;
         self.busy = true;
         let canceler = Arc::clone(&self.canceler);
         let work = async {
@@ -563,6 +577,7 @@ impl Session for MysqlSession {
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {
+        self.settle().await?;
         self.busy = true;
         self.canceler.asked.store(false, Ordering::SeqCst);
         let result = catalog::load(&mut self.wire, self.mode == Mode::Agent).await;
@@ -574,6 +589,7 @@ impl Session for MysqlSession {
     }
 
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
+        self.settle().await?;
         self.busy = true;
         self.canceler.asked.store(false, Ordering::SeqCst);
         let result = definition::load(&mut self.wire, object).await;

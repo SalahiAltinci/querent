@@ -1,7 +1,15 @@
 //! From a profile to a signed-in connection: finding the server, agreeing on TLS, the password,
 //! and the second connection that a request to cancel needs.
 
-use std::{net::SocketAddr, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use querent_core::{Cancel, DatabaseKind, Error, ErrorKind, Profile, Purpose, Secret, TlsMode};
@@ -9,6 +17,7 @@ use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use rustls::pki_types::ServerName;
 use tokio::{
     net::{TcpStream, UnixStream, lookup_host},
+    sync::watch,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::TlsConnector;
@@ -20,6 +29,8 @@ use crate::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the answer to `kill` may take, once the server may have it.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
 const LONG_PASSWORD: u32 = 1;
 const LONG_FLAG: u32 = 4;
@@ -88,6 +99,19 @@ pub struct Canceler {
     /// Set by every request. A statement that is interrupted can end as if nothing happened,
     /// such as `select sleep(10)`, so the driver has to know.
     pub asked: AtomicBool,
+    /// How many requests are on their way. They go on when whoever made them stops waiting.
+    pending: watch::Sender<usize>,
+    /// The server has a request and hasn't answered it, so it may still act on it.
+    unanswered: Arc<AtomicBool>,
+}
+
+/// Counts as on its way until it is dropped.
+struct Flight(watch::Sender<usize>);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.0.send_modify(|pending| *pending -= 1);
+    }
 }
 
 impl Canceler {
@@ -105,31 +129,62 @@ impl Canceler {
     }
 
     /// Returns when the server has marked the statement, which it forgets when the next command
-    /// comes. So a request can't stop a later statement.
+    /// comes. So a request can't stop a later statement, as long as no command goes out while a
+    /// request is on its way, see `settle`.
     pub async fn kill_query(&self) -> Result<(), Error> {
-        let request = async {
-            let login = Login {
-                database: None,
-                ..self.login.clone()
-            };
-            let tls = self.tls.as_ref();
-            let (mut wire, _) = sign_in(&self.address, tls, self.mode, &login).await?;
-            // The number comes from the server, so it can't be anything but a number.
-            let kill = format!("kill query {}", self.connection_id);
-            let done = wire.simple(QUERY, kill.as_bytes()).await;
-            wire.close().await;
-            done.map(drop)
+        self.pending.send_modify(|pending| *pending += 1);
+        let flight = Flight(self.pending.clone());
+        let login = Login {
+            database: None,
+            ..self.login.clone()
         };
-        timeout(CANCEL_TIMEOUT, request)
+        let (address, tls, mode) = (self.address.clone(), self.tls.clone(), self.mode);
+        // The number comes from the server, so it can't be anything but a number.
+        let kill = format!("kill query {}", self.connection_id);
+        let unanswered = Arc::clone(&self.unanswered);
+        let request = tokio::spawn(async move {
+            let _flight = flight;
+            // Nothing has been asked of the server until this has ended.
+            let signed_in = timeout(
+                CANCEL_TIMEOUT,
+                sign_in(&address, tls.as_ref(), mode, &login),
+            )
+            .await;
+            let (mut wire, _) = signed_in.unwrap_or_else(|_| Err(too_slow(CANCEL_TIMEOUT)))?;
+            let answer = timeout(ANSWER_TIMEOUT, wire.simple(QUERY, kill.as_bytes())).await;
+            let done = match answer {
+                Ok(done) if !wire.lost => done,
+                _ => {
+                    unanswered.store(true, Ordering::SeqCst);
+                    Err(too_slow(ANSWER_TIMEOUT))
+                }
+            };
+            // Saying goodbye must not keep the session waiting.
+            tokio::spawn(async move { timeout(CANCEL_TIMEOUT, wire.close()).await });
+            done.map(drop)
+        });
+        request
             .await
-            .unwrap_or_else(|_| Err(too_slow(CANCEL_TIMEOUT)))
+            .unwrap_or_else(|_| Err(Error::new(ErrorKind::Internal, "cancelling failed")))
+    }
+
+    /// Waits until no request is on its way. False if one of them may still reach a later
+    /// command, so that the connection must not be used any more.
+    pub async fn settle(&self) -> bool {
+        // The sender is here, so it can't be gone.
+        let _ = self
+            .pending
+            .subscribe()
+            .wait_for(|&pending| pending == 0)
+            .await;
+        !self.unanswered.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
 impl Cancel for Canceler {
     async fn cancel(&self) -> Result<(), Error> {
-        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.asked.store(true, Ordering::SeqCst);
         self.kill_query().await
     }
 }
@@ -182,6 +237,8 @@ async fn connect_slowly(profile: &Profile, purpose: Purpose) -> Result<(Wire, Ca
                     connection_id: wire.connection_id,
                     unencrypted: !encrypted,
                     asked: AtomicBool::new(false),
+                    pending: watch::Sender::new(0),
+                    unanswered: Arc::default(),
                 };
                 return Ok((wire, canceler));
             }
