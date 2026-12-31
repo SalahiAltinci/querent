@@ -51,7 +51,7 @@ return {
       save(other)
       other:sees('1 row saved')
       save(one)
-      one:sees("! `name` is now 'AdaY' in the database, and was 'Ada' here")
+      one:sees("! `name` is 'AdaY' in the database now, not 'Ada'")
       one:sees('!  1 │*AdaX')
       equal(names(), 'AdaY Eva Bo')
       -- Now the user has seen it, and decides.
@@ -76,7 +76,7 @@ return {
       editor:sees('Save on shop')
       sql("update p set name = 'Zoe' where id = 1")
       editor:answers('y')
-      editor:sees("is now 'Zoe'")
+      editor:sees("is 'Zoe' in the database now")
       equal(names(), 'Zoe Eva Bo')
       -- And a table that means something else by now.
       editor:keys(':w<CR>')
@@ -165,7 +165,7 @@ return {
       -- The old rows can't do harm.
       editor:keys('AY<CR>')
       save(editor)
-      editor:sees("is now 'Ada'")
+      editor:sees("is 'Ada' in the database now")
       save(editor)
       editor:sees('1 row saved')
       equal(names(), 'AdaXY Eva Bo')
@@ -206,7 +206,7 @@ return {
       editor:keys(':w<CR>')
       editor:sees('Nobody knows whether the last attempt has worked')
       editor:answers('y')
-      editor:sees("is now 'AdaX'")
+      editor:sees("is 'AdaX' in the database now")
       world.querent('connection', 'remove', 'drops', '--yes')
     end,
   },
@@ -322,7 +322,7 @@ return {
       editor:sees('2 changed')
       sql("update p set name = 'Mei' where id = 1")
       save(editor)
-      editor:sees("now 'Mei' in the database")
+      editor:sees("is 'Mei' in the database now")
       editor:sees('`:w` again writes yours over it, U takes theirs')
       -- `u` takes back the last step, which was in another row. The warning stays.
       editor:keys('u')
@@ -350,7 +350,7 @@ return {
       editor:keys('sNew<CR>')
       sql("update p set name = 'Kim' where id = 1")
       save(editor)
-      editor:sees("now 'Kim'")
+      editor:sees("is 'Kim' in the database now")
       save(editor)
       editor:sees('1 row saved')
       equal(names(), 'New Eva Bo')

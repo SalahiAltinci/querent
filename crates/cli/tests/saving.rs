@@ -540,7 +540,12 @@ async fn what_somebody_else_has_changed_is_never_overwritten() {
             value: Cell::Text("ADA".to_owned()),
         };
         assert_eq!(saved.problems[0].theirs, [theirs]);
-        assert!(saved.problems[0].message.contains("now 'ADA'"), "{saved:?}");
+        assert!(
+            saved.problems[0]
+                .message
+                .contains("is 'ADA' in the database now"),
+            "{saved:?}"
+        );
         assert_eq!(
             other.rows(&select).await.len(),
             3,
