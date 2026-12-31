@@ -36,10 +36,13 @@ M.places = {
     { 'next_cell', 'Go to the next column' },
     { 'previous_cell', 'Go to the previous column' },
     { 'edit', 'Change the value, at the letter under the cursor' },
-    { ':w', 'Show all changes as SQL, and save them after a yes', is_key = true },
+    { 'save', 'Show all changes as SQL, and save them after a yes. So does `:w`' },
+    { 'replace', 'Write a new value', most = 2 },
     { 'append', 'Change it, behind that letter' },
     { 'append_end', 'Change it, at its end' },
-    { 'replace', 'Write a new value. In a selection: into all these rows', most = 3 },
+    { 'select_down', 'Select this row and the next ones. `V` and dragging do it too' },
+    { 'select_up', 'The same upwards' },
+    { 'replace_rows', 'In a selection: write a new value into this column of all rows' },
     { 'paste', 'Put in what was copied. In a selection: into all these rows' },
     { 'null', 'Set it to null. In a selection: in all these rows' },
     { 'new_row', 'Add a row, and write its first value' },
@@ -99,9 +102,6 @@ M.places = {
 
 --- The keys for something, as a list.
 function M.of(place, name)
-  if name:sub(1, 1) == ':' then
-    return {}
-  end
   local key = config.options.keys[place][name]
   if not key then
     return {}
@@ -115,6 +115,8 @@ local NAMES = {
   ['<Tab>'] = 'Tab',
   ['<S-Tab>'] = 'Shift-Tab',
   ['<2-LeftRelease>'] = 'double click',
+  ['<S-Down>'] = 'Shift-Down',
+  ['<S-Up>'] = 'Shift-Up',
 }
 
 function M.readable(key)
@@ -141,28 +143,70 @@ local function is_taken(buffer, mode, key)
   return not (mapping.desc or ''):find('^Querent: ')
 end
 
---- Maps the keys of a place. `actions` has a function for each name. In a buffer that belongs to
---- the user their mappings win.
-function M.map(buffer, place, actions, is_users)
-  local all = {}
-  for _, entry in ipairs(M.places[place]) do
-    vim.list_extend(all, actions[entry[1]] and M.of(place, entry[1]) or {})
-  end
-  --- Whether a longer key begins with this one, such as `cw` with `c`. Then Neovim has to wait.
-  local function is_beginning(key)
-    return vim.iter(all):any(function(other)
-      return #other > #key and vim.startswith(other, key) and not vim.startswith(key, '<')
+--- What is mapped in a buffer as a part of a sequence, by the buffer and the keys.
+local sequences = {}
+
+--- Reads the rest of keys such as `yc` after their first letter. Neovim's own way waits for a second,
+--- then takes the first letter alone, and gives a letter that doesn't belong to it to the table. Here
+--- nothing depends on the time, and what doesn't belong together does nothing and says what does.
+local function read_sequence(first, list, explain)
+  local util = require('querent.util')
+  local typed = first
+  util.clear_message()
+  while true do
+    local ok, key = pcall(vim.fn.getcharstr, -1, { cursor = 'keep' })
+    if not ok or key == vim.keycode('<Esc>') or key == vim.keycode('<C-c>') then
+      return
+    elseif key:byte() == 0x80 then
+      -- The mouse, or an arrow. In front of what was typed behind it.
+      vim.api.nvim_feedkeys(key, 'mi', false)
+      return
+    end
+    typed = typed .. key
+    if list[typed] then
+      list[typed]()
+      return
+    end
+    local goes_on = vim.iter(vim.tbl_keys(list)):any(function(other)
+      return vim.startswith(other, typed)
     end)
+    if not goes_on then
+      util.say(explain())
+      util.swallow()
+      return
+    end
+  end
+end
+
+--- What `g` begins in Neovim that is of use in a window of Querent's: only ways to move, and nothing
+--- that changes a text or opens something.
+local MOVES = { 'gg', 'gj', 'gk', 'g0', 'g^', 'g$', 'g_', 'gm', 'gM', 'ge', 'gE', 'gv', 'gt', 'gT' }
+
+--- Maps the keys of a place. `actions` has a function for each name. In a buffer that belongs to
+--- the user their mappings win. In Querent's own ones, keys of two letters are read by
+--- `read_sequence`. `explain` has a function for their first letters that says what can follow, and
+--- `more` has other keys of this kind.
+function M.map(buffer, place, actions, is_users, explain, more)
+  explain = explain or {}
+  sequences[buffer] = {}
+  local by_first = { n = {}, x = {} }
+  local function belongs(mode, key, work)
+    local first = key:sub(1, 1)
+    by_first[mode][first] = by_first[mode][first] or {}
+    by_first[mode][first][key] = work
   end
   for _, entry in ipairs(M.places[place]) do
     local name, text = entry[1], entry[2]
     local action = actions[name]
     for _, key in ipairs(action and M.of(place, name) or {}) do
       for mode, work in pairs(type(action) == 'table' and action or { n = action }) do
-        if not (is_users and is_taken(buffer, mode, key)) then
+        if #key > 1 and explain[key:sub(1, 1)] then
+          belongs(mode, key, work)
+          sequences[buffer][key] = true
+        elseif not (is_users and is_taken(buffer, mode, key)) then
           vim.keymap.set(mode, key, work, {
             buffer = buffer,
-            nowait = not is_users and not (mode == 'n' and is_beginning(key)),
+            nowait = not is_users,
             silent = true,
             desc = 'Querent: ' .. text,
           })
@@ -170,6 +214,47 @@ function M.map(buffer, place, actions, is_users)
       end
     end
   end
+  for mode, firsts in pairs(by_first) do
+    if explain.g and firsts.g then
+      for _, key in ipairs(MOVES) do
+        belongs(mode, key, function()
+          local count = vim.v.count > 0 and tostring(vim.v.count) or ''
+          vim.api.nvim_feedkeys(count .. key, 'ni', false)
+        end)
+      end
+    end
+    for key, work in pairs(mode == 'n' and more or {}) do
+      belongs(mode, key, work)
+    end
+    local alone = vim.tbl_map(function(mapping)
+      return mapping.lhs
+    end, vim.api.nvim_buf_get_keymap(buffer, mode))
+    for first, list in pairs(firsts) do
+      -- Somebody can have given this letter alone to something.
+      if not vim.list_contains(alone, first) then
+        vim.keymap.set(mode, first, function()
+          read_sequence(first, list, explain[first])
+        end, { buffer = buffer, nowait = true, silent = true, desc = 'Querent: ' .. first .. ' ...' })
+      end
+    end
+  end
+end
+
+--- Makes `c` say what writes a new value, where the user hasn't given it to something. What is typed
+--- right behind it does nothing.
+function M.explain_c(buffer)
+  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(buffer, 'n')) do
+    if mapping.lhs == 'c' then
+      return
+    end
+  end
+  vim.keymap.set('n', 'c', function()
+    local util = require('querent.util')
+    local key = M.first('results', 'replace')
+    util.clear_message()
+    util.say(key and ('`%s` writes a new value'):format(key) or 'this key does nothing here')
+    util.swallow()
+  end, { buffer = buffer, nowait = true, silent = true, desc = 'Querent: Say what writes a new value' })
 end
 
 --- Takes the keys away again.
@@ -191,7 +276,7 @@ function M.help(place)
   local has_keys = place ~= 'sql' or vim.b[buffer].querent ~= nil
   local rows = {}
   for _, entry in ipairs(entries) do
-    local keys = entry.is_key and { entry[1] } or {}
+    local keys = {}
     for index, key in ipairs(M.of(place, entry[1])) do
       if index > (entry.most or 99) then
         break
@@ -203,7 +288,7 @@ function M.help(place)
         end
       end
       -- Otherwise the user has a mapping of their own here.
-      if not has_keys or (mapping.desc or ''):find('^Querent: ') then
+      if not has_keys or (sequences[buffer] or {})[key] or (mapping.desc or ''):find('^Querent: ') then
         table.insert(keys, M.readable(key))
       end
     end
@@ -221,15 +306,21 @@ function M.help(place)
   end
   local with_commands = widths[1] + widths[2] + 28 < vim.o.columns
   local lines, marks = {}, {}
-  for index, row in ipairs(rows) do
-    local text = (' %s%s  %s'):format(row[1], (' '):rep(widths[1] - util.width(row[1])), row[2])
-    marks[index] = { { 1, 1 + #row[1], 'QuerentKey' } }
-    if with_commands and row[3] ~= '' then
-      text = text .. (' '):rep(widths[1] + widths[2] + 5 - util.width(text))
-      table.insert(marks[index], { #text, #text + #row[3], 'QuerentDim' })
-      text = text .. row[3]
+  local room = math.max(20, math.floor(vim.o.columns * 0.9) - widths[1] - 6)
+  for _, row in ipairs(rows) do
+    for index, part in ipairs(util.wrap(row[2], room)) do
+      -- What doesn't fit goes on below the text, and not below the keys.
+      local name = index == 1 and row[1] or ''
+      local text = (' %s%s  %s'):format(name, (' '):rep(widths[1] - util.width(name)), part)
+      local its = { { 1, 1 + #name, 'QuerentKey' } }
+      if index == 1 and with_commands and row[3] ~= '' then
+        text = text .. (' '):rep(widths[1] + widths[2] + 5 - util.width(text))
+        table.insert(its, { #text, #text + #row[3], 'QuerentDim' })
+        text = text .. row[3]
+      end
+      table.insert(lines, text)
+      marks[#lines] = its
     end
-    lines[index] = text
   end
   require('querent.float').show({
     title = entries.title,

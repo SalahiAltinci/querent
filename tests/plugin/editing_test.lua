@@ -503,16 +503,12 @@ return {
     function()
       people()
       local editor = rows_of(PEOPLE)
-      for _, key in ipairs({ 's', 'cw', 'cc', 'C', 'ciw' }) do
+      for _, key in ipairs({ 's', 'C' }) do
         editor:keys('gg0<Tab>' .. key .. 'New<CR>')
         editor:sees('*New ')
         editor:keys('u')
         editor:sees_no('not saved')
       end
-      editor:keys('cx<CR>')
-      editor:sees('*x ')
-      editor:keys('u')
-      editor:sees_no('not saved')
       -- Nothing typed, and out again.
       editor:keys('s<C-c>')
       editor:sees_no('leaves it')
@@ -597,7 +593,7 @@ return {
       editor:keys('<Down>')
       editor:sees('*AdaX')
       editor:sees('row 2 · name')
-      editor:sees(':w saves')
+      editor:sees('Ctrl-S saves')
       -- A null can be seen while it is open.
       editor:keys('<Tab>i')
       editor:sees('leaves it')
@@ -605,16 +601,16 @@ return {
       editor:keys('<Esc>')
       editor:sees('Up Down too')
       editor:keys(':q!<CR>')
-      editor:sees(':w saves')
+      editor:sees('Ctrl-S saves')
       editor:keys('AX<Esc>')
       editor:sees('Up Down too')
       editor:keys(':q!<CR>')
-      editor:sees(':w saves')
+      editor:sees('Ctrl-S saves')
       equal(changes(editor), 1)
       editor:keys('AX<Esc>')
       editor:sees('Up Down too')
       editor:keys('ZQ')
-      editor:sees(':w saves')
+      editor:sees('Ctrl-S saves')
       equal(changes(editor), 1)
       editor:keys('AX<Esc>')
       editor:sees('Up Down too')
@@ -825,7 +821,7 @@ return {
         editor:command('Querent results')
         editor:sees('*AdaX')
         editor:keys('<C-w>j')
-        editor:sees(':w saves')
+        editor:sees('Ctrl-S saves')
       end
       editor:keys('uu:e!<CR>')
       editor:sees_no('*AdaX')
@@ -997,6 +993,629 @@ return {
       editor:sees('other.sql')
       editor:until_true([[return #require('querent.buffers').tabs() == 2]])
       assert(editor:lines()[1]:find('1 sql%d+%.sql%+'), editor:lines()[1])
+    end,
+  },
+  {
+    'no letter gets lost or becomes a key after c',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      -- However slowly this computer gives the keys on.
+      editor:lua([[require('querent.util').PAUSE = 60000000000]])
+      -- On one value, `c` alone only says what to press, whatever comes behind it.
+      for _, word in ipairs({ 'cancelled', 'west', 'done', 'open', 'delete', '15', 'cnew', 'wnew', 'iwnew' }) do
+        editor:keys('gg0<Tab>')
+        editor:types('c' .. word)
+        editor:sees('`s` writes a new value')
+        equal(changes(editor), 0, word)
+        equal(editor:lua([[return vim.api.nvim_get_mode().mode]]), 'n', word)
+        editor:lua([[require('querent.util').clear_message()]])
+        editor:keys('<Esc>')
+        vim.wait(100)
+      end
+      -- The same all at once, and in the window that shows the whole value.
+      editor:keys('gg0<Tab>ccnew<CR>')
+      editor:sees('`s` writes a new value')
+      editor:keys('<Esc><CR>')
+      editor:sees('i changes it')
+      editor:keys('cwest')
+      editor:sees('`s` writes a new value')
+      editor:keys('<Esc>')
+      vim.wait(100)
+      editor:keys('swest<CR>')
+      editor:sees('1 │*west')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      -- In selected rows it begins at once, at any speed.
+      for _, word in ipairs({ 'done', 'both', 'used', 'open', '0.5', 'cwd' }) do
+        for _, is_slow in ipairs({ true, false }) do
+          editor:keys('gg0<Tab>')
+          editor:keys('Vj')
+          if is_slow then
+            editor:types('c' .. word)
+            editor:keys('<CR>')
+          else
+            editor:keys('c' .. word .. '<CR>')
+          end
+          editor:sees('2 │*' .. word)
+          equal({ value_of(editor, 1, 2), value_of(editor, 2, 2), changes(editor) }, { word, word, 2 })
+          equal({ value_of(editor, 1, 1), value_of(editor, 1, 3) }, { vim.NIL, vim.NIL }, word)
+          editor:keys('u')
+          editor:sees_no('not saved')
+        end
+      end
+      -- All at once, the keys behind the first one are waiting when it takes the selection.
+      for _, case in ipairs({ { 'gndd', '1 changed, 1 deleted' }, { 'yjdd', '1 deleted' }, { 'dj', '2 deleted' } }) do
+        editor:keys('gg0<Tab>')
+        editor:sees('row 1 · name')
+        editor:keys('Vj' .. case[1])
+        editor:sees(case[2])
+        editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+        editor:keys(':e!<CR>')
+        editor:sees('Take back all changes')
+        editor:answers('y')
+        editor:sees_no('not saved')
+      end
+      -- Other keys with two letters wait for the second one as long as it takes, and take no other.
+      editor:keys('y')
+      vim.wait(1200)
+      editor:keys('c')
+      editor:sees('the value copied')
+      editor:keys('gg')
+      editor:types('dr')
+      editor:sees('dd deletes the row')
+      editor:keys('<Esc>')
+      vim.wait(100)
+      editor:types('goods')
+      editor:sees('gn sets null')
+      editor:keys('<Esc>')
+      -- With a count and a register, and slower than Neovim waits.
+      editor:keys('3g')
+      vim.wait(1200)
+      editor:keys('g')
+      editor:sees('row 3 · ')
+      editor:keys('"ay')
+      vim.wait(1200)
+      editor:keys('c')
+      editor:until_true([[return vim.fn.getreg('a') == 'Bo']])
+      editor:keys('Vjg')
+      vim.wait(1200)
+      editor:keys('n')
+      editor:sees('2 changed')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      editor:keys('gg')
+      equal(changes(editor), 0)
+      editor:keys('<Esc>')
+      vim.wait(100)
+      editor:keys('2dd')
+      editor:sees('2 deleted')
+      equal(rows(), BEFORE)
+    end,
+  },
+  {
+    'a line that was copied as a whole comes without its end',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      -- With `p`, from another program.
+      editor:lua([[_G.outside = 'Emre\n']])
+      editor:keys('<Tab>p')
+      editor:sees('1 │*Emre ')
+      equal(value_of(editor, 1, 2), 'Emre')
+      -- With a paste of the terminal, on a value and into an open one.
+      editor:keys('j\27[200~Mei\r\27[201~')
+      editor:sees('2 │*Mei ')
+      equal(value_of(editor, 2, 2), 'Mei')
+      editor:keys('js')
+      editor:sees('Enter or Esc Esc takes it')
+      editor:keys('\27[200~Chen\r\27[201~')
+      editor:sees('Chen')
+      editor:keys('<CR>')
+      editor:sees('3 changed')
+      equal(value_of(editor, 3, 2), 'Chen')
+      editor:lua([[vim.fn.setreg('a', 'Reg\n')]])
+      editor:keys('jA<C-r>a<CR>')
+      editor:sees('4 changed')
+      equal(value_of(editor, 4, 2), 'CyReg')
+      -- Into several rows.
+      editor:keys('gg0<Tab>Vjj\27[200~all\r\27[201~')
+      editor:sees('3 │*all ')
+      equal({ value_of(editor, 1, 2), value_of(editor, 3, 2) }, { 'all', 'all' })
+      -- Several lines stay several lines.
+      editor:keys('gg\27[200~one\rtwo\27[201~')
+      editor:sees('1 │*one↵two')
+      -- A word that was deleted in the file wasn't copied.
+      editor:lua([[_G.outside = 'from the browser']])
+      editor:keys('<C-w>kdw<C-w>jp')
+      editor:sees('*from the browser')
+      equal(rows(), BEFORE)
+    end,
+  },
+  {
+    'after tab the value is selected and typing replaces it',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('sNew<Tab>')
+      editor:keys('<C-c>u')
+      editor:sees_no('not saved')
+      editor:keys('gg0i7<Tab>')
+      editor:sees('typing replaces it')
+      editor:keys('Émile<Tab>')
+      editor:sees('*Émile')
+      -- An arrow keeps it.
+      editor:keys('<Left>x<CR>')
+      editor:sees('*xa')
+      -- Nothing typed is nothing changed, and the backspace empties.
+      editor:keys('j0A<Tab>')
+      editor:sees('typing replaces it')
+      editor:keys('<Tab>')
+      editor:sees('note  text')
+      editor:keys('<C-c>')
+      editor:keys('j0A<Tab><BS><CR>')
+      editor:sees('3 │*')
+      equal({ value_of(editor, 1, 2), value_of(editor, 1, 3), value_of(editor, 2, 2), value_of(editor, 3, 2) }, { 'Émile', 'xa', vim.NIL, '' })
+      editor:keys('j0A<Tab><Right>!<S-Tab>')
+      editor:sees('*Cy!')
+      editor:keys('<Tab>one')
+      editor:types('two')
+      editor:keys('<BS><CR>')
+      editor:sees('*onetw')
+      equal(rows(), BEFORE)
+    end,
+  },
+  {
+    'a copied column goes into the rows line by line',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>Vjj\27[200~x\ry\rz\r\27[201~')
+      editor:sees('3 rows got one line each')
+      equal({ value_of(editor, 1, 2), value_of(editor, 2, 2), value_of(editor, 3, 2) }, { 'x', 'y', 'z' })
+      editor:keys('u')
+      editor:sees_no('not saved')
+      -- Another number of lines isn't plain.
+      editor:lua([[_G.outside = 'x\ny\n']])
+      editor:keys('gg0<Tab>Vjjp')
+      editor:sees('What was copied has 2 lines, and 3 rows are selected.')
+      editor:answers('<CR>')
+      editor:sees_no('What was copied')
+      equal(changes(editor), 0)
+      editor:keys('Vkkp')
+      editor:sees('What was copied has 2 lines')
+      editor:answers('w')
+      editor:sees('3 changed')
+      equal(value_of(editor, 2, 2), 'x\ny')
+      equal(rows(), BEFORE)
+    end,
+  },
+  {
+    'the question shows a slip in many rows and what is different in a long text',
+    function()
+      people()
+      sql("insert into p select g, 'n', 'n' from generate_series(5, 40) g")
+      local long = 'It takes ten seconds to open a customer. '
+      sql(("update p set note = '%sThis is very solw. %s' where id = 1"):format(long, long))
+      local editor = rows_of(PEOPLE, { width = 120, height = 45 })
+      editor:keys('<Tab>jV30js')
+      editor:sees('in 31 rows')
+      editor:keys('same<CR>')
+      editor:sees('*same')
+      editor:keys('10Gsslip<CR>')
+      editor:sees('*slip')
+      editor:keys(':w<CR>')
+      editor:sees("name: 'same' in 30 rows, 'slip' in 1 row")
+      -- No gaps between short statements.
+      local lines = vim.tbl_filter(function(line)
+        return line:find('  update public.p set', 1, true)
+      end, editor:lines())
+      assert(#lines > 20, #lines)
+      editor:answers('<CR>')
+      editor:sees_no('Save on')
+      editor:keys(':e!<CR>')
+      editor:sees('Take back')
+      editor:answers('y')
+      editor:sees_no('not saved')
+      editor:keys('gg0<Tab><Tab>i')
+      editor:sees('Ctrl-C leaves it')
+      editor:keys('<Esc>:s/solw/slow/<CR>')
+      editor:keys('<CR>')
+      editor:sees('1 changed')
+      editor:keys('o99<Tab>Ada<Tab>x<CR>')
+      editor:sees('1 new')
+      editor:keys(':w<CR>')
+      -- The old one around the place that is different, the new one in full.
+      editor:sees(' This is very solw. It takes ten se… (as it was read)')
+      editor:sees("id: '99' · name: 'Ada' · note: 'x'")
+      local shown = editor:lua([[
+        local found = {}
+        for _, window in ipairs(vim.api.nvim_list_wins()) do
+          local buffer = vim.api.nvim_win_get_buf(window)
+          for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, -1, 0, -1, { details = true })) do
+            if mark[4].hl_group == 'QuerentChanged' then
+              local line = vim.api.nvim_buf_get_lines(buffer, mark[2], mark[2] + 1, false)[1]
+              table.insert(found, line:sub(mark[3] + 1, mark[4].end_col))
+            end
+          end
+        end
+        return found
+      ]])
+      assert(vim.list_contains(shown, 'slow.'), vim.inspect(shown))
+      local text = editor:screen():gsub('│%s*\n[^│]*│', ' '):gsub('%s+', ' ')
+      local _, count = text:gsub('It takes ten seconds', '')
+      equal(count >= 2, true, 'the new value is there in full')
+      editor:answers('y')
+      editor:sees('2 rows saved')
+    end,
+  },
+  {
+    'the keys of other programs save and select and a dot promises nothing',
+    function()
+      people()
+      local editor = rows_of(PEOPLE, { width = 80 })
+      editor:keys('<S-Down>')
+      editor:until_true([[return vim.api.nvim_get_mode().mode == 'V']])
+      editor:keys('<S-Down><S-Up>')
+      editor:keys('gn')
+      editor:sees('2 changed')
+      editor:keys('.')
+      editor:sees('repeating the last change is still to come')
+      editor:keys('u0<Tab>AX<C-s>')
+      editor:sees('Save on shop')
+      editor:answers('<CR>')
+      editor:sees_no('Save on shop')
+      editor:keys('<C-s>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      -- In a small window, how to take a value counts more than how to go on.
+      editor:keys('gg0<Tab>i<C-j>')
+      editor:sees('Esc Enter takes it')
+      assert(editor:lines()[16]:find('Esc Enter takes it') or editor:screen():find('name  text%s+[^\n]*Esc Enter takes it'), editor:screen())
+      editor:keys('<C-c>')
+      -- Nothing breaks below the keys.
+      editor:keys('g?')
+      editor:sees('Ctrl-S')
+      equal(editor:screen():find('@@@', 1, true), nil)
+    end,
+  },
+  {
+    'a new row begins with the first value that the database does not give',
+    function()
+      sql('drop table if exists log')
+      sql("create table log (at timestamp default now(), line text)")
+      sql("insert into log (line) values ('x')")
+      local editor = rows_of('select * from log', { is_fixed = true })
+      editor:sees('o add a row')
+      editor:keys('ohello<CR>')
+      editor:sees('+ <default>')
+      editor:sees('│ hello')
+      equal(value_of(editor, 2, 2), 'hello')
+    end,
+  },
+  {
+    'the cursor stays in its column and on its letter when the columns get wider',
+    function()
+      --- Where the cursor is, as the plugin sees it, and the letter below it on the screen.
+      local function at(editor)
+        return editor:lua([[
+          local place = require('querent.results').place()
+          local byte = vim.api.nvim_win_get_cursor(place.window)[2] + 1
+          local line = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(place.window), place.row + 1, place.row + 2, false)[1]
+          return { place.row, place.column, place.letters, line:sub(byte, byte) }
+        ]])
+      end
+      local function fresh()
+        world.close_all()
+        sql('drop table if exists narrow')
+        sql('create table narrow (id int generated by default as identity primary key, name text, email text, qty int)')
+        sql("insert into narrow (name, email, qty) values ('Åsa', 'abc@x', 5), ('Bo', 'def@x', 6), ('Cy', 'ghi@x', 7)")
+        local editor = rows_of('select * from narrow order by id')
+        editor:keys('j<Tab><Tab>ll')
+        editor:sees('row 2 · email')
+        equal(at(editor), { 2, 3, 2, 'f' })
+        return editor
+      end
+      -- A copy, a new value in it at once, and back.
+      local editor = fresh()
+      editor:keys('yp')
+      editor:sees('1 new')
+      equal(at(editor), { 4, 3, 2, 'f' })
+      editor:keys('sNEW<CR>')
+      editor:sees('NEW')
+      equal({ value_of(editor, 4, 2), value_of(editor, 4, 3) }, { 'Bo', 'NEW' })
+      editor:keys('U')
+      editor:sees_no('not saved')
+      equal({ at(editor)[1], at(editor)[2] }, { 3, 3 })
+      -- A new row, and each way out of it.
+      for _, back in ipairs({ 'u', 'U', 'dd' }) do
+        editor = fresh()
+        editor:keys('o<C-c>')
+        editor:sees('1 new')
+        editor:keys('<Tab>')
+        editor:sees('new row · email')
+        editor:keys(back)
+        editor:sees_no('not saved')
+        equal(at(editor)[2], 3, back)
+      end
+      editor:keys('<C-r>')
+      -- A longer value in a column at the left, undone and done again.
+      editor = fresh()
+      editor:keys('<S-Tab>A and a much longer name<CR><Tab>ll')
+      editor:sees('row 2 · email')
+      equal(at(editor), { 2, 3, 2, 'f' })
+      editor:keys('gg')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      editor:keys('gg<Tab>')
+      editor:sees('row 1 · ')
+      editor:keys('<C-r>')
+      editor:sees('1 changed')
+      equal(at(editor)[2], 2, 'it goes to what it has changed')
+      -- While the cursor is somewhere else.
+      editor = fresh()
+      editor:lua([[
+        local edit = require('querent.edit')
+        local results = require('querent.results')
+        local tab = require('querent.buffers').current_session().current
+        results.go_to_cell(tab, 1, 2)
+        edit.put('a name that needs much more room', edit.place_for())
+        results.go_to_cell(tab, 2, 4)
+        edit.undo()
+        results.go_to_cell(tab, 2, 4)
+        edit.redo()
+        results.go_to_cell(tab, 2, 4)
+      ]])
+      editor:sees('row 2 · qty')
+      equal(at(editor)[2], 4)
+      -- A conflict makes the column of somebody else's value wider.
+      editor = fresh()
+      editor:keys('<Tab>s60<CR>')
+      editor:sees('*60')
+      editor:keys('<S-Tab><S-Tab>s1<CR>')
+      editor:sees('*1')
+      editor:keys('<Tab>ll')
+      sql("update narrow set name = 'a long name that somebody else has given' where id = 2")
+      editor:keys('<C-s>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('somebody else has given')
+      equal({ at(editor)[1], at(editor)[2] }, { 2, 2 }, 'it goes to the problem')
+      editor:keys('<Tab>ll')
+      editor:keys('<C-s>')
+      editor:sees('gets lost')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      equal(at(editor), { 2, 3, 2, 'f' })
+      -- Rows that come again are narrower after a new one was saved.
+      editor:keys('yp<C-s>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      editor:sees_no('not saved')
+      equal(at(editor), { 4, 3, 2, 'f' })
+      -- The same when the statement runs again.
+      sql("update narrow set name = 'another long name that comes from somewhere' where id = 1")
+      editor:keys('<C-w>k<CR>')
+      editor:sees('another long name')
+      editor:keys('<C-w>j')
+      editor:sees('· email')
+      equal(at(editor), { 4, 3, 2, 'f' })
+    end,
+  },
+  {
+    'more rows keep the column too',
+    function()
+      sql('drop table if exists numbers')
+      sql("create table numbers as select g as id, 'n'::text as name, 'abc'::text as email from generate_series(1, 6000) g")
+      sql('alter table numbers add primary key (id)')
+      local editor = rows_of('select id, case when id = 5900 then repeat(name, 30) else name end as name, email from numbers order by id')
+      editor:keys('5G<Tab><Tab>ll')
+      editor:sees('row 5 · email')
+      editor:keys('M')
+      editor:sees('6,000 rows')
+      editor:keys('5900G')
+      editor:sees('nnnnnnnnnn')
+      editor:sees('row 5,900 · email')
+      equal(editor:lua([[
+        local place = require('querent.results').place()
+        return { place.row, place.column, place.letters }
+      ]]), { 5900, 3, 2 })
+      editor:keys('5G')
+      editor:sees('row 5 · email')
+    end,
+  },
+  {
+    'several lines for one value say what else is possible',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>\27[200~x\ry\rz\r\27[201~')
+      editor:sees('Select 3 rows to give each its own line')
+      equal(value_of(editor, 1, 2), 'x\ny\nz')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      editor:keys('gg0<Tab>Vj\27[200~a\tb\rc\td\r\27[201~')
+      editor:sees('Copy one column at a time')
+      editor:answers('<CR>')
+      editor:sees_no('Copy one column')
+      equal(changes(editor), 0)
+      -- Few changes that differ need no summary.
+      editor:keys('gg0<Tab>sone<CR>jstwo<CR>jsthree<CR>')
+      editor:sees('3 changed')
+      editor:keys(':w<CR>')
+      editor:sees('Save on shop')
+      equal(editor:screen():find("name: 'one'", 1, true), nil)
+      editor:answers('<CR>')
+      editor:sees_no('Save on shop')
+      editor:keys('gg0<Tab>stwo<CR>:w<CR>')
+      editor:sees("name: 'two' in 2 rows, 'three' in 1 row")
+    end,
+  },
+  {
+    'each window on a result keeps its own row and a key belongs to the one where it is pressed',
+    function()
+      --- The rows and columns of all windows with rows, from the first one on, and which has the cursor.
+      local function places(editor)
+        return editor:lua([[
+          local results, found, here = require('querent.results'), {}, nil
+          local cursor = vim.api.nvim_get_current_win()
+          for _, window in ipairs(vim.api.nvim_list_wins()) do
+            local tab = results.tab_of(vim.api.nvim_win_get_buf(window))
+            if tab and vim.api.nvim_win_get_config(window).relative == '' then
+              table.insert(found, vim.api.nvim_win_get_cursor(window)[1] - 2)
+              here = window == cursor and #found or here
+            end
+          end
+          return { found, here }
+        ]])
+      end
+      local function deleted(editor)
+        return editor:lua([[
+          local tab = require('querent.buffers').current_session().current
+          local rows = vim.tbl_keys(tab.edits and tab.edits.deleted or {})
+          table.sort(rows)
+          return rows
+        ]])
+      end
+      for _, split in ipairs({ '<C-w>s', '<C-w>v', ':tab split<CR>' }) do
+        for _, is_first in ipairs({ true, false }) do
+          people()
+          local editor = rows_of(PEOPLE, { height = 44, width = 150 })
+          editor:keys('j')
+          editor:sees('row 2 · ')
+          editor:keys(split)
+          editor:until_true([[return #vim.fn.win_findbuf(vim.api.nvim_get_current_buf()) == 2]])
+          if not is_first then
+            editor:keys(split:find('tab') and 'gt' or '<C-w>w')
+            if not split:find('tab') then
+              editor:lua([[
+                local wins = vim.fn.win_findbuf(require('querent.buffers').current_session().current.buffer)
+                vim.api.nvim_set_current_win(math.max(unpack(wins)))
+              ]])
+            end
+          end
+          local what = split .. tostring(is_first)
+          editor:keys('jj')
+          editor:until_true([[return vim.api.nvim_win_get_cursor(0)[1] == 6]])
+          local before = places(editor)
+          equal({ before[1][before[2]], before[1][3 - before[2]] }, { 4, 2 }, what)
+          editor:keys('dd')
+          editor:sees('1 deleted')
+          equal(deleted(editor), { 4 }, what)
+          editor:keys('u')
+          editor:sees_no('not saved')
+          editor:keys('<Tab>sNew<CR>')
+          editor:sees('*New')
+          equal(value_of(editor, 4, 2), 'New', what)
+          editor:keys('uyc')
+          editor:sees('the value copied')
+          equal(editor:lua('return _G.copied'), 'Cy', what)
+          editor:keys('kp')
+          editor:sees('1 changed')
+          equal(value_of(editor, 3, 2), 'Cy', what)
+          editor:keys('uVjgn')
+          editor:sees('2 changed')
+          equal({ value_of(editor, 3, 2), value_of(editor, 4, 2), value_of(editor, 2, 2) }, { vim.NIL, vim.NIL, vim.NIL }, what)
+          editor:keys('u')
+          editor:sees_no('not saved')
+          equal(places(editor), { before[2] == 1 and { places(editor)[1][1], 2 } or { 2, places(editor)[1][2] }, before[2] }, what)
+          -- A new row moves only this one.
+          editor:keys('yp')
+          editor:sees('1 new')
+          local now = places(editor)[1]
+          equal({ now[before[2]], now[3 - before[2]] }, { 5, 2 }, what)
+          editor:keys('U')
+          editor:sees_no('not saved')
+          world.close_all()
+        end
+      end
+    end,
+  },
+  {
+    'two windows on a result keep their rows when it is saved and read again',
+    function()
+      local function rows_shown(editor)
+        return editor:lua([[
+          local results, found = require('querent.results'), {}
+          for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+            local tab = results.tab_of(vim.api.nvim_win_get_buf(window))
+            if tab and vim.api.nvim_win_get_config(window).relative == '' then
+              local row = vim.api.nvim_win_get_cursor(window)[1] - 2
+              table.insert(found, results.cells(tab, row)[1])
+            end
+          end
+          return found
+        ]])
+      end
+      people()
+      local editor = rows_of('select p.*, 1 as one from p order by name', { height = 44, width = 110 })
+      -- Ada, Bo, Cy, Eva: the upper one on Eva, the lower one on Bo.
+      editor:keys('<C-w>s4G')
+      editor:sees('row 4 · ')
+      editor:keys('<C-w>j2G')
+      editor:sees('row 2 · ')
+      equal(rows_shown(editor), { '2', '3' })
+      -- Bo goes to the end, and the statement runs again by itself.
+      editor:keys('<Tab>sZoe<CR>:w<CR>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      editor:is_done()
+      editor:until_true([[return require('querent.results').cells(require('querent.buffers').current_session().current, 4)[2] == 'Zoe'
+        and #vim.fn.win_findbuf(vim.api.nvim_get_current_buf()) == 2]])
+      equal(rows_shown(editor), { '2', '3' })
+      editor:keys('dd')
+      editor:sees('1 deleted')
+      editor:keys(':w<CR>')
+      editor:sees("where id = 3")
+      editor:answers('<CR>')
+      editor:sees_no('Save on')
+      editor:keys('u<C-w>k')
+      editor:sees_no('not saved')
+      editor:keys('dd:w<CR>')
+      editor:sees('where id = 2')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      editor:is_done()
+      equal(rows_shown(editor)[2], '3')
+      -- The statement runs again from the file.
+      sql("insert into p values (0, 'Aaa', null)")
+      editor:lua([[vim.api.nvim_set_current_win(vim.fn.bufwinid(require('querent.buffers').tabs()[1]))]])
+      editor:keys('<CR>')
+      editor:sees('Aaa')
+      editor:is_done()
+      equal(rows_shown(editor)[2], '3')
+      -- And all changes are taken back.
+      editor:lua([[
+        local wins = vim.fn.win_findbuf(require('querent.buffers').current_session().current.buffer)
+        vim.api.nvim_set_current_win(math.max(unpack(wins)))
+      ]])
+      editor:keys('gn')
+      editor:sees('1 changed')
+      local before = rows_shown(editor)
+      editor:keys(':e!<CR>')
+      editor:sees('Take back')
+      editor:answers('y')
+      editor:sees_no('not saved')
+      equal(rows_shown(editor), before)
+      world.close_all()
+
+      -- More rows.
+      sql('drop table if exists many')
+      sql('create table many as select g as id, null::text as name from generate_series(1, 6000) g')
+      sql('alter table many add primary key (id)')
+      editor = rows_of('select * from many order by id', { height = 44 })
+      editor:keys('<C-w>s300G<C-w>j20G')
+      editor:sees('row 20 · ')
+      editor:keys('M')
+      editor:sees('6,000 rows')
+      editor:is_done()
+      equal(rows_shown(editor), { '300', '20' })
+      editor:keys('5900G')
+      editor:sees('row 5,900 · ')
+      equal(rows_shown(editor)[1], '300')
     end,
   },
 }

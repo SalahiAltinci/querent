@@ -1,6 +1,7 @@
 //! Understanding SQL without a database: which statement is which, and what it does, what
 //! can be typed next, and what is wrong.
 
+mod allowed;
 mod change;
 mod classify;
 mod complete;

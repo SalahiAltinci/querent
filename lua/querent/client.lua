@@ -36,7 +36,7 @@ local WRITES = {
     return params.sql
   end,
   ['querent/save'] = function(params)
-    return table.concat(params.statements, '\0')
+    return table.concat(params.statements, '\0') .. (params.anySettings and '\0with any settings' or '')
   end,
 }
 

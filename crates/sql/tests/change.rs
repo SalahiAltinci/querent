@@ -671,9 +671,40 @@ fn bytes_and_a_text_that_looks_like_them_are_both_looked_for() {
     let rows = [row(&[Some("X'0A'"), None])];
     let delete = [RowChange::Delete { row: 0 }];
     let plan = plan(&index, &origin, &delete, true, |at| rows.get(at)).unwrap();
-    assert_eq!(texts(&plan), ["delete from main.b where id = x'0A'"]);
+    assert_eq!(
+        texts(&plan),
+        ["delete from main.b where id = x'0A' and typeof(id) = 'blob'"]
+    );
     let before = plan.steps[0].before.as_deref();
     assert_eq!(before, Some("(id = x'0A' or id = 'X''0A''')"));
+}
+
+#[test]
+fn hidden_digits_are_read_only_from_a_row_that_is_certain() {
+    let relation = Relation {
+        name: "f".to_owned(),
+        columns: columns(&["id varchar(9)", "f float?"]),
+        primary_key: Some(key(&["id"])),
+        ..Relation::default()
+    };
+    let catalog = Catalog {
+        default_schemas: vec!["shop".to_owned()],
+        schemas: vec![Schema {
+            name: "shop".to_owned(),
+            relations: vec![relation],
+            ..Schema::default()
+        }],
+        ..Catalog::default()
+    };
+    let index = Index::new(Arc::new(catalog), Mysql).unwrap();
+    let columns = shown(Mysql, "f.id f.f");
+    let origin = origin(&columns, "select * from f", &index, true, |_| true);
+    let read = |id| querent_sql::rounded(&index, &origin, &row(&[Some(id), Some("0.1")])).unwrap();
+    let sql = "select f, f + 0e0 from shop.f where id = 'a'";
+    assert_eq!(read("a").sql.as_deref(), Some(sql));
+    // This letter stands for anything that is no text.
+    assert_eq!(read("\u{fffd}").sql, None);
+    assert_eq!(read("\u{fffd}").columns, [1]);
 }
 
 #[test]

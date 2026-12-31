@@ -467,10 +467,14 @@ local function carry_out(order, what, options)
     end
   end
   local choices = {}
+  if options.is_automatic and (options.instead.unsaved > 0 or options.instead.closed) then
+    return false
+  end
   for _, statement in ipairs(statements) do
     -- Its rows would take the place of those that somebody has changed.
     local tab = results.last_of(order.session, statement.text)
-    if tab and not tab.may_go and not choices[tab] then
+    local has_answer = tab and tab.may_go and tab.may_go == tab.turn
+    if tab and not has_answer and not options.is_automatic and not choices[tab] then
       choices[tab] = edit.decide(tab, 'Run it again')
       if not choices[tab] then
         util.say('nothing was run')
@@ -488,7 +492,7 @@ local function carry_out(order, what, options)
     if choice == 'save' and not edit.save(tab, order) then
       return false
     end
-    tab.may_go = choice == 'discard' or nil
+    tab.may_go = choice == 'discard' and tab.decided or tab.may_go
   end
   local worked = run_all(order, statements, agreed, options)
   for tab in pairs(choices) do

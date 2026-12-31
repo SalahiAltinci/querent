@@ -287,10 +287,11 @@ function M.rename(old, new)
       return
     end
   end
+  if not buffers.may_discard_all(plans) then
+    return
+  end
   if terminal.querent({ 'connection', 'rename', old, new }, { title = 'Rename ' .. old, close = true }) then
-    for _, plan in ipairs(plans) do
-      buffers.discard(plan)
-    end
+    buffers.discard_all(plans)
     require('querent.memory').rename(old, new)
     local moved = require('querent.consoles').rename(old, new)
     require('querent.reopen').rename(old, new, moved)

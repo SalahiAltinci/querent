@@ -46,6 +46,8 @@ pub struct Order {
     pub plan: Plan,
     pub kind: DatabaseKind,
     pub result: Arc<StoredResult>,
+    /// The user has agreed to whatever the settings of this session make of the values.
+    pub any_settings: bool,
 }
 
 pub struct Saved {
@@ -834,6 +836,7 @@ mod tests {
             plan: plan.unwrap(),
             kind,
             result: Arc::new(result),
+            any_settings: false,
         };
         let cancel = CancellationToken::new();
         let mut database = Fake {

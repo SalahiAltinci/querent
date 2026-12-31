@@ -501,6 +501,13 @@ pub(crate) fn mistake(
             (class == Class::Integer && dialect == Dialect::Postgres && !is_whole)
                 .then(|| format!("`{}` is no whole number", shortened(value)))
         }
+        Class::Boolean if dialect == Dialect::Postgres => {
+            let text = value.trim().to_ascii_lowercase();
+            // PostgreSQL takes the beginning of a word too.
+            let words = ["true", "false", "yes", "no", "on", "off", "1", "0"];
+            let is_known = !text.is_empty() && words.iter().any(|word| word.starts_with(&text));
+            (!is_known).then(|| format!("`{}` is neither true nor false", shortened(value)))
+        }
         // `03/02/2024` is in March or in February, as the session has been told.
         Class::Day if dialect == Dialect::Postgres => {
             let is_sure =
@@ -533,7 +540,10 @@ pub(crate) fn depends_on_session(
 ) -> bool {
     // `+01`, `+01:00`, `-0330` or `Z` at the end of a time.
     let has_zone = || {
-        let time = day_and_time(value).map_or(value, |(_, time)| time);
+        // `2024-1-31` ends with a day and not with a zone.
+        let Some((_, time)) = day_and_time(value) else {
+            return false;
+        };
         let zone = time.rfind(['+', '-']).map(|at| &time[at + 1..]);
         time.ends_with(['Z', 'z'])
             || zone.is_some_and(|zone| {
@@ -681,6 +691,9 @@ pub(crate) fn is_sure_key(dialect: Dialect, class: Class, type_name: &str, value
         (Class::Text, Dialect::Sqlite) => digits_of_bytes(value, dialect).is_none(),
         // MySQL has times without a day, which look the same everywhere.
         (Class::Day, Dialect::Postgres) => day_and_time(value).is_some(),
+        // SQLite shows bytes with capitals, so `X'0a'` is a text.
+        (Class::Bytes, Dialect::Sqlite) => digits_of_bytes(value, dialect)
+            .is_some_and(|digits| !digits.contains(|c: char| c.is_ascii_lowercase())),
         (Class::Bytes, _) => digits_of_bytes(value, dialect).is_some(),
         _ => true,
     }

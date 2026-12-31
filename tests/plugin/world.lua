@@ -1,8 +1,9 @@
 --- What the tests of the plugin share: folders, an engine, a database, and Neovims to drive.
 local M = {}
 
---- Checks in here wait this long for the screen to show something.
-local PATIENCE = 15000
+--- Checks in here wait this long for the screen to show something. Only a failure takes that long. With
+--- several checks on one computer, the catalog of Oracle alone has taken more than 15 seconds.
+local PATIENCE = 60000
 
 local open = {}
 local program, environment
@@ -338,6 +339,8 @@ function Editor:keys(keys)
   keys = keys
     :gsub('<(%a+)>', { Up = '\27[A', Down = '\27[B', Right = '\27[C', Left = '\27[D', BS = '\127' })
     :gsub('<S%-Tab>', '\27[Z')
+    :gsub('<S%-Down>', '\27[1;2B')
+    :gsub('<S%-Up>', '\27[1;2A')
   vim.fn.chansend(self.job, vim.api.nvim_replace_termcodes(keys, true, true, true))
 end
 
@@ -349,6 +352,15 @@ function Editor:type(keys)
       self:keys(key)
       vim.wait(40)
     end
+  end
+end
+
+--- Presses keys one after the other, as somebody types. Each has had its effect, or waits for the
+--- next one, before that comes.
+function Editor:types(text)
+  for char in text:gmatch('[%z\1-\127\194-\244][\128-\191]*') do
+    self:keys(char == '<' and '<lt>' or char)
+    vim.wait(100)
   end
 end
 
