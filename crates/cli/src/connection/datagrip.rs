@@ -15,8 +15,9 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::{self, OpenOptions},
     io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -30,6 +31,8 @@ const MAX_NODES: u32 = 500_000;
 const MAX_SOURCES: usize = 500;
 /// Folders in `projects` of the settings.
 const MAX_PROJECTS: usize = 500;
+/// Projects that the settings list elsewhere, which are named to the user.
+const MAX_ELSEWHERE: usize = 20;
 
 /// A data source as the files describe it.
 #[derive(Debug, Default)]
@@ -43,8 +46,17 @@ pub struct Source {
     pub ssh: Option<SshUse>,
     pub ssl: Option<Ssl>,
     pub color: Option<String>,
+    /// The folder in the tree of DataGrip that holds it.
+    pub group: Option<String>,
+    /// How DataGrip signs in, when not with user and password.
+    pub sign_in: Option<String>,
+    /// The setting with which DataGrip makes a way to the server itself, such as into a
+    /// Kubernetes cluster.
+    pub forwarded_by: Option<String>,
     /// The folder of the project, which relative paths and `$PROJECT_DIR$` mean.
     pub project: PathBuf,
+    /// Which of the folders of XML files it is from, see [`Found::folders`].
+    pub folder: usize,
 }
 
 #[derive(Debug, Default)]
@@ -56,7 +68,7 @@ pub struct SshUse {
     pub server: Option<SshConfig>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SshConfig {
     pub host: String,
     pub port: Option<String>,
@@ -78,7 +90,19 @@ pub struct Ssl {
 #[derive(Debug, Default)]
 pub struct Found {
     pub sources: Vec<Source>,
-    /// The SSH servers of all folders, by their ids.
+    /// What each folder of XML files holds apart from its sources. Ids are only unique within
+    /// one: a copied project keeps them.
+    pub folders: Vec<FolderContent>,
+    /// What couldn't be read, with the reason.
+    pub problems: Vec<String>,
+    /// Projects that the settings of DataGrip list outside of the named folders.
+    pub elsewhere: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct FolderContent {
+    pub path: PathBuf,
+    /// The SSH servers by their ids.
     pub ssh: HashMap<String, SshConfig>,
 }
 
@@ -87,6 +111,22 @@ struct Folder {
     files: PathBuf,
     project: PathBuf,
     named: PathBuf,
+}
+
+impl Folder {
+    /// The folder `files` of the project at `project`, which the path to it names without
+    /// following links.
+    fn new(files: &Path, project: &Path) -> Result<Self, String> {
+        let real = |path: &Path| {
+            fs::canonicalize(path)
+                .map_err(|error| format!("cannot open this path: {error}\n{}", shown(path)))
+        };
+        Ok(Self {
+            files: files.to_path_buf(),
+            project: real(project)?,
+            named: real(project)?,
+        })
+    }
 }
 
 /// Where the files usually are.
@@ -107,98 +147,168 @@ project. Then name both:
   querent connection import datagrip ~/work/shop ~/Library/Application\\ Support/JetBrains/DataGrip2026.2";
 
 pub fn read(paths: &[PathBuf]) -> Result<Found, String> {
+    let mut found = Found::default();
     let mut folders = Vec::new();
     for path in paths {
-        folders.extend(locate(path)?);
+        match locate(path) {
+            Ok(located) => folders.extend(located),
+            Err(problem) => found.problems.push(problem),
+        }
     }
-    let mut found = Found::default();
-    let mut order: Vec<String> = Vec::new();
-    let mut sources: HashMap<String, Source> = HashMap::new();
-    let mut colors = HashMap::new();
     for folder in &folders {
-        // The shared file first: what the local one says goes before it.
-        for file in [
-            "dataSources.xml",
-            "dataSources.local.xml",
-            "sshConfigs.xml",
-            "databaseColors.xml",
-            "workspace.xml",
-        ] {
-            let Some(text) = text_of(folder, file)? else {
-                continue;
-            };
-            let document = parse(&folder.files.join(file), &text)?;
-            for node in document.descendants().filter(Node::is_element) {
-                match node.tag_name().name() {
-                    "data-source" if file.starts_with("dataSources") => {
-                        let Some(uuid) = node.attribute("uuid").filter(|id| !id.is_empty()) else {
-                            continue;
-                        };
-                        if !sources.contains_key(uuid) {
-                            if order.len() == MAX_SOURCES {
-                                return Err(format!("there are more than {MAX_SOURCES} sources"));
-                            }
-                            order.push(uuid.to_owned());
-                        }
-                        let source = sources.entry(uuid.to_owned()).or_insert_with(|| Source {
-                            project: folder.project.clone(),
-                            ..Source::default()
-                        });
-                        read_source(source, node);
-                    }
-                    "sshConfig" => {
-                        if let Some(id) = node.attribute("id").filter(|id| !id.is_empty()) {
-                            found
-                                .ssh
-                                .entry(id.to_owned())
-                                .or_insert_with(|| ssh_config(node));
-                        }
-                    }
-                    "component"
-                        if matches!(
-                            node.attribute("name"),
-                            Some("DatabaseColorSettings" | "DatabaseLocalColorSettings")
-                        ) =>
-                    {
-                        for entry in node.descendants().filter(|n| n.has_tag_name("entry")) {
-                            if let (Some(key), Some(value)) =
-                                (entry.attribute("key"), entry.attribute("value"))
-                                && !value.is_empty()
-                            {
-                                colors.insert(key.to_owned(), value.to_owned());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+        // A folder is taken whole or not at all: without its local file a source could look as
+        // if it needed no SSH server.
+        match read_folder(folder, found.folders.len()) {
+            Ok((sources, content)) => {
+                found.sources.extend(sources);
+                found.folders.push(content);
             }
+            Err(problem) => found.problems.push(problem),
+        }
+        if found.sources.len() > MAX_SOURCES {
+            return Err(format!("there are more than {MAX_SOURCES} data sources"));
         }
     }
-    for uuid in &order {
-        let Some(mut source) = sources.remove(uuid) else {
-            continue;
-        };
-        source.color = colors.get(uuid).cloned();
-        // An entry that only the local file has says nothing about where to connect.
-        if source.url.is_some() || source.driver.is_some() {
-            found.sources.push(source);
-        }
+    found.elsewhere = elsewhere(&folders);
+    if found.folders.is_empty() {
+        return Err(found.problems.join("\n"));
     }
     Ok(found)
 }
 
-/// The folders of XML files below a path that the user has named.
-fn locate(path: &Path) -> Result<Vec<Folder>, String> {
-    let shown = shown(path);
-    let named = fs::canonicalize(path)
-        .map_err(|error| format!("cannot open this path: {error}\n{shown}"))?;
-    let folder = |files: PathBuf, project: &Path| Folder {
-        files,
-        project: project.to_path_buf(),
-        named: named.clone(),
+fn read_folder(folder: &Folder, number: usize) -> Result<(Vec<Source>, FolderContent), String> {
+    let mut content = FolderContent {
+        path: folder.files.clone(),
+        ..FolderContent::default()
     };
-    if named.is_file() {
-        let parent = named.parent().unwrap_or(&named);
+    let mut order: Vec<String> = Vec::new();
+    let mut sources: HashMap<String, Source> = HashMap::new();
+    let mut colors = HashMap::new();
+    // The shared file first: what the local one says goes before it.
+    for file in [
+        "dataSources.xml",
+        "dataSources.local.xml",
+        "sshConfigs.xml",
+        "databaseColors.xml",
+        "workspace.xml",
+    ] {
+        let Some(text) = text_of(folder, file)? else {
+            continue;
+        };
+        let document = parse(&folder.files.join(file), &text)?;
+        for node in document.descendants().filter(Node::is_element) {
+            match node.tag_name().name() {
+                "data-source" if file.starts_with("dataSources") => {
+                    let Some(uuid) = node.attribute("uuid").filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    if !sources.contains_key(uuid) {
+                        if order.len() == MAX_SOURCES {
+                            return Err(format!("there are more than {MAX_SOURCES} sources"));
+                        }
+                        order.push(uuid.to_owned());
+                    }
+                    let source = sources.entry(uuid.to_owned()).or_insert_with(|| Source {
+                        project: folder.project.clone(),
+                        folder: number,
+                        ..Source::default()
+                    });
+                    read_source(source, node);
+                }
+                "sshConfig" => {
+                    if let Some(id) = node.attribute("id").filter(|id| !id.is_empty()) {
+                        content
+                            .ssh
+                            .entry(id.to_owned())
+                            .or_insert_with(|| ssh_config(node));
+                    }
+                }
+                "component"
+                    if matches!(
+                        node.attribute("name"),
+                        Some("DatabaseColorSettings" | "DatabaseLocalColorSettings")
+                    ) =>
+                {
+                    for entry in node.descendants().filter(|n| n.has_tag_name("entry")) {
+                        if let (Some(key), Some(value)) =
+                            (entry.attribute("key"), entry.attribute("value"))
+                            && !value.is_empty()
+                        {
+                            colors.insert(key.to_owned(), value.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let sources = order.iter().filter_map(|uuid| {
+        let mut source = sources.remove(uuid)?;
+        source.color = colors.get(uuid).cloned();
+        // An entry that only the local file has says nothing about where to connect.
+        (source.url.is_some() || source.driver.is_some()).then_some(source)
+    });
+    Ok((sources.collect(), content))
+}
+
+/// The projects that `recentProjects.xml` of the settings lists outside of what has been named.
+/// Only their names are taken: nothing is looked at there.
+fn elsewhere(folders: &[Folder]) -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut elsewhere: Vec<String> = Vec::new();
+    for folder in folders.iter().filter(|folder| {
+        folder
+            .files
+            .file_name()
+            .is_some_and(|name| name == "options")
+    }) {
+        let Ok(Some(text)) = text_of(folder, "recentProjects.xml") else {
+            continue;
+        };
+        let Ok(document) = parse(&folder.files.join("recentProjects.xml"), &text) else {
+            continue;
+        };
+        let listed = document
+            .descendants()
+            .filter_map(|node| match node.tag_name().name() {
+                "entry" => node.attribute("key"),
+                "option" if node.attribute("name") == Some("lastOpenedProject") => {
+                    node.attribute("value")
+                }
+                _ => None,
+            });
+        for path in listed {
+            let path = path.replace("$USER_HOME$", &home);
+            let is_named = folders
+                .iter()
+                .any(|folder| Path::new(&path).starts_with(&folder.named));
+            if path.starts_with('/')
+                && !is_named
+                && !elsewhere.contains(&path)
+                && elsewhere.len() < MAX_ELSEWHERE
+            {
+                elsewhere.push(path);
+            }
+        }
+    }
+    elsewhere
+}
+
+/// The folders of XML files below a path that the user has named. A link counts as what it is
+/// named, never as what it leads to: a repository could otherwise lead anywhere.
+fn locate(path: &Path) -> Result<Vec<Folder>, String> {
+    let named = std::path::absolute(path)
+        .map_err(|error| format!("cannot open this path: {error}\n{}", shown(path)))?;
+    let shown = shown(path);
+    let metadata =
+        fs::metadata(&named).map_err(|error| format!("cannot open this path: {error}\n{shown}"))?;
+    if !metadata.is_dir() {
+        if fs::symlink_metadata(&named).is_ok_and(|found| found.is_symlink()) {
+            return Err(format!(
+                "this is a link to a file, so Querent doesn't read it. Name the file or the \
+                 folder of the project itself:\n{shown}"
+            ));
+        }
         if named
             .file_name()
             .is_none_or(|name| name != "dataSources.xml")
@@ -208,27 +318,30 @@ fn locate(path: &Path) -> Result<Vec<Folder>, String> {
                  project:\n{shown}"
             ));
         }
-        let project = project_of(parent);
-        return Ok(vec![Folder {
-            files: parent.to_path_buf(),
-            project: project.to_path_buf(),
-            named: parent.to_path_buf(),
-        }]);
+        let files = named.parent().unwrap_or(&named);
+        return Ok(vec![Folder::new(files, project_of(files))?]);
     }
     let has_sources = |folder: &Path| folder.join("dataSources.xml").exists();
     if has_sources(&named.join(".idea")) {
-        return Ok(vec![folder(named.join(".idea"), &named)]);
+        return Ok(vec![Folder::new(&named.join(".idea"), &named)?]);
     }
     if has_sources(&named) {
-        return Ok(vec![folder(named.clone(), project_of(&named))]);
+        return Ok(vec![Folder::new(&named, project_of(&named))?]);
     }
     // The settings of the program: its own data sources, and the projects that it keeps there.
+    let is_settings = named.join("options").is_dir() || named.join("projects").is_dir();
     let mut folders = Vec::new();
     let options = named.join("options");
     if options.is_dir() {
-        folders.push(folder(options, &named));
+        folders.push(Folder::new(&options, &named)?);
     }
-    let mut projects: Vec<PathBuf> = fs::read_dir(named.join("projects"))
+    // Else a folder that holds projects, as `~/DataGripProjects` does.
+    let parent = if is_settings {
+        named.join("projects")
+    } else {
+        named.clone()
+    };
+    let mut projects: Vec<PathBuf> = fs::read_dir(parent)
         .into_iter()
         .flatten()
         .flatten()
@@ -236,24 +349,29 @@ fn locate(path: &Path) -> Result<Vec<Folder>, String> {
         .take(MAX_PROJECTS)
         .collect();
     projects.sort();
+    let real = fs::canonicalize(&named)
+        .map_err(|error| format!("cannot open this path: {error}\n{shown}"))?;
     for project in projects {
-        for files in [project.join(".idea"), project.clone()] {
-            if has_sources(&files) {
-                folders.push(folder(files, &project));
-                break;
-            }
+        let files = [project.join(".idea"), project.clone()]
+            .into_iter()
+            .find(|files| has_sources(files));
+        let Some(files) = files else {
+            continue;
+        };
+        let folder = Folder::new(&files, &project)?;
+        // A link in the named folder that leads out of it.
+        if folder.named.starts_with(&real) {
+            folders.push(folder);
         }
     }
-    let has_any = folders.iter().any(|folder| has_sources(&folder.files));
-    if !has_any
-        && !folders
-            .iter()
-            .any(|folder| folder.files.join("sshConfigs.xml").exists())
-    {
+    let has_any = folders
+        .iter()
+        .any(|folder| has_sources(&folder.files) || folder.files.join("sshConfigs.xml").exists());
+    if !has_any {
         return Err(format!(
             "there are no data sources in this folder. Querent looks for \
-             `.idea/dataSources.xml`, `dataSources.xml`, `options/dataSources.xml` and \
-             `projects/*/.idea/dataSources.xml`:\n{shown}"
+             `.idea/dataSources.xml`, `dataSources.xml`, `options/dataSources.xml`, \
+             `projects/*/.idea/dataSources.xml` and `*/.idea/dataSources.xml`:\n{shown}"
         ));
     }
     Ok(folders)
@@ -289,13 +407,10 @@ fn text_of(folder: &Folder, name: &str) -> Result<Option<String>, String> {
              doesn't read it:\n{shown}"
         ));
     }
-    let metadata = fs::metadata(&real).map_err(failed)?;
-    if !metadata.is_file() {
-        return Err(format!("this is not a file:\n{shown}"));
-    }
     let mut bytes = Vec::new();
-    File::open(&real)
+    open_file(&real)
         .map_err(failed)?
+        .ok_or_else(|| format!("this is not a file:\n{shown}"))?
         .take(MAX_FILE + 1)
         .read_to_end(&mut bytes)
         .map_err(failed)?;
@@ -307,6 +422,17 @@ fn text_of(folder: &Folder, name: &str) -> Result<Option<String>, String> {
     Ok(Some(
         text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
     ))
+}
+
+/// Opens a file, or `None` for anything else. Without blocking, and then looking at what was
+/// opened: something could put a pipe in place of the file at any moment, which would otherwise
+/// stop the program until somebody writes into it.
+fn open_file(path: &Path) -> io::Result<Option<fs::File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
 }
 
 /// The error names the line and nothing from it: the file can hold passwords of other programs.
@@ -349,6 +475,23 @@ fn read_source(source: &mut Source, node: Node<'_, '_>) {
         name.clone_into(&mut source.name);
     }
     source.read_only |= node.attribute("read-only") == Some("true");
+    let group = node
+        .attribute("group-name")
+        .or_else(|| node.attribute("group"));
+    if let Some(group) = group {
+        group.clone_into(source.group.get_or_insert_default());
+    }
+    set(&mut source.sign_in, "auth-provider");
+    // Such as `com.intellij.clouds.kubernetes.db.enabled`.
+    let forwarding = child(node, "jdbc-additional-properties").and_then(|properties| {
+        properties.children().find_map(|property| {
+            let name = property.attribute("name")?;
+            let is_on = property.attribute("value") == Some("true");
+            (is_on && name.starts_with("com.intellij.clouds.") && name.ends_with(".enabled"))
+                .then(|| name.to_owned())
+        })
+    });
+    source.forwarded_by = forwarding.or(source.forwarded_by.take());
     if let Some(properties) = child(node, "driver-properties") {
         let pairs = properties
             .children()
@@ -415,4 +558,25 @@ fn has_proxy(config: &str) -> bool {
             .trim_start();
         !(value.starts_with("\"\"") || value.starts_with("null"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, thread, time::Duration};
+
+    use super::*;
+
+    /// As when a pipe takes the place of a file between the check and the opening.
+    #[test]
+    fn opening_a_pipe_does_not_block() {
+        let folder = tempfile::tempdir().unwrap();
+        let pipe = folder.path().join("dataSources.xml");
+        let path = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path ends with a zero and is only read.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || send.send(open_file(&pipe).map(|file| file.is_some())));
+        let opened = receive.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(opened, Ok(Ok(false))), "{opened:?}");
+    }
 }

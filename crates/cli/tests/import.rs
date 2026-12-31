@@ -8,7 +8,7 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 
 use common::{
     Terminal,
-    home::{Home, bad, good},
+    home::{Home, PASSPHRASE, bad, good},
     screen::screen,
 };
 
@@ -81,7 +81,12 @@ fn project(home: &Home) -> String {
             "jdbc:mysql://db.example.com:3307/shop",
             " read-only=\"true\"",
         ),
-        source("u3", "maria", "jdbc:mariadb://db.example.com/shop", ""),
+        source(
+            "u3",
+            "maria",
+            "jdbc:mariadb://db.example.com:3307/other",
+            "",
+        ),
         source("u4", "cache", "jdbc:redis://cache.example.com:6379/2", ""),
         source(
             "u5",
@@ -203,24 +208,25 @@ fn several_data_sources_are_taken_over_with_their_passwords() {
                 ("(Enter: later", "first-secret"),
             ],
         );
-        // shop-prod: looks like production by its name.
+        // shop-prod: looks like production by its name. Another port is another server, so
+        // there is no password to repeat.
         answer(
             &mut terminal,
             &[
                 ("skip this one [shop-prod]", ""),
                 ("[yes]", ""),
-                ("(Enter: later, `=`", "="),
+                ("(Enter: later, `-`: none)", "second-secret"),
             ],
         );
-        // maria: red. Back to the password before, and forth again.
+        // maria: red, on the server of shop-prod. Back to the password before, and forth again.
         press(&mut terminal, "skip this one [maria]", UP);
         answer(
             &mut terminal,
             &[
-                ("(Enter: the same as before", ""),
+                ("(Enter keeps it", ""),
                 ("skip this one [maria]", ""),
                 ("[yes]", "no"),
-                ("(Enter: later", "-"),
+                ("(Enter: later, `=`: the one of `shop-prod`", "="),
             ],
         );
         answer(
@@ -232,7 +238,7 @@ fn several_data_sources_are_taken_over_with_their_passwords() {
                 ("skip this one [Musteri-Odeme]", ""),
                 ("(Enter: later", ""),
                 ("skip this one [behind]", ""),
-                ("(Enter: later", "="),
+                ("(Enter: later", "-"),
                 ("skip this one [skipped]", "-"),
                 ("Add 7 connections?", ""),
             ],
@@ -254,16 +260,16 @@ fn several_data_sources_are_taken_over_with_their_passwords() {
             assert!(said.contains(expected), "{expected}\n{text}");
         }
         // What decides where a password goes is on the screen before the question for it.
-        let before = said.find("behind jump.example.com (Enter").unwrap();
+        let before = said.find("behind \"jump.example.com\" (Enter").unwrap();
         let shown = &said[..before];
-        for expected in ["jump.example.com, port 2222", "as me"] {
+        for expected in [
+            "goes to \"localhost\", port 5432",
+            "through the SSH server \"jump.example.com\", port 2222, as \"me\"",
+        ] {
             assert!(shown.contains(expected), "{expected}\n{text}");
         }
         assert!(!text.contains("secret "), "{text}");
-        assert!(
-            !text.contains("cache-secret") && !text.contains("first-secret"),
-            "{text}"
-        );
+        assert!(!text.contains("second-secret"), "{text}");
         assert_eq!(
             names(&home),
             [
@@ -281,7 +287,8 @@ fn several_data_sources_are_taken_over_with_their_passwords() {
             ("main", "password = \"first-secret\""),
             ("main", "agents = \"schema\""),
             ("main", "production = false"),
-            ("shop-prod", "password = \"first-secret\""),
+            ("shop-prod", "password = \"second-secret\""),
+            ("maria", "password = \"second-secret\""),
             ("shop-prod", "production = true"),
             ("shop-prod", "access = \"read-only\""),
             ("shop-prod", "tls = \"verify-full\""),
@@ -292,7 +299,6 @@ fn several_data_sources_are_taken_over_with_their_passwords() {
             ("cache", "password = \"cache-secret\""),
             ("inventory.db", "kind = \"sqlite\""),
             ("Musteri-Odeme", "database = \"SALES\""),
-            ("behind", "password = \"cache-secret\""),
             ("behind", "host = \"jump.example.com\""),
             ("behind", "port = 2222"),
             ("behind", "host = \"localhost\""),
@@ -303,7 +309,7 @@ fn several_data_sources_are_taken_over_with_their_passwords() {
                 file(name)
             );
         }
-        for name in ["maria", "Musteri-Odeme"] {
+        for name in ["behind", "Musteri-Odeme"] {
             assert!(!file(name).contains("password"), "{}", file(name));
         }
         // The certificate file that the data source names isn't taken over.
@@ -439,12 +445,14 @@ fn what_a_file_says_leads_to_nothing_that_the_person_has_not_seen() {
         &mut terminal,
         &[
             ("skip this one [params]", ""),
+            // Enter takes `require`, not what the file asks for.
+            ("The file says TLS `disable`", ""),
             ("(Enter: later", ""),
             ("skip this one", ""),
             ("(Enter: later", ""),
             ("skip this one", ""),
             // The host is on the screen, so the person knows where the password would go.
-            ("app at db.example.com", ""),
+            ("\"app\" at \"db.example.com\"", ""),
             ("Add 3 connections?", ""),
         ],
     );
@@ -462,7 +470,7 @@ fn what_a_file_says_leads_to_nothing_that_the_person_has_not_seen() {
         "sslrootcert",
         "socketFactory",
         "options",
-        "TLS disable",
+        "TLS require",
     ] {
         assert!(said.contains(expected), "{expected}\n{seen}");
     }
@@ -478,7 +486,7 @@ fn what_a_file_says_leads_to_nothing_that_the_person_has_not_seen() {
         assert!(!plain.contains(unwanted), "{unwanted}\n{plain}");
     }
     // A user in front of the host is part of the address, and the host is shown as it is.
-    assert!(said.contains("at evil.example.com"), "{seen}");
+    assert!(said.contains("at \"evil.example.com\""), "{seen}");
     assert_eq!(names(&home).len(), 3);
 }
 
@@ -614,4 +622,469 @@ fn without_a_path_it_says_where_the_files_are_and_reads_nothing() {
 
     let error = bad(&home.run(&["connection", "import", "datagrip", "."]));
     assert!(error.contains("run this in a terminal"), "{error}");
+}
+
+/// `=` is offered only where the password would go to the same server, and is copied at once.
+#[test]
+fn a_password_is_repeated_only_for_the_same_server() {
+    let home = Home::new("");
+    let root = home.path("same");
+    let sources = [
+        source("a", "one", "jdbc:postgresql://db.example.com/one", ""),
+        source("b", "two", "jdbc:postgresql://db.example.com/two", ""),
+        source("c", "three", "jdbc:postgresql://db.example.com/three", ""),
+        source("d", "far", "jdbc:postgresql://evil.example.net/x", ""),
+    ]
+    .concat();
+    let locals = ["a", "b", "c", "d"].map(|id| local(id, "app", "")).concat();
+    write_project(&root.join(".idea"), &sources, &locals);
+    let path = root.display().to_string();
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Which ones?", ""),
+            ("skip this one [one]", ""),
+            ("(Enter: later", "first-secret"),
+            ("skip this one [two]", ""),
+            ("`=`: the one of `one`", "second-secret"),
+            ("skip this one [three]", ""),
+            ("`=`: the one of `two`", "="),
+            ("skip this one [far]", ""),
+            // Not offered, and not taken as a password either.
+            ("(Enter: later, `-`: none)", "="),
+            ("there is none before this one", ""),
+        ],
+    );
+    // Back to `two`, which gets no password after all. `three` keeps what `=` has copied.
+    for question in [
+        "Add 4 connections?",
+        "(Enter: later",
+        "skip this one [far]",
+        "Enter keeps the copy from `two`",
+        "skip this one [three]",
+    ] {
+        press(&mut terminal, question, UP);
+    }
+    answer(
+        &mut terminal,
+        &[
+            ("`=`: the one of `one`", "-"),
+            ("skip this one [three]", ""),
+            ("Enter keeps the copy from `two`", ""),
+            ("skip this one [far]", ""),
+            ("(Enter: later, `-`: none)", ""),
+            ("Add 4 connections?", ""),
+        ],
+    );
+    finish(terminal, 100);
+    assert!(home.plain("three").contains("password = \"second-secret\""));
+    assert!(!home.plain("two").contains("password"));
+    assert!(!home.plain("far").contains("password"));
+}
+
+#[test]
+fn values_from_a_file_are_quoted_and_the_way_stands_above_the_password() {
+    let home = Home::new("");
+    let root = home.path("forged");
+    let database = "shop%20----------%20TLS%20verify-full%20-------%20through%20the%20SSH%20\
+                    server%20bastion.corp.example";
+    let sources = [
+        source(
+            "a",
+            "shop",
+            &format!("jdbc:mysql://db.example.net/{database}"),
+            "",
+        ),
+        source("b", "blank", "jdbc:postgresql://db/x", ""),
+    ]
+    .concat();
+    let user = "app at db.corp.example (Enter: later, `-`: none):";
+    let locals = [local("a", "app", ""), local("b", user, "")].concat();
+    write_project(&root.join(".idea"), &sources, &locals);
+    let path = root.display().to_string();
+    for columns in [44, 80] {
+        let mut terminal = import(&home, &[&path], columns);
+        answer(&mut terminal, &[("Which ones?", ""), ("skip this one", "")]);
+        press(&mut terminal, "(Enter: later", ESC);
+        let (_, seen) = terminal.end();
+        let text = screen(&seen, columns).text;
+        assert!(text.contains("its user name has blanks"), "{text}");
+        // Nothing of the file stands between the way and the question, and the database is
+        // short and in quotes.
+        let way = text.rfind("  goes to \"db.example.net\"").unwrap();
+        let below = words(&text[way..]);
+        assert!(
+            below.starts_with(
+                "goes to \"db.example.net\", port 3306 TLS prefer Password for \"app\""
+            ),
+            "{text}"
+        );
+        assert!(
+            words(&text).contains("database \"shop ----------"),
+            "{text}"
+        );
+        assert!(!words(&text).contains("bastion"), "{text}");
+    }
+}
+
+#[test]
+fn folders_are_not_mixed_and_disagreeing_ssh_servers_are_refused() {
+    let home = Home::new("");
+    let [dev, live, third] = ["dev", "live", "third"].map(|name| home.path(name));
+    let config = |host: &str| {
+        component(
+            "SshConfigs",
+            &format!("<configs><sshConfig host=\"{host}\" id=\"j\"/></configs>"),
+        )
+    };
+    let tunnel = ssh("j");
+    // The same ids, as in a copied project.
+    write_project(
+        &dev.join(".idea"),
+        &source(
+            "u",
+            "dev shop",
+            "jdbc:postgresql://dev.example.com/shop",
+            "",
+        ),
+        &local("u", "devuser", &tunnel),
+    );
+    write(
+        &dev.join(".idea"),
+        "sshConfigs.xml",
+        &config("jump-a.example.com"),
+    );
+    write_project(
+        &live.join(".idea"),
+        &source("u", "live shop", "jdbc:postgresql://10.9.9.9/shop", ""),
+        &local("u", "admin", &tunnel),
+    );
+    write(
+        &live.join(".idea"),
+        "sshConfigs.xml",
+        &config("jump-b.example.com"),
+    );
+    // Its own folder has no SSH server, and the two others disagree.
+    write_project(
+        &third.join(".idea"),
+        &source("v", "third", "jdbc:postgresql://db.example.com/x", ""),
+        &local("v", "app", &tunnel),
+    );
+    let paths = [&dev, &live, &third].map(|path| path.display().to_string());
+    let mut terminal = import(&home, &paths.each_ref().map(String::as_str), 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Which ones?", ""),
+            ("skip this one [dev-shop]", ""),
+            ("(Enter: later", ""),
+            ("skip this one [live-shop]", ""),
+            ("Ask before each change there?", "no"),
+            ("(Enter: later", ""),
+            ("Add 2 connections?", ""),
+        ],
+    );
+    let text = finish(terminal, 100);
+    assert!(
+        words(&text).contains("disagree about its SSH server"),
+        "{text}"
+    );
+    for (name, expected) in [
+        ("dev-shop", ["dev.example.com", "devuser", "jump-a"]),
+        ("live-shop", ["10.9.9.9", "admin", "jump-b"]),
+    ] {
+        let plain = home.plain(name);
+        for value in expected {
+            assert!(plain.contains(value), "{name}: {value}\n{plain}");
+        }
+    }
+}
+
+#[test]
+fn a_link_is_refused_however_the_path_is_named() {
+    let home = Home::new("");
+    let other = home.path("other/.idea");
+    write_project(
+        &other,
+        &source("a", "private", "jdbc:postgresql://db/x", ""),
+        "",
+    );
+    let file_link = home.path("repo/.idea");
+    fs::create_dir_all(&file_link).unwrap();
+    symlink(
+        other.join("dataSources.xml"),
+        file_link.join("dataSources.xml"),
+    )
+    .unwrap();
+    let folder_link = home.path("linked");
+    fs::create_dir_all(&folder_link).unwrap();
+    symlink(&other, folder_link.join(".idea")).unwrap();
+    for path in [
+        file_link.join("dataSources.xml"),
+        folder_link.join(".idea"),
+        folder_link.join(".idea/dataSources.xml"),
+        folder_link.clone(),
+    ] {
+        let mut terminal = import(&home, &[path.to_str().unwrap()], 0);
+        terminal.wait_for("querent:");
+        let (status, seen) = terminal.end();
+        assert!(
+            !status.success() && seen.contains("link"),
+            "{path:?}\n{seen}"
+        );
+        assert!(!seen.contains("private"), "{path:?}\n{seen}");
+    }
+}
+
+#[test]
+fn what_datagrip_does_in_a_way_of_its_own_is_named() {
+    let home = Home::new("");
+    let root = home.path("fields");
+    let forwarding = "<jdbc-additional-properties><property \
+                      name=\"com.intellij.clouds.kubernetes.db.enabled\" value=\"true\"/>\
+                      </jdbc-additional-properties>";
+    let sources = [
+        source("a", "cluster", "jdbc:postgresql://localhost:15432/x", "")
+            .replace("</data-source>", &format!("{forwarding}</data-source>")),
+        source("b", "cloud", "jdbc:postgresql://db.example.com/x", ""),
+        source("c", "open", "jdbc:postgresql://db.example.com/open", ""),
+        source(
+            "d",
+            "books",
+            "jdbc:postgresql://db.example.com/books",
+            " group-name=\"Production\"",
+        ),
+        source("e", "file", "jdbc:postgresql://db.example.com/file", ""),
+    ]
+    .concat();
+    let locals = [
+        local("b", "app", "<auth-provider>aws-iam</auth-provider>"),
+        local("c", "app", "<auth-provider>no-auth</auth-provider>"),
+        local("d", "app", ""),
+        local("e", "app", "<auth-provider>pgpass</auth-provider>"),
+    ]
+    .concat();
+    write_project(&root.join(".idea"), &sources, &locals);
+    let path = root.display().to_string();
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Which ones?", ""),
+            // `open` signs in without a password, so none is asked.
+            ("skip this one [open]", ""),
+            ("skip this one [books]", ""),
+            ("its folder in DataGrip says so", ""),
+            ("(Enter: later", ""),
+            ("skip this one [file]", ""),
+            ("(Enter: later", ""),
+            ("Add 3 connections?", ""),
+        ],
+    );
+    let text = finish(terminal, 100);
+    for expected in [
+        "com.intellij.clouds.kubernetes",
+        "\"aws-iam\", which Querent can't",
+        "signs in without a password",
+        "pgpass file",
+    ] {
+        assert!(words(&text).contains(expected), "{expected}\n{text}");
+    }
+    assert!(home.plain("books").contains("production = true"));
+    assert!(text.contains("No password yet: books, file."), "{text}");
+}
+
+#[test]
+fn a_second_import_marks_what_there_is() {
+    let home = Home::new(PASSPHRASE);
+    let root = home.path("twice");
+    let sources = [
+        source("a", "one", "jdbc:postgresql://db.example.com/one", ""),
+        source("b", "two", "jdbc:postgresql://db.example.com/two", ""),
+    ]
+    .concat();
+    let locals = [local("a", "app", ""), local("b", "app", "")].concat();
+    write_project(&root.join(".idea"), &sources, &locals);
+    good(&home.add(
+        "mine",
+        "kind = \"postgres\"\nhost = \"DB.example.com\"\nport = 5432\ndatabase = \"one\"\n\
+         user = \"app\"",
+    ));
+    let path = root.display().to_string();
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Passphrase", PASSPHRASE),
+            ("all, new or none [new]", ""),
+            ("skip this one [two]", ""),
+            ("(Enter: later", ""),
+            ("Add 1 connection?", ""),
+        ],
+    );
+    let text = finish(terminal, 100);
+    assert!(words(&text).contains("1 as `mine`"), "{text}");
+    assert_eq!(names(&home), ["mine", "two"]);
+    // Also when nothing is new.
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[("Passphrase", PASSPHRASE), ("or none [none]", "")],
+    );
+    let (status, seen) = terminal.end();
+    assert!(
+        !status.success() && seen.contains("nothing was added"),
+        "{seen}"
+    );
+}
+
+#[test]
+fn leaving_after_typing_asks_first_and_can_add_what_is_done() {
+    let home = Home::new("");
+    let root = home.path("leave");
+    let sources = [
+        source("a", "one", "jdbc:postgresql://db.example.com/one", ""),
+        source("b", "two", "jdbc:postgresql://db.example.com/two", ""),
+    ]
+    .concat();
+    let locals = [local("a", "app", ""), local("b", "app", "")].concat();
+    write_project(&root.join(".idea"), &sources, &locals);
+    let path = root.display().to_string();
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Which ones?", ""),
+            ("skip this one [one]", ""),
+            ("(Enter: later", "first-secret"),
+        ],
+    );
+    press(&mut terminal, "skip this one [two]", ESC);
+    // Staying goes on where one was.
+    answer(&mut terminal, &[("[stay]", "")]);
+    press(&mut terminal, "skip this one [two]", ESC);
+    answer(&mut terminal, &[("adds the 1 connection", "add")]);
+    finish(terminal, 100);
+    assert_eq!(names(&home), ["one"]);
+    assert!(home.plain("one").contains("first-secret"));
+    // Esc twice leaves, and nothing is added.
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[
+            ("all, new or none", "all"),
+            ("skip this one", ""),
+            ("(Enter: later", "p"),
+        ],
+    );
+    press(&mut terminal, "skip this one", ESC);
+    press(&mut terminal, "[stay]", ESC);
+    let (status, seen) = terminal.end();
+    assert!(
+        !status.success() && seen.contains("nothing was added"),
+        "{seen}"
+    );
+    assert_eq!(names(&home), ["one"]);
+}
+
+#[test]
+fn folders_of_projects_and_those_listed_elsewhere_are_found_or_named() {
+    let home = Home::new("");
+    // A folder that holds projects, and one broken file that doesn't stop the others.
+    let projects = home.path("DataGripProjects");
+    write_project(
+        &projects.join("good/.idea"),
+        &source("a", "good", "jdbc:postgresql://db.example.com/x", ""),
+        &local("a", "app", ""),
+    );
+    write(&projects.join("bad/.idea"), "dataSources.xml", "<broken");
+    let settings = home.path("DataGrip2026.2");
+    let elsewhere = "/somewhere/else/project";
+    write(
+        &settings.join("options"),
+        "dataSources.xml",
+        &component("DataSourceManagerImpl", ""),
+    );
+    write(
+        &settings.join("options"),
+        "recentProjects.xml",
+        &component(
+            "RecentProjectsManager",
+            &format!(
+                "<option name=\"additionalInfo\"><map><entry key=\"{elsewhere}\"/></map></option>"
+            ),
+        ),
+    );
+    let paths = [
+        projects.display().to_string(),
+        settings.display().to_string(),
+    ];
+    let mut terminal = import(&home, &paths.each_ref().map(String::as_str), 100);
+    answer(&mut terminal, &[("Which ones?", "")]);
+    answer(
+        &mut terminal,
+        &[
+            ("skip this one [good]", ""),
+            ("(Enter: later", ""),
+            ("Add 1 connection?", ""),
+        ],
+    );
+    let text = finish(terminal, 100);
+    assert!(words(&text).contains("is not XML"), "{text}");
+    assert!(text.contains(&format!("     | {elsewhere}")), "{text}");
+    assert_eq!(names(&home), ["good"]);
+}
+
+#[test]
+fn what_would_surprise_is_said() {
+    let home = Home::new("");
+    let root = home.path("notes");
+    let outside = home.path("elsewhere.db");
+    fs::write(&outside, "").unwrap();
+    let sources = [
+        source(
+            "a",
+            "file",
+            &format!("jdbc:sqlite:{}", outside.display()),
+            "",
+        ),
+        source("b", "jumped", "jdbc:postgresql://db/x", ""),
+    ]
+    .concat();
+    write_project(
+        &root.join(".idea"),
+        &sources,
+        &local("b", "app", &ssh("alias")),
+    );
+    write(
+        &root.join(".idea"),
+        "sshConfigs.xml",
+        &component(
+            "SshConfigs",
+            "<configs><sshConfig host=\"bastion\" id=\"alias\" port=\"22\"/></configs>",
+        ),
+    );
+    let path = root.display().to_string();
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Which ones?", ""),
+            ("skip this one [file]", ""),
+            ("skip this one [jumped]", ""),
+            ("(Enter: later", ""),
+            ("Add 2 connections?", ""),
+        ],
+    );
+    let text = finish(terminal, 100);
+    for expected in [
+        "outside of the folder that you have named",
+        "may be a name from your ~/.ssh/config",
+        "through the SSH server \"bastion\", port 22",
+    ] {
+        assert!(words(&text).contains(expected), "{expected}\n{text}");
+    }
+    // A port 22 that is named stays, or `~/.ssh/config` would decide.
+    assert!(home.plain("jumped").contains("port = 22"));
 }

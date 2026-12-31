@@ -26,6 +26,11 @@ pub struct Address {
     pub is_decoded: bool,
 }
 
+/// The end of an error about an address that can only be typed in parts. The import says it
+/// another way.
+pub const BY_QUESTIONS: &str = "Type the host, the port and the name of the service at their \
+                                questions";
+
 const SPECIAL: &str = "the password seems to have characters such as `/`, `?`, `#` or `@`. In an \
                        address they are written as `%2F`, `%3F`, `%23` and `%40`, or type only \
                        the host, and the password at its question";
@@ -393,20 +398,21 @@ fn parameters(address: &mut Address, query: &str, is_jdbc: bool) -> Result<(), S
             _ => match tls_of(address.kind, &lower, value, is_jdbc) {
                 // The strictest of several, so that a mistake is never the lax one.
                 Some(tls) => address.tls = address.tls.max(Some(tls)),
-                None => {
-                    // A name from a stranger is shown, so it must look like one.
-                    let is_plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-                    let name = if name.len() <= 40 && name.chars().all(is_plain) {
-                        name
-                    } else {
-                        "one with an odd name"
-                    };
-                    address.ignored.push(name.to_owned());
-                }
+                None => address.ignored.push(plain_name(name).to_owned()),
             },
         }
     }
     Ok(())
+}
+
+/// The name of a parameter from a stranger is shown, so it must look like one.
+pub fn plain_name(name: &str) -> &str {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if name.len() <= 40 && name.chars().all(is_plain) {
+        name
+    } else {
+        "one with an odd name"
+    }
 }
 
 /// The mode that a parameter of a driver asks for, if it is one for TLS.
@@ -475,11 +481,9 @@ fn oracle_jdbc(rest: &str) -> Result<Address, String> {
         address.user = Some(login.to_owned());
     }
     if place.starts_with('(') {
-        return Err(
-            "a connect descriptor, with all its parentheses, can't be read. Type the host, the \
-             port and the name of the service at their questions"
-                .to_owned(),
-        );
+        return Err(format!(
+            "a connect descriptor, with all its parentheses, can't be read. {BY_QUESTIONS}"
+        ));
     }
     let lower = place.to_ascii_lowercase();
     let (place, has_slashes) = if lower.starts_with("tcps://") {
@@ -510,11 +514,10 @@ fn oracle_jdbc(rest: &str) -> Result<Address, String> {
         None => (rest, None),
     };
     if port.is_empty() && service.is_none() && !has_slashes {
-        return Err(
-            "this is a name from the file `tnsnames.ora`, which Querent doesn't read. Type the \
-             host, the port and the name of the service at their questions"
-                .to_owned(),
-        );
+        return Err(format!(
+            "this is a name from the file `tnsnames.ora`, which Querent doesn't read. \
+             {BY_QUESTIONS}"
+        ));
     }
     if host.is_empty() {
         return Err("the address names no host".to_owned());

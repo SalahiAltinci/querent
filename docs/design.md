@@ -88,17 +88,23 @@ Host, user and password always travel together. No code path combines a password
 
 ## Taking over connections from DataGrip
 
-`querent connection import datagrip <folder>...` reads a project (`.idea/dataSources.xml` with `dataSources.local.xml`, `sshConfigs.xml`, `databaseColors.xml` and the colors in `workspace.xml`) or the settings folder of the program (`options/` and `projects/*/`). Several folders pool their SSH servers, because a project often has its servers in the settings. Without a path it says where the folders usually are and reads nothing. What is where in these files was learned from the importers of dbento and DBeaver; see `connection/datagrip.rs`.
+`querent connection import datagrip <folder>...` reads a project (`.idea/dataSources.xml` with `dataSources.local.xml`, `sshConfigs.xml`, `databaseColors.xml` and the colors in `workspace.xml`), a folder that holds projects, or the settings folder of the program (`options/` and `projects/*/`). Without a path it says where the folders usually are and reads nothing. What is where in these files was learned from the importers of dbento and DBeaver; see `connection/datagrip.rs`.
 
-- It takes over the name, kind, host, port, database, user, TLS mode, SSH server and "read-only". A red color, or a name or host with `prod`, `production`, `prd` or `live`, asks whether it is production. `agents` is `schema`, as always, and nothing that exists is overwritten.
-- Passwords are not in these files but in the Keychain or a KeePass file, and Querent never opens either. It asks for each one. `=` is the one before, Enter leaves it for later, `-` is none. A password that a file does have, for example in an address, is not taken.
+- It takes over the name, kind, host, port, database, user, TLS mode, SSH server and "read-only". A red color, or a name, folder or host with `prod`, `production`, `prd` or `live`, asks whether it is production. `agents` is `schema`, as always, and nothing that exists is overwritten.
+- **Each folder by itself.** Sources are never merged across folders, because a copied project keeps the ids. The same source with the same values in two folders is one. The SSH server of a source is the one of its own folder; if it has none there, that of another named folder, which is then named. If those disagree, the source is refused. A project often has its SSH servers only in the settings, so both are named.
+- Passwords are not in these files but in the Keychain or a KeePass file, and Querent never opens either. It asks for each one. Enter leaves it for later, `-` is none. `=` is offered only when an earlier one goes to the same host, port and SSH server, names it, and copies its password at once. A password that a file does have, for example in an address, is not taken.
+- **What there is already** is marked: connections with the same kind, host, port, database and user, for which the connection files are opened, with the passphrase. The default is then only the new ones.
+- **Leaving** after something was typed asks first, and can add those that are done.
 - The files can come from anywhere, so they are a claim of a stranger:
-  - Only the named folders are read, no link that leads out of them, no file over 8 MB, and XML without a DTD. Errors name the file and line, never a text.
-  - Nothing that a file says leads anywhere the person hasn't seen: hosts, users, SSH servers and the TLS mode are on the screen before the question for the password. Parameters of the driver, also those that name files and classes, are left out and named. A file with certificates and one with a certificate for signing in are named, never used.
-  - Only what a connection needs is taken: no option except the SID of Oracle, and the SSH server must pass the same check as a typed one, so that nothing becomes an argument of `ssh`. A host with letters outside of ASCII, which can look like others, or a path of a socket is refused.
+  - Only the named folders are read. A link is refused however the path is named: a link to a file, or a file or `.idea` folder that leads out of its project. Files are opened without blocking, then looked at: something else can't be read, also when it takes the place of a file in that moment. No file over 8 MB, and XML without a DTD.
+  - Values are shown in quotes, short where they only describe, and host, port, TLS and SSH server stand directly above each question for a password. A user name with blanks is refused. Errors name the file and line, never a text.
+  - A TLS mode of `disable` or `prefer` that a file asks for, for another computer, is asked about, with `require` as the default.
+  - Parameters of the driver, also those that name files and classes, are left out and named. A file with certificates and one with a certificate for signing in are named, never used.
+  - Only what a connection needs is taken: no option except the SID of Oracle, and the SSH server must pass the same check as a typed one, so that nothing becomes an argument of `ssh`. A host with letters outside of ASCII, which can look like others, or a path of a socket is refused. A server without a dot may be a name from `~/.ssh/config`, which is said.
   - A source that goes through SSH never becomes a direct connection, also when its SSH server isn't found.
-  - The path of a SQLite file is shown without links, as it is stored.
-- What Querent can't do is listed with the reason: other databases, connect descriptors and names of `tnsnames.ora` for Oracle, several hosts, a proxy before SSH.
+  - The path of a SQLite file is shown without links, as it is stored, and it is said when it is outside of the folder that was named.
+- What Querent can't do is listed with the reason: other databases, connect descriptors and names of `tnsnames.ora` for Oracle, several hosts, a proxy before SSH, a way that DataGrip makes itself (such as into Kubernetes), and ways of signing in without a password to type (such as AWS IAM). A source of `pgpass` is taken, with a note; one with `no-auth` without a password.
+- A file that can't be read leaves out its folder, not the others. Projects that the settings list elsewhere are named, and nothing is looked at there.
 
 ## Engine lifecycle
 
