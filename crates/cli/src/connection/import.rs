@@ -8,6 +8,7 @@
 use std::{
     collections::HashSet,
     fs,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
@@ -307,20 +308,25 @@ fn place(profile: &Profile) -> String {
     }
 }
 
-/// What makes two connections the same: the database and who signs in there.
-fn place_of(profile: &Profile) -> (DatabaseKind, String, Option<u16>, &str, &str) {
-    let host = profile.host.as_deref().unwrap_or_default();
+/// What makes two connections the same: the database, the way to it, and who signs in there.
+fn place_of(profile: &Profile) -> (DatabaseKind, Server, &str, &str) {
+    // Oracle names a database by its service or by its SID.
+    let database = profile.database.as_ref();
+    let database = database.or_else(|| profile.options.get("sid"));
     (
         profile.kind,
-        host.to_ascii_lowercase(),
-        profile.port.or(profile.kind.default_port()),
-        profile.database.as_deref().unwrap_or_default(),
+        server_of(profile),
+        database.map(String::as_str).unwrap_or_default(),
         profile.user.as_deref().unwrap_or_default(),
     )
 }
 
+/// The machine and port, and the SSH server in front of them: behind another one the same name
+/// is another machine.
+type Server = (String, Option<u16>, Option<(String, u16)>);
+
 /// Where a password goes: the machine, seen from here.
-fn server_of(profile: &Profile) -> (String, Option<u16>, Option<(String, u16)>) {
+fn server_of(profile: &Profile) -> Server {
     let host = profile.host.as_deref().unwrap_or_default();
     let ssh = profile.ssh.as_ref();
     (
@@ -584,7 +590,8 @@ fn ask(vault: &Vault, drafts: &[Draft]) -> Result<Vec<(usize, Answers)>, Failure
                     },
                     Err(Stop::Leave) => {
                         let typed = has_typed(drafts, &chosen, &answers);
-                        match leave(&mut console, index, typed)? {
+                        let done = answers[..index].iter().filter(|answers| !answers.skip);
+                        match leave(&mut console, done.count(), typed)? {
                             Leave::Stay => shown = None,
                             Leave::Nothing => return Err("nothing was added".into()),
                             Leave::AddDone => {
@@ -1055,7 +1062,9 @@ fn draft(source: &Source, found: &Found) -> Result<Draft, String> {
 }
 
 fn is_this_computer(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") || host == "::1"
+    // A name can begin with `127.` and lead anywhere.
+    let is_loopback = |address: IpAddr| address.to_canonical().is_loopback();
+    host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(is_loopback)
 }
 
 /// A host that `~/.ssh/config` could name.
@@ -1212,4 +1221,53 @@ fn sqlite_path(path: &str, project: &Path) -> Result<(String, Option<String>), S
         return Err("its path is too long or has a control character".to_owned());
     }
     Ok((path, note))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_addresses_and_localhost_are_this_computer() {
+        for near in [
+            "localhost",
+            "LocalHost",
+            "127.0.0.1",
+            "127.8.9.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_this_computer(near), "{near}");
+        }
+        for far in [
+            "127.evil.net",
+            "127.0.0.1.example.com",
+            "localhost.example.com",
+            "10.0.0.1",
+            "::2",
+            "127",
+        ] {
+            assert!(!is_this_computer(far), "{far}");
+        }
+    }
+
+    #[test]
+    fn another_way_or_another_sid_is_another_database() {
+        let mut one = Profile::new(DatabaseKind::Oracle);
+        one.host = Some("db".to_owned());
+        one.options.insert("sid".to_owned(), "ONE".to_owned());
+        let mut other = one.clone();
+        other.options.insert("sid".to_owned(), "TWO".to_owned());
+        assert!(place_of(&one) != place_of(&other));
+        let mut other = one.clone();
+        other.ssh = Some(SshTunnel {
+            host: "jump".to_owned(),
+            port: None,
+            user: None,
+        });
+        assert!(place_of(&one) != place_of(&other));
+        let mut same = other.clone();
+        same.port = Some(1521);
+        assert!(place_of(&same) == place_of(&other));
+    }
 }

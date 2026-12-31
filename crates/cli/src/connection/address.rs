@@ -385,8 +385,12 @@ fn server(kind: DatabaseKind, rest: &str, is_jdbc: bool) -> Result<Address, Stri
 }
 
 fn parameters(address: &mut Address, query: &str, is_jdbc: bool) -> Result<(), String> {
+    // A password with an `&` that isn't written as a code goes on as if it were more parameters.
+    // So what has no `=`, and what follows the password, is not named.
+    let mut is_behind_password = false;
     for item in query.split('&').filter(|item| !item.is_empty()) {
         let (name, value) = item.split_once('=').unwrap_or((item, ""));
+        let has_value = item.contains('=');
         let lower = name.to_ascii_lowercase();
         match lower.as_str() {
             "user" => address.user = Some(decode(value)?).filter(|user| !user.is_empty()),
@@ -394,11 +398,21 @@ fn parameters(address: &mut Address, query: &str, is_jdbc: bool) -> Result<(), S
                 let decoded = decode(value)?;
                 address.is_decoded |= decoded != value;
                 address.password = (!value.is_empty()).then(|| Secret::new(decoded));
+                is_behind_password = true;
             }
             _ => match tls_of(address.kind, &lower, value, is_jdbc) {
                 // The strictest of several, so that a mistake is never the lax one.
                 Some(tls) => address.tls = address.tls.max(Some(tls)),
-                None => address.ignored.push(plain_name(name).to_owned()),
+                None => {
+                    let shown = match () {
+                        () if is_behind_password => "what follows the password",
+                        () if !has_value => "one without a value",
+                        () => plain_name(name),
+                    };
+                    if !address.ignored.iter().any(|other| other == shown) {
+                        address.ignored.push(shown.to_owned());
+                    }
+                }
             },
         }
     }
@@ -807,6 +821,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_could_be_a_part_of_a_password_is_not_named() {
+        let ignored = |address| parse(address).unwrap().ignored;
+        let found = ignored("postgres://db/x?password=a&Zq9&Zq9x=1&user=b&Zq9y");
+        assert_eq!(found, ["what follows the password"]);
+        let found = ignored("postgres://db/x?Zq9&sslfactory=y");
+        assert_eq!(found, ["one without a value", "sslfactory"]);
     }
 
     #[test]

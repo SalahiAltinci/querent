@@ -982,6 +982,48 @@ fn leaving_after_typing_asks_first_and_can_add_what_is_done() {
     finish(terminal, 100);
     assert_eq!(names(&home), ["one"]);
     assert!(home.plain("one").contains("first-secret"));
+    // A skipped one is not one that is done.
+    good(&home.run(&["connection", "remove", "one", "--yes"]));
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[("Which ones?", ""), ("skip this one [one]", "-")],
+    );
+    press(&mut terminal, "skip this one [two]", ESC);
+    // Nothing was typed, so there is nothing to ask about.
+    let (status, seen) = terminal.end();
+    assert!(!status.success(), "{seen}");
+    assert!(!seen.contains("[stay]"), "{seen}");
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[("Which ones?", ""), ("skip this one [one]", "renamed")],
+    );
+    answer(&mut terminal, &[("(Enter: later", "p")]);
+    press(&mut terminal, "skip this one [two]", ESC);
+    answer(&mut terminal, &[("adds the 1 connection", "add")]);
+    finish(terminal, 100);
+    assert_eq!(names(&home), ["renamed"]);
+    let mut terminal = import(&home, &[&path], 100);
+    answer(
+        &mut terminal,
+        &[("Which ones?", "all"), ("skip this one [one]", "-")],
+    );
+    answer(
+        &mut terminal,
+        &[("skip this one [two]", "other"), ("(Enter: later", "p")],
+    );
+    press(&mut terminal, "Add 1 connection?", UP);
+    press(&mut terminal, "(Enter", ESC);
+    // The first one is skipped, and the second isn't done: there is nothing to add.
+    answer(&mut terminal, &[("lose what you have typed?", "leave")]);
+    let (status, seen) = terminal.end();
+    assert!(!status.success(), "{seen}");
+    good(&home.run(&["connection", "remove", "renamed", "--yes"]));
+    good(&home.add(
+        "one",
+        "kind = \"postgres\"\nhost = \"db.example.com\"\ndatabase = \"one\"\nuser = \"app\"",
+    ));
     // Esc twice leaves, and nothing is added.
     let mut terminal = import(&home, &[&path], 100);
     answer(
