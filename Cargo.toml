@@ -31,6 +31,8 @@ aes = { version = "0.9", default-features = false }
 age = { version = "0.13", default-features = false, features = ["armor", "legacy", "ssh"] }
 async-trait = "0.1"
 base64 = "0.23"
+# This and the three of objc2 are for asking macOS whether a person is there, and only there.
+block2 = "0.6"
 bytes = "1.12"
 cbc = { version = "0.2", default-features = false, features = ["block-padding"] }
 clap = { version = "4.6", features = ["derive"] }
@@ -39,6 +41,9 @@ fallible-iterator = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
 md-5 = { version = "0.11", default-features = false }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "LAError", "block2"] }
 postgres-protocol = "0.6.13"
 proptest = "1.12"
 # Only for the passwords of MySQL and Oracle. It is what rustls uses underneath.

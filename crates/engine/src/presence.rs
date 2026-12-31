@@ -146,10 +146,16 @@ async fn stand_in(folder: &Path, question: &str, closed: &CancellationToken) -> 
     }
 }
 
+// Not even compiled into the unit tests of this crate.
+#[cfg(all(target_os = "macos", not(test)))]
+mod system;
+
+#[cfg(not(all(target_os = "macos", not(test))))]
 mod system {
     use super::{CancellationToken, Proof};
 
-    const MISSING: &str = "this version of Querent can't ask the system yet";
+    const MISSING: &str = "Querent can ask for Touch ID or a password only on macOS so far, and there is no weaker \
+         way";
 
     pub fn problem() -> Option<String> {
         Some(MISSING.to_owned())
