@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use querent_core::{Profile, ProfileStore, StoreError, paths};
+use querent_core::{Profile, ProfileStore, SshTunnel, StoreError, paths};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
@@ -340,7 +340,23 @@ fn read_stdin(name: &str) -> Result<Content, Failure> {
     // The allocator wipes it.
     let mut text = Vec::new();
     io::stdin().read_to_end(&mut text)?;
-    let content = querent_vault::parse(&text)?;
+    let mut content = querent_vault::parse(&text)?;
+    // `questions::check` has a better answer for a text that nobody typed on purpose.
+    let has_control = |ssh: &SshTunnel| ssh.host.contains(char::is_control);
+    if let Some(ssh) = content.profile.ssh.take_if(|ssh| !has_control(ssh)) {
+        let apart = ssh.clone().take_apart()?;
+        if apart != ssh {
+            let port = apart.port.map(|port| format!(", port {port}"));
+            let user = apart.user.as_ref().map(|user| format!(", user `{user}`"));
+            note!(
+                "The SSH server is `{}`{}{}.",
+                apart.host,
+                port.unwrap_or_default(),
+                user.unwrap_or_default()
+            );
+        }
+        content.profile.ssh = Some(apart);
+    }
     if let Some(inside) = content.name.as_deref().filter(|inside| *inside != name) {
         return Err(format!("`name` is `{inside}` in this text, not `{name}`").into());
     }

@@ -703,6 +703,37 @@ fn a_dash_removes_a_password_and_edit_tells_what_became_of_each() {
 }
 
 #[test]
+fn an_ssh_server_can_be_typed_as_after_the_command() {
+    let home = Home::new(PASSPHRASE);
+    let mut terminal = home.terminal(&["connection", "add", "shop"]);
+    for (question, answer) in [
+        ("Database", ""),
+        ("SSH server", "-oProxyCommand=x@y"),
+        ("SSH server", "me@jump:2222"),
+        ("SSH port, if not the usual one [2222]", ""),
+        ("SSH user, if not the usual one [me]", ""),
+        ("Host, as the SSH server sees it [localhost]", ""),
+        ("Port", ""),
+        ("Name", ""),
+        ("User", "app"),
+        ("Password for app at localhost behind jump", ""),
+    ] {
+        terminal.answer(question, answer);
+    }
+    terminal.press(CTRL_C);
+    terminal.end();
+
+    let output = home.add(
+        "other",
+        "kind = \"postgres\"\n[ssh]\nhost = \"me@jump:2222\"",
+    );
+    let seen = String::from_utf8(output.stderr.clone()).unwrap();
+    good(&output);
+    let expected = "The SSH server is `jump`, port 2222, user `me`.";
+    assert!(seen.contains(expected), "{seen}");
+}
+
+#[test]
 fn nobody_answers_questions_for_nothing() {
     use std::os::unix::fs::PermissionsExt;
 

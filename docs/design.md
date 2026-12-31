@@ -113,6 +113,7 @@ A profile with `ssh` reaches its database through that machine. The engine start
 **What `ssh` gets**
 
 - `HOME`, a fixed `PATH`, and the ssh-agent. Clients name the socket of theirs when they connect. The engine believes only clients that count as the user, takes the newest one that belongs to the user and answers, and tells agents nothing about it. The cost: if so far only agents have used an engine, it knows no ssh-agent. Any `querent` command of the user changes that.
+- `connection add`, `edit` and `--stdin` also take the SSH server as `me@server:2222`, and show what they have understood.
 - `host` and `user` of `ssh` can't begin with a hyphen and have only letters that mean nothing to `ssh` or a shell, and `--` stands before the host.
 - `person`, the program for tests, never uses `~/.ssh`. It reads `config`, `known_hosts` and `key` in the folder `ssh` of its config folder, and an ssh-agent only if its socket is in there.
 
@@ -224,7 +225,7 @@ Rules for every driver:
 6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0. The kinds `unreachable`, `authentication`, `tls` and `noDatabase` are only for `connect`, where the engine explains them in its own words. A function in the database can fail with any code and text, so the engine turns these kinds into `statement` when they come from a session.
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
 8. The driver's own queries can't be made to run code that another user of the database has planted, for example through the search path.
-9. With `profile.tunnel_socket` the driver connects to this Unix socket instead of to `host` and `port`, also for the second connection of a request to cancel. Everything else stays: TLS as `tls` says, because the tunnel ends before the database does, certificates checked against `host`, and `host` and `port` in messages. It never looks up `host`, which only the machine at the end of the tunnel may know. A profile with `ssh` but without `tunnel_socket` is refused, because a direct connection could send the password somewhere else.
+9. A driver that connects to `profile.tunnel_socket` says so with `knows_tunnels`. The engine refuses `ssh` for all others, so that a driver that has forgotten it can't connect from here. With `profile.tunnel_socket` the driver connects to this Unix socket instead of to `host` and `port`, also for the second connection of a request to cancel. Everything else stays: TLS as `tls` says, because the tunnel ends before the database does, certificates checked against `host`, and `host` and `port` in messages. It never looks up `host`, which only the machine at the end of the tunnel may know. A profile with `ssh` but without `tunnel_socket` is refused, because a direct connection could send the password somewhere else.
 
 ### PostgreSQL
 

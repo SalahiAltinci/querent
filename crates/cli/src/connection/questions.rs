@@ -109,8 +109,8 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
     let database = new.database.as_deref();
     new.database = ask_text("Name of the database", database, Needed::No, anything)?;
     new.user = ask_text("User", new.user.as_deref(), Needed::No, anything)?;
-    let host = new.host.as_deref().unwrap_or("this server");
-    new.password = ask_password(new.user.as_deref(), host, new.password.take())?;
+    let place = place(new);
+    new.password = ask_password(new.user.as_deref(), &place, new.password.take())?;
     new.tls = choose("TLS", &TLS, new.tls)?;
     // One that is set already may be used in the other modes too.
     if new.ca_file.is_some() || matches!(new.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
@@ -124,31 +124,26 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
 fn ask_ssh(new: &mut Profile) -> Result<(), Failure> {
     let old = new.ssh.take();
     let label = "SSH server to go through, if any";
-    let is_server = |host: &str| {
-        SshTunnel {
-            host: host.to_owned(),
-            port: None,
-            user: None,
-        }
-        .check()
-    };
-    let old_host = old.as_ref().map(|ssh| &*ssh.host);
-    let Some(host) = ask_text(label, old_host, Needed::No, is_server)? else {
-        return Ok(());
-    };
-    // They belong to the old server.
-    let old = old.filter(|old| old.host == host);
-    let mut ssh = SshTunnel {
-        host,
+    let server = |host: &str| SshTunnel {
+        host: host.to_owned(),
         port: None,
         user: None,
     };
-    let port = old.as_ref().and_then(|ssh| ssh.port);
+    let is_server = |answer: &str| server(answer).take_apart().map(drop);
+    let old_host = old.as_ref().map(|ssh| &*ssh.host);
+    let Some(answer) = ask_text(label, old_host, Needed::No, is_server)? else {
+        return Ok(());
+    };
+    // `me@server:2222`. The next questions show what was understood.
+    let mut ssh = server(&answer).take_apart()?;
+    // The old values belong to the old server.
+    let old = old.filter(|old| old.host == ssh.host);
+    let port = ssh.port.or(old.as_ref().and_then(|old| old.port));
     let shown = port.map(|port| port.to_string());
     let label = "SSH port, if not the usual one";
     let port = ask_text(label, shown.as_deref(), Needed::No, is_port)?;
     ssh.port = port.and_then(|port| port.parse().ok());
-    let user = old.as_ref().and_then(|ssh| ssh.user.as_deref());
+    let user = ssh.user.take().or(old.and_then(|old| old.user));
     let is_user = |user: &str| {
         SshTunnel {
             user: Some(user.to_owned()),
@@ -157,7 +152,7 @@ fn ask_ssh(new: &mut Profile) -> Result<(), Failure> {
         .check()
     };
     let label = "SSH user, if not the usual one";
-    let user = ask_text(label, user, Needed::No, is_user)?;
+    let user = ask_text(label, user.as_deref(), Needed::No, is_user)?;
     ssh.user = user;
     new.ssh = Some(ssh);
     Ok(())
@@ -173,11 +168,19 @@ fn ask_agent_login(new: &mut Profile) -> Result<(), Failure> {
         let password = old
             .filter(|old| old.user == user)
             .and_then(|old| old.password);
-        let host = new.host.as_deref().unwrap_or("this server");
-        let password = ask_password(Some(&user), host, password)?;
+        let password = ask_password(Some(&user), &place(new), password)?;
         new.agent_login = Some(Login { user, password });
     }
     Ok(())
+}
+
+/// Where a password goes.
+fn place(profile: &Profile) -> String {
+    let host = profile.host.as_deref().unwrap_or("this server");
+    match &profile.ssh {
+        Some(ssh) => format!("{host} behind {}", ssh.host),
+        None => host.to_owned(),
+    }
 }
 
 /// Names the user and host, because an old password that is kept goes to the new ones.
