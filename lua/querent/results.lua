@@ -1307,10 +1307,9 @@ function M.more()
     util.warn('there is no room for more. The engine keeps 64 MB of a result at most')
   elseif tab.connection ~= tab.session.connection then
     util.warn(
-      ('these rows are from %s, but the file has the connection %s now. Go back to %s to get more'):format(
+      ('these rows are from %s, but the file has the connection %s now'):format(
         tab.connection,
-        tab.session.connection,
-        tab.connection
+        tab.session.connection
       )
     )
   else

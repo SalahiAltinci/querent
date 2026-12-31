@@ -12,7 +12,7 @@ return {
       editor:sees('transaction open')
       editor:is_done()
       world.querent('stop')
-      editor:sees('the engine has ended, and with it the open transaction')
+      editor:sees('the engine has ended. The open transaction is undone')
       editor:sees('transaction lost')
       editor:sees('The transaction was lost with its connection. The database has undone its changes.')
       editor:sees('and undone again')

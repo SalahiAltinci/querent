@@ -75,19 +75,19 @@ local function end_in_engine(id)
 end
 
 table.insert(client.when_gone, function()
-  local lost = {}
+  local lost = 0
   for _, session in ipairs(M.all) do
     if session.transaction == 'open' then
       session.lost, session.ended = true, 'lost'
-      table.insert(lost, ('%s on %s'):format(session.label, session.connection))
+      lost = lost + 1
     end
     forget(session)
   end
-  if #lost > 0 then
+  if lost > 0 then
+    -- Short, because Neovim waits for Enter after a longer one. The files say the rest.
     util.warn(
-      ('the engine has ended, and with it the open transaction of %s. The database undoes its changes'):format(
-        table.concat(lost, ', and of ')
-      )
+      lost == 1 and 'the engine has ended. The open transaction is undone'
+        or ('the engine has ended. %d open transactions are undone'):format(lost)
     )
   end
   events.emit('sessions')
