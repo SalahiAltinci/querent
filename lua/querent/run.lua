@@ -196,7 +196,7 @@ end
 function M.end_transaction(session, how)
   if session.transaction == 'idle' then
     util.say(
-      session.lost and 'the transaction was lost, its changes are undone'
+      session.lost and sessions.LOST[session.lost]
         or 'there is no open transaction'
     )
     session.lost = nil
@@ -238,14 +238,17 @@ local function prepare(order, statements)
   if session.lost then
     local first = statements[1].step
     if first == 'commit' or first == 'rollback' then
+      local message = sessions.LOST[session.lost]
       session.lost = nil
-      return false, 'the transaction was lost, its changes are undone'
+      return false, message
     elseif #writes > 0 and first ~= 'begin' then
       local go_on = put_question({
         title = 'The transaction is lost',
         lines = {
           ('The connection to %s was lost, and the open transaction with it.'):format(order.connection),
-          'The database has undone its changes. What runs now is kept at once.',
+          session.lost == 'unsure'
+              and 'It ended during a commit, so look first whether the changes are there.'
+            or 'The database has undone its changes. What runs now is kept at once.',
         },
         choices = { { key = 'y', text = 'Run it without a transaction', value = true } },
         no = 'Don\'t run it',

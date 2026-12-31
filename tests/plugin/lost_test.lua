@@ -216,4 +216,65 @@ return {
       equal(editor:lua([[return vim.fn.getreg('q')]]), 'ihello')
     end,
   },
+  {
+    'nobody claims that changes are undone when the connection ends during a commit',
+    function()
+      world.fill()
+      world.querent('run', 'shop', 'create function slow_end() returns trigger language plpgsql as $$ begin perform pg_sleep(30); return null; end $$')
+      world.querent(
+        'run',
+        'shop',
+        'create constraint trigger slow_end after delete on t deferrable initially deferred for each row execute function slow_end()'
+      )
+      for _, how in ipairs({ 'key', 'command', 'engine' }) do
+        local editor = world.with('shop', 'begin;\ndelete from t where id = 1;\ncommit;\n')
+        editor:keys('Vj<CR>')
+        editor:sees('1 row changed')
+        editor:is_done()
+        editor:keys('<Esc>')
+        if how == 'command' then
+          editor:command('Querent commit')
+        else
+          editor:keys('3G<CR>')
+        end
+        editor:sees('running')
+        vim.wait(300)
+        if how == 'engine' then
+          world.kill_engine()
+          editor:sees('Look whether the last commit has worked')
+        else
+          world.disconnect_all()
+          editor:sees(how == 'key' and 'Nobody knows whether the changes' or 'took effect is unknown')
+        end
+        if how == 'command' then
+          -- Below the result of the `delete`, which stays on the screen.
+          editor:sees('The connection ended during a commit')
+        end
+        editor:sees('transaction lost')
+        equal(editor:screen():find('undone', 1, true), nil, how)
+        editor:keys('2G<CR>')
+        editor:sees('look first whether the changes are there')
+        editor:answers('n')
+        editor:command('Querent commit')
+        editor:sees('Look whether it has worked')
+        equal(editor:screen():find('undone', 1, true), nil, how)
+        world.close_all()
+        world.disconnect_all()
+      end
+    end,
+  },
+  {
+    'a statement ends when the engine dies under it and the next one runs',
+    function()
+      local editor = world.with('shop', 'select pg_sleep(20);\nselect 5 as five;\n')
+      editor:keys('<CR>')
+      editor:sees('running')
+      world.kill_engine()
+      editor:sees('the engine has ended')
+      editor:is_done()
+      editor:sees_no('running')
+      editor:keys('2G<CR>')
+      editor:sees('row 1 · five')
+    end,
+  },
 }

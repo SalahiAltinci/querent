@@ -48,8 +48,8 @@ local function take_agreement(params)
   if not its then
     return false
   end
-  for name, value in pairs(its) do
-    if params[name] ~= value then
+  for _, name in ipairs({ 'session', 'connection', 'version', 'sql' }) do
+    if params[name] ~= its[name] then
       return false
     end
   end
@@ -195,9 +195,8 @@ local function start(attempt)
           return
         end
         client = nil
-        local lost = pending
-        pending = {}
-        for done in pairs(lost) do
+        -- Each takes itself out of the table, and does nothing when it isn't there any more.
+        for _, done in ipairs(vim.tbl_keys(pending)) do
           done(nil, gone('the engine has ended. The next command starts it again'))
         end
         for _, callback in ipairs(M.when_gone) do

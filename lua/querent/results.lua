@@ -1478,6 +1478,7 @@ local ENDED = {
   commit = ' The transaction has ended, and its changes are kept.',
   rollback = ' The transaction has ended, and its changes are undone.',
   lost = ' The transaction was lost with its connection. The database has undone its changes.',
+  unsure = ' The connection ended during a commit. Look whether the changes are there.',
 }
 
 events.on('sessions', function()

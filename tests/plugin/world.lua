@@ -98,6 +98,13 @@ function M.count()
   return tonumber(M.querent('run', 'shop', 'select count(*) from t'):match('%d+'))
 end
 
+--- Ends the engine of these tests at once, by its number, as a crash would.
+function M.kill_engine()
+  local process = tonumber(M.querent('status'):match('process%s+(%d+)'))
+  assert(process and process > 1, 'the engine does not run')
+  vim.uv.kill(process, 'sigkill')
+end
+
 --- Ends all sessions of the database, as a server or a firewall can.
 function M.disconnect_all()
   M.querent(

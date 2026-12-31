@@ -556,7 +556,7 @@ The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because 
 - `stdpath('state')/querent/files.json` remembers the connection of each file by its path. The file itself never changes.
 - A console is an ordinary file, `stdpath('data')/querent/consoles/<connection>.sql`, that saves itself. Only the user can read it, because a statement can hold a password. It stays when the connection is deleted.
 - A lost session is opened again without a word only for a statement that certainly reads, outside of a transaction. The result says so.
-- `:Querent commit` and `rollback` go through `querent/endTransaction`, because not every database knows these words. A result is called undone only when it is certain that the transaction was rolled back or lost. MySQL and Oracle end one by themselves before a `create table`, and keep its changes, so there the result only says that the transaction has ended.
+- `:Querent commit` and `rollback` go through `querent/endTransaction`, because not every database knows these words. A result is called undone only when it is certain that the transaction was rolled back or lost. MySQL and Oracle end one by themselves before a `create table`, and keep its changes, so there the result only says that the transaction has ended. When the connection or the engine ends while something is on its way that can commit, nobody knows the outcome. The plugin says that, and to look first, because whoever believes in "undone" would do everything twice.
 
 **What runs is what the screen says**
 
