@@ -29,12 +29,41 @@ own plugin manager, in your `init.lua`: >lua
 
     vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
 <
-Then build the program once, which needs Rust from https://rustup.rs: >vim
+Then get the program once, for macOS or Linux: >vim
+
+    :Querent install
+<
+This downloads the program of the last release with `curl`, checks it against
+the SHA-256 sum that came with the plugin, and keeps it as `bin/querent` in the
+folder of the plugin. A program with another sum is deleted and never started.
+It needs `curl`, `tar`, and `sha256sum` or `shasum`. `:Querent install cancel`
+stops a download.
+
+Where there is no finished program, for another system or a plugin that is
+newer than the last release, it says so, and you build it, which needs Rust
+from https://rustup.rs: >vim
 
     :Querent build
 <
-The program stays in the folder of the plugin. Another one that is on your
-PATH comes first, and the option `program` names one directly.
+It puts the program into the same place. The option `program` names one
+directly and comes first. Then `bin/querent`, then one on your PATH, then one
+that you have built with `cargo` yourself in `target/release`.
+
+                                                        *querent-releases*
+Once there is a release, you can keep to releases, each of which has its
+finished program: >lua
+
+    vim.pack.add({
+      { src = 'https://github.com/SalahiAltinci/querent',
+        version = vim.version.range('*') },
+    })
+<
+                                                          *querent-update*
+To update, run `:lua vim.pack.update({ 'querent' })`, `:write` in the window
+that opens, start Neovim again, and run `:Querent install` or `:Querent build`.
+A program from before keeps running in the background until `:Querent stop`,
+which says what ends with it and asks: its sessions, and the open transactions
+of everybody who uses it, which are rolled back.
 
 There is nothing to set up. `:checkhealth querent` says what is missing.
 
@@ -412,6 +441,8 @@ follow.
   Other ~
     :Querent keys                    show the keys of this window
     :Querent build                   build the program
+    :Querent install [cancel]        download the finished program
+    :Querent stop                    end the engine, after asking
 
 `next`, `previous`, `tabs` and `close` mean the results when the cursor is
 there.
@@ -549,7 +580,8 @@ do. Some things it can tell:
     anything. Start Neovim in your own terminal.
 
   The program is older than the plugin ~
-    `:Querent build` builds it again. Then run `querent stop` in a terminal, so
+    `:Querent install` or `:Querent build` gets the new one. Then run
+    `:Querent stop`, so
     that the next command starts the new one.
 
   A key does something else ~

@@ -89,8 +89,15 @@ impl Terminal {
         let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the two numbers are valid for writing, the size for reading, and the other
         // arguments may be null.
-        let opened =
-            unsafe { libc::openpty(&mut ours, &mut theirs, nothing, nothing.cast(), &mut size) };
+        let opened = unsafe {
+            libc::openpty(
+                &mut ours,
+                &mut theirs,
+                nothing,
+                nothing.cast(),
+                &raw mut size,
+            )
+        };
         assert_eq!(opened, 0);
         // SAFETY: `openpty` has just created both, and nobody else owns them.
         let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
