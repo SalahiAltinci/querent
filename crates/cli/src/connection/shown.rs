@@ -69,6 +69,7 @@ pub fn toml(name: &str, profile: &Profile) -> String {
         production,
         agent_login,
         ssh,
+        tunnel_socket: _,
         options: _,
     } = profile;
     let set = |is_set| {

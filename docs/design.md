@@ -41,7 +41,7 @@ A profile is everything needed to reach one database: kind, host, port, database
 - `agents`: `none`, `schema` (default) or `rows`. What agents may see. An optional second user and password for agents lets the database limit them too.
 - `production`: when true, a statement that may write needs a confirmation from the user.
 
-A profile with a tunnel is refused until task 9 builds tunnels. Connecting directly instead could send the password to another host.
+A profile with a tunnel never connects directly, see "SSH tunnels": that could send the password to another host.
 
 Host, user and password always travel together. No code path combines a password from one place with a host from another, because an edited host would then receive the password.
 
@@ -173,6 +173,7 @@ Rules for every driver:
 6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
 8. The driver's own queries can't be made to run code that another user of the database has planted, for example through the search path.
+9. With `profile.tunnel_socket` the driver connects to this Unix socket instead of to `host` and `port`, also for the second connection of a request to cancel. Everything else stays: TLS as `tls` says, because the tunnel ends before the database does, certificates checked against `host`, and `host` and `port` in messages. It never looks up `host`, which only the machine at the end of the tunnel may know. A profile with `ssh` but without `tunnel_socket` is refused, because a direct connection could send the password somewhere else.
 
 ### PostgreSQL
 

@@ -1,7 +1,12 @@
 //! From a profile to a signed-in connection: finding the server, agreeing on TLS, the password,
 //! and the second connection that a request to cancel needs.
 
-use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::BytesMut;
@@ -44,6 +49,16 @@ const AGENT_NAME: &str = "querent agent";
 enum Address {
     Tcp(SocketAddr),
     Unix(PathBuf),
+    Tunnel(Tunnel),
+}
+
+/// The server, as it is reached through a tunnel that somebody else has made.
+#[derive(Debug, Clone)]
+struct Tunnel {
+    socket: PathBuf,
+    /// Of the profile. The machine at the end of the tunnel looks them up.
+    host: String,
+    port: u16,
 }
 
 impl fmt::Display for Address {
@@ -51,6 +66,7 @@ impl fmt::Display for Address {
         match self {
             Self::Tcp(address) => address.fmt(f),
             Self::Unix(path) => path.display().fmt(f),
+            Self::Tunnel(tunnel) => write!(f, "{}:{} through SSH", tunnel.host, tunnel.port),
         }
     }
 }
@@ -125,10 +141,17 @@ async fn connect_slowly(profile: &Profile, purpose: Purpose) -> Result<(Wire, Ca
         .port
         .or(DatabaseKind::Postgres.default_port())
         .unwrap_or_default();
-    let addresses = addresses(host, port).await?;
-    // As in `psql`, a Unix socket needs no encryption.
+    let addresses = match &profile.tunnel_socket {
+        Some(socket) => vec![Address::Tunnel(Tunnel {
+            socket: socket.clone(),
+            host: host.to_owned(),
+            port,
+        })],
+        None => addresses(host, port).await?,
+    };
+    // As in `psql`, a Unix socket needs no encryption. A tunnel ends before the server does.
     let tls = match addresses.first() {
-        Some(Address::Tcp(_)) if profile.tls != TlsMode::Disable => {
+        Some(Address::Tcp(_) | Address::Tunnel(_)) if profile.tls != TlsMode::Disable => {
             Some(prepare_tls(host, profile).await?)
         }
         _ => None,
@@ -173,10 +196,11 @@ fn no_answer(address: &Address, error: &std::io::Error) -> Error {
 }
 
 fn login(profile: &Profile, purpose: Purpose) -> Result<Login<'_>, Error> {
-    if profile.ssh.is_some() {
+    // To connect directly would send the password somewhere else.
+    if profile.ssh.is_some() && profile.tunnel_socket.is_none() {
         return Err(Error::new(
-            ErrorKind::Unsupported,
-            "SSH tunnels don't work yet",
+            ErrorKind::Internal,
+            "the connection needs an SSH tunnel, and nobody has made one",
         ));
     }
     if let Some(option) = profile.options.keys().next() {
@@ -266,16 +290,29 @@ async fn sign_in(
 
 /// What the user has to know about a connection that anybody on the way can read.
 fn unencrypted(address: &Address, reason: &str) -> Option<Notice> {
-    match address {
-        Address::Tcp(address) if !address.ip().to_canonical().is_loopback() => Some(Notice {
-            severity: "WARNING".to_owned(),
-            code: None,
-            message: format!("this connection is not encrypted: {reason}"),
-            detail: None,
-            hint: Some("With `tls = \"require\"`, it fails instead.".to_owned()),
-        }),
-        _ => None,
-    }
+    let (is_near, what) = match address {
+        Address::Tcp(address) => (
+            is_loopback(address.ip()),
+            "this connection is not encrypted",
+        ),
+        Address::Unix(_) => return None,
+        // Seen from the end of the tunnel.
+        Address::Tunnel(Tunnel { host, .. }) => (
+            host == "localhost" || host.parse().is_ok_and(is_loopback),
+            "the way from the SSH server to the database is not encrypted",
+        ),
+    };
+    (!is_near).then(|| Notice {
+        severity: "WARNING".to_owned(),
+        code: None,
+        message: format!("{what}: {reason}"),
+        detail: None,
+        hint: Some("With `tls = \"require\"`, it fails instead.".to_owned()),
+    })
+}
+
+fn is_loopback(address: IpAddr) -> bool {
+    address.to_canonical().is_loopback()
 }
 
 /// Why an attempt to sign in failed.
@@ -343,9 +380,9 @@ struct Opened {
 }
 
 impl Opened {
-    fn plain(stream: impl Stream + 'static) -> Self {
+    fn plain(stream: Box<dyn Stream>) -> Self {
         Self {
-            stream: Box::new(stream),
+            stream,
             encrypted: false,
             end_point: None,
         }
@@ -354,14 +391,12 @@ impl Opened {
 
 /// Connects and asks for TLS.
 async fn open(address: &Address, tls: Option<&Tls>) -> Result<Opened, Error> {
-    let mut stream = match address {
-        Address::Tcp(address) => tcp(*address).await,
-        Address::Unix(path) => match UnixStream::connect(path).await {
-            Ok(stream) => return Ok(Opened::plain(stream)),
-            Err(error) => Err(error),
-        },
-    }
-    .map_err(|error| no_answer(address, &error))?;
+    let connected = match address {
+        Address::Tcp(address) => tcp(*address).await.map(boxed),
+        Address::Unix(path) => UnixStream::connect(path).await.map(boxed),
+        Address::Tunnel(tunnel) => UnixStream::connect(&tunnel.socket).await.map(boxed),
+    };
+    let mut stream = connected.map_err(|error| no_answer(address, &error))?;
     let Some(tls) = tls else {
         return Ok(Opened::plain(stream));
     };
@@ -400,6 +435,10 @@ async fn open(address: &Address, tls: Option<&Tls>) -> Result<Opened, Error> {
             format!("what answers at {address} is not PostgreSQL"),
         )),
     }
+}
+
+fn boxed(stream: impl Stream + 'static) -> Box<dyn Stream> {
+    Box::new(stream)
 }
 
 async fn tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
@@ -598,6 +637,20 @@ mod tests {
             assert_eq!(notice(near), None);
         }
         assert_eq!(unencrypted(&Address::Unix("/run".into()), ""), None);
+
+        let behind_tunnel = |host: &str| {
+            let tunnel = Tunnel {
+                socket: "/run".into(),
+                host: host.to_owned(),
+                port: 5432,
+            };
+            unencrypted(&Address::Tunnel(tunnel), "the server offers no TLS")
+        };
+        let notice = behind_tunnel("db.example.com").unwrap();
+        assert!(notice.message.contains("from the SSH server"), "{notice:?}");
+        for near in ["localhost", "127.0.0.1", "::1"] {
+            assert_eq!(behind_tunnel(near), None);
+        }
     }
 
     #[test]

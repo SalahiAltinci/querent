@@ -36,6 +36,12 @@ pub struct Profile {
     /// Another user for agents, so that the database can limit them too.
     pub agent_login: Option<Login>,
     pub ssh: Option<SshTunnel>,
+    /// The Unix socket at which the server answers, behind the tunnel that the engine has made for
+    /// `ssh`. It is never in a file. A driver connects to it instead of to `host` and `port`, and
+    /// does everything else as if it had connected to them: it uses TLS as `tls` says and checks
+    /// certificates against `host`. A driver refuses a profile with `ssh` and without this.
+    #[serde(skip)]
+    pub tunnel_socket: Option<PathBuf>,
     /// Settings that only one driver knows. Some of them can be secrets, such as `sslpassword`,
     /// so only their names may be shown.
     #[serde(default)]
@@ -151,6 +157,7 @@ impl Profile {
             production: false,
             agent_login: None,
             ssh: None,
+            tunnel_socket: None,
             options: BTreeMap::new(),
         }
     }
@@ -172,6 +179,7 @@ impl Profile {
             production,
             agent_login,
             ssh,
+            tunnel_socket: _,
             options,
         } = self;
         ExposedProfile {
@@ -211,6 +219,7 @@ impl fmt::Debug for Profile {
             production,
             agent_login,
             ssh,
+            tunnel_socket,
             options,
         } = self;
         f.debug_struct("Profile")
@@ -227,6 +236,7 @@ impl fmt::Debug for Profile {
             .field("production", production)
             .field("agent_login", agent_login)
             .field("ssh", ssh)
+            .field("tunnel_socket", tunnel_socket)
             .field("options", &options.keys())
             .finish()
     }
@@ -385,6 +395,18 @@ sslpassword = "hunter4"
     fn a_misspelled_key_is_an_error() {
         let error = toml::from_str::<Profile>("kind = \"demo\"\nproducton = true").unwrap_err();
         assert!(error.to_string().contains("producton"), "{error}");
+    }
+
+    #[test]
+    fn the_socket_of_a_tunnel_is_never_in_a_file() {
+        let mut profile: Profile = toml::from_str(FULL).unwrap();
+        profile.tunnel_socket = Some("/tmp/x".into());
+        let written = toml::to_string(&profile.expose()).unwrap();
+        assert!(!written.contains("/tmp/x"), "{written}");
+        for name in ["tunnel-socket", "tunnel_socket"] {
+            let text = format!("kind = \"demo\"\n{name} = \"/tmp/x\"");
+            assert!(toml::from_str::<Profile>(&text).is_err(), "{name}");
+        }
     }
 
     #[test]

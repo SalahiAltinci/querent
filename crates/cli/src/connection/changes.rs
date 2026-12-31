@@ -65,6 +65,7 @@ pub fn changed(old: &Profile, new: &Profile) -> Vec<&'static str> {
         production,
         agent_login,
         ssh,
+        tunnel_socket: _,
         options,
     } = old;
     let user_of = |login: &Option<Login>| login.as_ref().map(|login| login.user.clone());
