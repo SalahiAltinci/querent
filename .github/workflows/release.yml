@@ -1,0 +1,80 @@
+# Builds the programs for a tag such as v0.1.0 and puts them into a draft of a release, with their
+# SHA-256 sums. Nobody but the owner of the repository sees the draft, and nothing is published
+# until they publish it. Then scripts/release-sums.sh tells the plugin about it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: macos-15, target: x86_64-apple-darwin }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version of Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install Rust, as rust-toolchain.toml says
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - name: Install the C compiler for musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Build the package
+        run: scripts/release.sh "$TARGET"
+      - name: The program in the package runs
+        # The runners have ARM processors on macOS, so the one for Intel isn't run.
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf "dist/querent-$TARGET.tar.gz" -C "$RUNNER_TEMP/package"
+          "$RUNNER_TEMP/package/querent" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  # The only job that may write, and it runs no code from the repository.
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          cat querent-*.tar.gz.sha256 > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Finished programs of querent for macOS and Linux. \`:Querent install\` downloads the one for your computer." \
+            querent-*.tar.gz SHA256SUMS
