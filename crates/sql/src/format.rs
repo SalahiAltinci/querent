@@ -481,7 +481,10 @@ fn compare(
         .enumerate()
         .all(|(at, (one, two))| {
             let (a, b) = (&old[one.start..one.end], &new[two.start..two.end]);
-            let word = case && one.kind == Kind::Word;
+            // In MySQL the case of a name can count, so only reserved words may change.
+            let word = case
+                && one.kind == Kind::Word
+                && (dialect != Dialect::Mysql || dialect.is_reserved(&a.to_ascii_lowercase()));
             let equal = one.kind == two.kind
                 && one.closed == two.closed
                 && (a == b || word && a.eq_ignore_ascii_case(b));
@@ -516,7 +519,16 @@ fn gap_matters(text: &str, tokens: &[Token], at: usize, dialect: Dialect) -> boo
                 let before = text[before.start..before.end].to_ascii_lowercase();
                 matches!(
                     before.as_str(),
-                    "into" | "table" | "exists" | "references" | "view" | "on" | ")" | "as" | "."
+                    "into"
+                        | "table"
+                        | "exists"
+                        | "references"
+                        | "view"
+                        | "on"
+                        | ")"
+                        | "as"
+                        | "."
+                        | "by"
                 )
             };
             matches!(one.kind, Kind::Word | Kind::Quoted) && !named && !takes_a_space(&word)
@@ -560,25 +572,35 @@ fn splits(text: &str, tokens: &[Token], at: usize) -> bool {
     (at..end).all(sign) && !(start..end).any(|at| b"~!@#^&|`?%".contains(&symbol(at))) && start < at
 }
 
-/// Whether the whole text still has the same tokens, and splits into the same statements.
+/// Whether the text still splits into the same statements, each with the same tokens, and with
+/// nothing but comments, delimiters and blanks changed between them.
 fn same_statements(old: &str, new: &str, dialect: Dialect, case: bool) -> bool {
-    let before = tokens(old, dialect);
-    let after = tokens(new, dialect);
-    if !compare(old, &before, new, &after, dialect, case) {
-        return false;
-    }
-    // Where each statement begins and ends, counted in tokens.
-    let cut = |text: &str, tokens: &[Token]| -> Vec<(usize, usize)> {
+    let cut = |text: &str| -> Vec<Range<usize>> {
         let pieces = split(text, Some(dialect));
         let pieces = pieces.into_iter().filter(|piece| !piece.is_empty());
-        pieces
-            .map(|piece| {
-                let at = |place| tokens.partition_point(|token| token.start < place);
-                (at(piece.body.start), at(piece.body.end))
-            })
-            .collect()
+        pieces.map(|piece| piece.body).collect()
     };
-    cut(old, &before) == cut(new, &after)
+    let (before, after) = (cut(old), cut(new));
+    let same = |one: &str, two: &str| {
+        // Also for what can't be read, such as the data of `copy`, which never changes.
+        one == two
+            || compare(
+                one,
+                &tokens(one, dialect),
+                two,
+                &tokens(two, dialect),
+                dialect,
+                case,
+            )
+    };
+    let mut ends = (0, 0);
+    before.len() == after.len()
+        && before.into_iter().zip(after).all(|(one, two)| {
+            let gap = same(&old[ends.0..one.start], &new[ends.1..two.start]);
+            ends = (one.end, two.end);
+            gap && same(&old[one], &new[two])
+        })
+        && same(&old[ends.0..], &new[ends.1..])
 }
 
 // One statement
@@ -776,6 +798,7 @@ fn statement(
     let layout = Layout {
         atoms: &atoms,
         dialect,
+        known,
         case: style.keywords,
     };
     let doc = layout.statement(&nodes)?;
@@ -864,6 +887,8 @@ const KEYWORDS: &str = " add all alter analyze and any apply array as asc betwee
 struct Layout<'a> {
     atoms: &'a [Atom<'a>],
     dialect: Dialect,
+    /// Whether the dialect is the one of the database, and not a guess.
+    known: bool,
     case: KeywordCase,
 }
 
@@ -913,20 +938,56 @@ impl<'a> Layout<'a> {
         let after = self.atoms.get(at + 1);
         let named = before.is_some_and(|before| before.token.is(b'.') || before.word == "as")
             || after.is_some_and(|after| after.token.is(b'.'));
+        let strict = Dialect::Mysql.is_reserved(&atom.word);
         let keyword = match self.dialect {
-            Dialect::Mysql => self.dialect.is_reserved(&atom.word),
+            Dialect::Mysql => strict,
             _ => {
-                KEYWORDS.contains(&format!(" {} ", atom.word))
-                    || self.dialect.is_reserved(&atom.word)
+                (KEYWORDS.contains(&format!(" {} ", atom.word))
+                    || self.dialect.is_reserved(&atom.word))
+                    // It may be MySQL.
+                    && (self.known || strict)
             }
         };
-        if named || !keyword {
+        if named || !keyword || !self.dialect.is_reserved(&atom.word) && self.stands_as_name(at) {
             return Cow::Borrowed(text);
         }
         Cow::Owned(match self.case {
             KeywordCase::Upper => text.to_ascii_uppercase(),
             _ => text.to_ascii_lowercase(),
         })
+    }
+
+    /// Whether a word that can also be a name stands where one does, as in `where key = 1`.
+    fn stands_as_name(&self, at: usize) -> bool {
+        let symbol = |at: usize| matches!(self.atoms[at].token.kind, Kind::Symbol(_));
+        let begins = at.checked_sub(1).is_some_and(|before| {
+            symbol(before)
+                || matches!(
+                    &*self.atoms[before].word,
+                    "select" | "distinct" | "where" | "and" | "or" | "by" | "on" | "not"
+                )
+        });
+        let ends = self.atoms.get(at + 1).is_none_or(|after| {
+            matches!(after.token.kind, Kind::Symbol(symbol) if symbol != b'(')
+                || matches!(
+                    &*after.word,
+                    "from"
+                        | "where"
+                        | "and"
+                        | "or"
+                        | "order"
+                        | "group"
+                        | "as"
+                        | "asc"
+                        | "desc"
+                        | "is"
+                        | "in"
+                        | "like"
+                        | "nulls"
+                        | "limit"
+                )
+        });
+        begins && ends
     }
 
     /// Whether the operator at `at` belongs to what follows, as the minus in `-1`.
@@ -1090,7 +1151,9 @@ impl<'a> Layout<'a> {
                     .is_some_and(|next| matches!(next.token.kind, Kind::Word | Kind::Quoted));
                 let sampling = matches!(&*before.word, "seed" | "repeatable");
                 let alias = names && !sampling && (closes(2) || owner == "as" && closes(3));
-                let target = (owned || alias) && !takes_a_space(&before.word);
+                // `partition by range (at)`
+                let way = owner == "by" && matches!(&*before.word, "range" | "list" | "hash");
+                let target = (owned || alias || way) && !takes_a_space(&before.word);
                 // `values(a)` as a function in MySQL.
                 let function = before.word == "values"
                     && at >= 2

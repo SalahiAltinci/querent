@@ -377,3 +377,63 @@ proptest! {
         check(&text, Dialect::of(DATABASES[which]).unwrap(), &styles()[style], true);
     }
 }
+
+#[test]
+fn a_statement_of_more_than_a_megabyte_is_data_and_stays() {
+    let text = format!(
+        "insert into t values {}(1);\nselect  1;",
+        "(1), ".repeat(220_000)
+    );
+    let done = format(&text, Dialect::Postgres, true, None, &Style::default());
+    assert_eq!(done.left, 1);
+    let new = apply(&text, &done.edits);
+    assert!(new.ends_with("(1);\nselect 1;"));
+    assert!(new.starts_with("insert into t values (1), (1),"));
+}
+
+/// Run it with `cargo test --release -p querent-sql --test format five`. A debug build is many
+/// times slower.
+#[cfg(not(debug_assertions))]
+#[test]
+fn five_megabytes_of_statements_take_less_than_a_second() {
+    let (file, _) = file(DatabaseKind::Postgres);
+    let text = file.repeat(5_000_000 / file.len() + 1);
+    let took = time(&text);
+    println!("{} bytes: {took:?}", text.len());
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
+#[test]
+fn the_data_of_copy_is_not_a_part_of_the_layout() {
+    let data = "copy t from stdin;\n1\t'a\n\n\n\n\n2\t;  ;\n\\.\n";
+    let text = format!("select  1;\n{data}select  2;\n");
+    let new = check(&text, Dialect::Postgres, &Style::default(), true);
+    assert_eq!(new, format!("select 1;\n{data}select 2;\n"));
+}
+
+#[test]
+fn keywords_change_their_case_and_names_never_do() {
+    let upper = Style {
+        keywords: KeywordCase::Upper,
+        width: 200,
+        ..Style::default()
+    };
+    for (dialect, text, wanted) in [
+        (
+            Dialect::Postgres,
+            "select type, first, t.order, data as value from Status where key = 1 and name is null \
+             order by first nulls last",
+            "SELECT type, first, t.order, data AS value FROM Status WHERE key = 1 AND name IS NULL \
+             ORDER BY first NULLS LAST",
+        ),
+        // In MySQL `Status` and `status` can be two tables, so only reserved words change.
+        (
+            Dialect::Mysql,
+            "select type, first, t.order, data as value from Status where name is null",
+            "SELECT type, first, t.order, data AS value FROM Status WHERE name IS NULL",
+        ),
+    ] {
+        let new = check(text, dialect, &upper, true);
+        assert_eq!(new, wanted, "{dialect:?}");
+    }
+}

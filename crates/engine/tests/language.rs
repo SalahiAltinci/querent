@@ -879,3 +879,24 @@ async fn formatting_follows_the_database_of_the_buffer() {
     let answer = format(&mut editor, None, json!({})).await;
     assert_eq!(answer["result"], json!([]), "{answer}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn very_many_changes_come_as_one() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::with(&engine, json!({})).await;
+    let text = format!(
+        "-- kept\n{}-- kept too\n",
+        "select  a ,b  from t;\n".repeat(1500)
+    );
+    editor.open(&text).await;
+    editor.attach("demo").await;
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(answer["result"].as_array().unwrap().len(), 1);
+    // Only from the first change to the last.
+    assert_eq!(answer["result"][0]["range"]["start"]["line"], 1);
+    let wanted = format!(
+        "-- kept\n{}-- kept too\n",
+        "select a, b from t;\n".repeat(1500)
+    );
+    assert_eq!(edited(&text, &answer), wanted);
+}

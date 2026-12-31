@@ -36,7 +36,11 @@ fn text(bytes: &[u8]) -> &str {
 fn what_comes_from_stdin_goes_to_stdout() {
     let folder = tempfile::tempdir().unwrap();
     for arguments in [&[] as &[&str], &["-"]] {
-        let output = format(folder.path(), arguments, b"select  a,b from t\nwhere x=1;\n");
+        let output = format(
+            folder.path(),
+            arguments,
+            b"select  a,b from t\nwhere x=1;\n",
+        );
         assert!(output.status.success());
         assert_eq!(text(&output.stdout), "select a, b from t where x = 1;\n");
         assert_eq!(text(&output.stderr), "");
@@ -68,7 +72,10 @@ fn a_file_is_changed_only_with_write() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "");
     assert_eq!(fs::read_to_string(&file).unwrap(), "\u{feff}select 1;\r\n");
-    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
     assert!(folder.path().join("link.sql").is_symlink());
     // Nothing is left behind.
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
