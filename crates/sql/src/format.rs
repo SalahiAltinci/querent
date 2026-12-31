@@ -94,6 +94,8 @@ pub fn format(
     };
     let mut result = Formatted::default();
     let mut delimiter = false;
+    // What each statement is turned into, or nothing.
+    let mut expected = Vec::new();
     // Where the statement before ends, when it was selected.
     let mut before: Option<usize> = None;
     // Of `copy ... from stdin`, whose data follows the statement.
@@ -109,6 +111,7 @@ pub fn format(
         }
         let at_start = std::mem::take(&mut first);
         if !selected(piece) {
+            expected.push(None);
             before = None;
             data_follows = starts_copy(&text[piece.body.clone()]);
             continue;
@@ -168,21 +171,20 @@ pub fn format(
                 &mut result.edits,
             );
         }
-        match formatted {
+        match &formatted {
             Ok(new) => {
-                token_edits(text, piece.body.clone(), &new, dialect, &mut result.edits);
+                token_edits(text, piece.body.clone(), new, dialect, &mut result.edits);
             }
             Err(Stays::Unclear) => result.left += 1,
             Err(Stays::NoRule) => {}
         }
+        expected.push(formatted.ok());
         before = Some(piece.body.end);
     }
     result.edits.sort_by_key(|edit| edit.range.start);
     merge_adjacent(&mut result.edits);
-    let case = style.keywords != KeywordCase::Keep;
-    if !result.edits.is_empty()
-        && !same_statements(text, &apply(text, &result.edits), dialect, case)
-    {
+    let new = apply(text, &result.edits);
+    if !result.edits.is_empty() && !same_statements(text, &pieces, &new, dialect, &expected) {
         // Each statement was compared before, so this should never happen.
         result.left = pieces.iter().filter(|piece| !piece.is_empty()).count();
         result.edits.clear();
@@ -438,9 +440,20 @@ fn same_tokens(old: &str, new: &str, dialect: Dialect, known: bool, case: bool) 
             Dialect::Sqlite,
         ]
     };
+    // Without these, the settings of a server can't make a difference.
+    let backslash = old.contains('\\') || new.contains('\\');
+    let quote = old.contains('"') || new.contains('"');
     all.iter()
-        .flat_map(|&dialect| readings(dialect))
-        .all(|&reading| {
+        .flat_map(|&dialect| {
+            let all = readings(dialect);
+            let first = all[0];
+            all.iter()
+                .enumerate()
+                .filter(move |&(at, &(_, escapes, names))| {
+                    at == 0 || escapes != first.1 && backslash || names != first.2 && quote
+                })
+        })
+        .all(|(_, &reading)| {
             let before = read_tokens(old, reading);
             // A way of reading in which the old text is broken is no way to read it.
             if before.iter().any(|token| !token.closed) {
@@ -557,15 +570,18 @@ fn splits(text: &str, tokens: &[Token], at: usize) -> bool {
     (at..end).all(sign) && !(start..end).any(|at| b"~!@#^&|`?%".contains(&symbol(at))) && start < at
 }
 
-/// Whether the text still splits into the same statements, each with the same tokens, and with
-/// nothing but comments, delimiters and blanks changed between them.
-fn same_statements(old: &str, new: &str, dialect: Dialect, case: bool) -> bool {
-    let cut = |text: &str| -> Vec<Range<usize>> {
-        let pieces = split(text, Some(dialect));
-        let pieces = pieces.into_iter().filter(|piece| !piece.is_empty());
-        pieces.map(|piece| piece.body).collect()
-    };
-    let (before, after) = (cut(old), cut(new));
+/// Whether the new text splits into the same number of statements, each of them exactly the one
+/// that was compared with the old one, and nothing but blanks changed between them.
+fn same_statements(
+    old: &str,
+    pieces: &[Piece],
+    new: &str,
+    dialect: Dialect,
+    expected: &[Option<String>],
+) -> bool {
+    let after = split(new, Some(dialect));
+    let after = after.iter().filter(|piece| !piece.is_empty());
+    let before = pieces.iter().filter(|piece| !piece.is_empty());
     let same = |one: &str, two: &str| {
         // Also for what can't be read, such as the data of `copy`, which never changes.
         one == two
@@ -575,16 +591,21 @@ fn same_statements(old: &str, new: &str, dialect: Dialect, case: bool) -> bool {
                 two,
                 &tokens(two, dialect),
                 dialect,
-                case,
+                false,
             )
     };
     let mut ends = (0, 0);
-    before.len() == after.len()
-        && before.into_iter().zip(after).all(|(one, two)| {
-            let gap = same(&old[ends.0..one.start], &new[ends.1..two.start]);
-            ends = (one.end, two.end);
-            gap && same(&old[one], &new[two])
-        })
+    before.clone().count() == after.clone().count()
+        && expected.len() == after.clone().count()
+        && before
+            .zip(after)
+            .zip(expected)
+            .all(|((one, two), expected)| {
+                let gap = same(&old[ends.0..one.body.start], &new[ends.1..two.body.start]);
+                ends = (one.body.end, two.body.end);
+                let expected = expected.as_deref().unwrap_or(&old[one.body.clone()]);
+                gap && &new[two.body.clone()] == expected
+            })
         && same(&old[ends.0..], &new[ends.1..])
 }
 
@@ -2442,8 +2463,16 @@ impl Printer<'_> {
 
     /// Whether `job` and what follows it up to the next place where the line may break still
     /// fit.
-    fn fits(&self, job: &Doc, rest: &[(usize, Mode, Job)], mut left: isize) -> bool {
-        let mut stack = vec![(Mode::Flat, Job::One(job))];
+    fn fits<'d, 'a>(
+        &self,
+        job: &'d Doc<'a>,
+        rest: &[(usize, Mode, Job<'d, 'a>)],
+        mut left: isize,
+        stack: &mut Vec<(Mode, Job<'d, 'a>)>,
+    ) -> bool {
+        // Kept from one look to the next, so that it isn't made anew each time.
+        stack.clear();
+        stack.push((Mode::Flat, Job::One(job)));
         let mut outside = rest.len();
         loop {
             if left < 0 {
@@ -2524,6 +2553,7 @@ fn print(doc: &Doc, style: &Style, column: usize, newline: &str) -> String {
     };
     let mut stack = vec![(0, Mode::Broken, Job::One(doc))];
     let width = style.width as isize;
+    let mut ahead = Vec::new();
     while let Some((level, mode, job)) = stack.pop() {
         let doc = match job {
             Job::One(doc) => doc,
@@ -2541,7 +2571,9 @@ fn print(doc: &Doc, style: &Style, column: usize, newline: &str) -> String {
                 stack.push((level, mode, Job::Fill(others)));
                 // The blank before it, or a new line.
                 let left = width - printer.column as isize - 1;
-                if printer.end_line || (!printer.empty && !printer.fits(first, &[], left)) {
+                if printer.end_line
+                    || (!printer.empty && !printer.fits(first, &[], left, &mut ahead))
+                {
                     printer.line(level);
                 } else {
                     printer.space = true;
@@ -2581,7 +2613,7 @@ fn print(doc: &Doc, style: &Style, column: usize, newline: &str) -> String {
                     false => printer.column,
                 };
                 let left = width - column as isize - isize::from(printer.space);
-                let mode = if !broken && printer.fits(doc, &stack, left) {
+                let mode = if !broken && printer.fits(doc, &stack, left, &mut ahead) {
                     Mode::Flat
                 } else {
                     Mode::Broken

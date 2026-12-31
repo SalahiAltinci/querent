@@ -16,6 +16,8 @@ fn format(folder: &Path, arguments: &[&str], input: &[u8]) -> Output {
         .current_dir(folder)
         .env("QUERENT_STATE_DIR", folder.join("state"))
         .env("QUERENT_CONFIG_DIR", folder.join("config"))
+        // Never the user's own, whatever the program does.
+        .env("QUERENT_SSH_KEY", folder.join("key"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
