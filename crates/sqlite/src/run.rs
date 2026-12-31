@@ -12,6 +12,7 @@ use querent_core::{
 use rusqlite::{Connection, Statement, types::ValueRef};
 use tokio::sync::mpsc;
 
+use crate::connect::LONGEST_TABLE;
 use crate::{
     error::{from_sqlite, several},
     session::{Control, Guard},
@@ -49,6 +50,7 @@ pub fn statement(
     }
     guard.rows_changed.store(false, Ordering::Relaxed);
     guard.schema_changed.store(false, Ordering::Relaxed);
+    guard.table_changed.store(false, Ordering::Relaxed);
     let sql_error = |error| from_sqlite(error, first);
     let mut statement = connection.prepare(first).map_err(sql_error)?;
     if statement.parameter_count() > 0 {
@@ -62,6 +64,19 @@ pub fn statement(
             ErrorKind::ReadOnly,
             "this connection is read-only, and the statement may write",
         ));
+    }
+    // Before it runs: SQLite compiles the generated columns of a new table at once.
+    if guard.table_changed.load(Ordering::Relaxed)
+        && first.len() > usize::try_from(LONGEST_TABLE).unwrap_or(usize::MAX)
+    {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "a statement that creates or changes a table can't be longer than \
+                 {LONGEST_TABLE} bytes here: generated columns in it could crash Querent"
+            ),
+        )
+        .hint("Run it with the program `sqlite3`"));
     }
     if control.should_stop() {
         return Err(Error::new(ErrorKind::Cancelled, "cancelled"));

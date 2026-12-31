@@ -44,6 +44,12 @@ pub fn from_sqlite(error: rusqlite::Error, statement: &str) -> Error {
             .hint("The file isn't a SQLite database, or it is encrypted"),
         ErrorCode::DatabaseCorrupt => Error::new(ErrorKind::Statement, message)
             .hint("The file is damaged. `pragma integrity_check` says where"),
+        // What the parser says when parentheses, `case` and the like are too deep.
+        _ if message == "Recursion limit" => Error::new(
+            ErrorKind::Statement,
+            "the statement is nested too deeply for SQLite",
+        )
+        .detail(message),
         _ => Error::new(ErrorKind::Statement, message),
     };
     result = result.code(code_name(primary));

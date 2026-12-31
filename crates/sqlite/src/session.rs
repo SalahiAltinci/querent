@@ -33,6 +33,19 @@ use crate::{
     run,
 };
 
+/// The stack of the thread that runs SQLite, which calls itself once per level of what it
+/// reads. A stack that overflows ends the whole engine. It is only reserved: memory is used as
+/// far as a statement goes. Measured on arm64, in debug and release builds, the deepest that
+/// SQLite's own limits allow needs:
+///
+/// - a `like` or `glob` pattern of 50,000 bytes: 4 MB,
+/// - triggers or cascading foreign keys, 1,000 in a chain: 2 MB,
+/// - views, common table expressions, `json` and compound `select`: 1 MB,
+/// - generated columns that use each other, up to [`connect::LONGEST_TABLE`]: 33 MB, and
+///   twice that if every byte of the definition is a level of its own.
+///
+/// `create table` compiles them too, so the text of such a statement has the same limit.
+const STACK: usize = 128 << 20;
 const CONNECT: Duration = Duration::from_secs(15);
 /// The longest that the catalog or a definition may take.
 const CATALOG: Duration = Duration::from_secs(30);
@@ -115,6 +128,8 @@ pub struct Guard {
     /// The statement inserts, updates or deletes rows of a table of the user.
     pub rows_changed: AtomicBool,
     pub schema_changed: AtomicBool,
+    /// The statement creates or changes a table.
+    pub table_changed: AtomicBool,
     /// For agents, the shadow tables of virtual tables.
     pub shadows: OnceLock<HashSet<String>>,
 }
@@ -137,6 +152,12 @@ impl Guard {
 
     pub fn note(&self, action: &AuthAction<'_>) {
         use AuthAction as A;
+        if matches!(
+            action,
+            A::CreateTable { .. } | A::CreateTempTable { .. } | A::AlterTable { .. }
+        ) {
+            self.table_changed.store(true, Ordering::Relaxed);
+        }
         match action {
             A::Insert { table_name } | A::Delete { table_name } | A::Update { table_name, .. }
                 if !table_name.starts_with("sqlite_") =>
@@ -228,6 +249,7 @@ impl Worker {
         }
         let in_transaction = !self.connection.is_autocommit();
         let result = self.limited(limits.time, |worker| {
+            connect::check_depth(&worker.connection)?;
             worker.guard.denied.store(false, Ordering::Relaxed);
             worker.guard.agent.store(agent, Ordering::Relaxed);
             run::statement(
@@ -294,6 +316,7 @@ impl SqliteSession {
         let (ready, opened) = oneshot::channel();
         let spawned = thread::Builder::new()
             .name("querent-sqlite".to_owned())
+            .stack_size(STACK)
             .spawn(move || {
                 let guard = Arc::new(Guard::default());
                 let attached = files.attached_names();

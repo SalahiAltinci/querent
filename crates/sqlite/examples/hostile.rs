@@ -37,8 +37,89 @@ fn peak() -> String {
     line.unwrap_or("unknown").to_owned()
 }
 
+/// Everything in which SQLite calls itself, as deep as its limits or ours let it go. A stack
+/// that overflows ends this program, so reaching the end is the result. Run it in a release and
+/// in a debug build.
+async fn deep() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let path = folder.path().join("deep.db");
+    let chain = |from: usize, to: usize, each: &dyn Fn(usize) -> String| -> String {
+        (from..=to).map(each).collect()
+    };
+    let views = chain(1, 990, &|n| {
+        format!("create view v{n} as select (select x from v{}) x;", n - 1)
+    });
+    let triggers = chain(0, 999, &|n| format!("create table g{n}(a);"))
+        + &chain(1, 999, &|n| {
+            format!(
+                "create trigger f{n} after insert on g{} begin insert into g{n} values (new.a); \
+                 end;",
+                n - 1
+            )
+        });
+    let keys = "create table k0(a primary key); insert into k0 values (1);".to_owned()
+        + &chain(1, 999, &|n| {
+            format!(
+                "create table k{n}(a primary key references k{} on delete cascade); \
+                 insert into k{n} values (1);",
+                n - 1
+            )
+        });
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "begin; create view v0 as select 1 x; {views} {triggers} {keys} commit"
+        ))
+        .unwrap();
+    let mut profile = Profile::new(DatabaseKind::Sqlite);
+    profile.database = Some(path.to_str().unwrap().to_owned());
+    profile
+        .options
+        .insert("foreign-keys".to_owned(), "true".to_owned());
+    let mut session = SqliteDriver.connect(&profile, Purpose::User).await.unwrap();
+
+    // Just below the limit, with the two smallest ways to add a level.
+    let table = |name: &str, level: &str| {
+        let (before, after) = match level {
+            "+1" => ("", level.repeat(495)),
+            _ => (level, String::new()),
+        };
+        let before = before.repeat(if after.is_empty() { 990 } else { 0 });
+        let columns = chain(1, 98, &|n| format!(", c{n} as ({before}c{}{after})", n - 1));
+        format!("create table {name}(c0{columns})")
+    };
+    let open = "(".repeat(100_000);
+    let statements = [
+        format!("select hex(zeroblob(30000)) like '{}'", "%0".repeat(25_000)),
+        format!("select hex(zeroblob(30000)) glob '{}'", "*0".repeat(25_000)),
+        format!("select 1{}", "+1".repeat(998)),
+        format!("select {open}1"),
+        "select * from v990".to_owned(),
+        format!("select json('{}1{}')", "[".repeat(1000), "]".repeat(1000)),
+        format!("select 1{}", " union all select 1".repeat(499)),
+        "insert into g0 values (1)".to_owned(),
+        "delete from k0".to_owned(),
+        table("plus", "+1"),
+        "insert into plus(c0) values (1)".to_owned(),
+        format!("select c98{} from plus", "+1".repeat(990)),
+        table("tilde", "~"),
+        "insert into tilde(c0) values (1)".to_owned(),
+        "select c98 from tilde".to_owned(),
+        format!("alter table plus add column d as (c98{})", "+1".repeat(990)),
+        "select d from plus".to_owned(),
+    ];
+    for statement in statements {
+        let result = run(&mut *session, &statement).await;
+        let short: String = statement.chars().take(50).collect();
+        let answer: String = format!("{result:?}").chars().take(100).collect();
+        println!("{} bytes, {short}: {answer}", statement.len());
+    }
+    println!("{}", peak());
+}
+
 #[tokio::main]
 async fn main() {
+    deep().await;
     let folder = tempfile::TempDir::new().unwrap();
     let path = folder.path().join("test.db");
     let setup = rusqlite::Connection::open(&path).unwrap();

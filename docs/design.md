@@ -219,7 +219,7 @@ So the login of agents should only be able to read. That also keeps them away fr
 
 ### SQLite
 
-- SQLite is built into the program. Each session has a thread of its own that owns the connection, because every call blocks. A crash on that thread loses the connection, not the engine.
+- SQLite is built into the program. Each session has a thread of its own that owns the connection, because every call blocks. A panic on that thread loses the connection, not the engine. A stack overflow would end the engine, and SQLite calls itself once per level of patterns, expressions, views and triggers. So the thread has a stack of 128 MB, of which memory is only used as far as a statement goes, and SQLite's own limits stay at their defaults (agents have a shorter limit for patterns). They don't bound generated columns that use each other, so nothing runs on a database that has a table with generated columns and a definition of more than 100,000 bytes. `create table` compiles them at once, so a statement that creates or changes a table has the same limit.
 - `database` is the path of the file, absolute or beginning with `~/`. A missing file is an error. The option `create = "true"` lets the user's own session make it, and `foreign-keys = "true"` enforces foreign keys. Options `attach.<name> = "<path>"` attach further files, which are schemas of the catalog, also for agents. There are no other options.
 - The text is split before SQLite prepares anything, because it carries out some pragmas while it prepares them. A statement with parameters is refused.
 - Values are written as `sqlite3` writes them, blobs as `X'0AFF'`. A column without a declared type gets the type of its first value. Texts that aren't UTF-8 are shown with U+FFFD and a notice.

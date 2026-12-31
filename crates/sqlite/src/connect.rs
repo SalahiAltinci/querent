@@ -233,6 +233,58 @@ fn shadow_tables(connection: &Connection) -> rusqlite::Result<HashSet<String>> {
         .collect()
 }
 
+/// The longest definition of a table with generated columns, and the longest statement that
+/// creates or changes a table, in bytes.
+pub const LONGEST_TABLE: i64 = 100_000;
+
+/// SQLite limits how deep one expression is, and how many generated columns use each other, but
+/// not the two together: 1,000 columns of 1,000 levels each would overflow any stack. Only the
+/// length of the definition bounds that. Looked at before every statement, because the schema
+/// can change at any time.
+pub fn check_depth(connection: &Connection) -> Result<(), Error> {
+    let sql_error = |error| from_sqlite(error, "");
+    let mut schemas = connection
+        .prepare_cached("pragma database_list")
+        .map_err(sql_error)?;
+    let schemas = schemas
+        .query_map([], |row| row.get::<_, String>(1))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(sql_error)?;
+    for schema in schemas {
+        let long = format!(
+            "select name from \"{}\".sqlite_schema where type = 'table' \
+             and length(cast(sql as blob)) > ?1",
+            schema.replace('"', "\"\"")
+        );
+        let mut long = connection.prepare_cached(&long).map_err(sql_error)?;
+        let tables = long
+            .query_map([LONGEST_TABLE], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(sql_error)?;
+        for table in tables {
+            let generated: i64 = connection
+                .query_row(
+                    "select count(*) from pragma_table_xinfo(?1, ?2) where hidden in (2, 3)",
+                    [&table, &schema],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if generated > 0 {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "nothing runs on this database: the table `{table}` has generated \
+                         columns and a definition of more than {LONGEST_TABLE} bytes, which \
+                         could crash Querent"
+                    ),
+                )
+                .hint("Shorten the definition with the program `sqlite3`"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Says why a database that is there can't be read.
 ///
 /// Nothing here or anywhere else in the engine may open the file itself, only SQLite: on POSIX,
