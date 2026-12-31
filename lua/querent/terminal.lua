@@ -15,7 +15,7 @@ local function stop_recording(register)
   end
   register = register:lower()
   local before, kind = vim.fn.getreg(register, 1, true), vim.fn.getregtype(register)
-  vim.api.nvim_feedkeys('q', 'nx', false)
+  vim.cmd.normal({ 'q', bang = true })
   vim.fn.setreg(register, before, kind)
 end
 
