@@ -11,7 +11,7 @@ use querent_core::{
     DatabaseKind,
     catalog::{Catalog, ForeignKey, Relation, RelationColumn, Schema},
 };
-use querent_sql::{Dialect, Document, Index, check, complete, hover};
+use querent_sql::{Dialect, Document, Index, check, complete, hover, split};
 
 /// 5,000 tables with 20 columns each.
 fn catalog() -> Catalog {
@@ -59,6 +59,31 @@ fn measure(what: &str, limit: Duration, mut work: impl FnMut()) {
     // A debug build is many times slower.
     let limit = limit * if cfg!(debug_assertions) { 50 } else { 1 };
     assert!(slowest < limit, "{what} took {slowest:?}");
+}
+
+/// Texts in which looking ahead from each statement or token to the end takes minutes.
+#[test]
+fn splitting_a_text_takes_as_long_as_it_is() {
+    for (what, dialect, part) in [
+        ("slashes on one line", Dialect::Oracle, "1 / "),
+        (
+            "copies without an end",
+            Dialect::Postgres,
+            "copy t from stdin;\n",
+        ),
+        ("settings on one line", Dialect::Oracle, "set role a; "),
+        ("settings of the client", Dialect::Oracle, "set a b "),
+        ("dollars", Dialect::Mysql, "$$ $a "),
+        ("dollar quotes", Dialect::Postgres, "$a$ $b "),
+        ("lines of the client", Dialect::Mysql, "select 1\\G "),
+    ] {
+        let text = part.repeat(400_000 / part.len());
+        let begin = Instant::now();
+        split(&text, Some(dialect));
+        let took = begin.elapsed();
+        println!("{what}: {took:?}");
+        assert!(took < Duration::from_secs(2), "{what} took {took:?}");
+    }
 }
 
 #[test]

@@ -5,6 +5,7 @@ use std::{ops::Range, sync::Arc};
 
 use crate::{
     Dialect,
+    document::floor,
     token::{Kind, Lexer, Token},
 };
 
@@ -23,6 +24,9 @@ pub struct Piece {
     pub(crate) reach: usize,
     /// What ends a statement from here on, in MySQL. `None` is a semicolon.
     delimiter: Option<Arc<str>>,
+    /// The data of a `copy ... from stdin` before this has no end, so nobody has to look for one
+    /// again.
+    endless_copy: bool,
 }
 
 impl Piece {
@@ -42,7 +46,9 @@ impl Piece {
 
     /// Whether splitting goes on in the same way behind this place.
     pub(crate) fn begins_like(&self, other: &Self) -> bool {
-        self.start == other.start && self.delimiter == other.delimiter
+        self.start == other.start
+            && self.delimiter == other.delimiter
+            && self.endless_copy == other.endless_copy
     }
 }
 
@@ -55,7 +61,7 @@ pub fn split(text: &str, dialect: Option<Dialect>) -> Vec<Piece> {
 }
 
 pub(crate) fn first_piece(text: &str, dialect: Option<Dialect>) -> Option<Piece> {
-    piece(text, dialect, 0, None)
+    piece(text, dialect, 0, None, false)
 }
 
 pub(crate) fn next_piece(text: &str, dialect: Option<Dialect>, last: &Piece) -> Option<Piece> {
@@ -63,7 +69,9 @@ pub(crate) fn next_piece(text: &str, dialect: Option<Dialect>, last: &Piece) -> 
         Some(Dialect::Mysql) => new_delimiter(text, last).unwrap_or(last.delimiter.clone()),
         _ => None,
     };
-    piece(text, dialect, last.end, delimiter)
+    // Only the search for the end of the data looks at everything and still leaves a next piece.
+    let endless_copy = last.endless_copy || last.reach == usize::MAX;
+    piece(text, dialect, last.end, delimiter, endless_copy)
 }
 
 /// The statement at a position: the one around it, else the one before it on the same line,
@@ -350,33 +358,60 @@ impl Head {
 
 /// Commands of SQL*Plus that begin with a word that no statement begins with. They end with the
 /// line. `set` needs a second look.
-const SQLPLUS: [&str; 27] = [
+const SQLPLUS: [&str; 54] = [
+    "acc",
     "accept",
+    "bre",
     "break",
+    "bti",
     "btitle",
+    "cl",
     "clear",
+    "col",
     "column",
+    "comp",
     "compute",
     "conn",
     "connect",
+    "def",
     "define",
     "desc",
     "describe",
+    "disc",
     "disconnect",
+    "ed",
+    "edit",
     "exec",
     "execute",
     "exit",
+    "get",
+    "ho",
     "host",
+    "passw",
+    "password",
+    "pau",
     "pause",
     "print",
     "prompt",
     "quit",
     "rem",
     "remark",
+    "repfooter",
+    "repheader",
+    "save",
+    "sho",
     "show",
+    "spo",
     "spool",
+    "sta",
+    "start",
+    "store",
+    "timing",
     "ttitle",
+    "undef",
     "undefine",
+    "var",
+    "variable",
     "whenever",
 ];
 
@@ -389,6 +424,7 @@ fn piece(
     dialect: Option<Dialect>,
     start: usize,
     delimiter: Option<Arc<str>>,
+    endless_copy: bool,
 ) -> Option<Piece> {
     if start >= text.len() {
         return None;
@@ -403,6 +439,7 @@ fn piece(
         body: start..start,
         reach: usize::MAX,
         delimiter: delimiter.clone(),
+        endless_copy,
     };
     let mut blocks = Blocks::new();
     let mut head = Head {
@@ -418,7 +455,7 @@ fn piece(
             continue;
         }
         if let Some(delimiter) = &delimiter {
-            let limit = text.len().min(token.end + delimiter.len() - 1);
+            let limit = text.ceil_char_boundary(token.end + delimiter.len() - 1);
             let quoted = matches!(token.kind, Kind::String | Kind::Quoted | Kind::Executable);
             let found = match (quoted, text.get(token.start..limit)) {
                 (false, Some(part)) => part.find(&**delimiter),
@@ -477,7 +514,7 @@ fn piece(
                 if ends {
                     if dialect == Dialect::Oracle {
                         skip_slash_line(text, &mut lexer);
-                    } else if copy.is_from_stdin() {
+                    } else if copy.is_from_stdin() && !endless_copy {
                         skip_copy_data(text, &mut lexer);
                     }
                     piece.end = lexer.pos;
@@ -498,6 +535,16 @@ fn piece(
                 lexer.skip_line();
                 piece.end = lexer.pos;
                 piece.reach = lexer.reach;
+                return Some(piece);
+            }
+            // `\G` and `\g` of the command line client end a statement like a delimiter.
+            Kind::Symbol(b'\\')
+                if dialect == Dialect::Mysql
+                    && text[token.end..].starts_with(['G', 'g'])
+                    && first.is_some_and(|first| first.start < token.start) =>
+            {
+                piece.end = token.end + 1;
+                piece.reach = lexer.reach.max(piece.end);
                 return Some(piece);
             }
             Kind::Symbol(symbol) => blocks.symbol(symbol),
@@ -537,6 +584,7 @@ fn line(text: &str, start: usize) -> Piece {
         body: from..from + content.len(),
         reach: start + length + 1,
         delimiter: None,
+        endless_copy: false,
     }
 }
 
@@ -560,12 +608,18 @@ fn command_line(
         Dialect::Postgres if token.is(b'\\') => Command::Other,
         Dialect::Oracle if token.is(b'@') || is_sqlplus(word) => Command::Other,
         Dialect::Oracle if word == "set" => {
-            let mut ahead = lexer.clone();
-            ahead.skip_line();
-            let rest = text[token.end..ahead.pos].trim_start().to_ascii_lowercase();
-            lexer.reach = lexer.reach.max(ahead.reach);
+            // Not the whole line, because it can have many statements.
+            let at = skip_blanks(text, token.end);
+            let rest = &text.as_bytes()[at..];
+            let longest = "transaction".len();
+            lexer.reach = lexer.reach.max(at + longest + 1);
             let sql = ["transaction", "role", "constraint"];
-            if sql.iter().any(|word| rest.starts_with(word)) || rest.is_empty() {
+            let begins = |word: &str| {
+                let part = rest.get(..word.len());
+                part.is_some_and(|part| part.eq_ignore_ascii_case(word.as_bytes()))
+            };
+            let nothing = rest.first().is_none_or(|&byte| byte == b'\n');
+            if nothing || sql.iter().any(|word| begins(word)) {
                 return None;
             }
             Command::Other
@@ -595,17 +649,30 @@ fn new_delimiter(text: &str, piece: &Piece) -> Option<Option<Arc<str>>> {
         return None;
     }
     let delimiter = words.next()?;
+    // The command line client takes no more than this either.
+    let delimiter = &delimiter[..floor(delimiter, 15)];
     Some((delimiter != ";").then(|| delimiter.into()))
 }
 
 /// Whether the token is the only thing on its line, as SQL*Plus wants it.
 fn is_alone_on_line(text: &str, token: &Token, lexer: &mut Lexer) -> bool {
-    let before = text[..token.start].rsplit('\n').next().unwrap_or_default();
-    let mut ahead = lexer.clone();
-    ahead.pos = token.end;
-    ahead.skip_line();
-    lexer.reach = lexer.reach.max(ahead.reach);
-    is_blank(before) && is_blank(&text[token.end..ahead.pos])
+    // Only the blanks around it, because a long line can have many slashes.
+    let before = text[..token.start].trim_end_matches(is_blank_char);
+    if !before.is_empty() && !before.ends_with('\n') {
+        return false;
+    }
+    let end = skip_blanks(text, token.end);
+    lexer.reach = lexer.reach.max(end + 1);
+    text[end..].is_empty() || text[end..].starts_with('\n')
+}
+
+fn is_blank_char(char: char) -> bool {
+    char != '\n' && char.is_whitespace()
+}
+
+/// Where the blanks on this line end.
+fn skip_blanks(text: &str, at: usize) -> usize {
+    text.len() - text[at..].trim_start_matches(is_blank_char).len()
 }
 
 /// Behind the end of a block, a line with a slash belongs to it.
@@ -740,6 +807,54 @@ pub(crate) mod tests {
                     "select 1 from dual",
                     "begin\n  if a then b; end if;\n  c := case when d then 1 end;\nend;",
                     "select 2 / 3 from dual",
+                ],
+            ),
+            (
+                Mysql,
+                "select 1\\G\nselect 2\\g select '\\G';select 3",
+                &["select 1", "select 2", "select '\\G'", "select 3"],
+            ),
+            (
+                Mysql,
+                "create function f(a int) returns int language javascript as $$ let x = 1; \
+                 return x; $$; select 1;",
+                &[
+                    "create function f(a int) returns int language javascript as $$ let x = 1; \
+                     return x; $$",
+                    "select 1",
+                ],
+            ),
+            // The delimiter can end within a word, right in front of a longer character.
+            (Mysql, "delimiter éa\nxéa日;", &["x", "日;"]),
+            (
+                Mysql,
+                "delimiter $$\ncreate procedure p() begin select 1; end $$\ndelimiter ;\nselect 9;",
+                &["create procedure p() begin select 1; end", "select 9"],
+            ),
+            (
+                Oracle,
+                "col name format a30\nselect 1 from dual;\nvar x number\nvariable y number;\n\
+                 exec :x := 1\nstart x.sql\nselect 2 from dual;",
+                &[
+                    "col name format a30",
+                    "select 1 from dual",
+                    "var x number",
+                    "variable y number;",
+                    "exec :x := 1",
+                    "start x.sql",
+                    "select 2 from dual",
+                ],
+            ),
+            (
+                Oracle,
+                "set role none; set transaction read only; select 1 from dual;\nset pages 9\n\
+                 select 2 from dual;",
+                &[
+                    "set role none",
+                    "set transaction read only",
+                    "select 1 from dual",
+                    "set pages 9",
+                    "select 2 from dual",
                 ],
             ),
             (
@@ -982,6 +1097,9 @@ pub(crate) mod tests {
             "\\",
             "\\.",
             "\n\\.\n",
+            "\\G",
+            "set ",
+            "transaction ",
             "e'",
             "q'[",
             "]'",

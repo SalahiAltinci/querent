@@ -69,6 +69,7 @@ impl Document {
 
     /// Everything around the statement at a position, see [`piece_at`].
     pub fn statement_at(&self, offset: usize) -> Option<&Piece> {
+        let offset = floor(&self.text, offset);
         // Only the neighbors matter.
         let index = self.pieces.partition_point(|p| p.piece.end < offset);
         let first = index.saturating_sub(1);
