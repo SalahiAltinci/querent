@@ -2,7 +2,10 @@
 
 use querent_core::{Error, ErrorKind};
 
-use crate::wire::Reader;
+use crate::{
+    wire::Reader,
+    words::{Token, tokens},
+};
 
 pub const INTERRUPTED: &str = "1317";
 /// `max_execution_time` of MySQL and `max_statement_time` of MariaDB.
@@ -69,7 +72,7 @@ pub fn locate(mut error: Error, statement: &str) -> Error {
     };
     let before: String = statement.chars().take(position).collect();
     // The connection doesn't allow a second statement, so the server sees a mistake there.
-    if before.trim_end().ends_with(';') && position < statement.chars().count() {
+    if ends_a_statement(&before) && position < statement.chars().count() {
         error.kind = ErrorKind::SeveralStatements;
         error.detail = Some(std::mem::replace(
             &mut error.message,
@@ -79,19 +82,48 @@ pub fn locate(mut error: Error, statement: &str) -> Error {
     error.position(position)
 }
 
+/// Whether the last thing in `text` that isn't a blank or a comment is a `;`.
+fn ends_a_statement(text: &str) -> bool {
+    text.trim_end().ends_with(';') || tokens(text).last() == Some(Ok(Token::Symbol(';')))
+}
+
+/// The server quotes the rest of the statement, cut after about 80 characters. So a short quote
+/// belongs to the end. Nothing comes back when it could be in several places.
 fn position(message: &str, statement: &str) -> Option<usize> {
+    const SURELY_WHOLE: usize = 60;
     let (_, rest) = message.split_once("near '")?;
     let (near, line) = rest.rsplit_once("' at line ")?;
     let line: usize = line.trim().parse().ok()?;
-    let start: usize = statement
-        .split_inclusive('\n')
+    // MariaDB says that it has cut the quote.
+    let near = match near.strip_suffix("...") {
+        Some(cut) if cut.chars().count() >= SURELY_WHOLE => cut,
+        _ => near,
+    };
+    let mut lines = statement.split_inclusive('\n');
+    let start: usize = lines
+        .by_ref()
         .take(line.checked_sub(1)?)
         .map(str::len)
         .sum();
-    let found = if near.is_empty() {
-        statement.len()
+    let end = start + lines.next().map_or(0, str::len);
+    if near.is_empty() {
+        return Some(statement.chars().count());
+    }
+    let bare = |text: &str| text.trim_end().trim_end_matches(';').trim_end().to_owned();
+    let mut places = statement
+        .get(start..end)?
+        .char_indices()
+        .map(|(at, _)| start + at)
+        .filter(|&at| statement[at..].starts_with(near));
+    let first = places.next()?;
+    let mut others = places.peekable();
+    let found = if others.peek().is_none() {
+        first
+    } else if near.chars().count() < SURELY_WHOLE {
+        let last = others.last()?;
+        (bare(&statement[last..]) == bare(near)).then_some(last)?
     } else {
-        start + statement.get(start..)?.find(near)?
+        return None;
     };
     Some(statement.get(..found)?.chars().count())
 }
@@ -121,7 +153,24 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_that_comes_twice_belongs_to_the_end() {
+        let error = locate(syntax("from t", 1), "select a from t where from t");
+        assert_eq!(error.position, Some(22));
+        let error = locate(syntax("select 1", 1), "select 1; select 1");
+        assert_eq!(error.kind, ErrorKind::SeveralStatements);
+        assert_eq!(error.position, Some(10));
+        let long = "x".repeat(80);
+        let twice = format!("{long} {long} and more");
+        assert_eq!(locate(syntax(&long, 1), &twice).position, None);
+    }
+
+    #[test]
     fn a_second_statement_is_named_as_that() {
+        for sql in ["select 1;/**/select 2", "select 1; -- a\nselect 2"] {
+            let line = if sql.contains('\n') { 2 } else { 1 };
+            let error = locate(syntax("select 2", line), sql);
+            assert_eq!(error.kind, ErrorKind::SeveralStatements, "{sql}");
+        }
         let error = locate(syntax("select 2", 1), "select 1; select 2");
         assert_eq!(error.kind, ErrorKind::SeveralStatements);
         assert_eq!(error.position, Some(10));

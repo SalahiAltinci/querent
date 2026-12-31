@@ -52,8 +52,15 @@ async fn one_statement_runs_and_never_two() {
             let error = fail(s, sql).await;
             assert_eq!(error.code.as_deref(), Some("1064"), "{sql}: {error:?}");
         }
-        let error = fail(s, "select 1; select 2").await;
-        assert_eq!(error.kind, ErrorKind::SeveralStatements);
+        for sql in [
+            "select 1; select 2",
+            "select 1; select 1",
+            "select 1;/**/insert into t values (1)",
+            "select 1; -- and\nselect 1;",
+        ] {
+            let error = fail(s, sql).await;
+            assert_eq!(error.kind, ErrorKind::SeveralStatements, "{sql}: {error:?}");
+        }
         assert_eq!(value(s, "select count(*) from t").await, "0");
     })
     .await;
@@ -66,6 +73,15 @@ async fn errors_carry_the_code_and_the_position() {
         let error = fail(s, "select *\nfrom t where é =").await;
         assert_eq!(error.code.as_deref(), Some("1064"));
         assert_eq!(error.position, Some(25));
+        for (sql, position) in [
+            ("select a from t where from t", 22),
+            ("select a from t where from t;", 22),
+            ("select from from", 7),
+            ("select * form t where a = 1 and b = 2 and c = 3 and d = 4 and e = 5 and f = 6 and g = 7 and h = 8", 9),
+        ] {
+            let error = fail(s, sql).await;
+            assert_eq!(error.position, Some(position), "{sql}: {error:?}");
+        }
         let error = fail(s, "select * from nothing").await;
         assert_eq!(error.code.as_deref(), Some("1146"));
         assert_eq!(error.kind, ErrorKind::Statement);
