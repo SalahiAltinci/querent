@@ -491,3 +491,23 @@ async fn a_transaction_that_is_behind_is_told_to_roll_back() {
         error.message
     );
 }
+
+#[tokio::test]
+async fn the_row_limit_also_ends_a_statement_whose_next_row_never_comes() {
+    let file = File::new("create table t(a)");
+    let mut session = file.user().await;
+    let limits = Limits {
+        rows: 10,
+        time: None,
+        may_write: false,
+        ..Limits::default()
+    };
+    let endless = "with recursive n(x) as (select 1 union all select x + 1 from n) \
+                   select x from n where x <= 10";
+    let outcome = run_with(&mut *session, endless, limits).await.unwrap();
+    assert_eq!((outcome.rows.len(), outcome.summary.truncated), (10, true));
+    let exact = "with recursive n(x) as (values (1) union all select x + 1 from n where x < 10) \
+                 select x from n";
+    let outcome = run_with(&mut *session, exact, limits).await.unwrap();
+    assert_eq!((outcome.rows.len(), outcome.summary.truncated), (10, false));
+}

@@ -21,6 +21,8 @@ use crate::{
 /// A batch is sent when it has this many rows or bytes.
 const BATCH_ROWS: usize = 500;
 const BATCH_BYTES: usize = 512 * 1024;
+/// How long the row behind the last one that is wanted may take.
+const LAST_LOOK: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub fn statement(
     connection: &Connection,
@@ -77,7 +79,7 @@ pub fn statement(
             truncated: false,
         });
     }
-    let truncated = send_rows(connection, &mut statement, first, limits, output)?;
+    let truncated = send_rows(connection, control, &mut statement, first, limits, output)?;
     Ok(Summary {
         affected: changed(),
         truncated,
@@ -167,6 +169,7 @@ fn column(header: Header, value: Option<ValueRef<'_>>) -> Column {
 /// Returns whether rows are left out.
 fn send_rows(
     connection: &Connection,
+    control: &Control,
     statement: &mut Statement<'_>,
     text: &str,
     limits: Limits,
@@ -175,6 +178,7 @@ fn send_rows(
     let sql_error = |error| from_sqlite(error, text);
     let headers = headers(statement, text)?;
     let width = headers.len();
+    let reading = !limits.may_write && statement.readonly();
     let mut rows = statement.raw_query();
     let mut current = rows.next().map_err(sql_error)?;
     let columns = headers
@@ -212,7 +216,18 @@ fn send_rows(
                 break;
             }
         }
-        current = rows.next().map_err(sql_error)?;
+        // One more row tells whether any are left out, but it may never come.
+        let last_look = reading && sent == limits.rows && !truncated;
+        if last_look {
+            control.stop_within(LAST_LOOK);
+        }
+        current = match rows.next() {
+            Err(_) if last_look && !control.was_cancelled() => {
+                truncated = true;
+                break;
+            }
+            next => next.map_err(sql_error)?,
+        };
     }
     if open && !batch.is_empty() {
         open = output.blocking_send(Output::Rows(batch)).is_ok();

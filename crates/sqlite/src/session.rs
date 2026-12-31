@@ -74,6 +74,17 @@ impl Control {
         }
     }
 
+    /// Brings the time limit of what is running closer.
+    pub fn stop_within(&self, time: Duration) {
+        let mut deadline = lock(&self.deadline);
+        let sooner = Instant::now() + time;
+        *deadline = Some(deadline.map_or(sooner, |deadline| deadline.min(sooner)));
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
     pub fn should_stop(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
             || self.dropped.load(Ordering::SeqCst)
