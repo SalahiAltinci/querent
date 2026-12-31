@@ -8,7 +8,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::sleep,
     time::{Duration, Instant},
@@ -72,7 +72,70 @@ impl ProfileStore for Store {
     }
 }
 
-struct Stuck;
+/// What has arrived in the engine, so that a test presses a key only once there is something
+/// that the key can stop.
+#[derive(Default)]
+struct Seen {
+    statements: AtomicUsize,
+    cancels: AtomicUsize,
+}
+
+/// The demo database, which tells when a statement begins.
+struct Watched(Arc<Seen>);
+
+#[async_trait]
+impl Driver for Watched {
+    fn kind(&self) -> DatabaseKind {
+        DemoDriver.kind()
+    }
+
+    async fn connect(&self, profile: &Profile, p: Purpose) -> Result<Box<dyn Session>, Error> {
+        let inner = DemoDriver.connect(profile, p).await?;
+        Ok(Box::new(WatchedSession(inner, Arc::clone(&self.0))))
+    }
+}
+
+struct WatchedSession(Box<dyn Session>, Arc<Seen>);
+
+#[async_trait]
+impl Session for WatchedSession {
+    async fn run(
+        &mut self,
+        statement: &str,
+        limits: Limits,
+        output: mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        self.1.statements.fetch_add(1, Ordering::SeqCst);
+        self.0.run(statement, limits, output).await
+    }
+
+    fn canceler(&self) -> Arc<dyn Cancel> {
+        self.0.canceler()
+    }
+
+    fn transaction(&self) -> TransactionState {
+        self.0.transaction()
+    }
+
+    fn is_lost(&self) -> bool {
+        self.0.is_lost()
+    }
+
+    async fn catalog(&mut self) -> Result<Catalog, Error> {
+        self.0.catalog().await
+    }
+
+    async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
+        self.0.definition(object).await
+    }
+
+    async fn close(self: Box<Self>) {
+        self.0.close().await;
+    }
+}
+
+/// A database that never reacts to cancelling.
+struct Stuck(Arc<Seen>);
 
 #[async_trait]
 impl Driver for Stuck {
@@ -81,18 +144,19 @@ impl Driver for Stuck {
     }
 
     async fn connect(&self, _: &Profile, _: Purpose) -> Result<Box<dyn Session>, Error> {
-        Ok(Box::new(Stuck))
+        Ok(Box::new(Stuck(Arc::clone(&self.0))))
     }
 }
 
 #[async_trait]
 impl Session for Stuck {
     async fn run(&mut self, _: &str, _: Limits, _: mpsc::Sender<Output>) -> Result<Summary, Error> {
+        self.0.statements.fetch_add(1, Ordering::SeqCst);
         std::future::pending().await
     }
 
     fn canceler(&self) -> Arc<dyn Cancel> {
-        Arc::new(Stuck)
+        Arc::new(Stuck(Arc::clone(&self.0)))
     }
 
     fn transaction(&self) -> TransactionState {
@@ -117,13 +181,23 @@ impl Session for Stuck {
 #[async_trait]
 impl Cancel for Stuck {
     async fn cancel(&self) -> Result<(), Error> {
+        self.0.cancels.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what} did not happen");
+        sleep(Duration::from_millis(5));
     }
 }
 
 /// An engine inside the test. Dropping the runtime ends it.
 struct Engine {
     folder: TempDir,
+    seen: Arc<Seen>,
     _task: JoinHandle<Result<Outcome, StartError>>,
     _runtime: Runtime,
 }
@@ -136,11 +210,15 @@ impl Engine {
     fn with(store: Store) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let runtime = Runtime::new().unwrap();
+        let seen = Arc::new(Seen::default());
         let task = runtime.spawn(querent_engine::run(Options {
             state_dir: folder.path().to_owned(),
             store: Arc::new(store),
             files: None,
-            drivers: vec![Arc::new(DemoDriver), Arc::new(Stuck)],
+            drivers: vec![
+                Arc::new(Watched(Arc::clone(&seen))),
+                Arc::new(Stuck(Arc::clone(&seen))),
+            ],
             idle_exit: Duration::from_secs(60),
             log: false,
             trust_clients: true,
@@ -152,6 +230,7 @@ impl Engine {
         }
         Self {
             folder,
+            seen,
             _task: task,
             _runtime: runtime,
         }
@@ -250,10 +329,18 @@ fn ctrl_c_ends_the_printing_of_rows() {
 fn ctrl_c_cancels_the_statement_and_the_second_one_leaves() {
     let engine = Engine::start();
     for (connection, presses) in [("shop", 1), ("stuck", 2)] {
+        let statements = engine.seen.statements.load(Ordering::SeqCst);
         let mut terminal = engine.run(&[connection, "select sleep(50)", "--yes"]);
-        // Nothing on the screen tells when the statement runs.
-        for _ in 0..presses {
-            sleep(Duration::from_secs(1));
+        // Nothing on the screen tells when the statement runs, but the engine knows.
+        wait_until("the statement", || {
+            engine.seen.statements.load(Ordering::SeqCst) > statements
+        });
+        terminal.press(CTRL_C);
+        if presses == 2 {
+            // Two signals at once would count as one.
+            wait_until("the request to cancel", || {
+                engine.seen.cancels.load(Ordering::SeqCst) > 0
+            });
             terminal.press(CTRL_C);
         }
         let (status, seen) = terminal.end();
