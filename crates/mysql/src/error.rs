@@ -146,6 +146,25 @@ mod tests {
     }
 
     #[test]
+    fn why_there_is_no_connection_has_a_kind() {
+        let kind = |kind, code: Option<&str>| {
+            let mut error = Error::new(kind, "");
+            error.code = code.map(str::to_owned);
+            while_connecting(error).kind
+        };
+        // Refused or locked accounts, which agents must not go on trying.
+        for code in ["1045", "3118", "3955", "4151"] {
+            let got = kind(ErrorKind::Statement, Some(code));
+            assert_eq!(got, ErrorKind::Authentication, "{code}");
+        }
+        let got = kind(ErrorKind::Statement, Some("1226"));
+        assert_eq!(got, ErrorKind::Unreachable);
+        // A server that hangs up or sends nonsense.
+        assert_eq!(kind(ErrorKind::Lost, None), ErrorKind::Unreachable);
+        assert_eq!(kind(ErrorKind::Tls, None), ErrorKind::Tls);
+    }
+
+    #[test]
     fn a_syntax_error_has_the_position_in_characters() {
         let error = locate(syntax("frm t", 2), "select 'é'\nfrm t");
         assert_eq!(error.position, Some(11));
