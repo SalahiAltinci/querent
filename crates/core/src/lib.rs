@@ -10,6 +10,7 @@ pub mod paths;
 mod profile;
 mod secret;
 mod statement;
+mod temporary;
 pub mod text;
 mod value;
 
@@ -24,4 +25,5 @@ pub use profile::{
 };
 pub use secret::{Secret, serialize_exposed};
 pub use statement::{StatementClass, TransactionEnd, TransactionStep};
+pub use temporary::is_temporary;
 pub use value::{Cell, Column, ColumnSource, Row, ValueKind};

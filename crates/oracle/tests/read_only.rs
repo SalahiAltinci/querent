@@ -164,6 +164,28 @@ async fn attempt(login: &Login) -> Result<(), Error> {
     result.map(|_| ())
 }
 
+/// As long as everybody has this right, no login of an agent on the whole server is harmless. So it
+/// would disturb all others who test there, and runs only on a server of its own.
+#[tokio::test]
+#[ignore = "needs scripts/test-oracle.sh"]
+async fn a_right_that_everybody_has_counts_too() {
+    if std::env::var_os("QUERENT_TEST_ALONE").is_none() {
+        return;
+    }
+    with_reader(async |admin, schema, login| {
+        attempt(&login).await.unwrap();
+        run(admin, &format!("grant execute on {schema}.p to public")).await;
+        let error = attempt(&login).await;
+        run(admin, &format!("revoke execute on {schema}.p from public")).await;
+        let error = error.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Profile, "{error:?}");
+        let reason = format!("execute the procedure {schema}.P");
+        assert!(error.message.contains(&reason), "{error}");
+        attempt(&login).await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn an_agent_whose_login_may_change_something_runs_nothing() {
@@ -200,7 +222,7 @@ async fn an_agent_whose_login_may_change_something_runs_nothing() {
                 "execute the function {schema}.F",
             ),
             (
-                "execute on {schema}.p to public",
+                "execute on {schema}.p to {user}",
                 "execute the procedure {schema}.P",
             ),
             (

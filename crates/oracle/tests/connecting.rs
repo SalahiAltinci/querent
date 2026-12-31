@@ -15,15 +15,15 @@ use std::{
 };
 
 use common::{
-    admin, agent_as, as_user, connect, fail, port, profile, refusal, run, value, with_user,
+    admin, agent_as, as_user, connect, port, profile, refusal, run, run_with, value, with_user,
 };
-use querent_core::{ErrorKind, Login, Profile, Purpose, Secret, TlsMode};
+use querent_core::{ErrorKind, Limits, Login, Profile, Purpose, Secret, TlsMode};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     task::AbortHandle,
-    time::{Instant, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -431,8 +431,22 @@ async fn a_session_that_somebody_ends_is_lost() {
         let mut session = connect(&as_user(login), Purpose::User).await;
         let sql = "select sys_context('userenv', 'sid') || ',' || dbms_debug_jdwp.current_session_serial from dual";
         let id = value(&mut *session, sql).await;
-        run(admin, &format!("alter system kill session '{id}' immediate")).await;
-        let error = fail(&mut *session, "select 1 from dual").await;
+        let kill = format!("alter system kill session '{id}' immediate");
+        if let (Err(error), _) = run_with(admin, &kill, Limits::default()).await {
+            // A busy server says that it will happen in a moment.
+            assert_eq!(error.code.as_deref(), Some("ORA-00031"), "{error:?}");
+        }
+        let ends = async {
+            loop {
+                let (result, _) =
+                    run_with(&mut *session, "select 1 from dual", Limits::default()).await;
+                match result {
+                    Ok(_) => sleep(Duration::from_millis(20)).await,
+                    Err(error) => break error,
+                }
+            }
+        };
+        let error = timeout(Duration::from_secs(60), ends).await.unwrap();
         assert_eq!(error.kind, ErrorKind::Lost, "{error:?}");
         assert!(session.is_lost());
     })

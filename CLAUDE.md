@@ -24,7 +24,7 @@ Every worktree builds into its own `target` folder. Leave `CARGO_TARGET_DIR` uns
 
 ## Shared with others
 
-- Give every engine you start, in tests and by hand, its own `QUERENT_STATE_DIR` and `QUERENT_CONFIG_DIR` in a temporary folder. Otherwise all worktrees, and the user, share one engine. Keep these paths short: a socket path has at most 104 bytes on macOS.
+- Give every engine you start, in tests and by hand, its own `QUERENT_STATE_DIR`, `QUERENT_CONFIG_DIR` and `QUERENT_SSH_KEY` in a temporary folder. Otherwise all worktrees, and the user, share one engine, and it opens the user's own SSH key. Keep these paths short: a socket path has at most 104 bytes on macOS.
 - Docker also holds containers, images and volumes of other projects. Touch only those of the compose project `querent`, and never prune.
 - Stop the programs you started, by process id. Never kill by name.
 - Nothing may open a window on the user's screen or make macOS ask for a password or for access. That rules out debuggers and profilers such as `lldb`, `sample` and `leaks` on the Mac; use them in the virtual machine.

@@ -36,6 +36,9 @@ docker exec "$name" sed -i 's/DISABLE_OOB=ON/DISABLE_OOB=OFF/' "$settings"
 
 export QUERENT_TEST_ORACLE_PORT=1521 QUERENT_TEST_URGENT=1
 cargo test --locked --quiet -p querent-oracle -- --include-ignored
+# By itself, because it changes what every login on the server may do.
+QUERENT_TEST_ALONE=1 cargo test --locked --quiet -p querent-oracle --test read_only -- \
+    --include-ignored a_right_that_everybody_has
 QUERENT_STRESS=300 cargo test --locked --quiet -p querent-oracle --test anything -- --nocapture
 QUERENT_STRESS=1 cargo test --locked --quiet -p querent-oracle --test describing -- --include-ignored
 echo "All tests of the Oracle driver passed."
