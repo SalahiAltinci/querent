@@ -14,6 +14,12 @@ const FULL: usize = 0xff_ffff;
 /// More than a server sends by default in one value (`max_allowed_packet`), and little enough
 /// that nobody can use up the memory with a single one.
 const LARGEST: usize = 256 * 1024 * 1024;
+/// For what is small by its nature: the greeting, the sign-in, the description of a column.
+pub const SMALL: usize = 64 * 1024;
+/// A longer row is taken apart while it arrives.
+pub const LONG_ROW: usize = 32 * 1024 * 1024;
+/// All rows that a query of the driver may answer with, which are kept.
+const MOST_OF_A_QUERY: usize = 128 * 1024 * 1024;
 
 pub const QUIT: u8 = 0x01;
 pub const INIT_DB: u8 = 0x02;
@@ -36,10 +42,29 @@ pub struct Wire {
     pub changed: bool,
     /// The connection is unusable.
     pub lost: bool,
+    /// No packet may be longer. Small until the sign-in is over.
+    largest: usize,
     pub mariadb: bool,
     /// As in `8.4.1`, without what MariaDB puts around it.
     pub version: String,
     pub connection_id: u32,
+}
+
+/// A row as it arrives.
+pub struct RowPacket {
+    pub data: Vec<u8>,
+    /// Where `value_of` is.
+    at: usize,
+    /// The rest hasn't been read.
+    pub more: bool,
+}
+
+/// A value of a long row.
+pub struct LongValue {
+    pub start: Vec<u8>,
+    /// In bytes.
+    pub length: u64,
+    pub characters: u64,
 }
 
 /// The answer to a command that has no rows.
@@ -60,6 +85,7 @@ impl Wire {
             status: 0,
             changed: false,
             lost: false,
+            largest: SMALL,
             mariadb: false,
             version: String::new(),
             connection_id: 0,
@@ -95,39 +121,144 @@ impl Wire {
         )
     }
 
+    pub fn signed_in(&mut self) {
+        self.largest = LARGEST;
+    }
+
     pub async fn read(&mut self) -> Result<Vec<u8>, Error> {
+        self.read_up_to(self.largest).await
+    }
+
+    /// A packet that has no reason to be long.
+    pub async fn read_small(&mut self) -> Result<Vec<u8>, Error> {
+        self.read_up_to(SMALL).await
+    }
+
+    async fn read_up_to(&mut self, largest: usize) -> Result<Vec<u8>, Error> {
         let mut packet = Vec::new();
-        loop {
-            let mut header = [0; 4];
-            if let Err(error) = self.stream.read_exact(&mut header).await {
-                return Err(self.broken(&error));
-            }
-            let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
-            self.sequence = header[3].wrapping_add(1);
-            if packet.len() + length > LARGEST {
-                self.lost = true;
-                return Err(Error::new(
-                    ErrorKind::Lost,
-                    "the server has sent a row of more than 256 MB, so its connection was given up",
-                ));
-            }
-            // Grows with what arrives, not with what the header promises.
-            let read = (&mut self.stream)
-                .take(length as u64)
-                .read_to_end(&mut packet)
-                .await;
-            match read {
-                Ok(read) if read == length => {}
-                Ok(_) => {
-                    let end = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                    return Err(self.broken(&end));
-                }
-                Err(error) => return Err(self.broken(&error)),
-            }
-            if length < FULL {
-                return Ok(packet);
-            }
+        while self.read_part(&mut packet, largest).await? {}
+        Ok(packet)
+    }
+
+    /// Adds one part of a packet, and says whether another one follows.
+    async fn read_part(&mut self, packet: &mut Vec<u8>, largest: usize) -> Result<bool, Error> {
+        let mut header = [0; 4];
+        if let Err(error) = self.stream.read_exact(&mut header).await {
+            return Err(self.broken(&error));
         }
+        let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        self.sequence = header[3].wrapping_add(1);
+        if packet.len() + length > largest {
+            return Err(self.too_much(largest));
+        }
+        // Grows with what arrives, not with what the header promises.
+        let read = (&mut self.stream)
+            .take(length as u64)
+            .read_to_end(packet)
+            .await;
+        match read {
+            Ok(read) if read == length => Ok(length == FULL),
+            Ok(_) => {
+                let end = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                Err(self.broken(&end))
+            }
+            Err(error) => Err(self.broken(&error)),
+        }
+    }
+
+    fn too_much(&mut self, largest: usize) -> Error {
+        self.lost = true;
+        Error::new(
+            ErrorKind::Lost,
+            format!(
+                "the server has sent more than {} KB at once, so its connection was given up",
+                largest / 1024
+            ),
+        )
+    }
+
+    /// The next row of a result, or what ends it. Of a very long one only the beginning, and
+    /// then `more` says that the rest has to be read with `value_of` or `skip_row`.
+    pub async fn read_row(&mut self) -> Result<RowPacket, Error> {
+        let mut data = Vec::new();
+        let mut more = true;
+        while more && data.len() <= LONG_ROW {
+            more = self.read_part(&mut data, usize::MAX).await?;
+        }
+        Ok(RowPacket { data, at: 0, more })
+    }
+
+    /// Reads a long row to its end and drops it.
+    pub async fn skip_row(&mut self, row: &mut RowPacket) -> Result<(), Error> {
+        while row.more {
+            row.data.clear();
+            row.at = 0;
+            row.more = self.read_part(&mut row.data, usize::MAX).await?;
+        }
+        Ok(())
+    }
+
+    /// The next value of a long row, of which at most `keep` bytes stay.
+    pub async fn value_of(
+        &mut self,
+        row: &mut RowPacket,
+        keep: usize,
+    ) -> Result<Option<LongValue>, Error> {
+        let mut head = Vec::new();
+        self.take(row, 1, 1, &mut head).await?;
+        let length = match head[0] {
+            0xfb => return Ok(None),
+            first @ 0..=0xfa => u64::from(first),
+            first @ (0xfc..=0xfe) => {
+                let size = match first {
+                    0xfc => 2,
+                    0xfd => 3,
+                    _ => 8,
+                };
+                let mut bytes = Vec::new();
+                self.take(row, size, 8, &mut bytes).await?;
+                bytes.resize(8, 0);
+                u64::from_le_bytes(bytes.try_into().unwrap_or_default())
+            }
+            _ => return Err(self.garbage()),
+        };
+        let mut value = LongValue {
+            start: Vec::new(),
+            length,
+            characters: 0,
+        };
+        value.characters = self.take(row, length, keep, &mut value.start).await?;
+        Ok(Some(value))
+    }
+
+    /// Goes over `length` bytes of a long row, and counts the characters of UTF-8 in them.
+    async fn take(
+        &mut self,
+        row: &mut RowPacket,
+        length: u64,
+        keep: usize,
+        into: &mut Vec<u8>,
+    ) -> Result<u64, Error> {
+        let mut left = length;
+        let mut characters = 0;
+        while left > 0 {
+            if row.at == row.data.len() {
+                if !row.more {
+                    return Err(self.garbage());
+                }
+                row.data.clear();
+                row.at = 0;
+                row.more = self.read_part(&mut row.data, usize::MAX).await?;
+                continue;
+            }
+            let here = (row.data.len() - row.at).min(usize::try_from(left).unwrap_or(usize::MAX));
+            let bytes = &row.data[row.at..row.at + here];
+            characters += bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count() as u64;
+            into.extend_from_slice(&bytes[..here.min(keep - into.len())]);
+            row.at += here;
+            left -= here as u64;
+        }
+        Ok(characters)
     }
 
     pub async fn write(&mut self, payload: &[u8]) -> Result<(), Error> {
@@ -228,11 +359,14 @@ impl Wire {
             return Err(self.garbage());
         };
         for _ in 0..columns {
-            self.read().await?;
+            self.read_small().await?;
         }
         let mut rows = Vec::new();
+        let mut left = MOST_OF_A_QUERY;
         loop {
-            let packet = self.read().await?;
+            let packet = self.read_up_to(left.min(self.largest)).await?;
+            // Also what a row costs apart from its text.
+            left = left.saturating_sub(packet.len() + 32 * columns as usize);
             match packet.first() {
                 Some(0xff) => return Err(server_error(&packet)),
                 Some(0xfe) if packet.len() < FULL => {
@@ -330,5 +464,60 @@ impl<'a> Reader<'a> {
             return Some(None);
         }
         self.string().map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connection to a server that sends these packets.
+    fn server(packets: Vec<Vec<u8>>) -> Wire {
+        let (driver, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            for (number, packet) in packets.iter().enumerate() {
+                let length = (packet.len() as u32).to_le_bytes();
+                let header = [length[0], length[1], length[2], number as u8];
+                if server.write_all(&header).await.is_err()
+                    || server.write_all(packet).await.is_err()
+                {
+                    return;
+                }
+            }
+            // What the driver says is read, so that it is never stuck.
+            let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+        });
+        Wire::new(Box::new(driver))
+    }
+
+    #[tokio::test]
+    async fn little_is_read_before_the_sign_in_is_over() {
+        let mut wire = server(vec![vec![0; SMALL + 1]]);
+        assert_eq!(wire.read().await.unwrap_err().kind, ErrorKind::Lost);
+        assert!(wire.lost);
+        let mut wire = server(vec![vec![0; SMALL + 1]]);
+        wire.signed_in();
+        assert_eq!(wire.read().await.unwrap().len(), SMALL + 1);
+    }
+
+    #[tokio::test]
+    async fn the_description_of_a_column_is_small() {
+        let mut wire = server(vec![vec![1], vec![0; SMALL + 1]]);
+        wire.signed_in();
+        let error = wire.query("select 1").await.unwrap_err();
+        assert!(error.message.contains("more than 64 KB"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn the_rows_of_a_query_of_the_driver_have_a_limit_together() {
+        let mut row = vec![0xfd, 0, 0, 0xf0];
+        row.resize(4 + 0xf0_0000, b'x');
+        let mut packets = vec![vec![1], vec![0]];
+        packets.extend(std::iter::repeat_n(row, 10));
+        let mut wire = server(packets);
+        wire.signed_in();
+        let error = wire.query("select 1").await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Lost, "{error:?}");
+        assert!(error.message.contains("at once"), "{error:?}");
     }
 }

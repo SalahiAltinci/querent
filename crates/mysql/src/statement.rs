@@ -2,7 +2,7 @@
 
 use std::{pin::pin, sync::atomic::Ordering, time::Duration};
 
-use querent_core::{Column, Error, ErrorKind, Limits, Output, Row, Summary};
+use querent_core::{Cell, Column, Error, ErrorKind, Limits, Output, Row, Summary};
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep_until},
@@ -12,7 +12,7 @@ use crate::{
     connect::Canceler,
     error::{INTERRUPTED, TOO_LONG, locate, server_error},
     value::{Field, field},
-    wire::{MORE_RESULTS, QUERY, Reader, Wire},
+    wire::{LONG_ROW, LongValue, MORE_RESULTS, QUERY, Reader, RowPacket, Wire},
     words::first_word,
 };
 
@@ -100,7 +100,7 @@ async fn columns(wire: &mut Wire, first: &[u8]) -> Result<Vec<Field>, Error> {
     };
     let mut fields = Vec::new();
     for _ in 0..count {
-        let packet = wire.read().await?;
+        let packet = wire.read_small().await?;
         fields.push(field(&packet).ok_or_else(|| wire.garbage())?);
     }
     Ok(fields)
@@ -132,9 +132,9 @@ async fn rows(
     let mut over_since: Option<Instant> = None;
     let mut batch_since = Instant::now();
     loop {
-        let packet = {
+        let mut incoming = {
             // Kept while other things happen, because half of a packet can't be read again.
-            let mut read = pin!(wire.read());
+            let mut read = pin!(wire.read_row());
             loop {
                 let stop_at = over_since
                     .filter(|_| may_stop && !asked)
@@ -162,8 +162,9 @@ async fn rows(
                 }
             }
         };
+        let packet = &incoming.data;
         if packet.first() == Some(&0xff) {
-            let error = server_error(&packet);
+            let error = server_error(packet);
             let ours = error
                 .code
                 .as_deref()
@@ -181,18 +182,23 @@ async fn rows(
             }
             return Err(error);
         }
-        if is_end(&packet) {
-            let done = wire.ok(&packet)?;
+        if is_end(packet) {
+            let done = wire.ok(packet)?;
             ran.warnings = ran.warnings.max(done.warnings);
             break;
         }
         if count < limits.rows && !closed {
-            let mut reader = Reader::new(&packet);
-            let mut row = Vec::with_capacity(fields.len());
-            for field in fields {
-                let value = reader.value().ok_or_else(|| wire.garbage())?;
-                row.push(field.cell(value, limits.cell, &mut ran.garbled));
-            }
+            let row = if incoming.more {
+                long_row(wire, &mut incoming, fields, limits, &mut ran.garbled).await?
+            } else {
+                let mut reader = Reader::new(packet);
+                let mut row = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let value = reader.value().ok_or_else(|| wire.garbage())?;
+                    row.push(field.cell(value, limits.cell, &mut ran.garbled));
+                }
+                row
+            };
             bytes += row
                 .iter()
                 .map(|cell| cell.as_str().map_or(1, str::len))
@@ -212,9 +218,11 @@ async fn rows(
             continue;
         }
         ran.summary.truncated = true;
+        let length = packet.len();
+        wire.skip_row(&mut incoming).await?;
         if may_stop && !asked {
             let since = *over_since.get_or_insert_with(Instant::now);
-            extra = (extra.0 + 1, extra.1 + packet.len());
+            extra = (extra.0 + 1, extra.1 + length);
             // The timer above doesn't get its turn while rows keep coming.
             if extra.0 > EXTRA_ROWS || extra.1 > EXTRA_BYTES || since.elapsed() >= EXTRA_TIME {
                 asked = true;
@@ -228,15 +236,75 @@ async fn rows(
     Ok(())
 }
 
+/// A row of more than `LONG_ROW`, of which only the beginnings of the values are kept.
+async fn long_row(
+    wire: &mut Wire,
+    incoming: &mut RowPacket,
+    fields: &[Field],
+    limits: Limits,
+    garbled: &mut bool,
+) -> Result<Row, Error> {
+    // Enough for the characters that are shown, and all values together not too much.
+    let keep = limits
+        .cell
+        .saturating_mul(4)
+        .saturating_add(4)
+        .min(LONG_ROW / fields.len().max(1));
+    let mut row = Vec::with_capacity(fields.len());
+    for field in fields {
+        let value = wire.value_of(incoming, keep).await?;
+        row.push(match value {
+            Some(value) => cut(field, value, limits.cell, garbled),
+            None => Cell::Null,
+        });
+    }
+    wire.skip_row(incoming).await?;
+    Ok(row)
+}
+
+fn cut(field: &Field, value: LongValue, limit: usize, garbled: &mut bool) -> Cell {
+    let LongValue {
+        mut start,
+        length,
+        characters,
+    } = value;
+    let whole = start.len() as u64 == length;
+    if !whole && !field.hex {
+        // The end of what was kept can be a part of a character.
+        if let Err(error) = std::str::from_utf8(&start)
+            && error.error_len().is_none()
+        {
+            start.truncate(error.valid_up_to());
+        }
+    }
+    let cell = field.cell(Some(&start), limit, garbled);
+    if whole {
+        return cell;
+    }
+    let shown = cell.as_str().unwrap_or_default().to_owned();
+    let length = if field.hex {
+        2 + 2 * length
+    } else {
+        characters
+    };
+    Cell::Cut {
+        start: shown,
+        length: usize::try_from(length).unwrap_or(usize::MAX),
+    }
+}
+
 /// Only the first result is shown.
 async fn skip_rows(wire: &mut Wire, ran: &mut Ran) -> Result<(), Error> {
     loop {
-        let packet = wire.read().await?;
+        let mut incoming = wire.read_row().await?;
+        let packet = &incoming.data;
         if packet.first() == Some(&0xff) {
-            return Err(server_error(&packet));
+            return Err(server_error(packet));
         }
-        if is_end(&packet) {
-            let done = wire.ok(&packet)?;
+        if !is_end(packet) {
+            wire.skip_row(&mut incoming).await?;
+        } else {
+            let done = wire.ok(packet)?;
             ran.warnings = ran.warnings.max(done.warnings);
             return Ok(());
         }

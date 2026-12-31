@@ -15,7 +15,7 @@ use std::{
 };
 
 use common::*;
-use querent_core::{Limits, Profile, Purpose, Session, TransactionState};
+use querent_core::{Cell, Limits, Profile, Purpose, Session, TransactionState};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -136,4 +136,34 @@ async fn a_kill_without_an_answer_costs_the_connection_and_runs_nothing() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// More than 256 MB, which uses up memory on both sides.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_row_of_300_mb_costs_neither_the_session_nor_its_transaction() {
+    if std::env::var_os("QUERENT_STRESS").is_none() {
+        return;
+    }
+    let mut session = admin().await;
+    run(&mut *session, "begin").await;
+    let value = "repeat('x', 60000000)";
+    let sql = format!("select {value}, {value}, {value}, {value}, {value}, 'after'");
+    let (_, ran) = run(&mut *session, &sql).await;
+    assert!(matches!(
+        &ran.rows[0][4],
+        Cell::Cut {
+            length: 60_000_000,
+            ..
+        }
+    ));
+    assert_eq!(ran.rows[0][5].as_str(), Some("after"));
+    // Also when it is past the limit of rows.
+    let limits = Limits {
+        rows: 0,
+        ..Limits::default()
+    };
+    run_with(&mut *session, &sql, limits).await.0.unwrap();
+    assert!(!session.is_lost());
+    assert_eq!(session.transaction(), TransactionState::Open);
 }

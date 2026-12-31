@@ -472,6 +472,7 @@ async fn sign_in(
     }
     wire.write(&response).await?;
     authenticate(&mut wire, password, plugin, safe).await?;
+    wire.signed_in();
     // The server converts all texts to this, whatever the tables use.
     wire.execute("set names utf8mb4").await?;
     Ok((wire, encrypted))

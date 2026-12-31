@@ -18,7 +18,7 @@ const SET: u16 = 2048;
 pub struct Field {
     pub column: Column,
     /// Shown as hexadecimal digits, as `mysql --binary-as-hex` does.
-    hex: bool,
+    pub hex: bool,
 }
 
 pub fn field(packet: &[u8]) -> Option<Field> {

@@ -220,6 +220,7 @@ So the login of agents should only be able to read. That also keeps them away fr
 `crates/mysql` serves both, for MySQL 8 and MariaDB 10.4 or later. The kind is `mysql` for both.
 
 - The driver speaks the protocol itself. `mysql_async` always tells the server that a text may hold several statements and that it may ask for files of this computer. The driver says neither, so the server refuses a second statement, and a server that asks for a file all the same gets nothing and loses the connection. `call` needs the flag for several results. Only the first one is shown, with a notice about the others.
+- What a server sends is limited: the greeting, the sign-in and the description of a column to 64 KB, the answer to a query of the driver to 128 MB. A row of a statement over 32 MB is taken apart while it arrives, and only the beginnings of its values are kept, so it is cut like any long value.
 - Values are the text that the server sends, which is what `mysql` prints. Columns of bytes, `bit` and geometry are hexadecimal, as with `mysql --binary-as-hex`.
 - A MySQL database is a schema. `database` of the profile may be left out. A `host` that begins with `/` is a Unix socket; `localhost` is TCP, unlike in `mysql`.
 - `prefer`, `require`, `verify-ca` and `verify-full` mean what they mean for PostgreSQL, checked by the same code. The certificate that MySQL makes for itself names no host, so it passes `verify-ca` with its `ca-file` and not `verify-full`.

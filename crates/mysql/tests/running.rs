@@ -652,3 +652,31 @@ async fn a_read_ends_at_the_limit_also_when_further_rows_come_slowly() {
     })
     .await;
 }
+
+/// A row of this size is taken apart while it arrives.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_very_long_row_is_cut_like_any_long_value() {
+    in_database(async |s, _| {
+        run(s, "begin").await;
+        // Each value is below what a server allows for one.
+        let value = "repeat('é', 6000000)";
+        let sql = format!(
+            "select 1 as a, {value} as b, null as c, 'after' as d, {value} as e, {value} as f \
+             union all select 2, 'short', 3, 'g', x'00', 'h'"
+        );
+        let (_, ran) = run(s, &sql).await;
+        let Cell::Cut { start, length } = &ran.rows[0][1] else {
+            panic!("{:?}", ran.rows[0][1]);
+        };
+        assert_eq!(start.chars().count(), Limits::default().cell);
+        assert!(start.chars().all(|c| c == 'é'));
+        assert_eq!(*length, 6_000_000);
+        assert_eq!(ran.rows[0][2], Cell::Null);
+        assert_eq!(ran.rows[0][3].as_str(), Some("after"));
+        assert_eq!(ran.rows[1][1].as_str(), Some("short"));
+        assert!(ran.notices.is_empty(), "{:?}", ran.notices);
+        assert_eq!(s.transaction(), TransactionState::Open);
+    })
+    .await;
+}
