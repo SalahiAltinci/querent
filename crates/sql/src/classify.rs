@@ -109,12 +109,12 @@ fn has_hidden_call(text: &str) -> bool {
     }
     let resolver = Resolver::new(&parsed, None, Dialect::Oracle);
     // Whether a source could have the column. Tables can have any.
-    let has = |scope: usize, number: usize, name: &Name| {
+    let has = |scope: usize, number: usize, name: &Name, rare: bool| {
         if is_dual(&parsed.scopes[scope].sources[number].from) {
             return name.key == "DUMMY";
         }
         let columns = resolver.columns(scope, number);
-        !columns.is_known() || columns.find(&name.key).is_some()
+        (!rare && !columns.is_known()) || columns.find(&name.key).is_some()
     };
     let hidden = parsed.columns.iter().any(|column| {
         const HARMLESS: [&str; 3] = ["DBTIMEZONE", "SESSIONTIMEZONE", "UID"];
@@ -128,7 +128,7 @@ fn has_hidden_call(text: &str) -> bool {
                             .filter(|number| {
                                 scope != column.scope || column.visible.contains(number)
                             })
-                            .any(|number| has(scope, number, name))
+                            .any(|number| has(scope, number, name, column.rare))
                     });
                 !is_column
             }
@@ -140,7 +140,8 @@ fn has_hidden_call(text: &str) -> bool {
                     resolver
                         .source(column.scope, None, qualifier)
                         .is_some_and(|(scope, number)| {
-                            resolver.is_hidden(&path[at + 1]) || has(scope, number, &path[at + 1])
+                            resolver.is_hidden(&path[at + 1])
+                                || has(scope, number, &path[at + 1], false)
                         })
                 }),
         }
@@ -1269,6 +1270,9 @@ mod tests {
                 "select x.a from t, xmltable('/a' passing t.doc columns a varchar2(10) path '.', \
                  n for ordinality) x",
                 "select t.a from t, table(t.items) i",
+                "select t.a from t cross join table(t.items) i",
+                "with q as (select a, items from t) select a from q, table(items)",
+                "select a from t offset 5 rows fetch next :n rows only",
                 "select a from t as of scn 100 x where x.a = 1",
                 "select a from t as of timestamp (systimestamp - interval '10' minute)",
                 "select a from t versions between scn minvalue and maxvalue",
@@ -1339,6 +1343,26 @@ mod tests {
                 // Names that the parser has to look for, or that it steps over.
                 "select a from table(pkg.wipe)",
                 "select a from table(wipe)",
+                // A table could have the column, but where such a thing is usual, it isn't one.
+                "select a from t cross join table(wipe)",
+                "select a from t, table(wipe)",
+                "select a from t left join table((wipe)) x on 1 = 1",
+                "select a from (t cross join table(wipe))",
+                "select a from t cross apply table(wipe)",
+                "select a from t cross apply (select b from table(wipe))",
+                "select a from t, lateral (select b from table(wipe))",
+                "select (select count(*) from table(wipe)) from t",
+                "select a from t, table(cast(wipe as numbers))",
+                "select a from t, json_table(wipe, '$' columns (b number path '$')) x",
+                "select a from t, xmltable('a' passing wipe columns b number path 'a') x",
+                "select a from t, u as of scn wipe",
+                "select a from t, u versions between scn wipe and maxvalue",
+                "select a from t, u sample (wipe)",
+                "select a from t, u partition for (wipe)",
+                "select a from t fetch first wipe rows only",
+                "select a from t offset wipe rows",
+                "select a from external ((a number) type oracle_loader default directory d \
+                 location ('f'))",
                 "select a from t cross apply table(pkg.wipe)",
                 "select x.a from json_table(pkg.wipe, '$' columns (a number path 'a')) x",
                 "select x.a from t, json_table(t.a, '$' columns (a number default wipe on error)) x",
