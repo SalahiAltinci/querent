@@ -260,14 +260,15 @@ async fn open(target: &Target) -> Result<Connection, Error> {
 /// old.
 async fn sign_in(connection: &mut Connection, target: &Target) -> Result<Value, Error> {
     let password = target.password.as_ref().map(Secret::expose);
-    let user = target.user.as_deref().unwrap_or("default");
-    let hello = match password {
-        Some(password) => {
-            connection
-                .ask(&["HELLO", "3", "AUTH", user, password])
-                .await
+    // A user without a password still signs in as that user, never as `default`. The server
+    // takes any password for a user that needs none.
+    let hello = match (&target.user, password) {
+        (None, None) => connection.ask(&["HELLO", "3"]).await,
+        (user, password) => {
+            let user = user.as_deref().unwrap_or("default");
+            let auth = ["HELLO", "3", "AUTH", user, password.unwrap_or_default()];
+            connection.ask(&auth).await
         }
-        None => connection.ask(&["HELLO", "3"]).await,
     };
     let refused = |mut error: Error| {
         if matches!(error.kind, ErrorKind::Statement) {
@@ -278,17 +279,15 @@ async fn sign_in(connection: &mut Connection, target: &Target) -> Result<Value, 
     match hello {
         Ok(value) => Ok(value),
         Err(error) if error.message.contains("unknown command") => {
-            match (password, &target.user) {
-                (Some(password), Some(user)) => {
-                    connection
-                        .ask(&["AUTH", user, password])
-                        .await
-                        .map_err(refused)?;
+            match (&target.user, password) {
+                (Some(user), password) => {
+                    let auth = ["AUTH", user, password.unwrap_or_default()];
+                    connection.ask(&auth).await.map_err(refused)?;
                 }
-                (Some(password), None) => {
+                (None, Some(password)) => {
                     connection.ask(&["AUTH", password]).await.map_err(refused)?;
                 }
-                (None, _) => {}
+                (None, None) => {}
             }
             connection.ask(&["PING"]).await.map(|_| Value::Null)
         }

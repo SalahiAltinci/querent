@@ -242,6 +242,7 @@ What an agent can still do:
 
 ### Redis
 
+- The session signs in as the user that the profile names, also without a password, which works where the server needs none. It never signs in as `default` in that user's place.
 - The driver speaks the protocol itself (version 3, or 2 with servers before 6). So it keeps only the beginning of a long string and handles one element of a long list at a time, whatever the size of an answer.
 - A statement is one command on one line, with the quotes and escapes of `redis-cli`. Lines that begin with `#` are comments. A semicolon is part of an argument. The arguments go to the server one by one, so a text can't hide a second command.
 - An answer becomes a table: one column, or two for hashes, sorted sets with scores and other pairs. A `scan` shows what it found and says the next cursor in a notice. Lists inside of lists are written like `["a", [1, null]]`. What isn't plain text is shown in quotes with escapes, as `redis-cli` does.

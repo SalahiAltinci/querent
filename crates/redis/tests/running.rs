@@ -5,7 +5,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{connect, profile, refusal, run, run_with, user, value, with_keys};
+use common::{connect, profile, refusal, run, run_with, user, value, with_keys, with_login};
 use querent_core::{
     Access, Cell, ErrorKind, Limits, Purpose, Secret, Session, TransactionState, ValueKind,
 };
@@ -256,6 +256,28 @@ async fn a_read_only_connection_of_the_user_writes_nothing() {
             assert_eq!(error.kind, ErrorKind::ReadOnly, "{write}");
         }
         assert_eq!(value(s, &format!("get {p}:a")).await, "1");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_user_without_a_password_is_not_replaced_by_the_default_user() {
+    // `nopass` makes a user that needs none.
+    with_login("nopass +select +acl|whoami", async |_, login| {
+        let mut profile = profile();
+        profile.user = Some(login.user.clone());
+        profile.password = None;
+        let mut session = connect(&profile, Purpose::User).await.unwrap();
+        assert_eq!(value(&mut *session, "acl whoami").await, login.user);
+    })
+    .await;
+    with_login("+select +acl|whoami", async |_, login| {
+        let mut profile = profile();
+        profile.user = Some(login.user);
+        profile.password = None;
+        let refused = connect(&profile, Purpose::User).await.err().unwrap();
+        assert_eq!(refused.kind, ErrorKind::Authentication, "{refused:?}");
     })
     .await;
 }
