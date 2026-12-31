@@ -1058,6 +1058,11 @@ mod tests {
         assert!(!Files::Only("/nowhere".into()).may_use_agent(&socket));
         assert!(!Files::None.may_use_agent(&socket));
         drop(listener);
-        assert!(!files.may_use_agent(&socket));
+        // A program that another test starts at this moment can still hold a copy of it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while files.may_use_agent(&socket) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
