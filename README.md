@@ -28,7 +28,7 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 6. Neovim plugin
 7. Oracle
 8. MySQL, SQLite and Redis
-9. SSH tunnels, and use from servers. Done for PostgreSQL.
+9. SSH tunnels, and use from servers. Done.
 10. Query plans, comparing schemas, import and export
 11. Packages to install
 

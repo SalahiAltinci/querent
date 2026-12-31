@@ -94,7 +94,8 @@ impl Error {
     pub fn while_connected(mut self) -> Self {
         if matches!(
             self.kind,
-            ErrorKind::Unreachable
+            ErrorKind::Tunnel
+                | ErrorKind::Unreachable
                 | ErrorKind::Authentication
                 | ErrorKind::Tls
                 | ErrorKind::NoDatabase
