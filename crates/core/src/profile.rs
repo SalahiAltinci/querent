@@ -36,6 +36,12 @@ pub struct Profile {
     /// Another user for agents, so that the database can limit them too.
     pub agent_login: Option<Login>,
     pub ssh: Option<SshTunnel>,
+    /// The Unix socket at which the server answers, behind the tunnel that the engine has made for
+    /// `ssh`. It is never in a file. A driver connects to it instead of to `host` and `port`, and
+    /// does everything else as if it had connected to them: it uses TLS as `tls` says and checks
+    /// certificates against `host`. A driver refuses a profile with `ssh` and without this.
+    #[serde(skip)]
+    pub tunnel_socket: Option<PathBuf>,
     /// Settings that only one driver knows. Some of them can be secrets, such as `sslpassword`,
     /// so only their names may be shown.
     #[serde(default)]
@@ -53,7 +59,7 @@ pub struct Login {
 }
 
 /// A machine to go through on the way to the database.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SshTunnel {
     pub host: String,
@@ -105,6 +111,89 @@ pub enum AgentAccess {
     Rows,
 }
 
+impl Profile {
+    /// Whether the way to the database leads through another machine than in `old`. A host such as
+    /// `localhost` is then another one too.
+    pub fn goes_another_way_than(&self, old: &Self) -> bool {
+        let server = |profile: &Self| {
+            let ssh = profile.ssh.as_ref()?;
+            Some((ssh.host.clone(), ssh.port.unwrap_or(22)))
+        };
+        server(self) != server(old)
+    }
+}
+
+impl SshTunnel {
+    /// Understands what people type after `ssh`: `me@server`, `server:2222` or `[::1]:2222` as the
+    /// host. A user or port that is named twice has to be the same.
+    pub fn take_apart(mut self) -> Result<Self, String> {
+        let text = self.host.strip_prefix("ssh://").unwrap_or(&self.host);
+        let (user, rest) = match text.rsplit_once('@') {
+            Some((user, rest)) => (Some(user.to_owned()), rest),
+            None => (None, text),
+        };
+        let (host, port) = match rest.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            Some((host, "")) => (host, None),
+            Some((host, port)) => (host, Some(port.strip_prefix(':').unwrap_or(""))),
+            // More than one colon is an address of IPv6.
+            None => match rest.split_once(':') {
+                Some((host, port)) if !port.contains(':') => (host, Some(port)),
+                _ => (rest, None),
+            },
+        };
+        let port = port
+            .map(|port| match port.parse::<u16>() {
+                Ok(port @ 1..) => Ok(port),
+                _ => Err("the port of an SSH server is a number from 1 to 65535".to_owned()),
+            })
+            .transpose()?;
+        let host = host.to_owned();
+        if port.is_some() && self.port.is_some() && port != self.port {
+            return Err("`ssh.host` and `ssh.port` name different ports".to_owned());
+        }
+        if user.is_some() && self.user.is_some() && user != self.user {
+            return Err("`ssh.host` and `ssh.user` name different users".to_owned());
+        }
+        self.port = port.or(self.port);
+        self.user = user.or(self.user);
+        self.host = host;
+        self.check()?;
+        Ok(self)
+    }
+
+    /// These values become arguments of `ssh`, and through the user's configuration also parts of
+    /// a shell command, so they hold nothing that means something there.
+    pub fn check(&self) -> Result<(), String> {
+        let is_plain = |text: &str, more: &[char]| {
+            text.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || more.contains(&c))
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c) || more.contains(&c))
+        };
+        if !is_plain(&self.host, &[':']) {
+            return Err(
+                "`ssh.host` must be a host name, an address, or a name from `~/.ssh/config`"
+                    .to_owned(),
+            );
+        }
+        if self.port == Some(0) {
+            return Err("`ssh.port` is a number from 1 to 65535".to_owned());
+        }
+        if self
+            .user
+            .as_ref()
+            .is_some_and(|user| !is_plain(user, &['@', '+']))
+        {
+            return Err(
+                "`ssh.user` has a character that Querent doesn't pass on to ssh. `User` in \
+                 `~/.ssh/config` takes any"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl DatabaseKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -151,6 +240,7 @@ impl Profile {
             production: false,
             agent_login: None,
             ssh: None,
+            tunnel_socket: None,
             options: BTreeMap::new(),
         }
     }
@@ -172,6 +262,7 @@ impl Profile {
             production,
             agent_login,
             ssh,
+            tunnel_socket: _,
             options,
         } = self;
         ExposedProfile {
@@ -211,6 +302,7 @@ impl fmt::Debug for Profile {
             production,
             agent_login,
             ssh,
+            tunnel_socket,
             options,
         } = self;
         f.debug_struct("Profile")
@@ -227,6 +319,7 @@ impl fmt::Debug for Profile {
             .field("production", production)
             .field("agent_login", agent_login)
             .field("ssh", ssh)
+            .field("tunnel_socket", tunnel_socket)
             .field("options", &options.keys())
             .finish()
     }
@@ -388,6 +481,64 @@ sslpassword = "hunter4"
     }
 
     #[test]
+    fn an_ssh_server_can_be_no_option_and_no_command() {
+        let check = |host: &str, user: Option<&str>| {
+            let user = user.map(ToOwned::to_owned);
+            let host = host.to_owned();
+            SshTunnel {
+                host,
+                port: None,
+                user,
+            }
+            .check()
+        };
+        for host in [
+            "jump",
+            "jump.example.com",
+            "192.0.2.1",
+            "2001:db8::1",
+            "::1",
+            "a_b-c",
+        ] {
+            assert_eq!(check(host, Some("me.x-y_z")), Ok(()), "{host}");
+        }
+        for bad in [
+            "",
+            "-oProxyCommand=x",
+            "-l",
+            "a b",
+            "a@b",
+            "a;b",
+            "$(x)",
+            "`x`",
+            "a/b",
+            "a\nb",
+            "%h",
+            "a'b",
+            "a\\b",
+            "[::1]",
+            "ä",
+        ] {
+            assert!(check(bad, None).is_err(), "{bad}");
+            if !bad.contains('@') {
+                assert!(check("jump", Some(bad)).is_err(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_socket_of_a_tunnel_is_never_in_a_file() {
+        let mut profile: Profile = toml::from_str(FULL).unwrap();
+        profile.tunnel_socket = Some("/tmp/x".into());
+        let written = toml::to_string(&profile.expose()).unwrap();
+        assert!(!written.contains("/tmp/x"), "{written}");
+        for name in ["tunnel-socket", "tunnel_socket"] {
+            let text = format!("kind = \"demo\"\n{name} = \"/tmp/x\"");
+            assert!(toml::from_str::<Profile>(&text).is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn names_that_could_leave_the_folder_are_refused() {
         for good in ["shop", "9lives", "a.b_c-d"] {
             assert!(is_valid_name(good), "{good}");
@@ -395,5 +546,41 @@ sslpassword = "hunter4"
         for bad in ["", ".", "..", "../x", "a/b", "-x", "a b", "ä", "a\0"] {
             assert!(!is_valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_ssh_server_can_be_named_as_after_the_command() {
+        let server = |host: &str, port, user: Option<&str>| SshTunnel {
+            host: host.to_owned(),
+            port,
+            user: user.map(ToOwned::to_owned),
+        };
+        for (text, expected) in [
+            ("jump", server("jump", None, None)),
+            ("me@jump", server("jump", None, Some("me"))),
+            (
+                "me@corp@jump:2222",
+                server("jump", Some(2222), Some("me@corp")),
+            ),
+            ("ssh://jump:2222", server("jump", Some(2222), None)),
+            ("::1", server("::1", None, None)),
+            ("me@[::1]:22", server("::1", Some(22), Some("me"))),
+            ("[::1]", server("::1", None, None)),
+        ] {
+            assert_eq!(
+                server(text, None, None).take_apart(),
+                Ok(expected),
+                "{text}"
+            );
+        }
+        for text in [
+            "", "@jump", "me@", "jump:", "jump:0", "jump:x", "-x@jump", "me@-x", "[::1]22",
+        ] {
+            assert!(server(text, None, None).take_apart().is_err(), "{text}");
+        }
+        let apart = |port, user| server("me@jump:22", port, user).take_apart();
+        assert!(apart(Some(22), Some("me")).is_ok());
+        assert!(apart(Some(23), None).is_err());
+        assert!(apart(None, Some("you")).is_err());
     }
 }

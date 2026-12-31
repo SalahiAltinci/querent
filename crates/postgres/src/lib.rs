@@ -23,6 +23,10 @@ impl Driver for PostgresDriver {
         DatabaseKind::Postgres
     }
 
+    fn knows_tunnels(&self) -> bool {
+        true
+    }
+
     async fn connect(
         &self,
         profile: &Profile,

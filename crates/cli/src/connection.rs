@@ -5,6 +5,7 @@
 //! `list` and `test` ask the engine, because they are about what it can use.
 
 mod changes;
+mod login;
 mod questions;
 mod shown;
 
@@ -14,12 +15,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use querent_core::{Profile, ProfileStore, StoreError, paths};
+use querent_core::{Profile, ProfileStore, SshTunnel, StoreError, paths};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
-        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, Status,
-        TestAgentLogin,
+        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, SshLogin,
+        SshLoginDone, SshLoginDoneParams, SshLoginResult, Status, TestAgentLogin,
     },
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
@@ -94,12 +95,15 @@ enum Command {
     },
     /// Connect to the database and disconnect again, also with the login for AI agents
     Test { name: String },
+    /// Sign in at the SSH server of a connection, if it is new or wants a password, a passphrase or
+    /// a code. The connection to it then stays open for as long as it is used
+    Login { name: String },
 }
 
 pub fn run(args: Args) -> Result<(), Failure> {
     // These work on the files, where no rule holds back an agent. The others ask the engine.
     let own_work = match args.command {
-        Command::List | Command::Test { .. } => None,
+        Command::List | Command::Test { .. } | Command::Login { .. } => None,
         Command::Add { .. } => Some("add"),
         Command::Edit { .. } => Some("edit"),
         Command::Show { .. } => Some("show"),
@@ -124,6 +128,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
         Command::Share { name, key, yes } => share(&vault, &name, &key, yes),
         Command::Unshare { name, key } => unshare(&vault, &name, &key),
         Command::Test { name } => test(name),
+        Command::Login { name } => login(name),
     }
 }
 
@@ -282,6 +287,15 @@ fn replace(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
         note!("{origin}");
         return Err("nothing was changed. Say --yes if all of this is right".into());
     }
+    if !yes && !kept.is_empty() && content.profile.goes_another_way_than(&file.profile) {
+        return Err(format!(
+            "nothing was changed. Behind another SSH server is another machine, which would get \
+             the old secrets, because the text doesn't mention them: {}. Put new ones into the \
+             text, or say --yes to keep them",
+            kept.join(", ")
+        )
+        .into());
+    }
     let old = std::mem::replace(&mut file.profile, content.profile);
     if old == file.profile {
         out!("Nothing has changed.")?;
@@ -336,7 +350,23 @@ fn read_stdin(name: &str) -> Result<Content, Failure> {
     // The allocator wipes it.
     let mut text = Vec::new();
     io::stdin().read_to_end(&mut text)?;
-    let content = querent_vault::parse(&text)?;
+    let mut content = querent_vault::parse(&text)?;
+    // `questions::check` has a better answer for a text that nobody typed on purpose.
+    let has_control = |ssh: &SshTunnel| ssh.host.contains(char::is_control);
+    if let Some(ssh) = content.profile.ssh.take_if(|ssh| !has_control(ssh)) {
+        let apart = ssh.clone().take_apart()?;
+        if apart != ssh {
+            let port = apart.port.map(|port| format!(", port {port}"));
+            let user = apart.user.as_ref().map(|user| format!(", user `{user}`"));
+            note!(
+                "The SSH server is `{}`{}{}.",
+                apart.host,
+                port.unwrap_or_default(),
+                user.unwrap_or_default()
+            );
+        }
+        content.profile.ssh = Some(apart);
+    }
     if let Some(inside) = content.name.as_deref().filter(|inside| *inside != name) {
         return Err(format!("`name` is `{inside}` in this text, not `{name}`").into());
     }
@@ -472,6 +502,61 @@ fn test(name: String) -> Result<(), Failure> {
         if caller::sign().is_none() {
             test_agent_login(&client, name).await?;
         }
+        Ok(())
+    })?
+}
+
+/// `ssh` asks its questions itself, so no password goes through Querent.
+fn login(name: String) -> Result<(), Failure> {
+    caller::refuse_agents("connection login")?;
+    if !terminal::can_ask() {
+        return Err("run this in a terminal, ssh may have to ask you something".into());
+    }
+    // The engine says what to run, and that must not be one on another machine.
+    if client::is_elsewhere()? {
+        return Err(
+            "run this on the machine where the engine runs. With `QUERENT_SOCKET`, that \
+                    is another one"
+                .into(),
+        );
+    }
+    block_on(async {
+        let client = client::connect().await?;
+        let params = OpenParams { connection: name };
+        let SshLoginResult { server, command } =
+            client::request::<SshLogin>(&client, params).await?;
+        let Some(command) = command else {
+            out!("The connection to the SSH server `{server}` is open already.")?;
+            return Ok(());
+        };
+        // A program that the user's configuration names may need the real display.
+        let environment = command.environment.iter().filter(|(name, _)| {
+            name.as_str() != "DISPLAY" || std::env::var_os("DISPLAY").is_none_or(|it| it.is_empty())
+        });
+        // It goes on in the background once it is connected.
+        let mut program = std::process::Command::new(&command.program);
+        program
+            .args(&command.arguments)
+            .envs(environment)
+            .current_dir(&command.folder);
+        if !login::run(&mut program, &command.folder.join("log"))?.success() {
+            return Err(format!("there is no connection to the SSH server `{server}`").into());
+        }
+        let done = SshLoginDoneParams {
+            login: command.login,
+        };
+        let taken = async { client.request::<SshLoginDone>(done)?.await }.await;
+        if let Err(error) = taken {
+            // Nobody else knows of this `ssh` if the engine is gone.
+            if !matches!(error, ClientError::Rpc(_)) {
+                querent_engine::end_login(&command.folder);
+            }
+            return Err(error.into());
+        }
+        out!(
+            "Connected to the SSH server `{server}`. The connection stays open while a database is \
+             in use, and 30 minutes longer."
+        )?;
         Ok(())
     })?
 }
