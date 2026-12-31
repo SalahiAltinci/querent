@@ -46,6 +46,12 @@ vim.on_key(function(_, key)
   end
 end)
 
+--- Whether somebody has gone to an entry in the list of completion with the key before this one.
+local function has_chosen()
+  local arrows = vim.tbl_map(vim.keycode, { '<C-n>', '<C-p>', '<Down>', '<Up>' })
+  return vim.fn.pumvisible() == 1 and vim.list_contains(arrows, typed.last)
+end
+
 local BAR = '%{%v:lua.require\'querent.bar\'.sql()%}'
 
 local function file_of(buffer)
@@ -246,7 +252,9 @@ local function map(buffer)
         -- statement would run then. So a key that comes with others is a line break.
         local is_pasted = typed.at - typed.before < 10000000 or vim.fn.getchar(1) ~= 0
         if is_pasted then
-          vim.api.nvim_feedkeys('\n', 'ni', false)
+          -- With a list of completion open, a line break alone takes its first entry.
+          local close = vim.fn.pumvisible() == 0 and '' or has_chosen() and '<C-y>' or '<C-e>'
+          vim.api.nvim_feedkeys(vim.keycode(close) .. '\n', 'ni', false)
         else
           M.run_while_typing(buffer)
         end
@@ -629,9 +637,8 @@ end
 
 --- Runs the statement at the cursor and stays in insert mode.
 function M.run_while_typing(buffer)
-  local arrows = vim.tbl_map(vim.keycode, { '<C-n>', '<C-p>', '<Down>', '<Up>' })
-  if vim.fn.pumvisible() == 1 and vim.list_contains(arrows, typed.last) then
-    -- Somebody has chosen this entry, so it belongs to the text. First it, then the statement.
+  if has_chosen() then
+    -- This entry was chosen, so it belongs to the text. First it, then the statement.
     local run_it = '<C-y><Cmd>lua require(\'querent.buffers\').run_statement(%d)<CR>'
     vim.api.nvim_feedkeys(vim.keycode(run_it:format(buffer)), 'ni', false)
     return

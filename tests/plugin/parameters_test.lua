@@ -349,7 +349,13 @@ return {
       editor:keys('omers')
       editor:until_true('return vim.api.nvim_get_current_line() == "select * from customers"')
       editor:sees('relation "cust" does not exist')
+      -- The new word can have a list of its own. Without one, the old list goes and stays away.
+      editor:type('<Esc>Gccselect * from cust')
+      editor:until_true('return vim.fn.pumvisible() == 1')
+      vim.wait(50)
+      editor:keys('<C-j>')
       editor:until_true('return vim.fn.pumvisible() == 0')
+      equal(editor:lua('return vim.api.nvim_get_current_line()'), 'select * from cust')
     end,
   },
   {
@@ -414,6 +420,14 @@ return {
       editor:is_done()
       equal(editor:result().sql, line)
       equal(editor:lua('return vim.api.nvim_get_current_line()'), line)
+      -- What follows in the paste comes while the list is open. It takes nothing from there.
+      editor:type('<Esc>:%d<CR>iselect * from cust')
+      editor:until_true('return vim.fn.pumvisible() == 1')
+      vim.wait(50)
+      vim.fn.chansend(editor.job, '\nwhere id = 1')
+      editor:until_true('return vim.api.nvim_get_current_line():find("id = 1", 1, true) ~= nil')
+      equal(editor:lua('return vim.fn.getline(1)'), 'select * from cust')
+      equal(editor:lua('return vim.trim(vim.fn.getline(2))'), 'where id = 1')
     end,
   },
   {
