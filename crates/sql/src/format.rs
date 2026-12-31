@@ -57,7 +57,8 @@ pub struct Edit {
 pub struct Formatted {
     /// In the order of the text, and apart from each other.
     pub edits: Vec<Edit>,
-    /// The statements that stay as they are because they weren't understood.
+    /// The statements that should have been formatted and stay as they are: with a mistake,
+    /// not understood, or too long. Kinds that have no layout don't count.
     pub left: usize,
 }
 
@@ -85,7 +86,7 @@ pub fn format(
         Some(lines) => piece.body.start <= lines.end && piece.body.end > lines.start,
         None => true,
     };
-    let newline = line_end(text, dialect);
+    let newline = line_end(text);
     let style = Style {
         width: style.width.clamp(20, 1000),
         tab_size: style.tab_size.clamp(1, 16),
@@ -126,8 +127,10 @@ pub fn format(
             Some(at) => gap_text[at + 1..].chars().count(),
             None => gap_text.trim_start().chars().count(),
         };
-        let formatted = if delimiter || piece.body.len() > LONGEST_STATEMENT {
-            None
+        let formatted = if delimiter {
+            Err(Stays::NoRule)
+        } else if piece.body.len() > LONGEST_STATEMENT {
+            Err(Stays::Unclear)
         } else {
             let semicolon = text[piece.body.end..].starts_with(';');
             let width = style.width - usize::from(semicolon);
@@ -152,17 +155,18 @@ pub fn format(
                 GapStyle {
                     between: before.is_some() || at_start,
                     at_start: gap_start == 0,
-                    indented: formatted.is_some() && indented,
+                    indented: formatted.is_ok() && indented,
                     newline,
                 },
                 &mut result.edits,
             );
         }
         match formatted {
-            Some(new) => {
+            Ok(new) => {
                 token_edits(text, piece.body.clone(), &new, dialect, &mut result.edits);
             }
-            None => result.left += 1,
+            Err(Stays::Unclear) => result.left += 1,
+            Err(Stays::NoRule) => {}
         }
         before = Some(piece.body.end);
     }
@@ -206,32 +210,14 @@ fn merge_adjacent(edits: &mut Vec<Edit>) {
     *edits = merged;
 }
 
-/// How the lines of a text end: as in Windows when all of them do. What stands in quotes and
-/// comments doesn't count, because it stays whatever is chosen, and the choice has to be the same
-/// for the formatted text.
-fn line_end(text: &str, dialect: Dialect) -> &'static str {
-    let bytes = text.as_bytes();
-    if !text.contains("\r\n") {
-        return "\n";
+/// How the lines of a text end: as in Windows when all of them do. A simpler rule than what
+/// stands between the tokens, so that it doesn't change with what formatting does.
+fn line_end(text: &str) -> &'static str {
+    let ends = text.matches('\n').count();
+    match ends > 0 && ends == text.matches("\r\n").count() {
+        true => "\r\n",
+        false => "\n",
     }
-    let mut lexer = Lexer::new(text, 0, dialect);
-    let mut end = 0;
-    let mut windows = false;
-    loop {
-        let token = lexer.next();
-        let gap = end..token.map_or(bytes.len(), |token| token.start);
-        for at in gap.filter(|&at| bytes[at] == b'\n') {
-            if at == 0 || bytes[at - 1] != b'\r' {
-                return "\n";
-            }
-            windows = true;
-        }
-        match token {
-            Some(token) => end = token.end,
-            None => break,
-        }
-    }
-    if windows { "\r\n" } else { "\n" }
 }
 
 /// From the start of the first line of a range to the end of its last one. A range that ends at
@@ -515,21 +501,13 @@ fn gap_matters(text: &str, tokens: &[Token], at: usize, dialect: Dialect) -> boo
             // `count (*)` can call another function than `count(*)`.
             let word = text[one.start..one.end].to_ascii_lowercase();
             let named = at >= 2 && {
-                let before = &tokens[at - 2];
-                let before = text[before.start..before.end].to_ascii_lowercase();
-                matches!(
-                    before.as_str(),
-                    "into"
-                        | "table"
-                        | "exists"
-                        | "references"
-                        | "view"
-                        | "on"
-                        | ")"
-                        | "as"
-                        | "."
-                        | "by"
-                )
+                let part = |token: &Token| text[token.start..token.end].to_ascii_lowercase();
+                match part(&tokens[at - 2]).as_str() {
+                    "into" | "table" | "exists" | "references" | "view" | ")" | "as" | "." => true,
+                    "on" => part(&tokens[0]) == "create",
+                    "by" => matches!(word.as_str(), "range" | "list" | "hash"),
+                    _ => false,
+                }
             };
             matches!(one.kind, Kind::Word | Kind::Quoted) && !named && !takes_a_space(&word)
         }
@@ -768,7 +746,15 @@ fn tree(atoms: &[Atom]) -> Option<Vec<Node>> {
     open.is_empty().then_some(nodes)
 }
 
-/// The new text of one statement, or nothing when it has to stay.
+/// Why a statement stays as it is.
+enum Stays {
+    /// There is no layout for it: a procedure, a command, `grant` and so on.
+    NoRule,
+    /// It has a mistake, or isn't understood well enough to be changed safely.
+    Unclear,
+}
+
+/// The new text of one statement.
 fn statement(
     body: &str,
     dialect: Dialect,
@@ -776,35 +762,39 @@ fn statement(
     column: usize,
     style: &Style,
     newline: &str,
-) -> Option<String> {
+) -> Result<String, Stays> {
     let all = tokens(body, dialect);
+    if all.iter().any(|token| !token.closed) || !check(body, dialect, None).is_empty() {
+        return Err(Stays::Unclear);
+    }
     let foreign = all.iter().any(|token| {
         // Templates, commands of the client, procedures and substitutions.
         matches!(token.kind, Kind::Symbol(b'{' | b'}' | b'\\' | b';'))
             || dialect == Dialect::Oracle && token.is(b'&')
-            || !token.closed
     });
     let code: Vec<Token> = all.into_iter().filter(|t| !t.is_comment()).collect();
     let pattern = code.iter().any(|token| {
         // Its patterns have rules of their own.
         body[token.start..token.end].eq_ignore_ascii_case("match_recognize")
     });
-    let unclear = pattern || !check(body, dialect, None).is_empty();
-    if foreign || unclear || is_command(body, &code, dialect) {
-        return None;
+    if foreign || pattern || is_command(body, &code, dialect) {
+        return Err(Stays::NoRule);
     }
-    let atoms = atoms(body, dialect)?;
-    let nodes = tree(&atoms)?;
+    let atoms = atoms(body, dialect).ok_or(Stays::Unclear)?;
+    let nodes = tree(&atoms).ok_or(Stays::Unclear)?;
     let layout = Layout {
         atoms: &atoms,
         dialect,
         known,
         case: style.keywords,
     };
-    let doc = layout.statement(&nodes)?;
+    let doc = layout.statement(&nodes).ok_or(Stays::NoRule)?;
     let new = print(&doc, style, column, newline);
     let case = style.keywords != KeywordCase::Keep;
-    same_tokens(body, &new, dialect, known, case).then_some(new)
+    match same_tokens(body, &new, dialect, known, case) {
+        true => Ok(new),
+        false => Err(Stays::Unclear),
+    }
 }
 
 // Layout
@@ -1273,7 +1263,12 @@ impl<'a> Layout<'a> {
     /// `-` and `||`, or before `*` and `/` if there are none of these.
     fn sequence(&self, nodes: &[Node]) -> Doc<'a> {
         let weak = nodes.iter().any(|node| self.operator(node, b"+-|"));
-        let operators: &[u8] = if weak { b"+-|" } else { b"*/" };
+        let operators: &[u8] = match self.dialect {
+            _ if weak => b"+-|",
+            // SQL*Plus runs what it has at a line that begins with `/`.
+            Dialect::Oracle => b"*",
+            _ => b"*/",
+        };
         let mut parts = Vec::new();
         let mut docs = Vec::with_capacity(2 * nodes.len());
         for (index, node) in nodes.iter().enumerate() {

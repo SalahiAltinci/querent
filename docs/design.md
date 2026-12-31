@@ -493,7 +493,9 @@ The engine is a language server for editors: buffers with incremental changes, c
 
 `querent-sql` formats, the language server offers it (`textDocument/formatting` and `rangeFormatting`) and `querent format` does the same for a file, without engine or database.
 
-**It changes only blanks, line breaks and, on request, the case of keywords.** The text is cut into statements and each into tokens. After formatting, the old and the new tokens are compared, comments included, by every setting that lets a database read them differently (`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` in MySQL, `standard_conforming_strings` in PostgreSQL). Where blanks matter without showing in the tokens, they are compared too: between the characters of an operator, and in MySQL before a `(`, where `count (*)` can call another function. At the end the whole text has to split into the same statements. What fails either test stays as it was. Without knowing the database, a statement changes only if all four read it the same before and after.
+**It changes only blanks, line breaks and, on request, the case of keywords.** The text is cut into statements and each into tokens. After formatting, the old and the new tokens are compared, comments included, by every setting that lets a database read them differently (`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` in MySQL, `standard_conforming_strings` in PostgreSQL). Where blanks matter without showing in the tokens, they are compared too: between the characters of an operator, and in MySQL before a `(`, where `count (*)` can call another function. At the end the whole text has to split into the same statements, with nothing but blanks changed between them; data of `copy` stays byte for byte. What fails either test stays as it was. Without knowing the database, a statement changes only if all four read it the same before and after.
+
+`querent format` says how many statements should have been formatted and weren't: those with a mistake, those that weren't understood, and those that are too long.
 
 **What stays as it is:** a statement in which the check for marks finds a mistake, `create function`, `procedure`, `trigger` and `type`, PL/SQL, commands of `psql` and SQL*Plus, everything between `delimiter` and `delimiter ;`, statements with `{`, `\` or, in Oracle, `&`, `match_recognize`, statements of more than 1 MB or nested more than 40 deep, and the kinds that have no rule, such as `drop`, `grant` and `set`. Redis has nothing to format. A document of more than 16 MB is refused by the language server.
 
@@ -505,7 +507,8 @@ The engine is a language server for editors: buffers with incremental changes, c
 - Commas stand at the end of a line. Comments keep their place among the tokens, so a comma that follows a `--` comment begins the next line.
 - Columns aren't aligned: one long name would move every line.
 - Between statements at most two empty lines stay, and each statement begins a line.
-- Keywords keep their case unless `keyword_case` (`--keywords`) says `upper` or `lower`. Names, functions and types are never changed, and in MySQL, where names can depend on their case, only reserved words are.
+- Keywords keep their case unless `keyword_case` (`--keywords`) says `upper` or `lower`. Names, functions and types keep theirs, and so does a word that stands where a name does, as `key` in `where key = 1`. In MySQL, where names can depend on their case, only reserved words change, and without a known database only words that MySQL reserves too.
+- Lines end as in Windows only when every line of the text does.
 
 MySQL and SQLite name the column of an expression without an alias after its text, so `a+1` becomes `a + 1` there too.
 

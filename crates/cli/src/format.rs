@@ -12,8 +12,8 @@ use querent_sql::{Dialect, KeywordCase, Style, apply, format};
 use crate::{Failure, terminal::note};
 
 /// Formats SQL. Only blanks, line breaks and, with `--keywords`, the case of keywords change.
-/// Comments stay, and so does every statement that isn't understood, such as a procedure or one
-/// with a mistake.
+/// Comments stay, and so does a statement with a mistake, a procedure, and whatever else has no
+/// layout or isn't understood.
 #[derive(clap::Args)]
 pub struct Args {
     /// The file. Without it, or with `-`, the text is read from stdin
@@ -112,8 +112,10 @@ pub fn run(args: Args) -> Result<(), Failure> {
             None => " `--dialect` may help",
         };
         let what = match done.left {
-            1 => "1 statement stays as it is, because it wasn't".to_owned(),
-            left => format!("{left} statements stay as they are, because they weren't"),
+            1 => "1 statement stays as it is, because it has a mistake or isn't".to_owned(),
+            left => {
+                format!("{left} statements stay as they are, because they have a mistake or aren't")
+            }
         };
         note!("{what} understood.{hint}");
     }
