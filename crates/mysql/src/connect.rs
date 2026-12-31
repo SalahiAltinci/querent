@@ -794,7 +794,10 @@ mod tests {
     #[tokio::test]
     async fn a_profile_with_ssh_and_no_tunnel_connects_nowhere() {
         let (mut profile, _) = tunnel(TlsMode::Prefer, Vec::new(), Vec::new());
-        profile.tunnel_socket = None;
+        // Nobody comes, so the far end can't remove its socket itself.
+        if let Some(socket) = profile.tunnel_socket.take() {
+            std::fs::remove_file(socket).unwrap();
+        }
         let Err(error) = connect(&profile, Purpose::User).await else {
             panic!("the driver went on");
         };
