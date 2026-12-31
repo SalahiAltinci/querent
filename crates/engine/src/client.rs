@@ -22,12 +22,13 @@ use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
-        CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
-        DefinitionResult, Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation, Import,
-        ImportEnd, ImportParams, ImportResult, ImportRows, InitializationOptions, More, Open,
-        OpenResult, Outline, Read, ReadKey, ReadKeyResult, RelationResult, Release, Rows, Run,
-        RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
-        StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Convert, Definition,
+        DefinitionResult, Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation,
+        GetStructure, Import, ImportEnd, ImportParams, ImportResult, ImportRows,
+        InitializationOptions, More, Open, OpenResult, Outline, Read, ReadKey, ReadKeyResult,
+        RelationResult, Release, Rows, Run, RunParams, Shutdown, SshCommand, SshLogin,
+        SshLoginDone, SshLoginResult, Statements, StatementsResult, Status, StatusResult,
+        StructureResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
 use querent_sql::{Dialect, ending, redis::read_key, select_all};
@@ -406,6 +407,8 @@ impl Client {
             EndTransaction::NAME,
             Read::NAME,
             More::NAME,
+            GetStructure::NAME,
+            Convert::NAME,
             Import::NAME,
             ImportRows::NAME,
             ImportEnd::NAME,
@@ -731,6 +734,21 @@ impl Client {
                     });
                     answer.into()
                 })
+            }
+            GetStructure::NAME => {
+                let params = read::<GetStructure>(params)?;
+                let session = self.session(params.session)?;
+                let cancel = cancel.clone();
+                work(async move {
+                    let structure = transfer::structure(&session, params.table, &cancel).await?;
+                    Ok(StructureResult { structure })
+                })
+            }
+            Convert::NAME => {
+                let params = read::<Convert>(params)?;
+                let session = self.session(params.session)?;
+                let cancel = cancel.clone();
+                work(async move { transfer::convert(&session, params, &cancel).await })
             }
             Import::NAME => self.import(read::<Import>(params)?, cancel)?,
             ImportRows::NAME => {

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::{
-    Column, DatabaseKind, Error, ErrorKind, LoadError, LoadRow, LoadTarget, Profile, Row,
-    catalog::Catalog, catalog::ObjectPath,
+    Column, Converted, DatabaseKind, Error, ErrorKind, LoadError, LoadRow, LoadTarget, Profile,
+    Row, catalog::Catalog, catalog::ObjectPath,
 };
 
 #[async_trait]
@@ -79,6 +79,28 @@ pub trait Session: Send {
     async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
         let _ = (target, rows);
         let message = "Querent can't import rows into this kind of database";
+        Err(Error::new(ErrorKind::Unsupported, message).into())
+    }
+
+    /// Everything about the columns of a table that has a say in what becomes of a value, as a text
+    /// that is only good for comparing. It is empty when nobody can tell. With `lock`, nobody can change the table from here to the
+    /// end of the transaction.
+    async fn structure(&mut self, target: &LoadTarget, lock: bool) -> Result<String, Error> {
+        let _ = (target, lock);
+        Ok(String::new())
+    }
+
+    /// Lets the database convert values to the types of their columns, after `for_files`. Nothing
+    /// of it stays. `exists` tells whether the table is there already. An empty place is a value
+    /// that nobody asked for or that this database can't tell.
+    async fn convert(
+        &mut self,
+        target: &LoadTarget,
+        exists: bool,
+        rows: &[LoadRow],
+    ) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+        let _ = (target, exists, rows);
+        let message = "this database doesn't tell what it makes of a value";
         Err(Error::new(ErrorKind::Unsupported, message).into())
     }
 

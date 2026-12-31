@@ -18,7 +18,7 @@ pub use driver::{
     Cancel, Driver, Limits, Notice, Output, Purpose, Session, Summary, TransactionState,
 };
 pub use error::{Error, ErrorKind};
-pub use load::{LoadColumn, LoadError, LoadRow, LoadTarget};
+pub use load::{Converted, LoadColumn, LoadError, LoadRow, LoadTarget};
 pub use profile::{
     Access, AgentAccess, DatabaseKind, ExposedProfile, Login, Profile, ProfileStore, SshTunnel,
     StoreError, TlsMode, is_valid_name,

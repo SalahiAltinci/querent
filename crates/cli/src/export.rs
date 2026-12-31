@@ -12,13 +12,13 @@ use std::{
 
 use querent_core::{
     Column, DatabaseKind, Notice, Row,
-    catalog::{Catalog, Identity, Relation, RelationColumn},
+    catalog::{Catalog, Identity, Relation, RelationColumn, RelationKind},
 };
 use querent_protocol::{
     Client, ClientError,
     methods::{
         CatalogParams, ConnectionRules, Connections, Empty, GetCatalog, More, MoreParams, Open,
-        OpenParams, Read as ReadRows, ReadParams,
+        OpenParams, Read as ReadRows, ReadParams, Run, RunParams,
     },
 };
 use querent_sql::{
@@ -180,7 +180,14 @@ async fn export(
     let connection = args.connection.clone();
     let opened = client::request::<Open>(&client, OpenParams { connection }).await?;
     let rules = rules(&client, &args.connection).await?;
-    let mut order = order(&client, &args, rules.kind, &what, options.format).await?;
+    let mut order = order(
+        &client,
+        &args,
+        (opened.session, rules.kind),
+        &what,
+        options.format,
+    )
+    .await?;
     let mut stop = Stop::new()?;
     let params = ReadParams {
         session: opened.session,
@@ -393,7 +400,7 @@ pub(crate) async fn rules(client: &Client, connection: &str) -> Result<Connectio
 async fn order(
     client: &Client,
     args: &Args,
-    kind: DatabaseKind,
+    (session, kind): (u64, DatabaseKind),
     what: &str,
     format: Format,
 ) -> Result<Order, Failure> {
@@ -408,39 +415,72 @@ async fn order(
     let Some(dialect) = Dialect::of(kind).filter(|_| is_table_name(what)) else {
         return Ok(statement());
     };
-    let mut refresh = false;
-    loop {
-        let params = CatalogParams {
-            connection: args.connection.clone(),
-            refresh,
-        };
-        let catalog = client::request::<GetCatalog>(client, params).await?;
-        match find_table(&catalog, what, dialect) {
-            Ok((schema, relation)) => {
-                let table = written_table(schema, &relation.name, dialect);
-                let (mut relation, mut notes) = (relation.clone(), Vec::new());
-                let mut inserts = None;
-                if format == Format::Insert {
-                    leave_out_computed(&mut relation, dialect, &mut notes);
-                    inserts = Some(into_itself(args, &catalog, &relation, &table, dialect)?);
-                }
-                let (columns, singles) = columns(&relation, dialect, inserts.is_some());
-                return Ok(Order {
-                    inserts,
-                    notes,
-                    sql: format!("select {columns} from {table}"),
-                    singles,
-                    estimate: relation.row_estimate.filter(|rows| *rows > 0),
-                    is_table: true,
-                });
+    // The columns are named in the statement, so they have to be those of now.
+    let params = CatalogParams {
+        connection: args.connection.clone(),
+        refresh: true,
+    };
+    let catalog = client::request::<GetCatalog>(client, params).await?;
+    match find_table(&catalog, what, dialect) {
+        Ok((schema, relation)) => {
+            let table = written_table(schema, &relation.name, dialect);
+            let (mut relation, mut notes) = (relation.clone(), Vec::new());
+            let mut inserts = None;
+            if format == Format::Insert {
+                leave_out_computed(&mut relation, dialect, &mut notes);
+                inserts = Some(into_itself(args, &catalog, &relation, &table, dialect)?);
             }
-            // It can be newer than what the engine remembers.
-            Err(_) if !refresh => refresh = true,
-            // Such as `delete from orders`, which the engine then refuses with a better reason.
-            Err(_) if what.trim().contains(char::is_whitespace) => return Ok(statement()),
-            Err(error) => return Err(error.into()),
+            notes.extend(children(client, session, &relation, &table, kind).await?);
+            let (columns, singles) = columns(&relation, dialect, kind);
+            Ok(Order {
+                inserts,
+                notes,
+                sql: format!("select {columns} from {table}"),
+                singles,
+                estimate: relation.row_estimate.filter(|rows| *rows > 0),
+                is_table: true,
+            })
         }
+        // Such as `delete from orders`, which the engine then refuses with a better reason.
+        Err(_) if what.trim().contains(char::is_whitespace) => Ok(statement()),
+        Err(error) => Err(error.into()),
     }
+}
+
+/// In PostgreSQL a table can have the rows of others below it.
+async fn children(
+    client: &Client,
+    session: u64,
+    relation: &Relation,
+    table: &str,
+    kind: DatabaseKind,
+) -> Result<Option<String>, Failure> {
+    if kind != DatabaseKind::Postgres || relation.kind != RelationKind::Table {
+        return Ok(None);
+    }
+    let sql = format!(
+        "select i.inhrelid::pg_catalog.regclass from pg_catalog.pg_inherits i \
+         where i.inhparent = '{}'::pg_catalog.regclass order by 1",
+        table.replace('\'', "''")
+    );
+    let params = RunParams {
+        // It only reads, whatever its text looks like.
+        confirmed: true,
+        ..RunParams::new(session, sql.clone())
+    };
+    let found = client.request::<Run>(params)?.await;
+    let found = found.map_err(|error| describe(error, &sql))?;
+    let names = found.rows.iter().flatten().filter_map(|cell| cell.as_str());
+    let names: Vec<String> = names
+        .map(|name| format!("`{}`", terminal::printable(name)))
+        .collect();
+    Ok((!names.is_empty()).then(|| {
+        format!(
+            "The file also has the rows of the tables below this one: {}. `select * from only \
+             {table}` has its own alone.",
+            names.join(", ")
+        )
+    }))
 }
 
 /// Nobody can insert these.
@@ -522,18 +562,20 @@ fn inserts<'a>(
         start: format!("insert into {table} ({})", names.join(", ")),
         fields,
         one_by_one: dialect == Dialect::Oracle,
+        is_mysql: dialect == Dialect::Mysql,
     })
 }
 
-/// What stands behind `select`. With `by_name`, no other column can come along.
+/// What stands behind `select`. A `*` would leave out invisible columns.
 ///
 /// MySQL shows only six digits of a `float`. As a double number, it has all of them.
-fn columns(relation: &Relation, dialect: Dialect, by_name: bool) -> (String, Vec<usize>) {
+fn columns(relation: &Relation, dialect: Dialect, kind: DatabaseKind) -> (String, Vec<usize>) {
     let is_single = |type_name: &str| {
         dialect == Dialect::Mysql && type_name.to_ascii_lowercase().starts_with("float")
     };
     let columns = &relation.columns;
-    if !by_name && !columns.iter().any(|column| is_single(&column.type_name)) {
+    // The demo database understands nothing else.
+    if columns.is_empty() || kind == DatabaseKind::Demo {
         return ("*".to_owned(), Vec::new());
     }
     let mut singles = Vec::new();

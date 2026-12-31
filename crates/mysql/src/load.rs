@@ -1,7 +1,7 @@
 //! Writes rows into a table, many with each `insert`. Never with `load data local infile`: a server
 //! can use that to ask for any file of this computer.
 
-use querent_core::{Error, ErrorKind, LoadError, LoadRow, LoadTarget};
+use querent_core::{Converted, Error, ErrorKind, LoadError, LoadRow, LoadTarget};
 
 use crate::{connect::Canceler, error::cancelled, wire::Wire};
 
@@ -10,8 +10,10 @@ const STATEMENT: usize = 1024 * 1024;
 
 /// How values look in results. `timestamp` is a moment that the server shows in the time zone of
 /// the session, without a word about it. And a file can take long to write, while the server gives
-/// up on a client that doesn't read for a minute.
-pub const FOR_FILES: &str = "set session time_zone = '+00:00', net_write_timeout = 86400";
+/// up on a client that doesn't read for a minute. A server can also be set to send only the first
+/// rows of each query.
+pub const FOR_FILES: &str = "set session time_zone = '+00:00', net_write_timeout = 86400, \
+     sql_select_limit = 18446744073709551615";
 
 /// Otherwise the server stores something else than it was given, and only warns: numbers at the end
 /// of their range, cut texts, and `0000-00-00` for a day that doesn't exist. And without
@@ -121,6 +123,119 @@ fn is_hex(type_name: &str) -> bool {
             | "geometry" | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring"
             | "multipolygon" | "geometrycollection" | "geomcollection"
     )
+}
+
+/// Bytes, which no quote or backslash can end.
+fn in_bytes(name: &str) -> String {
+    let digits: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("x'{digits}'")
+}
+
+/// See `Session::structure`.
+pub async fn structure(wire: &mut Wire, target: &LoadTarget, lock: bool) -> Result<String, Error> {
+    if lock {
+        // Whoever has used a table in a transaction keeps others from changing it.
+        let touch = format!("select 1 from {} limit 0", target.table);
+        wire.query(&touch).await?;
+    }
+    let schema = match target.schema.as_str() {
+        "" => "database()".to_owned(),
+        schema => in_bytes(schema),
+    };
+    // Compared as bytes: `orders` and `Orders` can be two tables, and this one finds both.
+    let question = format!(
+        "select ordinal_position, column_name, column_type, is_nullable, extra, \
+         character_set_name, generation_expression from information_schema.columns \
+         where cast(table_schema as binary) = {schema} and cast(table_name as binary) = {} \
+         order by ordinal_position",
+        in_bytes(&target.name)
+    );
+    let rows = wire.query(&question).await?;
+    Ok(rows.iter().map(|row| format!("{row:?}\n")).collect())
+}
+
+/// See `Session::convert`. A temporary table has columns of the same types, and belongs to this
+/// session alone.
+pub async fn convert(
+    wire: &mut Wire,
+    target: &LoadTarget,
+    rows: &[LoadRow],
+) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+    let quoted = |name: &str| format!("`{}`", name.replace('`', "``"));
+    let table = match target.schema.as_str() {
+        "" => "querent_values".to_owned(),
+        schema => format!("{}.querent_values", quoted(schema)),
+    };
+    let types: Vec<String> = target
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(at, column)| format!("c{at} {} null", column.type_name))
+        .collect();
+    let make = format!(
+        "create temporary table {table} (n int, {}) default character set utf8mb4",
+        types.join(", ")
+    );
+    wire.execute(&make).await.map_err(|error| {
+        // The right to make one is a right of its own.
+        let is_refused = matches!(error.code.as_deref(), Some("1044" | "1142" | "1227"));
+        let kind = if is_refused {
+            ErrorKind::Unsupported
+        } else {
+            error.kind
+        };
+        LoadError::from(Error { kind, ..error })
+    })?;
+    let result = through(wire, target, &table, rows).await;
+    let dropped = wire.execute(&format!("drop temporary table {table}")).await;
+    let converted = result?;
+    dropped?;
+    Ok(converted)
+}
+
+async fn through(
+    wire: &mut Wire,
+    target: &LoadTarget,
+    table: &str,
+    rows: &[LoadRow],
+) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+    let mut hex = vec![false];
+    hex.extend(target.columns.iter().map(|c| is_hex(&c.type_name)));
+    let mut text = format!("insert into {table} values ");
+    for (at, row) in rows.iter().enumerate() {
+        if at > 0 {
+            text.push(',');
+        }
+        let mut numbered = vec![Some(at.to_string())];
+        numbered.extend(row.iter().cloned());
+        write_row(&mut text, &numbered, &hex);
+    }
+    insert(wire, &text, rows.len()).await.map_err(|error| {
+        let column = error
+            .column
+            .as_deref()
+            .and_then(|name| name.strip_prefix('c'));
+        let column = column.and_then(|at| target.columns.get(at.parse::<usize>().ok()?));
+        LoadError {
+            column: column.map(|column| column.name.clone()),
+            ..error
+        }
+    })?;
+    let stored = wire
+        .query(&format!("select * from {table} order by n"))
+        .await?;
+    let converted = rows.iter().zip(stored).map(|(row, stored)| {
+        let values = row.iter().zip(stored.into_iter().skip(1));
+        values
+            .map(|(given, stored)| {
+                given.as_ref().map(|_| Converted {
+                    stored,
+                    unlimited: None,
+                })
+            })
+            .collect()
+    });
+    Ok(converted.collect())
 }
 
 fn write_row(text: &mut String, row: &LoadRow, hex: &[bool]) {

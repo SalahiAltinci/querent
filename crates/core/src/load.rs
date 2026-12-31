@@ -1,5 +1,7 @@
 //! Rows that go from a file into a table.
 
+use serde::{Deserialize, Serialize};
+
 use crate::Error;
 
 /// Where the rows go.
@@ -7,6 +9,8 @@ use crate::Error;
 pub struct LoadTarget {
     /// The table as it is written in a statement, with its schema and quotes.
     pub table: String,
+    /// As the catalog has it. Empty when it is up to the database.
+    pub schema: String,
     /// Only the name of the table, as the catalog has it.
     pub name: String,
     /// In the order of the values in each row.
@@ -25,6 +29,18 @@ pub struct LoadColumn {
 
 /// The values of a row as texts, in the forms that `querent_sql::fit` writes. `None` is NULL.
 pub type LoadRow = Vec<Option<String>>;
+
+/// What a column makes of a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Converted {
+    /// As a result would show it.
+    pub stored: Option<String>,
+    /// The same for the type without its limits, such as `numeric` for `numeric(5,2)`, where the
+    /// database can tell. If that is something else, the limits have changed the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlimited: Option<String>,
+}
 
 /// Why rows were not taken. Some of them can be in the table all the same, so whoever asked has
 /// to go back to where they were before.

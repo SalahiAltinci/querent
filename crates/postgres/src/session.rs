@@ -17,8 +17,8 @@ use std::{pin::pin, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice, Output,
-    Purpose, Session, Summary, TransactionState,
+    Access, Cancel, Converted, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice,
+    Output, Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{
@@ -541,6 +541,25 @@ impl Session for PostgresSession {
     async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
         self.busy = true;
         let result = load::load(&mut self.wire, target, rows).await;
+        self.busy = false;
+        result
+    }
+
+    async fn structure(&mut self, target: &LoadTarget, lock: bool) -> Result<String, Error> {
+        self.busy = true;
+        let result = load::structure(&mut self.wire, target, lock).await;
+        self.busy = false;
+        result
+    }
+
+    async fn convert(
+        &mut self,
+        target: &LoadTarget,
+        _: bool,
+        rows: &[LoadRow],
+    ) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+        self.busy = true;
+        let result = load::convert(&mut self.wire, target, rows).await;
         self.busy = false;
         result
     }

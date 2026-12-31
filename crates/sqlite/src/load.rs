@@ -1,7 +1,7 @@
 //! Writes rows into a table with one prepared statement. SQLite takes any value in any column, so
 //! each one gets the kind of its column here.
 
-use querent_core::{Error, ErrorKind, LoadError, LoadRow, LoadTarget};
+use querent_core::{Converted, Error, ErrorKind, LoadError, LoadRow, LoadTarget};
 use rusqlite::{Connection, types::Value};
 
 use crate::{error::from_sqlite, session::Control};
@@ -71,6 +71,131 @@ pub fn load(
             })?;
     }
     Ok(taken as u64)
+}
+
+/// See `Session::structure`. Nobody else can change anything once `begin immediate` has run.
+pub fn structure(connection: &Connection, target: &LoadTarget) -> Result<String, Error> {
+    let schema = match target.schema.as_str() {
+        "" => "main",
+        schema => schema,
+    };
+    let text = format!(
+        "select type, sql from \"{}\".sqlite_schema where tbl_name = ?1 order by type, name",
+        schema.replace('"', "\"\"")
+    );
+    let sql_error = |error| from_sqlite(error, &text);
+    let mut ask = connection.prepare(&text).map_err(sql_error)?;
+    let rows = ask
+        .query_map([&target.name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(sql_error)?;
+    let mut found = String::new();
+    for row in rows {
+        found += &format!("{:?}\n", row.map_err(sql_error)?);
+    }
+    Ok(found)
+}
+
+/// See `Session::convert`. What becomes of a value depends on the type as the table has it, so a
+/// temporary copy without rows tells it.
+pub fn convert(
+    connection: &Connection,
+    target: &LoadTarget,
+    exists: bool,
+    rows: &[LoadRow],
+) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+    let columns: Vec<String> = target
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(at, column)| {
+            if exists {
+                format!("{} as c{at}", column.written)
+            } else {
+                format!("c{at} {}", column.type_name)
+            }
+        })
+        .collect();
+    let columns = columns.join(", ");
+    let make = if exists {
+        format!(
+            "create temp table querent_values as select {columns} from {} where 0",
+            target.table
+        )
+    } else {
+        format!("create temp table querent_values ({columns})")
+    };
+    connection
+        .execute_batch(&make)
+        .map_err(|error| from_sqlite(error, &make))?;
+    let result = through(connection, target, rows);
+    let drop = "drop table temp.querent_values";
+    let dropped = connection.execute_batch(drop);
+    let converted = result?;
+    dropped.map_err(|error| from_sqlite(error, drop))?;
+    Ok(converted)
+}
+
+fn through(
+    connection: &Connection,
+    target: &LoadTarget,
+    rows: &[LoadRow],
+) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+    let places = vec!["?"; target.columns.len()].join(", ");
+    let insert = format!("insert into temp.querent_values values ({places})");
+    let read = "select * from temp.querent_values";
+    let clear = "delete from temp.querent_values";
+    let mut converted = Vec::with_capacity(rows.len());
+    let sql_error = |error| from_sqlite(error, &insert);
+    let mut insert_one = connection.prepare(&insert).map_err(sql_error)?;
+    let mut read_one = connection.prepare(read).map_err(sql_error)?;
+    let mut clear_all = connection.prepare(clear).map_err(sql_error)?;
+    for (at, row) in rows.iter().enumerate() {
+        let values = row
+            .iter()
+            .zip(&target.columns)
+            .map(|(value, column)| match value {
+                None => Value::Null,
+                Some(text) => value_of(text, affinity(&column.type_name)),
+            });
+        insert_one
+            .execute(rusqlite::params_from_iter(values))
+            .map_err(|error| LoadError {
+                row: Some(at),
+                ..sql_error(error).into()
+            })?;
+        let stored = read_one
+            .query_row([], |found| {
+                let mut stored = Vec::with_capacity(row.len());
+                for (at, given) in row.iter().enumerate() {
+                    let value: Value = found.get(at)?;
+                    stored.push(given.as_ref().map(|_| Converted {
+                        stored: text_of(value),
+                        unlimited: None,
+                    }));
+                }
+                Ok(stored)
+            })
+            .map_err(sql_error)?;
+        converted.push(stored);
+        clear_all.execute([]).map_err(sql_error)?;
+    }
+    Ok(converted)
+}
+
+/// As a file would have it.
+fn text_of(value: Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Integer(number) => Some(number.to_string()),
+        Value::Real(number) => Some(format!("{number:?}")),
+        Value::Text(text) => Some(text),
+        Value::Blob(bytes) => {
+            let digits: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+            Some(format!("X'{digits}'"))
+        }
+    }
 }
 
 fn value_of(text: &str, affinity: Affinity) -> Value {

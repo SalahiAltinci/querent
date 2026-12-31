@@ -64,7 +64,7 @@ impl Guess {
         self.is_boolean &=
             !is_text && (value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false"));
         if self.is_decimal {
-            self.number(value, is_text, reading);
+            self.number(given, is_text, reading);
         }
         if self.is_date || self.is_moment {
             match Moment::read(value, reading.dates) {
@@ -80,10 +80,10 @@ impl Guess {
         }
     }
 
-    fn number(&mut self, value: &str, is_text: bool, reading: &Reading) {
-        let read = plain(value, reading.decimal_comma)
-            .ok()
-            .filter(|_| !is_text);
+    fn number(&mut self, given: Given<'_>, is_text: bool, reading: &Reading) {
+        let value = given.text();
+        let decimal_comma = reading.decimal_comma && !matches!(given, Given::Json(_));
+        let read = plain(value, decimal_comma).ok().filter(|_| !is_text);
         let number = read
             .as_deref()
             .and_then(|text| Some((text, Number::read(text)?)));
@@ -94,8 +94,10 @@ impl Guess {
         };
         // An article number or a telephone number, which isn't there to compute with.
         let has_mark = value.trim().starts_with('+');
-        if super::has_zeros_in_front(text) || has_mark {
-            self.kept_zeros |= !has_mark;
+        // Nobody knows the whole number behind `1.2E+11`.
+        let is_cut = text.contains(['e', 'E']) && number.exponent > 0;
+        if super::has_zeros_in_front(text) || has_mark || is_cut {
+            self.kept_zeros |= !has_mark && !is_cut;
             (self.is_integer, self.is_decimal) = (false, false);
             self.is_float = false;
             return;

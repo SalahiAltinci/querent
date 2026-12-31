@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, Column, DatabaseKind, Error, Notice, Row, Secret, StatementClass,
-    TransactionEnd, TransactionState, TransactionStep,
+    Access, AgentAccess, Cell, Column, Converted, DatabaseKind, Error, Notice, Row, Secret,
+    StatementClass, TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -77,6 +77,12 @@ methods! {
     Read = "querent/read", ReadParams => ReadResult;
     /// The next rows of a statement of `querent/read`. The database waits until somebody asks.
     More = "querent/more", MoreParams => MoreResult;
+    /// Everything about the columns of a table that has a say in what becomes of a value, for
+    /// `querent/import`, which refuses when it isn't the same any more.
+    GetStructure = "querent/structure", StructureParams => StructureResult;
+    /// What the database makes of values, for the types that nobody else understands completely.
+    /// Nothing of it stays.
+    Convert = "querent/convert", ConvertParams => ConvertResult;
     /// Begins to write rows of a file into a table, in a transaction of its own.
     Import = "querent/import", ImportParams => ImportResult;
     ImportRows = "querent/importRows", ImportRowsParams => ImportRowsResult;
@@ -586,6 +592,57 @@ pub struct MoreResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StructureParams {
+    /// Without an open transaction.
+    pub session: u64,
+    pub table: TableName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureResult {
+    /// Only good for comparing.
+    pub structure: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertParams {
+    /// Without an open transaction.
+    pub session: u64,
+    pub table: TableName,
+    /// The table is there already.
+    pub exists: bool,
+    pub columns: Vec<ImportColumn>,
+    /// As in `querent/importRows`.
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertResult {
+    /// As many as were sent, unless there is a `failure`. An empty place is one that was empty, or
+    /// that this database can't tell.
+    pub rows: Vec<Vec<Option<Converted>>>,
+    /// The first row that the database refuses, or why it can't tell anything
+    /// (`ErrorKind::Unsupported`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ConvertFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertFailure {
+    pub error: Error,
+    /// From 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportParams {
     /// Without an open transaction.
     pub session: u64,
@@ -596,6 +653,10 @@ pub struct ImportParams {
     pub table: TableName,
     /// In the order of the values in each row.
     pub columns: Vec<ImportColumn>,
+    /// From `querent/structure`, before the user has seen what will happen. If the table is another
+    /// one by now, nothing is imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<String>,
     /// A statement that makes the table first. When the import doesn't end well, the table is
     /// gone again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -674,7 +735,8 @@ pub struct ImportFailure {
 #[serde(rename_all = "camelCase")]
 pub enum ImportLeft {
     Nothing,
-    /// The table that it has made, without rows.
+    /// The table that it has made, without rows. When the connection has ended, it can be missing
+    /// too.
     EmptyTable,
     /// The database says that it couldn't undo everything, such as what a trigger has written into
     /// a table without transactions.
@@ -713,7 +775,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "7471d8b8fd51a03d"),
+            (3, "47120fa254a991f2"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

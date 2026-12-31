@@ -21,6 +21,16 @@ pub enum Format {
 /// Rows of one statement. More would only be slower to read for people.
 const INSERTED_AT_ONCE: u64 = 500;
 
+/// What a backslash means in MySQL, whether a 0 becomes the next number, and which moment a time is,
+/// are settings of the session. As in the files of `mysqldump`, they are as before at the end.
+const MYSQL_BEGIN: &str = "\
+set @querent_sql_mode = @@sql_mode, @querent_time_zone = @@time_zone;
+set sql_mode = 'STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO', time_zone = '+00:00';
+";
+const MYSQL_END: &str = "\
+set sql_mode = @querent_sql_mode, time_zone = @querent_time_zone;
+";
+
 /// What the statements need for `Format::Insert`.
 pub struct Inserts {
     /// Up to `values`.
@@ -28,6 +38,7 @@ pub struct Inserts {
     pub fields: Vec<Field>,
     /// Oracle takes several rows only since version 23.
     pub one_by_one: bool,
+    pub is_mysql: bool,
 }
 
 impl Format {
@@ -162,9 +173,12 @@ impl Writer {
                 self.text.push('\n');
             }
             Format::Insert => {
-                let fields = self.inserts.iter().flat_map(|inserts| &inserts.fields);
-                if fields.into_iter().any(Field::needs_utc) {
-                    self.text.push_str("set time_zone = '+00:00';\n");
+                if self
+                    .inserts
+                    .as_ref()
+                    .is_some_and(|inserts| inserts.is_mysql)
+                {
+                    self.text.push_str(MYSQL_BEGIN);
                 }
             }
             Format::Csv | Format::Tsv | Format::Jsonl => {}
@@ -240,6 +254,13 @@ impl Writer {
     pub fn end(&mut self) {
         if self.options.format == Format::Insert && self.rows > 0 {
             self.text.push_str(";\n");
+        }
+        if self
+            .inserts
+            .as_ref()
+            .is_some_and(|inserts| inserts.is_mysql)
+        {
+            self.text.push_str(MYSQL_END);
         }
         if self.options.format == Format::Json {
             self.text

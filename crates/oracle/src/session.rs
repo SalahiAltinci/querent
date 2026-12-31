@@ -14,8 +14,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Cell, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Output,
-    Purpose, Session, Summary, TransactionState,
+    Access, Cancel, Cell, Converted, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget,
+    Output, Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{
@@ -636,6 +636,29 @@ impl Session for OracleSession {
         self.busy = true;
         self.canceler.begin();
         let result = load::load(&mut self.server, target, rows).await;
+        self.canceler.end();
+        self.busy = false;
+        result
+    }
+
+    async fn structure(&mut self, target: &LoadTarget, lock: bool) -> Result<String, Error> {
+        self.busy = true;
+        self.canceler.begin();
+        let result = load::structure(&mut self.server, target, lock).await;
+        self.canceler.end();
+        self.busy = false;
+        result
+    }
+
+    async fn convert(
+        &mut self,
+        target: &LoadTarget,
+        _: bool,
+        rows: &[LoadRow],
+    ) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+        self.busy = true;
+        self.canceler.begin();
+        let result = load::convert(&mut self.server, target, rows).await;
         self.canceler.end();
         self.busy = false;
         result

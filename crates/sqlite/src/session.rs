@@ -16,8 +16,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Output, Profile,
-    Purpose, Session, Summary, TransactionState,
+    Access, Cancel, Converted, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Output,
+    Profile, Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use rusqlite::{Connection, InterruptHandle, hooks::AuthAction};
@@ -391,6 +391,34 @@ impl SqliteSession {
     }
 }
 
+impl SqliteSession {
+    /// The same for work whose error can be about one row.
+    async fn for_rows<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut Worker) -> Result<T, LoadError> + Send + 'static,
+    ) -> Result<T, LoadError> {
+        let (tell, told) = oneshot::channel();
+        let result = self
+            .call(move |worker| {
+                worker.limited(None, |worker| {
+                    work(worker).map_err(|LoadError { error, row, .. }| {
+                        let _ = tell.send(row);
+                        *error
+                    })
+                })
+            })
+            .await;
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(LoadError {
+                error: Box::new(error),
+                row: told.await.ok().flatten(),
+                column: None,
+            }),
+        }
+    }
+}
+
 impl Drop for SqliteSession {
     fn drop(&mut self) {
         // The thread ends when the channel closes, and dropping the connection rolls back.
@@ -463,28 +491,27 @@ impl Session for SqliteSession {
 
     async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
         let (target, rows) = (target.clone(), rows.to_vec());
-        let mut failed = None;
-        let (tell, told) = oneshot::channel();
-        let result = self
-            .call(move |worker| {
-                worker.limited(None, |worker| {
-                    load::load(&worker.connection, &worker.control, &target, &rows).map_err(
-                        |LoadError { error, row, .. }| {
-                            let _ = tell.send(row);
-                            *error
-                        },
-                    )
-                })
-            })
-            .await;
-        if result.is_err() {
-            failed = told.await.ok().flatten();
-        }
-        result.map_err(|error| LoadError {
-            error: Box::new(error),
-            row: failed,
-            column: None,
+        self.for_rows(move |worker| load::load(&worker.connection, &worker.control, &target, &rows))
+            .await
+    }
+
+    async fn structure(&mut self, target: &LoadTarget, _: bool) -> Result<String, Error> {
+        let target = target.clone();
+        self.call(move |worker| {
+            worker.limited(None, |worker| load::structure(&worker.connection, &target))
         })
+        .await
+    }
+
+    async fn convert(
+        &mut self,
+        target: &LoadTarget,
+        exists: bool,
+        rows: &[LoadRow],
+    ) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+        let (target, rows) = (target.clone(), rows.to_vec());
+        self.for_rows(move |worker| load::convert(&worker.connection, &target, exists, &rows))
+            .await
     }
 
     async fn close(mut self: Box<Self>) {

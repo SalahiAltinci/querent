@@ -18,8 +18,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice, Output,
-    Purpose, Session, Summary, TransactionState,
+    Access, Cancel, Converted, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice,
+    Output, Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{
@@ -380,6 +380,18 @@ impl MysqlSession {
         Ok(ran.summary)
     }
 
+    /// The server refuses values from here on that it would have to change.
+    async fn begin_strict(&mut self) -> Result<(), Error> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        if !self.strict {
+            self.wire.execute(load::STRICT).await?;
+            self.strict = true;
+        }
+        Ok(())
+    }
+
     fn by_us(&self, error: Error) -> Error {
         if self.canceler.asked.load(Ordering::SeqCst) {
             cancelled(error)
@@ -698,17 +710,30 @@ impl Session for MysqlSession {
     }
 
     async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
-        self.settle().await?;
-        self.busy = true;
-        self.canceler.asked.store(false, Ordering::SeqCst);
-        if !self.strict {
-            self.wire.execute(load::STRICT).await?;
-            self.strict = true;
-        }
+        self.begin_strict().await?;
         let result = load::load(&mut self.wire, &self.canceler, target, rows).await;
         if result.is_err() {
             self.refresh_status().await;
         }
+        self.busy = false;
+        result
+    }
+
+    async fn structure(&mut self, target: &LoadTarget, lock: bool) -> Result<String, Error> {
+        self.begin_strict().await?;
+        let result = load::structure(&mut self.wire, target, lock).await;
+        self.busy = false;
+        result.map_err(|error| self.by_us(error))
+    }
+
+    async fn convert(
+        &mut self,
+        target: &LoadTarget,
+        _: bool,
+        rows: &[LoadRow],
+    ) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+        self.begin_strict().await?;
+        let result = load::convert(&mut self.wire, target, rows).await;
         self.busy = false;
         result
     }

@@ -10,6 +10,7 @@
 mod guess;
 mod literal;
 mod number;
+mod same;
 mod time;
 
 use std::borrow::Cow;
@@ -18,6 +19,7 @@ use querent_core::catalog::{Catalog, TypeKind};
 
 pub use guess::Guess;
 use number::{Number, plain};
+pub use same::Kept;
 pub use time::DayOrder;
 use time::{Moment, time_of_day, zone_text};
 
@@ -62,6 +64,8 @@ impl<'v> Given<'v> {
 pub struct Fitted<'v> {
     pub text: Option<Cow<'v, str>>,
     pub note: Option<Note>,
+    /// Only the database knows what it makes of this value, see `Field::compare`.
+    pub is_open: bool,
 }
 
 /// What somebody should know about a value that the column takes.
@@ -80,6 +84,8 @@ pub enum Note {
     Longer,
     /// For Oracle, a text without letters is null.
     EmptyIsNull,
+    /// SQLite keeps a text in a column for bytes as a text.
+    TextAsBytes,
 }
 
 impl Note {
@@ -93,6 +99,7 @@ impl Note {
             Self::Filled => "with fewer bytes than the column, which the database fills with zeros",
             Self::Longer => "longer than the type says, which SQLite doesn't mind",
             Self::EmptyIsNull => "without any letter, which is null for Oracle",
+            Self::TextAsBytes => "in another form than bytes, which SQLite keeps as a text",
         }
     }
 }
@@ -131,6 +138,8 @@ enum Shape {
         /// The database shows the zeros itself.
         keeps_zeros: bool,
     },
+    /// Four digits, because MySQL makes 1970 of 70 and 2000 of 0. `0000` is a year of its own.
+    Year,
     Decimal {
         /// Digits in front of the point.
         whole: Option<i64>,
@@ -296,7 +305,49 @@ impl Field {
 
     /// Writes a value for the column, if the database would keep it as it is.
     pub fn fit<'v>(&self, given: Given<'v>, reading: &Reading) -> Result<Fitted<'v>, Misfit> {
+        let mut fitted = self.fit_alone(given, reading)?;
+        fitted.is_open |= fitted
+            .text
+            .as_deref()
+            .is_some_and(|text| self.is_open(text));
+        Ok(fitted)
+    }
+
+    /// Whether what `fit_alone` says about this type isn't all that there is to know.
+    fn is_open(&self, text: &str) -> bool {
+        match (&self.shape, self.dialect) {
+            // It keeps the text as it is.
+            (Shape::Json, Dialect::Postgres) => !self.type_name.eq_ignore_ascii_case("json"),
+            (Shape::Any, Dialect::Postgres) if self.type_name == "uuid" => !is_usual_uuid(text),
+            // Numbers and texts look alike there, and the type is only a word.
+            (Shape::Moment { .. } | Shape::Loose, Dialect::Sqlite) => true,
+            // A region has rules of its own.
+            (Shape::Moment { has_zone, .. }, Dialect::Oracle) => {
+                *has_zone && text.ends_with(|c: char| c.is_ascii_alphabetic())
+            }
+            // The database puts them into its own order, and each only once.
+            (Shape::Words { words, is_list }, _) => {
+                let places = text
+                    .split(',')
+                    .map(|part| words.iter().position(|word| word == part));
+                *is_list && !text.is_empty() && !places.is_sorted_by(|one, other| one < other)
+            }
+            (Shape::Any | Shape::Json | Shape::Money | Shape::Moments { .. }, _) => true,
+            _ => false,
+        }
+    }
+
+    fn fit_alone<'v>(&self, given: Given<'v>, reading: &Reading) -> Result<Fitted<'v>, Misfit> {
         let value = given.text();
+        // A number in JSON has a point, whatever the texts in the file have.
+        let plain_reading = Reading {
+            decimal_comma: false,
+            ..*reading
+        };
+        let reading = match given {
+            Given::Json(_) => &plain_reading,
+            Given::Text(_) => reading,
+        };
         if value.contains('\0') && self.dialect == Dialect::Postgres {
             return Err(
                 "it has a character with the number 0, which PostgreSQL can't store".into(),
@@ -304,11 +355,13 @@ impl Field {
         }
         if value.is_empty() && self.dialect == Dialect::Oracle {
             return Ok(Fitted {
+                is_open: false,
                 text: None,
                 note: Some(Note::EmptyIsNull),
             });
         }
         let whole = |text: Cow<'v, str>| Fitted {
+            is_open: false,
             text: Some(text),
             note: None,
         };
@@ -327,6 +380,14 @@ impl Field {
                     fitted.note = None;
                 }
                 Ok(fitted)
+            }
+            Shape::Year => {
+                let year = value.trim();
+                let digits = year.parse::<u32>().ok().filter(|_| year.len() == 4);
+                match digits {
+                    Some(0 | 1901..=2155) => Ok(whole(Cow::Borrowed(year))),
+                    _ => Err(self.out_of_range(value)),
+                }
             }
             Shape::Decimal { .. } => self.decimal(value, reading),
             Shape::Float {
@@ -410,6 +471,7 @@ impl Field {
     ) -> Result<Fitted<'v>, Misfit> {
         if self.shape == Shape::Json && self.dialect != Dialect::Sqlite {
             return Ok(Fitted {
+                is_open: self.is_open(value),
                 text: Some(Cow::Owned(serde_json::Value::from(value).to_string())),
                 note: None,
             });
@@ -457,16 +519,13 @@ impl Field {
                 return Err(self.out_of_range(value));
             }
             return Ok(Fitted {
+                is_open: false,
                 note: has_zeros_in_front(&text).then_some(Note::ZerosInFront),
                 text: Some(text),
             });
         }
         if text.contains(['e', 'E']) {
-            return Err(format!(
-                "`{}` has an exponent. Spreadsheets write long numbers like this and leave out \
-                 digits, so nobody knows the whole number",
-                shortened(value)
-            ));
+            return Err(has_exponent(value));
         }
         let number = Number::read(&text).ok_or_else(|| self.out_of_range(value))?;
         let (number, note) = if number.fraction() == 0 {
@@ -479,6 +538,7 @@ impl Field {
         let text = number.plain();
         match text.parse::<i128>() {
             Ok(number) if (least..=most).contains(&number) => Ok(Fitted {
+                is_open: false,
                 text: Some(Cow::Owned(text)),
                 note,
             }),
@@ -499,12 +559,17 @@ impl Field {
         // A number in PostgreSQL, but only without a limit for its digits.
         if self.dialect == Dialect::Postgres && value.trim() == "NaN" {
             return Ok(Fitted {
+                is_open: false,
                 text: Some(Cow::Borrowed("NaN")),
                 note: None,
             });
         }
         let text = plain(value, reading.decimal_comma)?;
         let mut number = Number::read(&text).ok_or_else(|| self.out_of_range(value))?;
+        // `1.2E+11` in a column that can hold the whole number.
+        if text.contains(['e', 'E']) && number.exponent > 0 {
+            return Err(has_exponent(value));
+        }
         let mut note = has_zeros_in_front(&text).then_some(Note::ZerosInFront);
         let mut result = text;
         let places = match (fraction, most) {
@@ -537,6 +602,10 @@ impl Field {
             result = Cow::Owned(number.plain());
         }
         let is_too_large = whole.is_some_and(|whole| number.whole() > whole)
+            || self.dialect == Dialect::Oracle
+                && !number.digits.is_empty()
+                // It would store 0, or refuse the number.
+                && !(-129..=126).contains(&number.whole())
             // Far beyond what any of them can hold.
             || number.whole() > 131_072
             || number.fraction() > 16_383;
@@ -544,6 +613,7 @@ impl Field {
             return Err(self.out_of_range(value));
         }
         Ok(Fitted {
+            is_open: false,
             text: Some(result),
             note,
         })
@@ -572,6 +642,7 @@ impl Field {
                 (Dialect::Mysql | Dialect::Sqlite, _) => return Err(self.out_of_range(value)),
             };
             return Ok(Fitted {
+                is_open: false,
                 text: Some(Cow::Borrowed(text)),
                 note: None,
             });
@@ -585,6 +656,7 @@ impl Field {
                 return Err(self.too_fine(value, usize::try_from(places).unwrap_or(0), true));
             }
             return Ok(Fitted {
+                is_open: false,
                 text: Some(Cow::Owned(given.rounded(places).plain())),
                 note: Some(Note::Rounded),
             });
@@ -614,6 +686,7 @@ impl Field {
             _ => text,
         };
         Ok(Fitted {
+            is_open: false,
             text: Some(text),
             note: (!is_same && !is_long_form(&given, is_single)).then_some(Note::Digits),
         })
@@ -643,6 +716,7 @@ impl Field {
             has_zeros_in_front(&text).then_some(Note::ZerosInFront)
         };
         Ok(Fitted {
+            is_open: false,
             text: Some(text),
             note,
         })
@@ -692,6 +766,7 @@ impl Field {
             note = Some(Note::Blanks);
         }
         Ok(Fitted {
+            is_open: false,
             text: Some(Cow::Borrowed(value)),
             note,
         })
@@ -732,7 +807,17 @@ impl Field {
             Dialect::Oracle => -4712..=9999,
             Dialect::Sqlite => -4713..=9999,
         };
-        if years.contains(&moment.year) {
+        // These days were left out in 1582, and Oracle makes the 15th of them.
+        let never_was = self.dialect == Dialect::Oracle
+            && (moment.year, moment.month) == (1582, 10)
+            && (5..15).contains(&moment.day);
+        if never_was {
+            Err(format!(
+                "there is no day `{}` for Oracle, which goes from the 4th to the 15th of October \
+                 1582",
+                shortened(value)
+            ))
+        } else if years.contains(&moment.year) {
             Ok(())
         } else {
             Err(self.out_of_range(value))
@@ -748,6 +833,7 @@ impl Field {
     ) -> Result<Fitted<'v>, Misfit> {
         if self.is_endless(value) {
             return Ok(Fitted {
+                is_open: false,
                 text: Some(Cow::Borrowed(value.trim())),
                 note: None,
             });
@@ -755,6 +841,7 @@ impl Field {
         // SQLite has no type for these, and many programs store them as numbers.
         if self.dialect == Dialect::Sqlite && Number::read(value.trim()).is_some() {
             return Ok(Fitted {
+                is_open: false,
                 text: Some(Cow::Borrowed(value.trim())),
                 note: None,
             });
@@ -770,6 +857,7 @@ impl Field {
                 (true, true) => Cow::Owned(format!("{} {}", moment.date(), moment.clock())),
             };
             return Ok(Fitted {
+                is_open: false,
                 text: Some(text),
                 note: None,
             });
@@ -809,14 +897,18 @@ impl Field {
             }
             (Dialect::Oracle, zone) => {
                 let sign = if moment.year < 0 { "-" } else { "" };
-                let zone = match (&moment.region, zone) {
-                    (Some(region), _) => format!(" {region}"),
-                    (None, Some(zone)) if zone % 60 != 0 => {
+                let mut place = String::new();
+                if let Some(zone) = zone {
+                    if zone % 60 != 0 {
                         return Err(self.out_of_range(value));
                     }
-                    (None, Some(zone)) => format!(" {}", zone_text(zone)),
-                    (None, None) => String::new(),
-                };
+                    place = format!(" {}", zone_text(zone));
+                }
+                // The offset stays: once a year a region has the same time twice.
+                if let Some(region) = &moment.region {
+                    place += &format!(" {region}");
+                }
+                let zone = place;
                 format!("{sign}{} {}{zone}", moment.date(), moment.clock())
             }
             (_, zone) => format!(
@@ -828,6 +920,7 @@ impl Field {
             ),
         };
         Ok(Fitted {
+            is_open: false,
             text: Some(Cow::Owned(text)),
             note,
         })
@@ -875,7 +968,15 @@ impl Field {
         most: Option<usize>,
         is_fixed: bool,
     ) -> Result<Fitted<'v>, Misfit> {
-        let digits = bytes_in(value, self.dialect == Dialect::Oracle).ok_or_else(|| {
+        let digits = bytes_in(value, self.dialect == Dialect::Oracle);
+        if digits.is_none() && self.dialect == Dialect::Sqlite {
+            return Ok(Fitted {
+                is_open: true,
+                text: Some(Cow::Borrowed(value)),
+                note: Some(Note::TextAsBytes),
+            });
+        }
+        let digits = digits.ok_or_else(|| {
             format!(
                 "`{}` can't be read as bytes, which are hexadecimal digits such as 0x0AFF, \\x0aff \
                  or X'0AFF'",
@@ -890,6 +991,7 @@ impl Field {
         }
         let is_filled = is_fixed && most.is_some_and(|most| length < most);
         Ok(Fitted {
+            is_open: false,
             text: match self.dialect {
                 // An empty value is null there, as an empty text is.
                 Dialect::Oracle if digits.is_empty() => None,
@@ -948,6 +1050,22 @@ fn is_long_form(given: &Number, is_single: bool) -> bool {
                 && Number::read(&format!("{exact:e}")).as_ref() == Some(given)
         })
     }
+}
+
+fn has_exponent(value: &str) -> Misfit {
+    format!(
+        "`{}` has an exponent. Spreadsheets write long numbers like this and leave out digits, so \
+         nobody knows the whole number",
+        shortened(value)
+    )
+}
+
+fn is_usual_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
 }
 
 fn has_zeros_in_front(number: &str) -> bool {
@@ -1123,13 +1241,7 @@ fn mysql(type_name: &str) -> Shape {
             is_boolean: true,
             keeps_zeros: false,
         },
-        // 0 is a year of its own. The database makes 1970 of 70, which nobody has asked for.
-        "year" => Shape::Integer {
-            least: 1901,
-            most: 2155,
-            is_boolean: false,
-            keeps_zeros: false,
-        },
+        "year" => Shape::Year,
         "decimal" | "numeric" => match decimal(&numbers) {
             Shape::Decimal {
                 whole, fraction, ..

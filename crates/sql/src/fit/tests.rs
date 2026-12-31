@@ -77,7 +77,8 @@ fn postgresql_gets_only_what_it_keeps_as_it_is() {
             ("numeric(10,2)", "1.505", None),
             ("numeric(10,2)", "123456789", None),
             ("numeric(10,2)", "1,5", None),
-            ("numeric(10,2)", "1e3", Some("1e3")),
+            ("numeric(10,2)", "1e3", None),
+            ("numeric", "1.5e-3", Some("1.5e-3")),
             ("real", "0.1", Some("0.1")),
             ("real", "0.10000000149011612", Some("0.10000000149011612")),
             ("real", "0.123456789", Some("0.123456789|Digits")),
@@ -215,6 +216,8 @@ fn mysql_gets_moments_in_utc_and_nothing_that_it_would_cut() {
             ("double", "NaN", None),
             ("year", "2024", Some("2024")),
             ("year", "24", None),
+            ("year", "0", None),
+            ("year", "0000", Some("0000")),
             ("date", "0000-00-00", None),
             ("time(3)", "-838:59:58.5", Some("-838:59:58.5")),
             ("time", "12:00:00.5", None),
@@ -290,7 +293,7 @@ fn sqlite_gets_what_its_types_say_although_it_would_take_anything() {
                 Some("2024-01-31T12:00:00Z"),
             ),
             ("blob", "0x0aff", Some("X'0AFF'")),
-            ("blob", "text", None),
+            ("blob", "text", Some("text|TextAsBytes")),
             ("", "text", Some("text")),
             ("json", "{", None),
         ],
@@ -304,6 +307,10 @@ fn oracle_gets_a_form_for_each_type_and_knows_no_empty_text() {
         Reading::default(),
         &[
             ("NUMBER", "1e-100", Some("1e-100")),
+            ("NUMBER", "1e-200", None),
+            ("NUMBER", "1.2E+11", None),
+            ("DATE", "1582-10-10", None),
+            ("DATE", "1582-10-15", Some("1582-10-15 00:00:00")),
             ("NUMBER", "123456789012345678901234567890123456789012", None),
             ("NUMBER(10,2)", "0.055", None),
             ("NUMBER(10,-2)", "150", None),
@@ -324,7 +331,7 @@ fn oracle_gets_a_form_for_each_type_and_knows_no_empty_text() {
             (
                 "TIMESTAMP(6) WITH TIME ZONE",
                 "2024-07-01 12:00:00.000000 +02:00 EUROPE/BERLIN",
-                Some("2024-07-01 12:00:00 EUROPE/BERLIN"),
+                Some("2024-07-01 12:00:00 +02:00 EUROPE/BERLIN"),
             ),
             (
                 "TIMESTAMP(6) WITH LOCAL TIME ZONE",
@@ -463,5 +470,76 @@ proptest::proptest! {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_comma_is_never_looked_for_in_a_number_of_json() {
+    let reading = Reading {
+        decimal_comma: true,
+        ..Reading::default()
+    };
+    let field = field(Dialect::Postgres, "numeric");
+    let fit = |given| {
+        field
+            .fit(given, &reading)
+            .map(|fitted| fitted.text.unwrap().into_owned())
+    };
+    assert_eq!(fit(Given::Json("1.234")).as_deref(), Ok("1.234"));
+    assert_eq!(fit(Given::Text("1.234")).as_deref(), Ok("1234"));
+    let mut guess = Guess::default();
+    guess.add(Given::Json("1.234"), false, &reading);
+    assert_eq!(guess.type_name(Dialect::Mysql, 8), "decimal(18,3)");
+}
+
+#[test]
+fn the_database_is_asked_only_where_the_types_are_not_understood() {
+    for (dialect, type_name, value, is_open) in [
+        (Dialect::Postgres, "numeric(5,2)", "1.5", false),
+        (
+            Dialect::Postgres,
+            "uuid",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            false,
+        ),
+        (
+            Dialect::Postgres,
+            "uuid",
+            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            true,
+        ),
+        (Dialect::Postgres, "json", "[1]", false),
+        (Dialect::Postgres, "jsonb", "[1]", true),
+        (Dialect::Postgres, "text[]", "{a}", true),
+        (Dialect::Postgres, "\"char\"", "abc", true),
+        (Dialect::Postgres, "money", "5", true),
+        (Dialect::Mysql, "json", "[1]", true),
+        (Dialect::Mysql, "set('x','y')", "x,y", false),
+        (Dialect::Mysql, "set('x','y')", "y,x", true),
+        (Dialect::Mysql, "set('x','y')", "", false),
+        (Dialect::Sqlite, "date", "2024-01-31", true),
+        (Dialect::Sqlite, "text", "007", false),
+        (
+            Dialect::Oracle,
+            "INTERVAL DAY(2) TO SECOND(2)",
+            "0 00:00:00.129",
+            true,
+        ),
+        (
+            Dialect::Oracle,
+            "TIMESTAMP(6) WITH TIME ZONE",
+            "2024-01-01 00:00:00 +01:00",
+            false,
+        ),
+        (
+            Dialect::Oracle,
+            "TIMESTAMP(6) WITH TIME ZONE",
+            "2024-01-01 00:00:00 +01:00 CET",
+            true,
+        ),
+    ] {
+        let field = field(dialect, type_name);
+        let fitted = field.fit(Given::Text(value), &Reading::default()).unwrap();
+        assert_eq!(fitted.is_open, is_open, "{type_name}: {value}");
     }
 }

@@ -1,10 +1,10 @@
 //! Writes rows into a table with one `insert` that runs once for each row, all in one request.
 //! The values travel as texts, and the statement names the form that each of them has.
 
-use querent_core::{Error, ErrorKind, LoadError, LoadRow, LoadTarget};
+use querent_core::{Converted, Error, ErrorKind, LoadError, LoadRow, LoadTarget};
 
 use crate::{
-    call::{self, BoundColumn, Many},
+    call::{self, Bind, BoundColumn, Many},
     capabilities,
     column::Travel,
     error,
@@ -28,13 +28,18 @@ struct Column {
     longest: usize,
 }
 
+/// A time with a zone travels as two values: the moment, and the zone that it is kept in. A region
+/// alone has two moments for the same time once a year. Oracle takes a variable there only in
+/// parentheses.
+const WITH_ZONE: &str = "to_timestamp_tz(?, 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM') at time zone (?)";
+
 fn form(type_name: &str) -> &'static str {
     let name = type_name.to_ascii_uppercase();
     let is = |start: &str| name.starts_with(start);
     if name == "DATE" {
         "to_date(?, 'SYYYY-MM-DD HH24:MI:SS')"
     } else if is("TIMESTAMP") && name.contains("ZONE") {
-        "to_timestamp_tz(?, 'SYYYY-MM-DD HH24:MI:SS.FF TZR')"
+        WITH_ZONE
     } else if is("TIMESTAMP") {
         "to_timestamp(?, 'SYYYY-MM-DD HH24:MI:SS.FF')"
     } else if is("INTERVAL DAY") {
@@ -52,6 +57,29 @@ fn form(type_name: &str) -> &'static str {
     } else {
         "?"
     }
+}
+
+/// `2024-01-31 12:00:00 +01:00 EUROPE/BERLIN` as the moment and its zone.
+fn moment_and_zone(value: &str) -> (&str, &str) {
+    match value.rsplit_once(' ') {
+        // An offset alone is a zone too.
+        Some((_, zone)) if zone.starts_with(['+', '-']) => (value, zone),
+        Some((moment, region)) => (moment, region),
+        None => (value, "+00:00"),
+    }
+}
+
+/// Puts the numbers of its values into a form.
+fn numbered(form: &str, next: &mut usize) -> String {
+    let mut text = String::new();
+    for (at, part) in form.split('?').enumerate() {
+        if at > 0 {
+            text += &format!(":{next}");
+            *next += 1;
+        }
+        text += part;
+    }
+    text
 }
 
 pub async fn load(
@@ -83,10 +111,10 @@ pub async fn load(
     // The server wants the long values behind all others.
     columns.sort_by_key(|column| column.longest > LONGEST_SHORT);
     let names: Vec<&str> = columns.iter().map(|c| c.written.as_str()).collect();
+    let mut next = 1;
     let values: Vec<String> = columns
         .iter()
-        .enumerate()
-        .map(|(number, column)| column.form.replace('?', &format!(":{}", number + 1)))
+        .map(|column| numbered(column.form, &mut next))
         .collect();
     let text = format!(
         "insert into {} ({}) values ({})",
@@ -96,14 +124,9 @@ pub async fn load(
     );
     let bound: Vec<BoundColumn> = columns
         .iter()
-        .map(|column| BoundColumn {
-            travel: match (column.is_bytes, column.longest > LONGEST_SHORT) {
-                (false, false) => Travel::VARCHAR,
-                (false, true) => Travel::LONG,
-                (true, false) => Travel::RAW,
-                (true, true) => Travel::LONG_RAW,
-            },
-            size: column.longest.max(1) as u64,
+        .flat_map(|column| {
+            let bound = bound(column);
+            std::iter::repeat_n(bound, column.form.matches('?').count())
         })
         .collect();
     let mut packed = Vec::with_capacity(rows.len());
@@ -111,6 +134,13 @@ pub async fn load(
         let mut values = Vec::with_capacity(columns.len());
         for column in &columns {
             let value = row.get(column.at).and_then(Option::as_deref);
+            if column.form == WITH_ZONE {
+                let parts = value.map(moment_and_zone);
+                let bytes = |text: &str| text.as_bytes().to_vec();
+                values.push(parts.map(|(moment, _)| bytes(moment)));
+                values.push(parts.map(|(_, zone)| bytes(zone)));
+                continue;
+            }
             values.push(match value {
                 Some(digits) if column.is_bytes => {
                     Some(bytes(digits).ok_or_else(|| LoadError {
@@ -151,6 +181,134 @@ pub async fn load(
         row,
         column,
     })
+}
+
+fn bound(column: &Column) -> BoundColumn {
+    BoundColumn {
+        travel: match (column.is_bytes, column.longest > LONGEST_SHORT) {
+            (false, false) => Travel::VARCHAR,
+            (false, true) => Travel::LONG,
+            (true, false) => Travel::RAW,
+            (true, true) => Travel::LONG_RAW,
+        },
+        size: column.longest.max(1) as u64,
+    }
+}
+
+/// See `Session::structure`.
+pub async fn structure(
+    server: &mut Server,
+    target: &LoadTarget,
+    lock: bool,
+) -> Result<String, Error> {
+    if lock {
+        // What an `insert` takes too. It keeps everybody from changing the columns.
+        let lock = format!("lock table {} in row exclusive mode", target.table);
+        server.command(Whose::Caller, &lock).await?;
+    }
+    let schema = match target.schema.as_str() {
+        "" => server.schema.clone(),
+        schema => schema.to_owned(),
+    };
+    let (mut schema, mut name) = (schema, target.name.clone());
+    // A synonym can stand for another one.
+    for _ in 0..5 {
+        let found = columns_of(server, &schema, &name).await?;
+        if !found.is_empty() {
+            return Ok(format!("{schema}.{name}\n{found}"));
+        }
+        let behind = server
+            .ask(
+                "select table_owner, table_name from sys.all_synonyms \
+                 where owner = :1 and synonym_name = :2 and db_link is null",
+                &[Bind::Text(&schema), Bind::Text(&name)],
+            )
+            .await?;
+        match behind.into_iter().next().as_deref() {
+            Some([Some(owner), Some(table)]) => (schema, name) = (owner.clone(), table.clone()),
+            _ => break,
+        }
+    }
+    Ok(String::new())
+}
+
+async fn columns_of(server: &mut Server, schema: &str, name: &str) -> Result<String, Error> {
+    let rows = server
+        .ask(
+            "select column_id, column_name, data_type, data_type_owner, data_length, \
+             data_precision, data_scale, char_length, char_used, nullable, virtual_column, \
+             identity_column from sys.all_tab_cols where owner = :1 and table_name = :2 \
+             order by internal_column_id",
+            &[Bind::Text(schema), Bind::Text(name)],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| format!("{row:?}\n")).collect())
+}
+
+/// Values that go into one question.
+const ASKED_AT_ONCE: usize = 100;
+
+/// See `Session::convert`. Only for the types whose values can change on their way.
+pub async fn convert(
+    server: &mut Server,
+    target: &LoadTarget,
+    rows: &[LoadRow],
+) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+    let mut converted: Vec<Vec<Option<Converted>>> =
+        rows.iter().map(|row| vec![None; row.len()]).collect();
+    for (at, column) in target.columns.iter().enumerate() {
+        let is_json = column.type_name.eq_ignore_ascii_case("json");
+        let form = match form(&column.type_name) {
+            _ if is_json => "json_serialize(json(?) returning clob)".to_owned(),
+            // Its digits are known to fit, and `cast` doesn't take this.
+            WITH_ZONE => WITH_ZONE.to_owned(),
+            form => format!("cast({form} as {})", column.type_name),
+        };
+        // Longer texts can't be a value of a question. Nobody can compare them then.
+        let short = |row: &LoadRow| row[at].clone().filter(|value| value.len() <= LONGEST_SHORT);
+        let values: Vec<(usize, String)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(number, row)| Some((number, short(row)?)))
+            .collect();
+        for values in values.chunks(ASKED_AT_ONCE) {
+            let mut next = 1;
+            let mut binds = Vec::new();
+            let mut parts = Vec::new();
+            for (number, value) in values {
+                parts.push(format!(
+                    "select {number}, {} from sys.dual",
+                    numbered(&form, &mut next)
+                ));
+                if form.contains(WITH_ZONE) {
+                    let (moment, zone) = moment_and_zone(value);
+                    binds.extend([Bind::Text(moment), Bind::Text(zone)]);
+                } else {
+                    binds.push(Bind::Text(value));
+                }
+            }
+            let found = server.ask(&parts.join(" union all "), &binds).await;
+            let found = found.map_err(|error| LoadError {
+                column: Some(column.name.clone()),
+                row: match values {
+                    [(number, _)] => Some(*number),
+                    _ => None,
+                },
+                error: Box::new(error),
+            })?;
+            for row in found {
+                let mut row = row.into_iter();
+                let number = row.next().flatten().and_then(|n| n.parse::<usize>().ok());
+                if let Some(place) = number.and_then(|number| converted.get_mut(number)) {
+                    place[at] = Some(Converted {
+                        stored: row.next().flatten(),
+                        unlimited: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(converted)
 }
 
 /// From `value too large for column "SHOP"."ORDERS"."NOTE" (actual: 30, maximum: 20)`.
@@ -211,6 +369,27 @@ async fn check_characters(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_with_a_region_keeps_its_offset() {
+        for (value, moment, zone) in [
+            (
+                "2024-10-27 02:30:00 +02:00 EUROPE/BERLIN",
+                "2024-10-27 02:30:00 +02:00",
+                "EUROPE/BERLIN",
+            ),
+            (
+                "2024-01-01 00:00:00 -05:30",
+                "2024-01-01 00:00:00 -05:30",
+                "-05:30",
+            ),
+        ] {
+            assert_eq!(moment_and_zone(value), (moment, zone));
+        }
+        let mut next = 3;
+        assert_eq!(numbered("f(?) at ?", &mut next), "f(:3) at :4");
+        assert_eq!(next, 5);
+    }
 
     #[test]
     fn the_column_of_an_error_is_read_from_its_message() {

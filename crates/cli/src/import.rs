@@ -5,6 +5,7 @@
 //! transaction, and only if the file is still the same at the end, they are kept.
 
 mod columns;
+mod open;
 mod rows;
 mod text;
 
@@ -18,15 +19,16 @@ use std::{
 use encoding_rs::Encoding;
 use futures_util::FutureExt;
 use querent_core::{
-    Column, Error, ErrorKind, Row, ValueKind,
+    Access, Column, Error, ErrorKind, Row, ValueKind,
     catalog::{Catalog, Identity, Relation, RelationColumn, RelationKind},
 };
 use querent_protocol::{
     Client, ClientError, Pending,
     methods::{
-        CatalogParams, Close, CloseParams, ConnectionRules, GetCatalog, Import, ImportColumn,
-        ImportEnd, ImportEndParams, ImportFailure, ImportLeft, ImportParams, ImportRows,
-        ImportRowsParams, ImportRowsResult, Open, OpenParams, TableName,
+        CatalogParams, Close, CloseParams, ConnectionRules, GetCatalog, GetStructure, Import,
+        ImportColumn, ImportEnd, ImportEndParams, ImportFailure, ImportLeft, ImportParams,
+        ImportRows, ImportRowsParams, ImportRowsResult, Open, OpenParams, StructureParams,
+        TableName,
     },
 };
 use querent_sql::{
@@ -38,6 +40,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use self::{
     columns::{Map, Pair, mapped, pairs},
+    open::Open as OpenValues,
     rows::{Form, Record, Rows, Value},
 };
 use crate::{
@@ -78,6 +81,9 @@ enum Dates {
 /// that is too long, a number with too many digits, a date that can mean two days. In CSV, nothing
 /// between two separators is null, and "" is an empty text. TSV has `\N` for null, as `querent
 /// export` writes it; a file with tabs from a spreadsheet is --format csv --separator tab.
+///
+/// A minus in front of a year means the years before Christ as people count them, as Oracle writes
+/// them: -0044 is 44 BC. In ISO 8601 that would be 45 BC.
 ///
 /// The file can be UTF-8, or UTF-16 with a byte order mark. For others say --encoding, for example
 /// windows-1252 (Western Europe), windows-1250 (Central Europe), windows-1254 (Turkish),
@@ -214,13 +220,25 @@ struct Target {
 struct Look {
     rows: u64,
     first: Vec<(u64, Vec<Option<String>>)>,
-    problems: Vec<String>,
+    /// With their lines.
+    problems: Vec<(u64, String)>,
     /// Also those that aren't shown.
     problem_count: u64,
+    /// Nobody has looked at the rest.
+    has_more_problems: bool,
     notes: BTreeMap<(usize, Note), u64>,
     /// Rows without any value.
     blank: u64,
     mark: (u64, u64),
+}
+
+impl Look {
+    fn problem(&mut self, line: u64, text: String) {
+        self.problem_count += 1;
+        if self.problems.len() < MOST_SHOWN {
+            self.problems.push((line, text));
+        }
+    }
 }
 
 async fn import(args: Args, format: Format, mut rows: Rows) -> Result<(), Failure> {
@@ -239,19 +257,25 @@ async fn import(args: Args, format: Format, mut rows: Rows) -> Result<(), Failur
     let rules = rules(&client, &args.connection).await?;
     let dialect =
         Dialect::of(rules.kind).ok_or("Redis has no tables, so nothing can be imported there")?;
-    let params = CatalogParams {
-        connection: args.connection.clone(),
-        // The types have to be those of now.
-        refresh: true,
-    };
-    let catalog = client.request::<GetCatalog>(params)?.await?;
-    let plan = if args.create {
-        plan_new(&args, &catalog, dialect, &mut rows, &reading)?
+    if rules.access == Access::ReadOnly {
+        return Err(format!(
+            "`{0}` is only for reading. `querent connection edit {0}` can change that",
+            args.connection
+        )
+        .into());
+    }
+    let (plan, structure) = if args.create {
+        let catalog = catalog(&client, &args.connection, true).await?;
+        let plan = plan_new(&args, &catalog, dialect, &mut rows, &reading)?;
+        (plan, None)
     } else {
-        plan_known(&args, &catalog, dialect, &rows)?
+        let (catalog, structure) = known(&client, &args, opened.session, dialect).await?;
+        (plan_known(&args, &catalog, dialect, &rows)?, structure)
     };
-    let look = look(&mut rows, &plan, &reading)?;
-    show(&args, format, &rows, &plan, &look);
+    let mut open = OpenValues::new(&client, opened.session, &plan, args.round);
+    let mut look = look(&mut rows, &plan, &reading, &mut open).await?;
+    look.problems.sort_by_key(|(line, _)| *line);
+    show(&args, format, &rows, &plan, &look, &open.notes());
     if look.problem_count > 0 {
         return Err("nothing was imported, because not all values fit".into());
     } else if look.rows == 0 {
@@ -276,6 +300,7 @@ async fn import(args: Args, format: Format, mut rows: Rows) -> Result<(), Failur
                 type_name: target.column.type_name.clone(),
             })
             .collect(),
+        structure,
         create: plan.create.clone(),
         confirmed: true,
     };
@@ -308,6 +333,47 @@ async fn import(args: Args, format: Format, mut rows: Rows) -> Result<(), Failur
         seconds(started.elapsed())
     );
     Ok(())
+}
+
+async fn catalog(client: &Client, connection: &str, refresh: bool) -> Result<Catalog, Failure> {
+    let params = CatalogParams {
+        connection: connection.to_owned(),
+        refresh,
+    };
+    Ok(client.request::<GetCatalog>(params)?.await?)
+}
+
+/// The catalog as it is now, and the structure of the table from just before. If the import finds
+/// the same structure later, what the catalog says about the table is still true.
+async fn known(
+    client: &Client,
+    args: &Args,
+    session: u64,
+    dialect: Dialect,
+) -> Result<(Catalog, Option<String>), Failure> {
+    let mut found = catalog(client, &args.connection, false).await?;
+    if find_table(&found, &args.table, dialect).is_err() {
+        found = catalog(client, &args.connection, true).await?;
+    }
+    let Ok((schema, relation)) = find_table(&found, &args.table, dialect) else {
+        return Ok((found, None));
+    };
+    let table = TableName {
+        schema: schema.to_owned(),
+        name: relation.name.clone(),
+    };
+    let params = StructureParams { session, table };
+    let structure = client.request::<GetStructure>(params)?.await;
+    let structure = structure.map_err(|error| describe(error, ""))?.structure;
+    if structure.is_empty() {
+        return Err(format!(
+            "the database doesn't tell the columns of {}, so nobody could notice when they change",
+            quoted(&args.table)
+        )
+        .into());
+    }
+    let found = catalog(client, &args.connection, true).await?;
+    Ok((found, Some(structure)))
 }
 
 impl Plan {
@@ -586,6 +652,7 @@ fn fit_row(
     plan: &Plan,
     reading: &Reading,
     mut note: impl FnMut(usize, Note),
+    mut open: impl FnMut(usize, &str),
     mut problem: impl FnMut(&Target, String),
 ) -> Vec<Option<String>> {
     let mut row = Vec::with_capacity(plan.targets.len());
@@ -593,6 +660,7 @@ fn fit_row(
         let value = &record.values[target.from];
         let fitted = match value {
             Value::Null => Ok(Fitted {
+                is_open: false,
                 text: None,
                 note: None,
             }),
@@ -608,6 +676,9 @@ fn fit_row(
             Ok(fitted) => {
                 if let Some(found) = fitted.note {
                     note(at, found);
+                }
+                if let Some(text) = fitted.text.as_deref().filter(|_| fitted.is_open) {
+                    open(at, text);
                 }
                 if fitted.text.is_none() && !target.column.nullable {
                     problem(
@@ -627,8 +698,14 @@ fn fit_row(
     row
 }
 
-/// Reads all rows and compares them with the table. Nothing runs in the database.
-fn look(rows: &mut Rows, plan: &Plan, reading: &Reading) -> Result<Look, Failure> {
+/// Reads all rows and compares them with the table. The database only tells what it makes of single
+/// values, and nothing of that stays.
+async fn look(
+    rows: &mut Rows,
+    plan: &Plan,
+    reading: &Reading,
+    open: &mut OpenValues<'_>,
+) -> Result<Look, Failure> {
     let mut look = Look::default();
     let is_shown = io::stderr().is_terminal();
     let mut shown = Instant::now();
@@ -642,30 +719,28 @@ fn look(rows: &mut Rows, plan: &Plan, reading: &Reading) -> Result<Look, Failure
         if record.values.iter().all(|value| *value == Value::Null) {
             look.blank += 1;
         }
-        let Look {
-            problems,
-            problem_count,
-            notes,
-            ..
-        } = &mut look;
+        let mut problems = Vec::new();
+        let mut open_values: Vec<Option<String>> = Vec::new();
+        let notes = &mut look.notes;
         let row = fit_row(
             &record,
             plan,
             reading,
             |at, note| *notes.entry((at, note)).or_default() += 1,
-            |target, text| {
-                *problem_count += 1;
-                if problems.len() < MOST_SHOWN {
-                    problems.push(format!(
-                        "line {}, {}: {text}",
-                        record.line,
-                        quoted(&target.given_name)
-                    ));
-                }
+            |at, text| {
+                open_values.resize(plan.targets.len(), None);
+                open_values[at] = Some(text.to_owned());
             },
+            |target, text| problems.push(format!("{}: {text}", quoted(&target.given_name))),
         );
+        for problem in problems {
+            look.problem(record.line, problem);
+        }
         if look.first.len() < FIRST_ROWS {
             look.first.push((record.line, row));
+        }
+        if !open_values.is_empty() {
+            open.add(record.line, open_values, &mut look).await?;
         }
         if is_shown
             && look.rows.is_multiple_of(1000)
@@ -685,6 +760,7 @@ fn look(rows: &mut Rows, plan: &Plan, reading: &Reading) -> Result<Look, Failure
     }
     result?;
     look.mark = rows.mark();
+    open.ask(&mut look).await?;
     Ok(look)
 }
 
@@ -693,7 +769,7 @@ fn percent(done: u64, all: u64) -> u64 {
 }
 
 /// Shows on stderr what would happen.
-fn show(args: &Args, format: Format, rows: &Rows, plan: &Plan, look: &Look) {
+fn show(args: &Args, format: Format, rows: &Rows, plan: &Plan, look: &Look, open: &[String]) {
     let kind = match format {
         Format::Csv => match rows.separator {
             '\t' => "CSV with tabs".to_owned(),
@@ -750,17 +826,23 @@ fn show(args: &Args, format: Format, rows: &Rows, plan: &Plan, look: &Look) {
             note.words()
         ));
     }
+    notes.extend(open.iter().cloned());
     for text in notes {
         note_wrapped(&format!("- {text}"));
     }
     if look.problem_count > 0 {
         note_wrapped(&format!(
-            "\nWhat doesn't fit: {} in {}",
+            "\nWhat doesn't fit: {}{} in {}",
+            if look.has_more_problems {
+                "at least "
+            } else {
+                ""
+            },
             count_values(look.problem_count),
             count_rows(look.rows)
         ));
-        for problem in &look.problems {
-            note_wrapped(&format!("  {}", printable(problem)));
+        for (line, problem) in &look.problems {
+            note_wrapped(&format!("  line {line}, {}", printable(problem)));
         }
         let more = look.problem_count - look.problems.len() as u64;
         if more > 0 {
@@ -895,7 +977,8 @@ impl Load<'_> {
         rows: &mut Rows,
         stop: &mut Stop,
     ) -> Result<(), Failure> {
-        let mut begun = self.client.request::<Import>(params)?;
+        let begun = self.client.request::<Import>(params);
+        let mut begun = begun.map_err(|error| not_kept(error, self.plan))?;
         let begun = tokio::select! {
             begun = &mut begun => begun,
             () = stop.wait() => {
@@ -909,7 +992,7 @@ impl Load<'_> {
             .map_err(|error| match error {
                 // Nobody has sent a row yet.
                 ClientError::Closed => "the engine has ended. Nothing was imported".into(),
-                error => describe(error, self.plan.create.as_deref().unwrap_or_default()),
+                error => self.not_begun(error),
             })?
             .import;
         rows.again()?;
@@ -964,9 +1047,9 @@ impl Load<'_> {
             import,
             rows: count,
         };
-        let done = self
-            .client
-            .request::<ImportEnd>(end)?
+        let sent = self.client.request::<ImportEnd>(end);
+        let done = sent
+            .map_err(|error| not_kept(error, self.plan))?
             .await
             .map_err(|error| {
                 let reason = match error {
@@ -983,6 +1066,19 @@ impl Load<'_> {
             Some(failure) => Err(self.failed(&failure, None)),
             None => Ok(()),
         }
+    }
+
+    /// What has no code comes from Querent itself.
+    fn not_begun(&self, error: ClientError) -> Failure {
+        let own = match &error {
+            ClientError::Rpc(error) => error.database_error().filter(|error| error.code.is_none()),
+            _ => None,
+        };
+        let Some(own) = own.filter(|error| error.kind != ErrorKind::Lost) else {
+            return describe(error, self.plan.create.as_deref().unwrap_or_default());
+        };
+        let hint = own.hint.map_or(String::new(), |hint| format!(". {hint}"));
+        format!("{}{hint}", own.message).into()
     }
 
     fn unknown(&self) -> String {
@@ -1006,6 +1102,7 @@ impl Load<'_> {
                 &record,
                 self.plan,
                 self.reading,
+                |_, _| {},
                 |_, _| {},
                 |target, text| {
                     problem.get_or_insert(format!(
@@ -1036,7 +1133,10 @@ impl Load<'_> {
             first,
             lines,
             rows: batch,
-            answer: self.client.request::<ImportRows>(params)?,
+            answer: self
+                .client
+                .request::<ImportRows>(params)
+                .map_err(|error| not_kept(error, self.plan))?,
         }))
     }
 

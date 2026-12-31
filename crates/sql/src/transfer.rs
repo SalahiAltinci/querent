@@ -16,6 +16,7 @@ pub fn load_target<'a>(
 ) -> LoadTarget {
     LoadTarget {
         table: written_table(schema, relation, dialect),
+        schema: schema.to_owned(),
         name: relation.to_owned(),
         columns: columns
             .map(|(name, type_name)| LoadColumn {

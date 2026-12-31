@@ -3,7 +3,7 @@
 //! A file with statements can run in any session, so a value never leans on a setting: dates in
 //! Oracle carry their form, and a backslash in PostgreSQL stands in an `E'...'`. Only MySQL has no
 //! way to write a moment with its zone that all of its versions understand, so such a file has to
-//! begin with `set time_zone = '+00:00'`.
+//! set `time_zone` and `sql_mode` first.
 
 use super::{Field, Given, Misfit, Number, Reading, Shape};
 use crate::Dialect;
@@ -12,11 +12,6 @@ use crate::Dialect;
 const ORACLE_TEXT: usize = 4000;
 
 impl Field {
-    /// Whether values need `set time_zone` in front of them.
-    pub fn needs_utc(&self) -> bool {
-        self.dialect == Dialect::Mysql && matches!(self.shape, Shape::Moment { has_zone: true, .. })
-    }
-
     /// `value` as `querent export` writes it into other files. `None` is NULL.
     pub fn literal(&self, value: Option<&str>) -> Result<String, Misfit> {
         let Some(value) = value else {
@@ -64,7 +59,17 @@ impl Field {
                 let text = fitted.text.unwrap_or_default();
                 let form = "SYYYY-MM-DD HH24:MI:SS";
                 Ok(match (has_zone, fraction) {
-                    (true, _) => format!("to_timestamp_tz('{text}', '{form}.FF TZR')"),
+                    (true, _) => {
+                        // The zone in which it is kept can be a region.
+                        let (moment, zone) = match text.rsplit_once(' ') {
+                            Some((_, zone)) if zone.starts_with(['+', '-']) => (&*text, None),
+                            Some((moment, region)) => (moment, Some(region)),
+                            None => (&*text, None),
+                        };
+                        let zone =
+                            zone.map_or(String::new(), |zone| format!(" at time zone '{zone}'"));
+                        format!("to_timestamp_tz('{moment}', '{form}.FF TZH:TZM'){zone}")
+                    }
                     (false, 0) => format!("to_date('{text}', '{form}')"),
                     (false, _) => format!("to_timestamp('{text}', '{form}.FF')"),
                 })
@@ -239,7 +244,14 @@ mod tests {
                 Dialect::Oracle,
                 "TIMESTAMP(6) WITH TIME ZONE",
                 "2024-01-31 12:00:00.500000 +05:30",
-                "to_timestamp_tz('2024-01-31 12:00:00.5 +05:30', 'SYYYY-MM-DD HH24:MI:SS.FF TZR')",
+                "to_timestamp_tz('2024-01-31 12:00:00.5 +05:30', 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM')",
+            ),
+            (
+                Dialect::Oracle,
+                "TIMESTAMP(6) WITH TIME ZONE",
+                "2024-10-27 02:30:00.000000 +02:00 EUROPE/BERLIN",
+                "to_timestamp_tz('2024-10-27 02:30:00 +02:00', 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM') \
+                 at time zone 'EUROPE/BERLIN'",
             ),
             (Dialect::Oracle, "BINARY_DOUBLE", "1e308", "1e308d"),
             (

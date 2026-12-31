@@ -7,8 +7,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
+use futures_util::future::BoxFuture;
 use querent_core::{
     Access, Cell, Column, DatabaseKind, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget,
     Notice, Output, Row, Session as Database, TransactionState,
@@ -16,12 +18,16 @@ use querent_core::{
 use querent_protocol::{
     RpcError, code,
     methods::{
-        ConnectionRules, ImportEndResult, ImportFailure, ImportLeft, ImportParams,
-        ImportRowsResult, MoreResult, ReadResult,
+        ConnectionRules, ConvertFailure, ConvertParams, ConvertResult, ImportColumn,
+        ImportEndResult, ImportFailure, ImportLeft, ImportParams, ImportRowsResult, MoreResult,
+        ReadResult, TableName,
     },
 };
 use querent_sql::{Dialect, StatementClass, load_target};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::{
+    sync::{Mutex as AsyncMutex, mpsc, oneshot},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -42,6 +48,11 @@ const LONGEST: usize = 60 * 1024 * 1024;
 const SAVEPOINT: &str = "savepoint querent_rows";
 /// A table that can't undo changes was changed, by a trigger for example.
 const NOT_UNDONE: &str = "1196";
+/// How long an import may wait for its client, which can have been stopped or have lost its power.
+/// All this time others can't change the table, and in SQLite nothing in the whole file.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// Before version 23, Oracle has no sessions that can't write.
+const NO_READ_ONLY_SESSIONS: [&str; 2] = ["ORA-02248", "ORA-02096"];
 
 /// Of one client.
 #[derive(Default)]
@@ -150,10 +161,10 @@ struct Incoming {
     said: Collector,
 }
 
-/// Whether a statement may run for a file. It runs in a read-only transaction where there is one, so
+/// Whether a statement may run for a file, and whether its text alone is certain. It runs in a read-only transaction where there is one, so
 /// a query that calls a function somebody has written is fine. Nobody asks the user about it, so on
 /// a production database the text alone has to be certain.
-fn check_reading(rules: &ConnectionRules, sql: &str) -> Result<(), RpcError> {
+fn check_reading(rules: &ConnectionRules, sql: &str) -> Result<bool, RpcError> {
     let starts = |word: &str| {
         let start = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
         let rest = start
@@ -167,9 +178,9 @@ fn check_reading(rules: &ConnectionRules, sql: &str) -> Result<(), RpcError> {
     // MySQL runs some of its comments.
     let hides_something = rules.kind == DatabaseKind::Mysql && sql.contains("/*");
     let doubt = match querent_sql::classify(sql, rules.kind) {
-        StatementClass::Read => return Ok(()),
+        StatementClass::Read => return Ok(true),
         StatementClass::Unknown if !rules.production && is_query && !hides_something => {
-            return Ok(());
+            return Ok(false);
         }
         StatementClass::Unknown => "and Querent isn't certain about this one",
         _ => "and this one may change something",
@@ -205,7 +216,7 @@ pub async fn read(
              command returns",
         ));
     }
-    check_reading(&session.rules, &sql)?;
+    let is_certain = check_reading(&session.rules, &sql)?;
     let (sender, output) = mpsc::channel(BATCHES);
     let (ended, end) = oneshot::channel();
     // The rows belong to the client and not to this request, which is over soon.
@@ -213,7 +224,8 @@ pub async fn read(
     let work_stop = stop.clone();
     session.work(Box::new(move |database| {
         Box::pin(async move {
-            let (result, usable) = run_reading(database, kind, &sql, &work_stop, sender).await;
+            let (result, usable) =
+                run_reading(database, kind, (&sql, is_certain), &work_stop, sender).await;
             let _ = ended.send(result);
             usable
         })
@@ -399,7 +411,7 @@ fn given_up() -> Error {
 async fn run_reading(
     database: &mut dyn Database,
     kind: DatabaseKind,
-    sql: &str,
+    (sql, is_certain): (&str, bool),
     cancel: &CancellationToken,
     output: mpsc::Sender<Output>,
 ) -> (Result<(), Error>, bool) {
@@ -407,17 +419,33 @@ async fn run_reading(
         return (Err(needs_idle()), true);
     }
     // A function can write although the statement only seems to read. In PostgreSQL nothing can
-    // leave such a transaction once a query has run in it, and in Oracle a function can't
-    // write in a query at all.
+    // leave such a transaction once a query has run in it. In Oracle a function can write with a
+    // transaction of its own, which only a read-only session stops.
     let begin: &[&str] = match kind {
         DatabaseKind::Postgres => &["begin transaction read only", "select 1"],
         DatabaseKind::Mysql => &["start transaction read only"],
+        DatabaseKind::Oracle => &["alter session set read_only = true"],
         _ => &[],
     };
     let ready = async {
         database.for_files().await?;
         for text in begin {
-            quietly(database, text, cancel).await?;
+            match quietly(database, text, cancel).await {
+                Err(error)
+                    if NO_READ_ONLY_SESSIONS
+                        .contains(&error.code.as_deref().unwrap_or_default()) =>
+                {
+                    if !is_certain {
+                        let message = "this version of Oracle has no sessions that only read, and \
+                                       Querent isn't certain that this statement changes nothing. \
+                                       So it was not run";
+                        return Err(Error::new(ErrorKind::Unsupported, message));
+                    }
+                }
+                begun => {
+                    begun?;
+                }
+            }
         }
         Ok(())
     };
@@ -433,7 +461,7 @@ async fn run_reading(
     let canceler = database.canceler();
     let work = database.run(sql, limits, output);
     let result = match until_cancelled(canceler, cancel, work).await {
-        Some(result) => result.map_err(Error::while_connected),
+        Some(result) => result.map_err(|error| explain_policy(error.while_connected())),
         None => return (Err(given_up()), false),
     };
     let result = result.and_then(|summary| {
@@ -445,6 +473,17 @@ async fn run_reading(
         }
     });
     (result, undo(database).await)
+}
+
+/// The session has `row_security = off`, so that a file never lacks rows without a word.
+fn explain_policy(error: Error) -> Error {
+    if error.code.as_deref() == Some("42501") && error.message.contains("row-level security") {
+        return error.hint(
+            "This user may see only some of the rows, and the file would lack the others. Export \
+             with a user who may see all of them.",
+        );
+    }
+    error
 }
 
 fn needs_idle() -> Error {
@@ -505,6 +544,141 @@ async fn quietly(
     }
 }
 
+fn target_of(
+    table: &TableName,
+    columns: &[ImportColumn],
+    kind: DatabaseKind,
+) -> Result<LoadTarget, RpcError> {
+    let dialect = Dialect::of(kind)
+        .ok_or_else(|| refused("Redis has no tables, so nothing can be imported"))?;
+    let columns = columns.iter();
+    Ok(load_target(
+        &table.schema,
+        &table.name,
+        columns.map(|column| (column.name.as_str(), column.type_name.as_str())),
+        dialect,
+    ))
+}
+
+/// Asks the database something between two statements, outside of a transaction.
+async fn ask_about<T: Send + 'static>(
+    session: &Session,
+    cancel: &CancellationToken,
+    ask: impl for<'a> FnOnce(&'a mut dyn Database) -> BoxFuture<'a, T> + Send + 'static,
+) -> Result<T, RpcError> {
+    let (tell, told) = oneshot::channel();
+    let cancel = cancel.clone();
+    session.work(Box::new(move |database| {
+        Box::pin(async move {
+            let ready = if database.transaction() == TransactionState::Idle {
+                database.for_files().await
+            } else {
+                Err(needs_idle())
+            };
+            if let Err(error) = ready {
+                let _ = tell.send(Err(error));
+                return !database.is_lost();
+            }
+            let canceler = database.canceler();
+            let answer = until_cancelled(canceler, &cancel, ask(database)).await;
+            let is_usable = answer.is_some() && !database.is_lost();
+            let _ = tell.send(answer.ok_or_else(given_up));
+            is_usable
+        })
+    }));
+    let answer = told.await.map_err(|_| crashed(false))?;
+    answer.map_err(|error| failure(error, TransactionState::Idle, &[]))
+}
+
+pub async fn structure(
+    session: &Session,
+    table: TableName,
+    cancel: &CancellationToken,
+) -> Result<String, RpcError> {
+    let target = target_of(&table, &[], session.rules.kind)?;
+    let found = ask_about(session, cancel, move |database| {
+        Box::pin(async move { database.structure(&target, false).await })
+    });
+    let found = found.await?;
+    found.map_err(|error| failure(error, TransactionState::Idle, &[]))
+}
+
+pub async fn convert(
+    session: &Session,
+    params: ConvertParams,
+    cancel: &CancellationToken,
+) -> Result<ConvertResult, RpcError> {
+    let target = target_of(&params.table, &params.columns, session.rules.kind)?;
+    let stopped = cancel.clone();
+    let answer = ask_about(session, cancel, move |database| {
+        Box::pin(async move { convert_all(database, &target, &params, &stopped).await })
+    });
+    let result = answer.await?;
+    // Whoever has cancelled wants no result, and a lost connection is no answer about a value.
+    if let Some(failure) = &result.failure
+        && matches!(
+            failure.error.kind,
+            ErrorKind::Cancelled | ErrorKind::Lost | ErrorKind::Timeout
+        )
+    {
+        let error = failure.error.clone();
+        return Err(self::failure(error, TransactionState::Idle, &[]));
+    }
+    Ok(result)
+}
+
+/// One bad value makes the database refuse all of them. Then this looks for the first bad one.
+async fn convert_all(
+    database: &mut dyn Database,
+    target: &LoadTarget,
+    params: &ConvertParams,
+    cancel: &CancellationToken,
+) -> ConvertResult {
+    let rows = &params.rows;
+    let mut problem = match database.convert(target, params.exists, rows).await {
+        Ok(rows) => {
+            return ConvertResult {
+                rows,
+                failure: None,
+            };
+        }
+        Err(problem) => problem,
+    };
+    let (mut good, mut bad) = (0, rows.len());
+    while problem.row.is_none()
+        && problem.error.kind == ErrorKind::Statement
+        && bad - good > 1
+        && !cancel.is_cancelled()
+        && !database.is_lost()
+    {
+        let middle = good + (bad - good) / 2;
+        match database
+            .convert(target, params.exists, &rows[good..middle])
+            .await
+        {
+            Ok(_) => good = middle,
+            Err(found) => {
+                bad = middle;
+                problem = LoadError {
+                    row: found.row.map(|row| good + row),
+                    ..found
+                };
+            }
+        }
+    }
+    if problem.row.is_none() && problem.error.kind == ErrorKind::Statement && bad - good == 1 {
+        problem.row = Some(good);
+    }
+    ConvertResult {
+        rows: Vec::new(),
+        failure: Some(ConvertFailure {
+            error: problem.error.while_connected(),
+            row: problem.row,
+            column: problem.column,
+        }),
+    }
+}
+
 /// An import that runs.
 struct Import {
     session: u64,
@@ -556,16 +730,7 @@ pub async fn begin_import(
     check: Check,
 ) -> Result<u64, RpcError> {
     let kind = session.rules.kind;
-    let Some(dialect) = Dialect::of(kind) else {
-        return Err(refused("Redis has no tables, so nothing can be imported"));
-    };
-    let columns = params.columns.iter();
-    let target = load_target(
-        &params.table.schema,
-        &params.table.name,
-        columns.map(|column| (column.name.as_str(), column.type_name.as_str())),
-        dialect,
-    );
+    let target = target_of(&params.table, &params.columns, kind)?;
     let (steps, inbox) = mpsc::unbounded_channel();
     let (begun, answer) = oneshot::channel();
     let engine_of_work = Arc::clone(engine);
@@ -580,7 +745,7 @@ pub async fn begin_import(
                 database,
                 kind,
                 target,
-                schema: params.table.schema,
+                structure: params.structure,
                 create: params.create,
                 created: false,
                 given_up: false,
@@ -589,17 +754,16 @@ pub async fn begin_import(
                 failure: None,
             };
             let ready = importing.begin(&cancel).await;
-            if let Err(error) = ready {
-                let left = importing.undo().await;
-                let error = failure(error, TransactionState::Idle, &[]);
-                let error = match left {
-                    ImportLeft::EmptyTable => RpcError {
-                        message: format!("{}. The new table is there, without rows", error.message),
-                        ..error
-                    },
-                    _ => error,
-                };
-                let _ = begun.send(Err(error));
+            if let Err(mut error) = ready {
+                let is_usable = importing.is_usable();
+                if importing.undo().await == ImportLeft::EmptyTable {
+                    error.hint = Some(if is_usable {
+                        "No row was imported, but the new table is there.".to_owned()
+                    } else {
+                        "No row was imported, but the new table can be there.".to_owned()
+                    });
+                }
+                let _ = begun.send(Err(failure(error, TransactionState::Idle, &[])));
             } else if begun.send(Ok(())).is_err() {
                 importing.undo().await;
             } else {
@@ -627,9 +791,11 @@ struct Importing<'a> {
     database: &'a mut dyn Database,
     kind: DatabaseKind,
     target: LoadTarget,
-    schema: String,
+    /// As it was when the user has seen what would happen.
+    structure: Option<String>,
     create: Option<String>,
-    /// The table was made outside of the transaction, so a rollback doesn't take it away.
+    /// The table was made outside of the transaction, so a rollback doesn't take it away. Also when
+    /// nobody knows whether it was made.
     created: bool,
     /// The connection has ignored a request to cancel.
     given_up: bool,
@@ -661,10 +827,13 @@ impl Importing<'_> {
         let commits = matches!(self.kind, DatabaseKind::Mysql | DatabaseKind::Oracle);
         let create = self.create.clone();
         if let Some(create) = create.as_ref().filter(|_| commits) {
-            self.ask(create, cancel).await?;
             self.created = true;
+            if let Err(error) = self.ask(create, cancel).await {
+                // The database has refused it, so a table of this name isn't from here.
+                self.created = !self.is_usable();
+                return Err(error);
+            }
         }
-        self.check_engine(cancel).await?;
         let begin = match self.kind {
             DatabaseKind::Mysql => "start transaction",
             // The usual one takes no lock before the first change.
@@ -681,7 +850,30 @@ impl Importing<'_> {
         if let Some(create) = create.filter(|_| !commits) {
             self.ask(&create, cancel).await?;
         }
-        Ok(())
+        self.check_structure(cancel).await?;
+        self.check_engine(cancel).await
+    }
+
+    /// Somebody can have changed the table while the user was reading. From here on nobody can.
+    async fn check_structure(&mut self, cancel: &CancellationToken) -> Result<(), Error> {
+        let Some(before) = &self.structure else {
+            return Ok(());
+        };
+        let canceler = self.database.canceler();
+        let work = self.database.structure(&self.target, true);
+        let Some(now) = until_cancelled(canceler, cancel, work).await else {
+            self.given_up = true;
+            return Err(given_up());
+        };
+        let now = now?;
+        if now == *before && !now.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::Statement,
+            "the table has changed since the file was compared with it, so nothing was imported. Try \
+             again",
+        ))
     }
 
     /// Not all tables of MySQL can undo changes.
@@ -694,19 +886,29 @@ impl Importing<'_> {
             let digits: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
             format!("convert(x'{digits}' using utf8mb4)")
         };
-        let schema = match self.schema.as_str() {
+        let schema = match self.target.schema.as_str() {
             "" => "database()".to_owned(),
             schema => text(schema),
         };
+        let name = text(&self.target.name);
+        // MySQL compares these names without capitals, although `orders` and `Orders` can be two
+        // tables. Only a server that keeps all names in small letters has another one than here.
         let question = format!(
             "select e.transactions, t.engine from information_schema.tables t \
-             join information_schema.engines e on e.engine = t.engine \
-             where t.table_schema = {schema} and t.table_name = {}",
-            text(&self.target.name)
+             left join information_schema.engines e on e.engine = t.engine \
+             where t.table_schema = {schema} and cast(t.table_name as binary) = \
+             cast(if(@@lower_case_table_names = 1, lower({name}), {name}) as binary)"
         );
         let said = self.ask(&question, cancel).await?;
-        let value = |at: usize| said.rows.first()?.get(at)?.as_str();
-        if value(0) == Some("NO") {
+        let [row] = &said.rows[..] else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "the database doesn't say whether this table can undo changes, so an import that \
+                 goes wrong could leave half of the rows",
+            ));
+        };
+        let value = |at: usize| row.get(at)?.as_str();
+        if value(0) != Some("YES") {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
@@ -720,7 +922,27 @@ impl Importing<'_> {
     }
 
     async fn work(&mut self, mut inbox: mpsc::UnboundedReceiver<Step>) {
-        while let Some(step) = inbox.recv().await {
+        loop {
+            // After a failure there is nothing that could be in the way of others.
+            let step = if self.failure.is_some() {
+                inbox.recv().await
+            } else {
+                match timeout(PATIENCE, inbox.recv()).await {
+                    Ok(step) => step,
+                    Err(_) => {
+                        let message = format!(
+                            "for {} seconds no rows have come, so the import was given up",
+                            PATIENCE.as_secs()
+                        );
+                        self.fail(Error::new(ErrorKind::Timeout, message).into())
+                            .await;
+                        continue;
+                    }
+                }
+            };
+            let Some(step) = step else {
+                break;
+            };
             match step {
                 Step::Rows {
                     rows,
@@ -916,5 +1138,444 @@ impl Importing<'_> {
         }
         self.created = false;
         left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use querent_core::{
+        AgentAccess, Cancel, LoadColumn, Summary,
+        catalog::{Catalog, ObjectPath},
+    };
+
+    use super::*;
+
+    /// What goes wrong in a database that otherwise does what it is told.
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum Trouble {
+        #[default]
+        None,
+        /// It takes one row less than it gets, without an error.
+        SwallowsARow,
+        LosesTheConnectionAtCommit,
+        RefusesTheCommit,
+        CannotUndoEverything,
+        BeginsNothing,
+        /// Refuses this row of all, and doesn't say which one it is.
+        RefusesRow(usize),
+        TableChanged,
+        LosesTheConnectionAtCreate,
+        RefusesToCreate,
+    }
+
+    #[derive(Default)]
+    struct Scripted {
+        trouble: Trouble,
+        state: TransactionState,
+        lost: bool,
+        loaded: usize,
+        /// Of `loaded`, at the savepoint.
+        saved: usize,
+        said: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct Nothing;
+
+    #[async_trait]
+    impl Cancel for Nothing {
+        async fn cancel(&self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl Scripted {
+        fn lose(&mut self) -> Error {
+            self.lost = true;
+            Error::new(ErrorKind::Lost, "the connection broke")
+        }
+    }
+
+    #[async_trait]
+    impl Database for Scripted {
+        async fn run(
+            &mut self,
+            text: &str,
+            _: Limits,
+            output: mpsc::Sender<Output>,
+        ) -> Result<Summary, Error> {
+            lock(&self.said).push(text.to_owned());
+            let first = text.split(' ').next().unwrap_or_default();
+            match (first, self.trouble) {
+                ("begin" | "start", Trouble::BeginsNothing) => {}
+                ("begin" | "start", _) => self.state = TransactionState::Open,
+                ("savepoint", _) => self.saved = self.loaded,
+                ("rollback", _) if text.contains("savepoint") => self.loaded = self.saved,
+                ("rollback", trouble) => {
+                    self.state = TransactionState::Idle;
+                    if trouble == Trouble::CannotUndoEverything {
+                        let warning = Notice {
+                            severity: "Warning".to_owned(),
+                            code: Some(NOT_UNDONE.to_owned()),
+                            message: "some tables couldn't be rolled back".to_owned(),
+                            detail: None,
+                            hint: None,
+                        };
+                        let _ = output.send(Output::Notice(warning)).await;
+                    }
+                }
+                ("commit", Trouble::LosesTheConnectionAtCommit) => return Err(self.lose()),
+                ("commit", Trouble::RefusesTheCommit) => {
+                    self.state = TransactionState::Idle;
+                    return Err(Error::new(
+                        ErrorKind::Statement,
+                        "a constraint doesn't hold",
+                    ));
+                }
+                ("commit", _) => self.state = TransactionState::Idle,
+                ("create", Trouble::LosesTheConnectionAtCreate) => return Err(self.lose()),
+                ("create", Trouble::RefusesToCreate) => {
+                    return Err(Error::new(ErrorKind::Statement, "it exists"));
+                }
+                ("select", _) if text.contains("information_schema") => {
+                    let cells = ["YES", "InnoDB"].map(|text| Cell::Text(text.to_owned()));
+                    let _ = output.send(Output::Rows(vec![cells.to_vec()])).await;
+                }
+                _ => {}
+            }
+            Ok(Summary::default())
+        }
+
+        fn canceler(&self) -> Arc<dyn Cancel> {
+            Arc::new(Nothing)
+        }
+
+        fn transaction(&self) -> TransactionState {
+            self.state
+        }
+
+        fn is_lost(&self) -> bool {
+            self.lost
+        }
+
+        async fn catalog(&mut self) -> Result<Catalog, Error> {
+            Ok(Catalog::default())
+        }
+
+        async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {
+            Ok(String::new())
+        }
+
+        async fn load(&mut self, _: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+            if let Trouble::RefusesRow(bad) = self.trouble
+                && (self.loaded..self.loaded + rows.len()).contains(&bad)
+            {
+                return Err(Error::new(ErrorKind::Statement, "no such parent").into());
+            }
+            self.loaded += rows.len();
+            let swallowed = usize::from(self.trouble == Trouble::SwallowsARow);
+            Ok((rows.len() - swallowed) as u64)
+        }
+
+        async fn structure(&mut self, _: &LoadTarget, _: bool) -> Result<String, Error> {
+            Ok(match self.trouble {
+                Trouble::TableChanged => "id text".to_owned(),
+                _ => "id integer".to_owned(),
+            })
+        }
+
+        async fn close(self: Box<Self>) {}
+    }
+
+    /// The parts of an import that a test looks at.
+    struct Outcome {
+        begun: Result<(), Error>,
+        /// Before the end, when nothing was asked for that long.
+        rows: Vec<ImportRowsResult>,
+        end: Option<ImportEndResult>,
+        said: Vec<String>,
+    }
+
+    async fn import(
+        trouble: Trouble,
+        kind: DatabaseKind,
+        create: bool,
+        batches: &[usize],
+        waits: Duration,
+        says: u64,
+    ) -> Outcome {
+        let said = Arc::<Mutex<Vec<String>>>::default();
+        let mut database = Scripted {
+            trouble,
+            said: Arc::clone(&said),
+            ..Scripted::default()
+        };
+        let mut importing = Importing {
+            database: &mut database,
+            kind,
+            target: LoadTarget {
+                table: "t".to_owned(),
+                schema: String::new(),
+                name: "t".to_owned(),
+                columns: vec![LoadColumn {
+                    name: "id".to_owned(),
+                    written: "id".to_owned(),
+                    type_name: "integer".to_owned(),
+                }],
+            },
+            structure: (!create).then(|| "id integer".to_owned()),
+            create: create.then(|| "create table t (id integer)".to_owned()),
+            created: false,
+            given_up: false,
+            taken: 0,
+            notices: Vec::new(),
+            failure: None,
+        };
+        let begun = importing.begin(&CancellationToken::new()).await;
+        let mut outcome = Outcome {
+            begun: begun.clone(),
+            rows: Vec::new(),
+            end: None,
+            said: Vec::new(),
+        };
+        if begun.is_err() {
+            let left = importing.undo().await;
+            if left == ImportLeft::EmptyTable {
+                outcome.said.push("table left".to_owned());
+            }
+        } else {
+            let (steps, inbox) = mpsc::unbounded_channel();
+            let client = async {
+                let mut rows = Vec::new();
+                for count in batches {
+                    let (answer, told) = oneshot::channel();
+                    let batch = vec![vec![Some("1".to_owned())]; *count];
+                    let cancel = CancellationToken::new();
+                    let step = Step::Rows {
+                        rows: batch,
+                        cancel,
+                        answer,
+                    };
+                    assert!(steps.send(step).is_ok());
+                    rows.push(told.await.unwrap());
+                    tokio::time::sleep(waits).await;
+                }
+                let (answer, told) = oneshot::channel();
+                assert!(steps.send(Step::End { rows: says, answer }).is_ok());
+                (rows, told.await.unwrap())
+            };
+            let ((), (rows, end)) = tokio::join!(importing.work(inbox), client);
+            outcome.rows = rows;
+            outcome.end = Some(end);
+        }
+        outcome.said.extend(lock(&said).iter().cloned());
+        outcome
+    }
+
+    async fn end_of(
+        trouble: Trouble,
+        batches: &[usize],
+        says: u64,
+    ) -> (ImportEndResult, Vec<String>) {
+        let kind = DatabaseKind::Mysql;
+        let outcome = import(trouble, kind, false, batches, Duration::ZERO, says).await;
+        assert!(outcome.begun.is_ok());
+        (outcome.end.unwrap(), outcome.said)
+    }
+
+    #[tokio::test]
+    async fn rows_are_kept_only_when_all_of_them_have_arrived() {
+        let (end, said) = end_of(Trouble::None, &[3, 2], 5).await;
+        assert_eq!((end.rows, &end.failure), (5, &None));
+        assert_eq!(said.last().unwrap(), "commit");
+
+        let (end, said) = end_of(Trouble::None, &[3, 2], 6).await;
+        assert_eq!(end.failure.unwrap().left, ImportLeft::Nothing);
+        assert!(!said.contains(&"commit".to_owned()));
+        assert_eq!(said.last().unwrap(), "rollback");
+
+        let (end, said) = end_of(Trouble::SwallowsARow, &[3], 3).await;
+        let failure = end.failure.unwrap();
+        assert!(failure.error.message.contains("taken 2 of 3 rows"));
+        assert!(!said.contains(&"commit".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn what_is_left_is_only_said_when_it_is_certain() {
+        for (trouble, left) in [
+            (Trouble::LosesTheConnectionAtCommit, ImportLeft::Unknown),
+            (Trouble::RefusesTheCommit, ImportLeft::Nothing),
+            (Trouble::RefusesRow(1), ImportLeft::Nothing),
+        ] {
+            let (end, _) = end_of(trouble, &[2], 2).await;
+            assert_eq!(end.failure.unwrap().left, left);
+        }
+        // Here only the number of rows is wrong.
+        let (end, _) = end_of(Trouble::CannotUndoEverything, &[2], 3).await;
+        assert_eq!(end.failure.unwrap().left, ImportLeft::Something);
+    }
+
+    #[tokio::test]
+    async fn the_row_is_found_when_the_database_does_not_name_it() {
+        for bad in [0, 1, 4, 6] {
+            let (end, said) = end_of(Trouble::RefusesRow(bad), &[2, 5], 7).await;
+            assert_eq!(end.failure.unwrap().row, Some(bad as u64));
+            assert_eq!(said.last().unwrap(), "rollback");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_goes_into_a_table_without_a_transaction_or_into_another_one() {
+        for trouble in [Trouble::BeginsNothing, Trouble::TableChanged] {
+            for kind in [DatabaseKind::Postgres, DatabaseKind::Mysql] {
+                let outcome = import(trouble, kind, false, &[1], Duration::ZERO, 1).await;
+                assert!(outcome.begun.is_err());
+                assert!(!outcome.said.contains(&"commit".to_owned()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_table_goes_away_again_or_somebody_hears_of_it() {
+        for kind in [DatabaseKind::Mysql, DatabaseKind::Oracle] {
+            let run = |trouble| import(trouble, kind, true, &[2], Duration::ZERO, 2);
+            let outcome = run(Trouble::BeginsNothing).await;
+            assert!(outcome.said.last().unwrap().starts_with("drop table t"));
+            // Nobody knows whether it was made.
+            let outcome = run(Trouble::LosesTheConnectionAtCreate).await;
+            assert_eq!(outcome.said[0], "table left");
+            // It isn't from here, so it stays.
+            let outcome = run(Trouble::RefusesToCreate).await;
+            assert!(!outcome.said.iter().any(|text| text.starts_with("drop")));
+            assert_ne!(outcome.said[0], "table left");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_import_without_a_client_that_says_anything_is_given_up() {
+        let run = |waits| {
+            let kind = DatabaseKind::Postgres;
+            import(Trouble::None, kind, false, &[1, 1], waits, 2)
+        };
+        let outcome = run(PATIENCE - Duration::from_secs(1)).await;
+        assert_eq!(outcome.end.unwrap().failure, None);
+        let outcome = run(PATIENCE + Duration::from_secs(1)).await;
+        let failure = outcome.rows[1].failure.clone().unwrap();
+        assert_eq!(failure.error.kind, ErrorKind::Timeout);
+        assert_eq!(failure.left, ImportLeft::Nothing);
+        assert_eq!(
+            outcome
+                .said
+                .iter()
+                .filter(|text| *text == "rollback")
+                .count(),
+            1
+        );
+        assert!(!outcome.said.contains(&"commit".to_owned()));
+    }
+
+    #[test]
+    fn the_engine_itself_looks_after_the_rules_of_a_connection() {
+        let rules = |access, production| ConnectionRules {
+            kind: DatabaseKind::Postgres,
+            access,
+            agents: AgentAccess::Rows,
+            production,
+        };
+        let params = |confirmed| ImportParams {
+            session: 1,
+            connection: "x".to_owned(),
+            version: Default::default(),
+            table: TableName {
+                schema: String::new(),
+                name: "t".to_owned(),
+            },
+            columns: vec![ImportColumn {
+                name: "id".to_owned(),
+                type_name: "integer".to_owned(),
+            }],
+            structure: None,
+            create: None,
+            confirmed,
+        };
+        let code = |access, production, confirmed| {
+            let checked = check_import(&rules(access, production), &params(confirmed));
+            checked.err().map(|error| error.code)
+        };
+        assert_eq!(code(Access::ReadWrite, false, false), None);
+        assert_eq!(code(Access::ReadWrite, true, true), None);
+        assert_eq!(code(Access::ReadOnly, false, true), Some(code::REFUSED));
+        assert_eq!(
+            code(Access::ReadWrite, true, false),
+            Some(code::NEEDS_CONFIRMATION)
+        );
+        let reads =
+            |production, sql: &str| check_reading(&rules(Access::ReadWrite, production), sql);
+        assert_eq!(reads(true, "select 1"), Ok(true));
+        assert_eq!(reads(false, "select f()"), Ok(false));
+        assert!(reads(true, "select f()").is_err());
+        assert!(reads(false, "delete from t").is_err());
+    }
+
+    /// Before version 23, nothing in Oracle keeps a function from writing.
+    #[tokio::test]
+    async fn an_old_oracle_runs_only_what_certainly_reads() {
+        struct Old(Arc<AtomicBool>);
+
+        #[async_trait]
+        impl Database for Old {
+            async fn run(
+                &mut self,
+                text: &str,
+                _: Limits,
+                _: mpsc::Sender<Output>,
+            ) -> Result<Summary, Error> {
+                if text.starts_with("alter session") {
+                    let message = "no such option";
+                    return Err(Error::new(ErrorKind::Statement, message).code("ORA-02248"));
+                }
+                self.0.store(true, Ordering::Relaxed);
+                Ok(Summary::default())
+            }
+
+            fn canceler(&self) -> Arc<dyn Cancel> {
+                Arc::new(Nothing)
+            }
+
+            fn transaction(&self) -> TransactionState {
+                TransactionState::Idle
+            }
+
+            fn is_lost(&self) -> bool {
+                false
+            }
+
+            async fn catalog(&mut self) -> Result<Catalog, Error> {
+                Ok(Catalog::default())
+            }
+
+            async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {
+                Ok(String::new())
+            }
+
+            async fn close(self: Box<Self>) {}
+        }
+
+        for is_certain in [true, false] {
+            let has_run = Arc::<AtomicBool>::default();
+            let (output, _rows) = mpsc::channel(1);
+            let (result, _) = run_reading(
+                &mut Old(Arc::clone(&has_run)),
+                DatabaseKind::Oracle,
+                ("select f() from dual", is_certain),
+                &CancellationToken::new(),
+                output,
+            )
+            .await;
+            assert_eq!(result.is_ok(), is_certain);
+            assert_eq!(has_run.load(Ordering::Relaxed), is_certain);
+        }
     }
 }

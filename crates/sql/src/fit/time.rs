@@ -172,7 +172,9 @@ impl Moment {
         // `12:30:00 +01:00 EUROPE/BERLIN`, `12:30:00+01`, `12:30:00Z`
         let mut rest = time;
         if let Some((before, region)) = time.rsplit_once(' ')
-            && region.contains('/')
+            && region.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !matches!(region, "AM" | "PM" | "am" | "pm" | "a.m." | "p.m.")
+            && (region.contains('/') || before.contains(['+', '-']))
             && region
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))
@@ -239,6 +241,18 @@ impl Moment {
             DayOrder::DayFirst => (i64::from(year), second, first),
             DayOrder::MonthFirst => (i64::from(year), first, second),
         })
+    }
+
+    /// The same moment without a zone, for comparing two of them.
+    pub fn in_utc(&self) -> Self {
+        let mut moment = Self {
+            zone: None,
+            region: None,
+            has_time: true,
+            ..self.clone()
+        };
+        moment.shifted(-i64::from(self.zone.unwrap_or(0)));
+        moment
     }
 
     pub fn has_clock(&self) -> bool {
@@ -368,6 +382,10 @@ mod tests {
                 "2024-01-31 12:30:00.12+05:30",
             ),
             ("2024-01-31 12:30", "2024-01-31 12:30:00"),
+            (
+                "2024-01-31 12:30:00 +00:00 UTC",
+                "2024-01-31 12:30:00+00:00",
+            ),
             ("0044-03-15 BC", "0044-03-15 00:00:00 BC"),
             ("-0044-03-15 00:00:00", "0044-03-15 00:00:00 BC"),
             ("12024-01-01", "12024-01-01 00:00:00"),

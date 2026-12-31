@@ -1,6 +1,6 @@
 //! Which column of the file goes into which column of the table.
 
-use std::io::{self, BufRead, Write};
+use std::io;
 
 use querent_core::catalog::{Relation, RelationColumn};
 
@@ -177,16 +177,11 @@ fn ask(name: &str, columns: &[RelationColumn], likely: Option<usize>) -> io::Res
         return Ok(Some(to));
     }
     loop {
-        terminal::write_as_is(&format!(
+        let question = format!(
             "Column of the table for {}, or Enter to leave it out: ",
             quoted(name)
-        ));
-        let mut answer = Vec::new();
-        if io::stdin().lock().read_until(b'\n', &mut answer)? == 0 {
-            return Err(terminal::end_of_input());
-        }
-        io::stderr().flush()?;
-        let answer = String::from_utf8_lossy(&answer).trim().to_owned();
+        );
+        let answer = terminal::ask(&question)?.ok_or_else(terminal::end_of_input)?;
         if answer.is_empty() {
             return Ok(None);
         }
