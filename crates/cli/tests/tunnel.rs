@@ -71,8 +71,12 @@ impl Home {
 
     /// `ssh` holds the values for the SSH server.
     fn add(&self, name: &str, database: &str, ssh: &str) {
+        self.add_kind("postgres", name, database, ssh);
+    }
+
+    fn add_kind(&self, kind: &str, name: &str, database: &str, ssh: &str) {
         let toml = format!(
-            "kind = \"postgres\"\nuser = \"querent\"\npassword = \"querent\"\n{database}\n[ssh]\n{ssh}"
+            "kind = \"{kind}\"\nuser = \"querent\"\npassword = \"querent\"\n{database}\n[ssh]\n{ssh}"
         );
         let mut program = self
             .command(&["connection", "add", name, "--stdin"])
@@ -230,6 +234,43 @@ fn ctrl_c_cancels_a_statement_behind_a_tunnel() {
     let (_, seen) = terminal.end();
     assert!(seen.contains("the statement was cancelled"), "{seen}");
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// `redis` is its name as the SSH server knows it. Nothing here writes.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn redis_behind_a_tunnel_runs_cancels_and_says_why_it_cannot_be_reached() {
+    let home = Home::new();
+    let database = "host = \"redis\"\ndatabase = \"11\"";
+    home.add_kind("redis", "cache", database, &server("querent"));
+    let output = home.run(&["run", "cache", "client info"]);
+    assert!(good(&output).contains("db=11"));
+    // `prefer` found no TLS, and the server is another machine than the SSH server.
+    let notices = text(&output.stderr);
+    assert!(notices.contains("from the SSH server"), "{notices}");
+    assert_eq!(home.tunnels().len(), 1);
+
+    // It waits for a key that nobody makes, until a second connection wakes it.
+    let waiting = format!("blpop querent_nobody_{} 0", std::process::id());
+    let started = Instant::now();
+    let mut terminal = Terminal::start(home.command(&["run", "cache", &waiting]));
+    sleep(Duration::from_secs(1));
+    terminal.press(CTRL_C);
+    let (_, seen) = terminal.end();
+    assert!(seen.contains("the statement was cancelled"), "{seen}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    for (name, tls) in [
+        ("plain", "disable"),
+        ("probed", "prefer"),
+        ("tls", "require"),
+    ] {
+        let closed = format!("host = \"redis\"\nport = 1\ntls = \"{tls}\"");
+        home.add_kind("redis", name, &closed, &server("querent"));
+        let error = bad(&home.run(&["connection", "test", name]));
+        let expected = "works, but it can't reach the database";
+        assert!(error.contains(expected), "{tls}: {error}");
+    }
 }
 
 #[test]

@@ -26,6 +26,8 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
+| `crates/sqlite` | `querent-sqlite` | SQLite driver. |
+| `crates/redis` | `querent-redis` | Redis driver. |
 | `crates/tls` | `querent-tls` | What the TLS modes mean, for all drivers. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
@@ -269,6 +271,61 @@ What an agent can still do, because a rollback doesn't undo it or it isn't a wri
 - Whatever functions were written for that are in other languages than SQL and PL/pgSQL, or that run with the rights of their owner (`security definer`). Such a function of a superuser can also write files and run programs.
 
 So the login of agents should only be able to read. That also keeps them away from the user's sessions.
+
+### SQLite
+
+- SQLite is built into the program. Each session has a thread of its own that owns the connection, because every call blocks. A panic on that thread loses the connection, not the engine. A stack overflow would end the engine, and SQLite calls itself once per level of patterns, expressions, views and triggers. So the thread has a stack of 128 MB, of which memory is only used as far as a statement goes, and SQLite's own limits stay at their defaults (agents have a shorter limit for patterns). They don't bound generated columns that use each other, so nothing runs on a database that has a table with generated columns and a definition of more than 100,000 bytes. `create table` compiles them at once, so a statement that creates or changes a table has the same limit.
+- `database` is the path of the file, absolute or beginning with `~/`. A missing file is an error. The option `create = "true"` lets the user's own session make it, and `foreign-keys = "true"` enforces foreign keys. Options `attach.<name> = "<path>"` attach further files, which are schemas of the catalog, also for agents. There are no other options.
+- The text is split before SQLite prepares anything, because it carries out some pragmas while it prepares them. A statement with parameters is refused.
+- Values are written as `sqlite3` writes them, blobs as `X'0AFF'`. A column without a declared type gets the type of its first value. Texts that aren't UTF-8 are shown with U+FFFD and a notice.
+- Foreign keys are not enforced, as in `sqlite3`, unless the option or `pragma foreign_keys` says so. Enforced, `drop table` first deletes the rows, so the usual way to rebuild a table would silently delete the rows that point to it with `on delete cascade`.
+- Only SQLite opens a database file, never Querent's own code in the engine, not even to look at its header. On POSIX, closing any descriptor of a file drops the locks that the process holds on it, so other sessions would lose theirs and another program could destroy the database.
+- Some errors, and cancelling a write, make SQLite roll back the whole transaction. The error says so.
+- A statement waits up to 5 seconds for another program that is writing, then fails with "the database is locked". Cancelling and the time limit end the wait.
+- Files can come from anywhere, so every session turns on the defensive mode, turns off `trusted_schema` and the two-argument `fts3_tokenizer`, checks cell sizes, maps no memory, and loads no extensions. All sessions together may use 1 GB of memory.
+- The driver's own queries are pragmas and reads of `sqlite_schema`. It uses no table functions such as `pragma_table_info`, whose names a view in the file could take.
+- A database in WAL mode needs its `-wal` and `-shm` files also for reading. If they aren't there and the folder can't be written to, the file can't be opened, and the error says why. When the folder can be written to, reading makes them, also for agents.
+- With `access = "read-only"` the file is opened for reading only, and statements that SQLite doesn't call read-only are refused, `vacuum into` among them.
+
+An agent's session opens the file for reading only, also the attached ones, and each statement runs in a transaction that is rolled back. An authorizer refuses everything that isn't `select`, reading a column, calling a function (not `load_extension` or `fts3_tokenizer`) or one of the pragmas that only report. So there is no `attach`, no temporary table, no `begin` and no pragma with a value. No further database can be attached at all, which also stops `vacuum into`. One exception: `rtree` prepares statements that write to its own tables as soon as it is used. They are allowed to be prepared and can't run, because the file is open for reading and the defensive mode keeps everybody but the module away from these tables. Texts and blobs are limited to 64 MB, and what a statement sorts or keeps aside stays in memory, under the limit of 1 GB, so that it can't fill the disk.
+
+What an agent can still do:
+
+- Read the whole file, and the paths of the files through `pragma database_list`.
+- Keep the file busy with a long read until the time limit, which makes writers wait in the rollback journal mode.
+- Use memory up to the limit and a processor until its statement ends. The limit is shared, so the user's statements can fail for lack of memory meanwhile. A single step that takes very long, such as a huge function, ends only when it is done.
+- A new virtual table that another program creates while an agent is connected may be refused until the next connection, if its module prepares writes.
+
+### Redis
+
+- With `ssh`, the driver connects to the socket of the tunnel, also to wake a command, and treats it like another machine: `tls` applies, `prefer` sends its `ping`, and the notice about missing encryption names the way behind the SSH server, unless `host` is a loopback address. SQLite refuses `ssh`, because it would open a file of this computer instead of one behind the tunnel.
+- "Cancelled" means that nothing happened. Once the answer of a command that may write has begun, the command has run: the session keeps its rows, up to the row limit, and says so in a notice. Without an answer, the error says that it may have run.
+- The session signs in as the user that the profile names, also without a password, which works where the server needs none. It never signs in as `default` in that user's place.
+- The driver speaks the protocol itself (version 3, or 2 with servers before 6). So it keeps only the beginning of a long string and handles one element of a long list at a time, whatever the size of an answer.
+- A statement is one command on one line, with the quotes and escapes of `redis-cli`. Lines that begin with `#` are comments. A semicolon is part of an argument. The arguments go to the server one by one, so a text can't hide a second command.
+- An answer becomes a table: one column, or two for hashes, sorted sets with scores and other pairs. A `scan` shows what it found and says the next cursor in a notice. Lists inside of lists are written like `["a", [1, null]]`. What isn't plain text is shown in quotes with escapes, as `redis-cli` does.
+- `database` is the number of the database, 0 by default. There are no options.
+- Redis has no way to ask for TLS on a port. So `prefer`, the default, first sends a `ping` in the clear, which tells nothing: an answer of Redis means that this port has no TLS, and the user gets a notice unless the server is on this computer. Otherwise it connects with TLS and accepts any certificate. An error in answer to the `ping`, other than one that asks to sign in, is why there is no connection. So `prefer` protects against nobody in between: whoever answers that `ping` in plain text gets the password, as with `prefer` for the other databases. For any server beyond this computer use `verify-full`. `require`, `verify-ca` and `verify-full` mean the same as for PostgreSQL, through `querent-tls`.
+- `subscribe`, `monitor`, `sync` and the like never end, and `hello`, `auth`, `reset`, `quit` and `client reply` would change the connection behind the driver's back. Nobody can run them.
+- A cancelled or late command that waits for data is woken with `client unblock` from a second connection. Any other one gets 2 seconds to end. Then its connection is dropped, and the error says that the command may still take effect.
+- `multi` shows as an open transaction, and as a failed one after a command that the server didn't take.
+- The catalog can't list all keys. For each database it shows groups of keys by what stands before the first colon, from at most 10,000 keys that `scan` gives, with estimated numbers and marked as a sample. `keys *` is never used. Agents see the groups of the database of the connection only, because they can't `select` another. The beginnings of key names are what `agents = "schema"` shows, which can name customers.
+- `querent-sql` doesn't ask a server. It tells what a command does from a table of its own, and counts everything it doesn't know as a write. This decides about confirmations on production databases and about limits, not about what agents may run.
+
+Redis has no read-only transactions, so for agents the rule "the database itself prevents writes" can't be kept by the driver alone. It asks the server with `command info` what it knows about each command and lets only those run that are flagged `readonly` and neither `write`, `admin`, `blocking` nor `pubsub`. Of these it also refuses `pfcount` (writes its cache into the key), `touch`, `sort`, `lcs` (very expensive), scripts, `xread block`, more than 10,000 repeated members from `srandmember` and the like, and `keys` in a database with more than 10,000 keys. A user with `access = "read-only"` may run the `readonly` ones and a few that change no data, such as `ping`, `select` and `multi`.
+
+A login that may not ask `command info` could run nothing, so for agents and read-only connections connecting fails, and `connection test` says so. The login of agents should be one that the server limits too. This is what agents and the catalog need:
+
+```
+ACL SETUSER querent_agent on >a-long-password ~* resetchannels -@all +@read -keys +select +ping +info +command|info +client|no-touch
+```
+
+What an agent can still do:
+
+- Make the server work: `smembers`, `zunion` or `scan` with a large count on huge values, until the command ends by itself. A time limit drops the connection, not the work.
+- Change what is counted for eviction, where `client no-touch` doesn't exist, and remove keys that have expired, by reading them.
+- Run the `readonly` commands of modules, which are trusted as the server flags them.
+- With a login that may write: nothing more through Querent, but the login is only as safe as these rules.
 
 ## Catalog
 

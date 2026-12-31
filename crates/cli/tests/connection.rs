@@ -801,6 +801,39 @@ fn a_password_does_not_move_to_a_machine_behind_another_ssh_server() {
 }
 
 #[test]
+fn redis_is_asked_for_a_number_and_a_missing_sqlite_file_is_mentioned() {
+    let home = Home::new("");
+    let mut terminal = home.terminal(&["connection", "add", "cache"]);
+    for (question, answer) in [
+        ("Database (", "redis"),
+        ("SSH server", ""),
+        ("Host", ""),
+        ("Port [6379]:", ""),
+        ("Number of the database [0]:", "shop"),
+        ("is a number", "3"),
+        ("User:", ""),
+        ("Password", ""),
+        ("TLS", ""),
+        ("Your own access", ""),
+        ("AI agents see", "none"),
+        ("Production", ""),
+    ] {
+        terminal.answer(question, answer);
+    }
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    assert!(seen.contains("names of keys begin"), "{seen}");
+    assert!(home.plain("cache").contains("database = \"3\""));
+
+    let mut terminal = home.terminal(&["connection", "add", "lite"]);
+    terminal.answer("Database (", "sqlite");
+    terminal.answer("File:", "nowhere.db");
+    terminal.wait_for("There is no file");
+    terminal.press(CTRL_C);
+    terminal.end();
+}
+
+#[test]
 fn nobody_answers_questions_for_nothing() {
     use std::os::unix::fs::PermissionsExt;
 

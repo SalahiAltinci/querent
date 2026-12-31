@@ -60,7 +60,8 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
         // They mean something else there, or nothing.
         new.port = None;
         new.options.clear();
-        if !has_server(old_kind) || !has_server(new.kind) {
+        let numbered = [old_kind, new.kind].contains(&DatabaseKind::Redis);
+        if !has_server(old_kind) || !has_server(new.kind) || numbered {
             new.database = None;
         }
     }
@@ -78,13 +79,30 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
         new.ssh = None;
         if new.kind == DatabaseKind::Sqlite {
             new.database = ask_path("File", new.database.as_deref(), Needed::Yes)?;
+            // Only its name is looked at: opening the file is for SQLite alone.
+            if let Some(file) = &new.database
+                && !std::path::Path::new(file).exists()
+            {
+                note!(
+                    "  There is no file {} yet. Connecting fails until there is one.",
+                    printable(file)
+                );
+            }
         }
     }
     new.access = choose("Your own access", &ACCESS, new.access)?;
-    note!(
-        "An AI agent with `schema` gets no rows, but some data is part of a schema: default values, \
-         enum values, conditions, names of partitions, and about how many rows there are."
-    );
+    if new.kind == DatabaseKind::Redis {
+        note!(
+            "An AI agent with `schema` gets no values, but it sees how the names of keys begin, \
+             which can name customers, and about how many keys there are."
+        );
+    } else {
+        note!(
+            "An AI agent with `schema` gets no rows, but some data is part of a schema: default \
+             values, enum values, conditions, names of partitions, and about how many rows there \
+             are."
+        );
+    }
     new.agents = choose("AI agents see", &AGENTS, new.agents)?;
     if has_server(new.kind) && new.agents != AgentAccess::None {
         ask_agent_login(&mut new)?;
@@ -117,8 +135,12 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
     };
     new.host = ask_text(label, new.host.as_deref(), Needed::Yes, check_host)?;
     new.port = ask_port(new.port, new.kind.default_port())?;
-    let database = new.database.as_deref();
-    new.database = ask_text("Name of the database", database, Needed::No, anything)?;
+    new.database = if new.kind == DatabaseKind::Redis {
+        ask_database_number(new.database.as_deref())?
+    } else {
+        let database = new.database.as_deref();
+        ask_text("Name of the database", database, Needed::No, anything)?
+    };
     new.user = ask_text("User", new.user.as_deref(), Needed::No, anything)?;
     let place = place(new);
     new.password = ask_password(new.user.as_deref(), &place, new.password.take())?;
@@ -183,6 +205,18 @@ fn ask_agent_login(new: &mut Profile) -> Result<(), Failure> {
         new.agent_login = Some(Login { user, password });
     }
     Ok(())
+}
+
+/// Redis numbers its databases, from 0.
+fn ask_database_number(old: Option<&str>) -> Result<Option<String>, Failure> {
+    let is_number = |answer: &str| match answer.parse::<u32>() {
+        Ok(_) => Ok(()),
+        Err(_) => Err("a Redis database is a number, such as 0".to_owned()),
+    };
+    let shown = old.unwrap_or("0");
+    let answer = ask_text("Number of the database", Some(shown), Needed::No, is_number)?;
+    // Not in the file unless it was before or is different.
+    Ok(answer.filter(|number| old.is_some() || number != "0"))
 }
 
 /// Where a password goes.
