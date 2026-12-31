@@ -370,6 +370,23 @@ impl Question {
     }
 }
 
+/// What the window of the system has to say, made from what was on the screen. If the engine would ask
+/// something else, it means something else, or isn't the engine.
+fn question(request: &ChangeRequest) -> Result<String, String> {
+    let texts: Vec<&str> = request.statements.iter().map(|one| &*one.text).collect();
+    let rules = request.rules;
+    let question = querent_sql::question(&request.connection, rules.production, rules.kind, &texts);
+    if question == request.question {
+        return Ok(question);
+    }
+    Err(
+        "the engine would ask you something else than what these statements say, so nothing was \
+         approved. It can be of another version than this program: `querent stop` ends it. If this \
+         comes again, don't approve anything"
+            .to_owned(),
+    )
+}
+
 /// False when the request still waits.
 async fn approve(
     client: &Client,
@@ -377,19 +394,7 @@ async fn approve(
     news: &mut Receiver<String>,
     request: &ChangeRequest,
 ) -> Result<bool, Failure> {
-    // Made from what was on the screen. If the engine would ask something else, it means something
-    // else, or isn't the engine.
-    let texts: Vec<&str> = request.statements.iter().map(|one| &*one.text).collect();
-    let rules = request.rules;
-    let question = querent_sql::question(&request.connection, rules.production, rules.kind, &texts);
-    if question != request.question {
-        return Err(
-            "the engine would ask you something else than what these statements say, so nothing \
-             was approved. It can be of another version than this program: `querent stop` ends it. \
-             If this comes again, don't approve anything"
-                .into(),
-        );
-    }
+    let question = question(request)?;
     note_wrapped(
         "This computer asks for Touch ID or your password now, in a window of its own. Only that \
          window counts, because other programs can write into this terminal. It has to say this, or \
@@ -835,6 +840,20 @@ mod tests {
         for expected in ["'\\u{430}dmin\\u{37e}\\u{a0}x'", "or look like others"] {
             assert!(shown.contains(expected), "{shown}");
         }
+    }
+
+    #[test]
+    fn nothing_is_approved_when_the_window_would_say_something_else() {
+        let mut request = request("delete from a");
+        let texts = ["delete from a"];
+        request.question = querent_sql::question("shop", false, DatabaseKind::Postgres, &texts);
+        assert!(
+            question(&request)
+                .unwrap()
+                .contains("delete EVERY ROW of “a”")
+        );
+        request.statements[0].text = "delete from a where id = 1".to_owned();
+        assert!(question(&request).is_err());
     }
 
     #[test]
