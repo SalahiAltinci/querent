@@ -1,7 +1,11 @@
 //! The rows that the engine keeps, so that a client can scroll through a result without
 //! running its statement again.
 
-use std::{borrow::Cow, collections::VecDeque, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 use querent_core::{Cell, Column, Notice, Output, Row};
 use serde::Serialize;
@@ -80,13 +84,21 @@ impl Collector {
         notices
     }
 
-    /// `show_cell` as in `RunParams`.
-    pub fn into_result(self, statement: &str, show_cell: Option<usize>) -> StoredResult {
+    /// `cell` and `show_cell` as in `RunParams`.
+    pub fn into_result(
+        self,
+        statement: &str,
+        schema: Option<String>,
+        cell: usize,
+        show_cell: Option<usize>,
+    ) -> StoredResult {
         StoredResult {
             statement: statement.to_owned(),
+            schema,
             columns: self.columns.unwrap_or_default(),
             rows: self.rows,
             size: self.size,
+            cell,
             show_cell,
         }
     }
@@ -95,9 +107,13 @@ impl Collector {
 #[derive(Default)]
 pub struct StoredResult {
     pub statement: String,
+    /// Where the statement has looked for tables without a schema, if only the session knows it.
+    pub schema: Option<String>,
     pub columns: Vec<Column>,
     rows: Vec<Row>,
     size: usize,
+    /// How many characters of a cell are here.
+    pub cell: usize,
     /// How many characters of a cell the client wants to see.
     show_cell: Option<usize>,
 }
@@ -127,6 +143,41 @@ impl StoredResult {
     pub fn rows(&self, offset: usize, limit: usize) -> &[Row] {
         let rest = self.rows.get(offset..).unwrap_or_default();
         &rest[..limit.min(rest.len())]
+    }
+
+    /// Whether no two rows have the same values in these columns.
+    pub fn is_unique(&self, columns: &[usize]) -> bool {
+        let mut seen = HashSet::new();
+        self.rows.iter().all(|row| {
+            let values: Vec<Option<&str>> = columns
+                .iter()
+                .map(|at| row.get(*at).and_then(Cell::as_str))
+                .collect();
+            seen.insert(values)
+        })
+    }
+
+    /// The same result after some of its rows have changed. Those in `new` come at the end.
+    pub fn with(
+        &self,
+        mut changed: HashMap<usize, Row>,
+        deleted: &HashSet<usize>,
+        new: Vec<Row>,
+    ) -> Self {
+        let rows = self.rows.iter().enumerate();
+        let kept = rows
+            .filter(|(at, _)| !deleted.contains(at))
+            .map(|(at, row)| changed.remove(&at).unwrap_or_else(|| row.clone()));
+        let rows: Vec<Row> = kept.chain(new).collect();
+        Self {
+            statement: self.statement.clone(),
+            schema: self.schema.clone(),
+            columns: self.columns.clone(),
+            size: rows.iter().map(memory).sum(),
+            rows,
+            cell: self.cell,
+            show_cell: self.show_cell,
+        }
     }
 
     fn shown<'a>(&self, row: &'a Row) -> Cow<'a, Row> {
@@ -164,30 +215,46 @@ pub struct Page<'a> {
 
 /// The last results of one session.
 #[derive(Default)]
-pub struct Results(VecDeque<(u64, Arc<StoredResult>)>);
+pub struct Results {
+    list: VecDeque<(u64, Arc<StoredResult>)>,
+    /// Those with changes that somebody hasn't saved yet. They stay as long as there are others
+    /// to throw away.
+    held: HashSet<u64>,
+}
 
 impl Results {
     pub fn add(&mut self, id: u64, result: Arc<StoredResult>) {
-        self.0.push_back((id, result));
-        let mut size: usize = self.0.iter().map(|(_, result)| result.size).sum();
-        while self.0.len() > MAX_RESULTS || (size > MAX_SESSION && self.0.len() > 1) {
-            let Some((_, oldest)) = self.0.pop_front() else {
+        self.list.push_back((id, result));
+        let mut size: usize = self.list.iter().map(|(_, result)| result.size).sum();
+        while self.list.len() > MAX_RESULTS || (size > MAX_SESSION && self.list.len() > 1) {
+            // Not the one that has just come.
+            let mut others = self.list.iter().take(self.list.len() - 1);
+            let oldest = others.position(|(id, _)| !self.held.contains(id));
+            let Some((id, gone)) = self.list.remove(oldest.unwrap_or(0)) else {
                 break;
             };
-            size -= oldest.size;
+            self.held.remove(&id);
+            size -= gone.size;
         }
     }
 
     pub fn get(&self, id: u64) -> Option<Arc<StoredResult>> {
-        let (_, result) = self.0.iter().find(|(found, _)| *found == id)?;
+        let (_, result) = self.list.iter().find(|(found, _)| *found == id)?;
         Some(Arc::clone(result))
+    }
+
+    pub fn hold(&mut self, id: u64) {
+        if self.list.iter().any(|(found, _)| *found == id) {
+            self.held.insert(id);
+        }
     }
 
     /// False when there is no such result.
     pub fn remove(&mut self, id: u64) -> bool {
-        let before = self.0.len();
-        self.0.retain(|(found, _)| *found != id);
-        self.0.len() < before
+        let before = self.list.len();
+        self.list.retain(|(found, _)| *found != id);
+        self.held.remove(&id);
+        self.list.len() < before
     }
 }
 
@@ -305,5 +372,36 @@ mod tests {
         assert!(results.get(26).is_some());
         assert!(results.remove(26));
         assert!(!results.remove(26));
+    }
+
+    #[test]
+    fn a_result_with_changes_that_are_not_saved_stays() {
+        let mut results = Results::default();
+        let add = |results: &mut Results, id| results.add(id, Arc::default());
+        add(&mut results, 0);
+        results.hold(0);
+        for id in 1..=20 {
+            add(&mut results, id);
+        }
+        assert!(results.get(0).is_some() && results.get(1).is_none());
+        results.remove(0);
+        for id in 21..=41 {
+            add(&mut results, id);
+            results.hold(id);
+        }
+        assert!(results.get(21).is_none() && results.get(41).is_some());
+    }
+
+    #[test]
+    fn a_result_takes_over_changes_of_its_rows() {
+        let row = |text: &str| vec![Cell::Text(text.to_owned()), Cell::Null];
+        let result = StoredResult {
+            rows: vec![row("a"), row("b"), row("c")],
+            ..StoredResult::default()
+        };
+        assert!(result.is_unique(&[0]) && !result.is_unique(&[1]));
+        let changed = HashMap::from([(2, row("C"))]);
+        let result = result.with(changed, &HashSet::from([0]), vec![row("d")]);
+        assert_eq!(result.rows(0, 9), [row("b"), row("C"), row("d")]);
     }
 }

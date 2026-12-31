@@ -102,7 +102,7 @@ impl<'a> Resolver<'a> {
         std::iter::successors(Some(scope), |&scope| self.parsed.scopes[scope].parent)
     }
 
-    fn cte(&self, scope: usize, name: &Name) -> Option<(usize, usize)> {
+    pub fn cte(&self, scope: usize, name: &Name) -> Option<(usize, usize)> {
         self.scopes(scope).find_map(|scope| {
             let ctes = &self.parsed.scopes[scope].ctes;
             let at = ctes.iter().position(|cte| cte.name.key == name.key)?;

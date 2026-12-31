@@ -17,7 +17,7 @@ use querent_core::{
 };
 use querent_protocol::{
     RpcError, code,
-    methods::{ConnectionRules, RunParams, RunResult, TableName},
+    methods::{ConnectionRules, RunParams, RunResult, SaveOutcome, SaveResult, TableName},
 };
 use querent_sql::{Dialect, StatementClass, single_table};
 use serde_json::json;
@@ -36,6 +36,7 @@ use crate::{
     policy,
     results::{Collector, FIRST_ROWS, Results},
     room::{Room, Taken},
+    save::{Order, save},
 };
 
 /// Batches between the driver and the engine.
@@ -62,6 +63,8 @@ pub struct Session {
 /// With the memory that it takes until the client has read it.
 pub type RunAnswer = (Result<RunResult, RpcError>, Option<Taken>);
 
+pub type SaveAnswer = (Result<SaveResult, RpcError>, Option<Taken>);
+
 /// Whether the client may still do this. Comes last of all, when it is the turn of the statement.
 pub type Check = BoxFuture<'static, Result<(), RpcError>>;
 
@@ -73,6 +76,15 @@ enum Job {
         room: Room,
         check: Check,
         answer: oneshot::Sender<RunAnswer>,
+    },
+    Save {
+        order: Box<Order>,
+        /// The number of the result whose place the new one takes, and where it is.
+        replaces: (u64, Arc<Session>),
+        cancel: CancellationToken,
+        room: Room,
+        check: Check,
+        answer: oneshot::Sender<SaveAnswer>,
     },
     Close(oneshot::Sender<()>),
 }
@@ -146,6 +158,34 @@ impl Session {
         }
     }
 
+    /// The same for changes of rows.
+    pub fn save(
+        &self,
+        order: Order,
+        replaces: (u64, Arc<Session>),
+        cancel: CancellationToken,
+        room: Room,
+        check: Check,
+    ) -> impl Future<Output = SaveAnswer> + use<> {
+        let (answer, receiver) = oneshot::channel();
+        // Whoever hears this knows that nothing has run.
+        let lost = lost(&self.connection);
+        let sent = self.jobs.send(Job::Save {
+            order: Box::new(order),
+            replaces,
+            cancel,
+            room,
+            check,
+            answer,
+        });
+        async move {
+            if sent.is_err() {
+                return (Err(lost), None);
+            }
+            receiver.await.unwrap_or((Err(lost), None))
+        }
+    }
+
     /// Ends the session after the statements that are already in the queue.
     pub fn close(self: Arc<Self>) -> impl Future<Output = ()> {
         let (answer, receiver) = oneshot::channel();
@@ -189,7 +229,7 @@ impl Drop for Counted<'_> {
 }
 
 /// How a statement ended, apart from its rows.
-enum Ended {
+pub enum Ended {
     Normally(Result<querent_core::Summary, Error>),
     /// It ignored all requests to stop.
     GivenUp,
@@ -207,6 +247,32 @@ impl Worker {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
+                }
+                Job::Save {
+                    order,
+                    replaces,
+                    cancel,
+                    room,
+                    check,
+                    answer,
+                } => {
+                    let checked = cancel.run_until_cancelled(check).await;
+                    if let Some(Err(error)) = checked {
+                        let _ = answer.send((Err(error), None));
+                        continue;
+                    }
+                    let saved = self.save(&mut *database, &order, replaces, &cancel, &room);
+                    let result;
+                    (result, usable) = AssertUnwindSafe(saved)
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| ((Ok(crashed_while_saving()), None), false));
+                    let _ = answer.send(result);
+                    if !usable {
+                        info!(session = self.session, "session lost its connection");
+                        break;
+                    }
+                    continue;
                 }
                 Job::Run {
                     params,
@@ -288,6 +354,61 @@ impl Worker {
         }
     }
 
+    async fn save(
+        &self,
+        database: &mut dyn Database,
+        order: &Order,
+        (replaced, owner): (u64, Arc<Session>),
+        cancel: &CancellationToken,
+        room: &Room,
+    ) -> (SaveAnswer, bool) {
+        let started = Instant::now();
+        let saved = save(database, order, cancel).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        info!(
+            session = self.session,
+            elapsed_ms,
+            changes = order.plan.steps.len(),
+            outcome = ?saved.outcome,
+            "rows saved"
+        );
+        let mut answer = SaveResult {
+            outcome: saved.outcome,
+            problems: saved.problems,
+            error: saved.error.map(shortened),
+            result: None,
+            rows: Vec::new(),
+            row_count: 0,
+            incomplete: saved.incomplete,
+            elapsed_ms,
+            notices: saved.notices,
+            transaction: saved.transaction,
+            lost: !saved.usable,
+        };
+        for problem in &mut answer.problems {
+            problem.error = problem.error.take().map(shortened);
+        }
+        let mut taken = None;
+        if let Some(result) = saved.result {
+            let result = Arc::new(result);
+            let id = self.engine.next_id();
+            {
+                let mut results = owner.results();
+                results.remove(replaced);
+                results.add(id, Arc::clone(&result));
+                if answer.outcome == SaveOutcome::NotSaved {
+                    results.hold(id);
+                }
+            }
+            let page = result.page(0, FIRST_ROWS);
+            taken = room.take(page.size).await;
+            answer.result = Some(id);
+            answer.row_count = result.len();
+            answer.rows = page.rows.into_iter().map(Cow::into_owned).collect();
+        }
+        ((Ok(answer), taken), saved.usable)
+    }
+
     /// The answer for the client, and whether the connection is still usable.
     async fn execute(
         &self,
@@ -299,7 +420,10 @@ impl Worker {
     ) -> (RunAnswer, bool) {
         let started = Instant::now();
         let mut collector = Collector::default();
+        let schema = database.current_schema();
         let ended = run(database, &params.sql, limits, cancel, &mut collector).await;
+        // A function in the statement can have changed it, and then nobody knows when.
+        let schema = schema.filter(|before| database.current_schema().as_ref() == Some(before));
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let rows = collector.rows.len();
         let usable = !matches!(ended, Ended::GivenUp) && !database.is_lost();
@@ -316,7 +440,9 @@ impl Worker {
                 let notices_size = collector.notices_size;
                 let notices = collector.take_notices();
                 let truncated = summary.truncated || collector.full;
-                let stored = Arc::new(collector.into_result(&params.sql, params.show_cell));
+                let stored =
+                    collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
+                let stored = Arc::new(stored);
                 let result = columns.is_some().then(|| {
                     let id = self.engine.next_id();
                     lock(&self.results).add(id, Arc::clone(&stored));
@@ -370,16 +496,8 @@ impl Worker {
 /// Adds to the error what the client would have learned from a result. A cancelled statement
 /// gets no `code::CANCELLED`: Neovim drops such an answer silently, and then nobody would know
 /// that the statement is over and its transaction has failed.
-fn failure(mut error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
-    // A statement can put any amount of data into its error, but the answer has to arrive.
-    let more = [&mut error.detail, &mut error.hint].into_iter().flatten();
-    for text in more.chain([&mut error.message]) {
-        if text.len() > MAX_ERROR_TEXT {
-            text.truncate(text.floor_char_boundary(MAX_ERROR_TEXT));
-            text.push('…');
-        }
-    }
-    let mut error = RpcError::from(error);
+fn failure(error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
+    let mut error = RpcError::from(shortened(error));
     if let Some(data) = &mut error.data {
         data["transaction"] = json!(transaction);
         if !notices.is_empty() {
@@ -389,7 +507,39 @@ fn failure(mut error: Error, transaction: TransactionState, notices: &[Notice]) 
     error
 }
 
-async fn run(
+/// A statement can put any amount of data into its error, but the answer has to arrive.
+fn shortened(mut error: Error) -> Error {
+    let more = [&mut error.detail, &mut error.hint].into_iter().flatten();
+    for text in more.chain([&mut error.message]) {
+        if text.len() > MAX_ERROR_TEXT {
+            text.truncate(text.floor_char_boundary(MAX_ERROR_TEXT));
+            text.push('…');
+        }
+    }
+    error
+}
+
+/// Nobody knows how far it had come.
+fn crashed_while_saving() -> SaveResult {
+    SaveResult {
+        outcome: SaveOutcome::Unknown,
+        problems: Vec::new(),
+        error: Some(Error::new(
+            ErrorKind::Lost,
+            "a part of the engine crashed, and the connection is gone",
+        )),
+        result: None,
+        rows: Vec::new(),
+        row_count: 0,
+        incomplete: false,
+        elapsed_ms: 0,
+        notices: Vec::new(),
+        transaction: TransactionState::Idle,
+        lost: true,
+    }
+}
+
+pub async fn run(
     database: &mut dyn Database,
     sql: &str,
     limits: Limits,

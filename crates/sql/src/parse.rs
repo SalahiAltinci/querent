@@ -83,6 +83,8 @@ pub(crate) struct Scope {
     pub open: bool,
     /// Around a subquery in `from`, which doesn't see the tables next to it.
     pub apart: bool,
+    /// `union` and the like put rows of other queries behind those of this one.
+    pub combined: bool,
 }
 
 /// A column, or something that looks like one.
@@ -194,6 +196,9 @@ pub(crate) struct Parsed {
     pub targets: Vec<TargetRef>,
     /// Tables that have to exist, with the scope that knows the common table expressions.
     pub relations: Vec<(Vec<Name>, usize)>,
+    /// The scope whose outputs are the columns of the result, if the statement is a query and the
+    /// only one.
+    pub query: Option<usize>,
     pub calls: Vec<Call>,
     pub problem: Option<Problem>,
     /// Something wasn't understood, so what is here may be wrong.
@@ -226,6 +231,7 @@ pub(crate) fn parse(text: &str, tokens: Vec<Token>, dialect: Dialect) -> Parsed 
             columns: Vec::new(),
             targets: Vec::new(),
             relations: Vec::new(),
+            query: None,
             calls: Vec::new(),
             problem: None,
             confused: false,
@@ -779,7 +785,7 @@ impl Parser<'_> {
             return;
         }
         if self.is(b'(') {
-            self.query(root, false);
+            self.outer_query(root);
             return;
         }
         match self.word() {
@@ -798,16 +804,12 @@ impl Parser<'_> {
                     "update" => self.update(root),
                     "delete" => self.delete(root),
                     "merge" => self.merge(root),
-                    _ => {
-                        self.query(root, false);
-                    }
+                    _ => self.outer_query(root),
                 }
             }
-            "select" | "values" => {
-                self.query(root, false);
-            }
+            "select" | "values" => self.outer_query(root),
             "table" if matches!(self.dialect, Dialect::Postgres | Dialect::Mysql) => {
-                self.query(root, false);
+                self.outer_query(root);
             }
             "perform" if self.dialect == Dialect::Postgres => {
                 // A `select` in PL/pgSQL.
@@ -838,6 +840,12 @@ impl Parser<'_> {
         }
     }
 
+    /// A query that is the whole statement.
+    fn outer_query(&mut self, root: usize) {
+        let first = self.query(root, false);
+        self.parsed.query = (root == 0).then_some(first);
+    }
+
     fn explain(&mut self, root: usize) {
         self.at += 1;
         const STATEMENTS: [&str; 7] = [
@@ -863,19 +871,25 @@ impl Parser<'_> {
             }
             if token.is(b'(') {
                 if matches!(self.next_word(), "select" | "with" | "values") {
-                    self.statement(root);
+                    self.explained(root);
                     return;
                 }
                 self.skip_parentheses(root);
                 continue;
             }
             if STATEMENTS.contains(&self.word()) {
-                self.statement(root);
+                self.explained(root);
                 return;
             }
             self.at += 1;
         }
         self.confuse();
+    }
+
+    fn explained(&mut self, root: usize) {
+        self.statement(root);
+        // The result is a plan.
+        self.parsed.query = None;
     }
 
     fn insert(&mut self, root: usize) {
@@ -1941,6 +1955,7 @@ impl Parser<'_> {
                 self.accept_words(&["all", "distinct"]);
                 last = self.term(holder, bare);
                 combined = true;
+                self.parsed.scopes[first].combined = true;
             }
             let stopped = self.at;
             if combined && matches!(self.word(), "order" | "limit" | "offset" | "fetch") {

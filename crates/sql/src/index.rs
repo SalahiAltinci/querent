@@ -112,6 +112,15 @@ impl Index {
         Some(index)
     }
 
+    /// For a session that looks for names in another schema than the one that has loaded the
+    /// catalog.
+    pub fn looking_in(mut self, schema: &str) -> Self {
+        let number = self.schemas.get(&self.dialect.catalog_key(schema)).copied();
+        self.search_is_known = number.is_some();
+        self.search = number.into_iter().collect();
+        self
+    }
+
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
     }

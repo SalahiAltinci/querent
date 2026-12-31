@@ -1,0 +1,850 @@
+//! Changes the rows of results in all databases, as the Neovim plugin does.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{fs, io::Write, process::Command, process::Stdio};
+
+use querent_core::{Cell, NewValue, Origin, Row, RowChange, TransactionState};
+use querent_protocol::{Client, ClientError, ClientKind, RpcError, code, methods::*};
+use tempfile::TempDir;
+use tokio::net::UnixStream;
+
+const KINDS: [&str; 5] = ["postgres", "mysql", "mariadb", "sqlite", "oracle"];
+
+/// An engine with a connection to each database, and tables that only this test has.
+struct Home {
+    folder: TempDir,
+    client: Client,
+    tail: String,
+}
+
+impl Home {
+    async fn new() -> Self {
+        // The path of a socket is short.
+        let folder = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let path = |name: &str| folder.path().join(name);
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+            .arg(path("key"))
+            .status();
+        assert!(made.unwrap().success());
+        fs::write(path("lite.db"), "").unwrap();
+        let person = |arguments: &[&str]| {
+            let mut command = Command::new(common::person());
+            command
+                .args(arguments)
+                .env("QUERENT_STATE_DIR", path("s"))
+                .env("QUERENT_CONFIG_DIR", path("c"))
+                .env("QUERENT_SSH_KEY", path("key"))
+                .env_remove("QUERENT_SOCKET")
+                .env_remove("QUERENT_DEMO")
+                .env_remove("SSH_AUTH_SOCK")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        };
+        for (name, kind, port) in [
+            ("postgres", "postgres", 54329),
+            ("mysql", "mysql", 33069),
+            ("mariadb", "mysql", 33079),
+            ("oracle", "oracle", 15219),
+            ("sqlite", "sqlite", 0),
+        ] {
+            let mut lines = format!("kind = \"{kind}\"\n");
+            if kind == "sqlite" {
+                lines.push_str(&format!("database = \"{}\"\n", path("lite.db").display()));
+            } else {
+                lines.push_str(&format!(
+                    "host = \"127.0.0.1\"\nport = {port}\ndatabase = \"querent\"\n\
+                     user = \"querent\"\npassword = \"querent\"\n"
+                ));
+            }
+            for (name, more) in [
+                (name.to_owned(), ""),
+                (format!("{name}-live"), "production = true\n"),
+                (format!("{name}-read"), "access = \"read-only\"\n"),
+            ] {
+                let mut add = person(&["connection", "add", &name, "--stdin"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let text = format!("{lines}{more}");
+                add.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(text.as_bytes())
+                    .unwrap();
+                assert!(add.wait().unwrap().success());
+            }
+        }
+        // Any command starts the engine.
+        assert!(person(&["connection", "list"]).status().unwrap().success());
+        let stream = UnixStream::connect(path("s/engine.sock")).await.unwrap();
+        let client = Client::initialize(stream, ClientKind::Editor)
+            .await
+            .unwrap();
+        let tail = folder.path().file_name().unwrap().to_string_lossy();
+        let tail = tail.trim_start_matches(".tmp").to_lowercase();
+        Self {
+            client,
+            tail,
+            folder,
+        }
+    }
+
+    async fn open(&self, connection: &str) -> Shop<'_> {
+        let params = OpenParams {
+            connection: connection.to_owned(),
+        };
+        let opened = self.client.request::<Open>(params).unwrap().await.unwrap();
+        let first = connection.split('-').next();
+        Shop {
+            home: self,
+            connection: connection.to_owned(),
+            kind: KINDS.into_iter().find(|kind| Some(*kind) == first).unwrap(),
+            session: opened.session,
+            version: opened.version,
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = Command::new(common::person())
+            .arg("stop")
+            .env("QUERENT_STATE_DIR", self.folder.path().join("s"))
+            .env("QUERENT_CONFIG_DIR", self.folder.path().join("c"))
+            .env("QUERENT_SSH_KEY", self.folder.path().join("key"))
+            .env_remove("QUERENT_SOCKET")
+            .stdout(Stdio::null())
+            .status();
+    }
+}
+
+/// A session.
+struct Shop<'h> {
+    home: &'h Home,
+    connection: String,
+    kind: &'static str,
+    session: u64,
+    version: ProfileVersion,
+}
+
+fn rpc<T: std::fmt::Debug>(result: Result<T, ClientError>) -> RpcError {
+    match result.unwrap_err() {
+        ClientError::Rpc(error) => error,
+        other => panic!("{other}"),
+    }
+}
+
+impl Shop<'_> {
+    fn table(&self, name: &str) -> String {
+        format!("q6b_{name}_{}", self.home.tail)
+    }
+
+    async fn try_run(&self, sql: &str) -> Result<RunResult, ClientError> {
+        let params = RunParams {
+            confirmed: true,
+            ..RunParams::new(self.session, sql)
+        };
+        self.home.client.request::<Run>(params).unwrap().await
+    }
+
+    async fn run(&self, sql: &str) -> RunResult {
+        let result = self.try_run(sql).await;
+        result.unwrap_or_else(|error| panic!("{}: {sql}: {error}", self.connection))
+    }
+
+    async fn rows(&self, sql: &str) -> Vec<Vec<String>> {
+        texts(&self.run(sql).await.rows)
+    }
+
+    async fn origin(&self, result: u64) -> Origin {
+        let params = OriginParams { result, hold: true };
+        let asked = self.home.client.request::<GetOrigin>(params);
+        asked.unwrap().await.unwrap()
+    }
+
+    async fn changes(&self, result: u64, changes: &[RowChange]) -> ChangesResult {
+        let params = ChangesParams {
+            result,
+            changes: changes.to_vec(),
+        };
+        let asked = self.home.client.request::<Changes>(params);
+        asked.unwrap().await.unwrap()
+    }
+
+    async fn save_as(
+        &self,
+        result: u64,
+        changes: &[RowChange],
+        edit: impl FnOnce(&mut SaveParams),
+    ) -> Result<SaveResult, ClientError> {
+        let planned = self.changes(result, changes).await;
+        assert_eq!(planned.problems, [], "{}", self.connection);
+        let mut params = SaveParams {
+            session: self.session,
+            result,
+            changes: changes.to_vec(),
+            statements: planned.statements.into_iter().map(|one| one.text).collect(),
+            confirmed: false,
+            connection: self.connection.clone(),
+            version: self.version,
+        };
+        edit(&mut params);
+        self.home.client.request::<Save>(params).unwrap().await
+    }
+
+    async fn save(&self, result: u64, changes: &[RowChange]) -> SaveResult {
+        self.save_as(result, changes, |_| {}).await.unwrap()
+    }
+
+    /// `customers` with the names Ada, Eva and Bo.
+    async fn fill(&self) -> String {
+        let table = self.table("c");
+        let _ = self.try_run(&format!("drop table {table}")).await;
+        let (key, text, number) = match self.kind {
+            "oracle" => ("number", "varchar2(20)", "number"),
+            "sqlite" => ("integer", "text", "int"),
+            _ => ("int", "varchar(20)", "int"),
+        };
+        self.run(&format!(
+            "create table {table} (id {key} primary key, name {text}, points {number})"
+        ))
+        .await;
+        for (id, name) in [(1, "Ada"), (2, "Eva"), (3, "Bo")] {
+            self.run(&format!(
+                "insert into {table} values ({id}, '{name}', {id}0)"
+            ))
+            .await;
+        }
+        table
+    }
+
+    fn begin(&self) -> &'static str {
+        match self.kind {
+            "oracle" => "set transaction read write",
+            "mysql" | "mariadb" => "start transaction",
+            _ => "begin",
+        }
+    }
+}
+
+/// `<null>` for a null.
+fn texts(rows: &[Row]) -> Vec<Vec<String>> {
+    let text = |cell: &Cell| cell.as_str().unwrap_or("<null>").to_owned();
+    rows.iter()
+        .map(|row| row.iter().map(text).collect())
+        .collect()
+}
+
+fn values(list: &[(usize, Option<&str>)]) -> Vec<NewValue> {
+    list.iter()
+        .map(|(column, value)| NewValue {
+            column: *column,
+            value: value.map(str::to_owned),
+        })
+        .collect()
+}
+
+fn update(row: usize, list: &[(usize, Option<&str>)]) -> RowChange {
+    RowChange::Update {
+        row,
+        values: values(list),
+    }
+}
+
+fn insert(list: &[(usize, Option<&str>)]) -> RowChange {
+    RowChange::Insert {
+        values: values(list),
+    }
+}
+
+/// The type of a column, whether it can be a key, and two values as a result shows them.
+type Sample = (&'static str, bool, [&'static str; 2]);
+
+fn samples(kind: &str) -> Vec<Sample> {
+    match kind {
+        "postgres" => vec![
+            ("smallint", true, ["-3", "7"]),
+            ("bigint", true, ["9223372036854775807", "0"]),
+            (
+                "numeric(30,10)",
+                true,
+                ["12345678901234567890.0000000001", "-1.5000000000"],
+            ),
+            ("real", false, ["0.1", "1e+20"]),
+            ("double precision", false, ["0.30000000000000004", "NaN"]),
+            ("text", true, ["it's \\ \"x\"\n\tü😀 $1 :id ? --", ""]),
+            ("varchar(20)", true, [" a ", "null"]),
+            ("char(5)", true, ["ab   ", "abcde"]),
+            ("boolean", true, ["t", "f"]),
+            ("date", true, ["2024-02-29", "0044-03-15"]),
+            (
+                "timestamp",
+                true,
+                ["2024-02-29 23:59:59.123456", "2024-01-01 00:00:00"],
+            ),
+            (
+                "timestamptz",
+                true,
+                ["2024-02-29 23:59:59.123456+00", "2024-01-01 00:00:00+00"],
+            ),
+            ("time", true, ["23:59:59.5", "00:00:00"]),
+            ("timetz", false, ["23:59:59+02", "00:00:00-05"]),
+            ("interval", false, ["1 mon 2 days 03:04:05", "-00:00:01"]),
+            (
+                "uuid",
+                true,
+                [
+                    "11111111-2222-3333-4444-555555555555",
+                    "00000000-0000-0000-0000-000000000000",
+                ],
+            ),
+            ("bytea", true, ["\\x00ff27", "\\x"]),
+            ("json", false, ["{\"b\": 1,  \"a\": \"x\\\"y\"}", "[]"]),
+            ("jsonb", false, ["{\"a\": \"x\\\"y\"}", "null"]),
+            ("int[]", false, ["{1,NULL,3}", "{}"]),
+            ("text[]", false, ["{\"a,b\",it's,\"\\\\\"}", "{NULL}"]),
+            ("inet", false, ["10.0.0.0/8", "::1"]),
+            ("point", false, ["(1,2.5)", "(0,0)"]),
+            ("int4range", false, ["[1,5)", "empty"]),
+            ("money", false, ["$1,234.50", "-$1.00"]),
+            ("xml", false, ["<a>1</a>", "<b/>"]),
+            ("bit(4)", false, ["0101", "1111"]),
+            ("tsvector", false, ["'a' 'b'", "'c':1"]),
+        ],
+        "sqlite" => vec![
+            ("int", true, ["-3", "9223372036854775807"]),
+            ("text", true, ["it's \\ \"x\"\n\tü😀 $1 :id ? --", "007"]),
+            ("varchar(20)", true, [" a ", ""]),
+            ("numeric", false, ["1.5", "7"]),
+            ("real", false, ["0.1", "7.0"]),
+            ("date", true, ["2024-02-29", "2024-01-01"]),
+            ("blob", true, ["X'00FF27'", "X''"]),
+            ("json", false, ["{\"a\": \"x\\\"y\"}", "[1]"]),
+        ],
+        "oracle" => vec![
+            ("number", true, ["-12345678901234567890.123456789", "7"]),
+            ("number(10,2)", true, ["0.5", "-1"]),
+            ("float", true, ["1.5", "100"]),
+            ("binary_double", false, ["0.30000000000000004", "1e20"]),
+            ("binary_float", false, ["0.1", "Nan"]),
+            (
+                "varchar2(60)",
+                true,
+                ["it's \\ \"x\"\n/\n\tü😀 $1 :id ? --", "&x"],
+            ),
+            ("nvarchar2(20)", true, ["ü😀", "a"]),
+            ("char(5)", true, ["ab   ", "abcde"]),
+            ("clob", false, ["it's\n/\nlong", "b"]),
+            ("nclob", false, ["ü😀", "b"]),
+            ("date", true, ["2024-02-29 23:59:59", "0044-03-15 00:00:00"]),
+            (
+                "timestamp",
+                true,
+                ["2024-02-29 23:59:59.123456", "2024-01-01 00:00:00.000000"],
+            ),
+            (
+                "timestamp with time zone",
+                false,
+                [
+                    "2024-02-29 23:59:59.123456 +02:00",
+                    "2024-01-01 00:00:00.000000 -05:30",
+                ],
+            ),
+            (
+                "interval day to second",
+                false,
+                ["+01 02:03:04.500000", "-00 00:00:01.000000"],
+            ),
+            ("interval year to month", false, ["+01-02", "-03-00"]),
+            ("raw(10)", true, ["00FF27", "AA"]),
+            ("boolean", true, ["TRUE", "FALSE"]),
+            ("json", false, ["{\"a\":\"x\\\"y\"}", "[1,2]"]),
+        ],
+        _ => vec![
+            ("tinyint", true, ["-3", "7"]),
+            ("bigint unsigned", true, ["18446744073709551615", "0"]),
+            (
+                "decimal(30,10)",
+                true,
+                ["12345678901234567890.0000000001", "-1.5000000000"],
+            ),
+            ("float", false, ["0.1", "1e20"]),
+            ("double", false, ["0.30000000000000004", "-1.5"]),
+            (
+                "varchar(60)",
+                true,
+                ["it's \\ \"x\"\n\tü😀 $1 :id ? --", ""],
+            ),
+            ("char(5)", true, ["ab", "abcde"]),
+            ("text", false, ["it's \\", "b"]),
+            ("enum('a','it''s')", true, ["it's", "a"]),
+            ("set('a','b')", true, ["a,b", ""]),
+            ("date", true, ["2024-02-29", "1000-01-01"]),
+            (
+                "datetime(6)",
+                true,
+                ["2024-02-29 23:59:59.123456", "2024-01-01 00:00:00.000000"],
+            ),
+            (
+                "timestamp",
+                false,
+                ["2024-02-29 23:59:59", "2024-01-01 00:00:00"],
+            ),
+            ("time", true, ["-23:59:59", "100:00:00"]),
+            ("year", true, ["2024", "1999"]),
+            ("varbinary(10)", true, ["0x00FF27", "0x"]),
+            ("binary(2)", true, ["0x00FF", "0x2727"]),
+            ("blob", false, ["0x00FF27", "0x27"]),
+            ("bit(10)", false, ["0x0205", "0x0001"]),
+            ("json", false, ["{\"a\": \"x\\\"y\"}", "[]"]),
+        ],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn values_of_every_type_come_back_as_they_were_saved() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let (shop, other) = (home.open(kind).await, home.open(kind).await);
+        let table = shop.table("t");
+        let samples = samples(kind);
+        let key = if kind == "sqlite" { "integer" } else { "int" };
+        let columns: Vec<String> = samples
+            .iter()
+            .enumerate()
+            .map(|(at, (type_name, ..))| format!("c{at} {type_name}"))
+            .collect();
+        shop.run(&format!(
+            "create table {table} (id {key} primary key, {})",
+            columns.join(", ")
+        ))
+        .await;
+        shop.run(&format!("insert into {table} (id) values (1)"))
+            .await;
+        let select = format!("select * from {table}");
+        let mut result = shop.run(&select).await.result.unwrap();
+        let mut old = vec![None; samples.len()];
+        // From null to one, to the other, back to null, all in one statement.
+        for turn in [0, 1, 2] {
+            let new: Vec<Option<&str>> = samples
+                .iter()
+                .map(|(.., values)| values.get(turn).copied())
+                .collect();
+            let list: Vec<_> = (1..).zip(new.iter().copied()).collect();
+            let changes = [update(0, &list)];
+            let texts_of = shop.changes(result, &changes).await.statements;
+            let saved = shop.save(result, &changes).await;
+            let sql = &texts_of[0].text;
+            assert_eq!(
+                saved.outcome,
+                SaveOutcome::Saved,
+                "{kind}: {saved:?}\n{sql}"
+            );
+            assert!(!saved.incomplete);
+            let there = other.rows(&select).await;
+            assert_eq!(texts(&saved.rows), there, "{kind}");
+            for (at, (type_name, ..)) in samples.iter().enumerate() {
+                // Oracle doesn't tell an empty text from null.
+                let wanted = new[at].unwrap_or("<null>");
+                // Some numbers have several ways to be written.
+                let got = &there[0][at + 1];
+                let same =
+                    got == wanted || wanted.parse::<f64>().is_ok_and(|n| got.parse() == Ok(n));
+                assert!(same, "{kind} {type_name}: {got:?} instead of {wanted:?}");
+            }
+            old = new;
+            result = saved.result.unwrap();
+        }
+        assert!(old.iter().all(Option::is_none));
+        shop.run(&format!("drop table {table}")).await;
+
+        // The same types as the key.
+        for (at, (type_name, is_key, values)) in samples.iter().enumerate() {
+            let table = shop.table(&format!("k{at}"));
+            let made = shop
+                .try_run(&format!(
+                    "create table {table} (k {type_name} not null primary key, name varchar(20))"
+                ))
+                .await;
+            if made.is_err() {
+                assert!(!is_key, "{kind} {type_name}: {made:?}");
+                continue;
+            }
+            let select = format!("select * from {table}");
+            let result = shop.run(&select).await.result.unwrap();
+            let origin = shop.origin(result).await;
+            assert_eq!(
+                origin.table.is_some(),
+                *is_key || (kind == "sqlite" && *type_name != "real"),
+                "{kind} {type_name}: {origin:?}"
+            );
+            if *is_key {
+                let changes = values.map(|value| insert(&[(0, Some(value)), (1, Some("x"))]));
+                let saved = shop.save(result, &changes).await;
+                assert_eq!(
+                    saved.outcome,
+                    SaveOutcome::Saved,
+                    "{kind} {type_name}: {saved:?}"
+                );
+                assert_eq!(saved.row_count, 2, "{kind} {type_name}: {saved:?}");
+                let result = saved.result.unwrap();
+                let changes = [update(0, &[(1, Some("y"))]), RowChange::Delete { row: 1 }];
+                let saved = shop.save(result, &changes).await;
+                assert_eq!(
+                    saved.outcome,
+                    SaveOutcome::Saved,
+                    "{kind} {type_name}: {saved:?}"
+                );
+                let there = other.rows(&select).await;
+                assert_eq!((there.len(), there[0][1].as_str()), (1, "y"));
+                let wanted = values[0];
+                let same = there[0][0] == wanted || wanted.parse::<f64>().is_ok();
+                assert!(same, "{kind} {type_name}: {there:?}");
+            }
+            shop.run(&format!("drop table {table}")).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn what_somebody_else_has_changed_is_never_overwritten() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let (shop, other) = (home.open(kind).await, home.open(kind).await);
+        let table = shop.fill().await;
+        let select = format!("select * from {table} order by id");
+        let read = async || shop.run(&select).await.result.unwrap();
+        let set = async |what: &str| {
+            other.run(&format!("update {table} set {what}")).await;
+        };
+
+        // The same value, only with other capitals, which is the same for some collations.
+        let result = read().await;
+        set("name = 'ADA' where id = 1").await;
+        let changes = [update(0, &[(1, Some("Ida"))]), RowChange::Delete { row: 1 }];
+        let saved = shop.save(result, &changes).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+        assert_eq!(saved.problems.len(), 1);
+        assert_eq!(
+            (saved.problems[0].change, saved.problems[0].column),
+            (0, Some(1))
+        );
+        assert!(saved.problems[0].message.contains("now 'ADA'"), "{saved:?}");
+        assert_eq!(
+            other.rows(&select).await.len(),
+            3,
+            "{kind}: nothing is deleted"
+        );
+        // The result shows it now, so the user can decide again.
+        assert_eq!(saved.rows[0][1], Cell::Text("ADA".to_owned()));
+        let result = saved.result.unwrap();
+        let statements = shop.changes(result, &changes).await.statements;
+        assert!(statements[1].text.contains("'ADA'"), "{statements:?}");
+        assert_eq!(
+            shop.save(result, &changes).await.outcome,
+            SaveOutcome::Saved
+        );
+
+        // Another value of the row, which this one doesn't overwrite. Afterwards it shows.
+        let result = read().await;
+        set("points = 11 where id = 1").await;
+        let saved = shop.save(result, &[update(0, &[(1, Some("Ira"))])]).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}");
+        assert_eq!(texts(&saved.rows)[0], ["1", "Ira", "11"]);
+
+        // But who deletes a row has to have seen all of it.
+        let result = saved.result.unwrap();
+        set("points = 12 where id = 1").await;
+        let saved = shop.save(result, &[RowChange::Delete { row: 0 }]).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+
+        // Another key, and a new row with the old one.
+        let result = read().await;
+        set("id = 7 where id = 1").await;
+        other
+            .run(&format!("insert into {table} values (1, 'New', 0)"))
+            .await;
+        let saved = shop.save(result, &[update(0, &[(1, Some("x"))])]).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+
+        // Gone.
+        let result = read().await;
+        other
+            .run(&format!("delete from {table} where id = 1"))
+            .await;
+        let changes = [update(1, &[(1, Some("x"))]), update(0, &[(1, Some("x"))])];
+        let saved = shop.save(result, &changes).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+        assert_eq!(saved.problems[0].change, 1);
+        assert!(saved.problems[0].message.contains("isn't in the table"));
+        assert_eq!(saved.transaction, TransactionState::Idle);
+        let names: Vec<String> = other
+            .rows(&select)
+            .await
+            .into_iter()
+            .map(|row| row[1].clone())
+            .collect();
+        assert!(!names.contains(&"x".to_owned()), "{kind}: {names:?}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn all_changes_are_saved_or_none() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let (shop, other) = (home.open(kind).await, home.open(kind).await);
+        let table = shop.fill().await;
+        let select = format!("select * from {table} order by id");
+        let before = other.rows(&select).await;
+        let bad = [
+            update(0, &[(1, Some("x"))]),
+            RowChange::Delete { row: 1 },
+            insert(&[(0, Some("3")), (1, Some("twice"))]),
+        ];
+        let result = shop.run(&select).await.result.unwrap();
+        let saved = shop.save(result, &bad).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+        assert_eq!(saved.problems[0].change, 2);
+        assert!(saved.problems[0].error.is_some());
+        assert_eq!(other.rows(&select).await, before, "{kind}");
+
+        // What the user had done before in the transaction stays, and it stays open.
+        shop.run(shop.begin()).await;
+        shop.run(&format!("insert into {table} values (9, 'mine', 0)"))
+            .await;
+        let mine = shop.rows(&select).await;
+        let result = shop.run(&select).await.result.unwrap();
+        let saved = shop.save(result, &bad).await;
+        let state = (saved.outcome, saved.transaction);
+        assert_eq!(
+            state,
+            (SaveOutcome::NotSaved, TransactionState::Open),
+            "{kind}"
+        );
+        assert_eq!(shop.rows(&select).await, mine, "{kind}");
+        let saved = shop.save(result, &bad[..2]).await;
+        let state = (saved.outcome, saved.transaction);
+        assert_eq!(state, (SaveOutcome::Open, TransactionState::Open), "{kind}");
+        assert_eq!(shop.rows(&select).await, texts(&saved.rows));
+        if kind != "sqlite" {
+            assert_eq!(other.rows(&select).await, before, "{kind}");
+        }
+        shop.run("rollback").await;
+        assert_eq!(other.rows(&select).await, before, "{kind}");
+
+        // Many rows are read in several portions.
+        let result = shop.run(&select).await.result.unwrap();
+        let list: Vec<RowChange> = (100..230)
+            .map(|id| insert(&[(0, Some(&id.to_string())), (1, Some("many"))]))
+            .collect();
+        let saved = shop.save(result, &list).await;
+        assert_eq!(
+            (saved.outcome, saved.row_count),
+            (SaveOutcome::Saved, 133),
+            "{kind}"
+        );
+        let result = shop.run(&select).await.result.unwrap();
+        let mut list: Vec<RowChange> = (3..133).map(|row| update(row, &[(1, Some("n"))])).collect();
+        list.push(RowChange::Delete { row: 0 });
+        let saved = shop.save(result, &list).await;
+        assert_eq!(
+            (saved.outcome, saved.row_count),
+            (SaveOutcome::Saved, 132),
+            "{kind}"
+        );
+        let rows = other.rows(&select).await;
+        assert_eq!(
+            rows.iter().filter(|row| row[1] == "n").count(),
+            130,
+            "{kind}"
+        );
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_new_row_shows_what_the_database_has_filled_in() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let shop = home.open(kind).await;
+        let table = shop.table("n");
+        let columns = match kind {
+            "postgres" => {
+                "id int generated by default as identity primary key, name varchar(20), at varchar(20) default 'now'"
+            }
+            "sqlite" => "id integer primary key, name varchar(20), at varchar(20) default 'now'",
+            "oracle" => {
+                "id number generated by default as identity primary key, name varchar2(20), at varchar2(20) default 'now'"
+            }
+            _ => {
+                "id int auto_increment primary key, name varchar(20), at varchar(20) default 'now'"
+            }
+        };
+        shop.run(&format!("create table {table} ({columns})")).await;
+        let select = format!("select * from {table}");
+        let result = shop.run(&select).await.result.unwrap();
+        let changes = [insert(&[(1, Some("a"))]), insert(&[]), insert(&[(2, None)])];
+        let saved = shop.save(result, &changes).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        assert_eq!(
+            texts(&saved.rows),
+            [
+                ["1", "a", "now"],
+                ["2", "<null>", "now"],
+                ["3", "<null>", "<null>"]
+            ],
+            "{kind}"
+        );
+        // Whatever isn't from the table can't be read again alone.
+        let wide = shop
+            .run(&format!("select t.*, 1 as one from {table} t"))
+            .await;
+        let saved = shop
+            .save(wide.result.unwrap(), &[update(0, &[(1, Some("b"))])])
+            .await;
+        assert!(saved.incomplete, "{kind}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_statement_that_would_change_something_else_does_not_run() {
+    let home = Home::new().await;
+    for kind in ["postgres", "sqlite"] {
+        let shop = home.open(&format!("{kind}-live")).await;
+        let table = shop.fill().await;
+        let result = shop
+            .run(&format!("select * from {table} order by id"))
+            .await
+            .result
+            .unwrap();
+        let changes = [update(0, &[(1, Some("x"))])];
+        let error = rpc(shop.save_as(result, &changes, |_| {}).await);
+        assert_eq!(error.code, code::NEEDS_CONFIRMATION);
+        // Not what the changes mean.
+        let error = rpc(shop
+            .save_as(result, &changes, |params| {
+                params.confirmed = true;
+                params.statements = vec![format!("delete from {table}")];
+            })
+            .await);
+        assert_eq!(error.code, code::OUTDATED);
+        let error = rpc(shop
+            .save_as(result, &changes, |params| {
+                params.connection = kind.to_owned();
+            })
+            .await);
+        assert_eq!(error.code, code::OUTDATED);
+        let saved = shop
+            .save_as(result, &changes, |params| params.confirmed = true)
+            .await;
+        assert_eq!(saved.unwrap().outcome, SaveOutcome::Saved);
+
+        // A session of the same connection can save rows of another one, but not of another
+        // connection.
+        let reader = home.open(&format!("{kind}-read")).await;
+        let result = reader
+            .run(&format!("select * from {table}"))
+            .await
+            .result
+            .unwrap();
+        let origin = reader.origin(result).await;
+        assert!(origin.table.is_none() && origin.problem.unwrap().contains("read-only"));
+        assert!(origin.columns[1].source.is_some());
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn mysql_never_stores_something_else_in_silence() {
+    let home = Home::new().await;
+    for kind in ["mysql", "mariadb"] {
+        let shop = home.open(kind).await;
+        let table = shop.fill().await;
+        let select = format!("select * from {table} order by id");
+        let before = shop.rows(&select).await;
+        shop.run("set session sql_mode = ''").await;
+        let result = shop.run(&select).await.result.unwrap();
+        for value in [(1, "a text that is longer than the column"), (2, "abc")] {
+            let saved = shop
+                .save(result, &[update(0, &[(value.0, Some(value.1))])])
+                .await;
+            assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}: {saved:?}");
+            assert!(saved.problems[0].message.contains("something else"));
+        }
+        shop.run("set session sql_mode = 'NO_BACKSLASH_ESCAPES'")
+            .await;
+        let saved = shop.save(result, &[update(0, &[(1, Some("a\\"))])]).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved);
+        assert!(
+            saved
+                .error
+                .unwrap()
+                .message
+                .contains("NO_BACKSLASH_ESCAPES")
+        );
+        let saved = shop.save(result, &[update(0, &[(1, Some("it's"))])]).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved);
+        assert_ne!(shop.rows(&select).await, before);
+        // A table that can't undo anything.
+        shop.run(&format!("alter table {table} engine = MyISAM"))
+            .await;
+        let result = shop.run(&select).await.result.unwrap();
+        let saved = shop.save(result, &[update(0, &[(1, Some("x"))])]).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved);
+        assert!(saved.error.unwrap().message.contains("can't undo"));
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_connection_that_ends_tells_whether_anybody_can_know() {
+    let home = Home::new().await;
+    let shop = home.open("postgres").await;
+    let other = home.open("postgres").await;
+    let table = shop.fill().await;
+    let select = format!("select * from {table} order by id");
+    // The trigger ends the connection, at once or not before the commit.
+    let function = shop.table("f");
+    shop.run(&format!(
+        "create function {function}() returns trigger language plpgsql as \
+         'begin perform pg_terminate_backend(pg_backend_pid()); perform pg_sleep(10); return new; end'"
+    ))
+    .await;
+    for (when, outcome) in [
+        ("deferrable initially immediate", SaveOutcome::NotSaved),
+        ("deferrable initially deferred", SaveOutcome::Unknown),
+    ] {
+        shop.run(&format!(
+            "create constraint trigger t after update on {table} {when} \
+             for each row execute function {function}()"
+        ))
+        .await;
+        let ending = home.open("postgres").await;
+        let result = ending.run(&select).await.result.unwrap();
+        let changes = [update(0, &[(1, Some("x"))])];
+        let saved = ending.save(result, &changes).await;
+        assert_eq!((saved.outcome, saved.lost), (outcome, true), "{saved:?}");
+        assert_eq!(other.rows(&select).await[0][1], "Ada");
+        shop.run(&format!("drop trigger t on {table}")).await;
+        // The rows are still in the engine, and another session of the connection can save them.
+        let saved = shop.save(result, &changes).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{saved:?}");
+        shop.run(&format!("update {table} set name = 'Ada' where id = 1"))
+            .await;
+    }
+    shop.run(&format!("drop table {table}")).await;
+    shop.run(&format!("drop function {function}")).await;
+}

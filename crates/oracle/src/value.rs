@@ -300,7 +300,7 @@ fn read_row_id(reader: &mut Reader<'_>) -> Read<Value> {
 
 const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn row_id(object: u32, file: u16, block: u32, row: u16) -> String {
+pub fn row_id(object: u32, file: u16, block: u32, row: u16) -> String {
     let parts = [(object, 6), (file.into(), 3), (block, 6), (row.into(), 3)];
     let mut text = String::with_capacity(18);
     for (number, digits) in parts {

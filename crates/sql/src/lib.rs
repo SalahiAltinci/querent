@@ -1,17 +1,20 @@
 //! Understanding SQL without a database: which statement is which, and what it does, what
 //! can be typed next, and what is wrong.
 
+mod change;
 mod classify;
 mod complete;
 mod dialect;
 mod document;
 mod hover;
 mod index;
+mod literal;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 #[path = "../tests/common/live.rs"]
 mod live;
 mod marks;
+mod origin;
 mod parse;
 pub mod redis;
 mod resolve;
@@ -22,6 +25,7 @@ mod unlimited;
 mod words;
 mod write;
 
+pub use change::{After, Plan, Step, plan};
 pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
@@ -29,6 +33,7 @@ pub use document::{Document, Encoding, Numbered};
 pub use hover::{Hover, hover};
 pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
+pub use origin::origin;
 pub use querent_core::StatementClass;
 pub use split::{Piece, piece_at, split};
 pub use transaction::{ending, may_commit, transaction_step};

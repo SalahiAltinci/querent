@@ -167,6 +167,9 @@ Requests, all with camelCase fields:
 | `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
 | `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. `insert` needs a `table`, see below. At most 16 MB, more is an error. |
 | `querent/release` | `result` | |
+| `querent/origin` | `result`, `hold?` | Which table the rows are from and what of them can be changed, see "Changing rows": `table`, `key`, `columns`, each with its `source`, or a `problem`. With `hold`, newer results don't push this one out. Only for the user, as the next two. |
+| `querent/changes` | `result`, `changes` | `statements`: what the changes mean, for the user to read, or `problems`; and `notes`, `rules` and `version`. Nothing runs. |
+| `querent/save` | `session`, `result`, `changes`, `statements`, `connection`, `version`, `confirmed?` | Runs exactly these statements, all or none. `outcome` is `saved`, `open`, `notSaved` or `unknown`; `problems` with single changes, or an `error`; and a new `result` in place of the old one. |
 | `querent/catalog` | `connection`, `refresh?` | the catalog |
 | `querent/outline` | `connection`, `refresh?`, `schema?` | The catalog with only the names of tables and views, for a tree. Without `schema`, the database's own schemas come empty. |
 | `querent/relation` | `connection`, `schema`, `name` | `relation` as in the catalog, and `select`: a statement that reads all of it |
@@ -179,7 +182,7 @@ Requests, all with camelCase fields:
 
 `querent/run` returns `result`, `columns`, `table` when each row is a row of one table or a part of it, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
 
-PostgreSQL tells for a column which table it is from, but not which use of it: in `emp a join emp b`, `a.id` and `b.name` look like one row. So `table` is only there when all columns are from one table, none of them twice, and the statement names that table once. Whatever changes rows or follows a key has to look at it.
+`table` is there when all columns are from one table, none of them twice, and the statement uses that table once. It is for copying rows as `insert`. What changes rows, or follows a key, asks `querent/origin`, which knows more.
 
 With `connection` and `version`, `querent/run` runs the statement only if the session belongs to this connection, was opened with this version of its file, and the file still has it. Otherwise the error is `-32006` and nothing has run. An editor sends both with every statement, see "Neovim plugin".
 
@@ -347,7 +350,7 @@ Oracle calls functions without parentheses. A column without its table in front 
 
 **Error kinds.** PL/SQL can `raise` every number and text of the server. So a number says nothing by itself: `cancelled` needs a request to cancel, `readOnly` a session that only reads, and before the driver takes a session for lost it asks the server for a sign of life.
 
-**Values.** They look like in SQL*Plus with these differences: numbers have all their digits and a zero in front (`0.5`), and dates and times have one fixed format, whatever the `nls` settings say. `timestamp with time zone` shows the offset, and the region if it has one. Objects and collections are written as SQL*Plus does, cursors inside of rows as `{<A=1,B=x>}` with at most 100 rows, and what can't be read as its type in parentheses, such as `(ANYDATA)`. Large values are read only as far as `limits.cell` goes. The server counts characters outside of the basic plane twice, so the length of a cut text can be too large by those that weren't read. An object shows its own type, which can be one under that of the column. An empty text is NULL, because it is for Oracle. The server doesn't say from which table a column comes, so `source` is always empty.
+**Values.** They look like in SQL*Plus with these differences: numbers have all their digits and a zero in front (`0.5`), and dates and times have one fixed format, whatever the `nls` settings say. `timestamp with time zone` shows the offset, and the region if it has one. Objects and collections are written as SQL*Plus does, cursors inside of rows as `{<A=1,B=x>}` with at most 100 rows, and what can't be read as its type in parentheses, such as `(ANYDATA)`. Large values are read only as far as `limits.cell` goes. The server counts characters outside of the basic plane twice, so the length of a cut text can be too large by those that weren't read. An object shows its own type, which can be one under that of the column. An empty text is NULL, because it is for Oracle. The server doesn't say from which table a column comes, so `source` is always empty, see "Changing rows".
 
 **Catalog.** It comes from the views `all_*` with a fixed number of queries, so everybody sees what they may see. Schemas that Oracle has brought along are left out, unless one is the current schema. A package is a type with the comment `a package`, and its members are routines with `package`, because a call names both. A synonym is a copy of what it stands for, with a comment that says so; public ones are in the schema `PUBLIC`.
 
@@ -442,6 +445,34 @@ The engine loads catalogs and definitions over a session of its own, so they als
 
 Only one load per connection runs at a time, and everybody who waits for it shares its result, also an error. A failure answers further requests for ten seconds, a wrong password for ten minutes, because completion asks with every key and many servers lock an account after a few failed attempts. Asking for a fresh catalog, a changed profile or a session that opens successfully ends this. A refusal of agents is remembered with their login instead, see below. A load that has begun goes on when its client loses patience; one that waits for its turn doesn't.
 
+## Changing rows
+
+An editor changes rows of a result as text, and the engine turns that into statements. `origin.rs`, `literal.rs` and `change.rs` in `querent-sql` do the thinking, `save.rs` in the engine runs it. The rule for all of it: no change may reach a row other than the one on the screen, and where that isn't certain, nothing can be changed and the user learns why. This is only for the user. Agents and `querent run` know nothing of it.
+
+**Where a value comes from.** `querent/origin` says it once for all databases and for everything that needs it: changing, sorting, filtering, and following a key.
+
+- PostgreSQL, MySQL and SQLite name the table column of a value. None says which use of the table it is: in `emp a join emp b`, `a.id` and `b.name` look like one row. SQLite also names a column for `(select name from t)` and for the rows of a `union`, and MariaDB gives the name of a common table expression as that of a table. So the statement has to agree: the parser follows `from` through subqueries and `with` to the tables, and each table that counts has to be used exactly once. `union` and the like, and whatever the parser doesn't understand, refuse everything. For SQLite, what the statement says about each single column has to be the same too.
+- Oracle says nothing, so the statement alone decides, and the names of all columns have to be those of the result. A name without a schema means the current schema of the session at the time of the statement, which the driver knows (`Session::current_schema`). A synonym is refused.
+- A row is found by the primary key, or else by a unique constraint or index whose columns can't be null, all of it in the result. If there is none, the message names the missing columns.
+- Two different values of a key must never look the same. That leaves out floating point numbers, times that are shown without their zone (`timestamp` of MySQL, `with local time zone`), and types that the engine doesn't know. Single values are refused too: dates in PostgreSQL that aren't in the ISO form, because `datestyle` decides what they mean; texts with U+FFFD, which stands for anything; numbers with a fraction, and what looks like bytes, in SQLite, where any column can hold anything.
+- In a join, one table can be changed: the one whose key comes only once in the result, else the first one with a key. Only its values can, and no rows can be added or deleted.
+- Catalogs know neither temporary tables nor those of an open transaction. Such tables can't be changed.
+
+**Statements.** One for each row, with only the columns that have changed. Values are part of the text, written by the rules of the database, and not parameters: only so is what the user reads exactly what runs. What a value means must not depend on a setting of the session. So a text with a backslash is an `E'...'` in PostgreSQL, and dates in Oracle carry their format. An `update` names the key and the old values. Old values over 200 characters and those that a database can't compare, such as `clob`, are left out there, because the next point covers them. Bytes and shapes that can't be written, computed columns, and columns of SQLite without a type, in which `1` and `'1'` look the same, can't be changed.
+
+**Saving.** The engine works out the statements again and refuses if they aren't those that the user has seen. Then, in a transaction:
+
+1. It reads each row by its key alone and locks it (`for update`; SQLite locks the file with `begin immediate`). There has to be exactly one, and its key and the changed values have to be shown exactly as they were on the screen. For a deleted row, all values count. This catches what `=` doesn't: other capitals in a collation without case, blanks at the end, `1.0` for `1.00`.
+2. It runs the statements: first what is deleted, last what is new. Each has to change exactly one row. In MySQL, a warning that the value was stored differently counts as an error.
+3. It reads the rows again, with defaults, generated keys and what triggers have done. The key of a new row comes from `returning`, `last_insert_id()`, or in Oracle from the place of the row (`Session::last_row`).
+4. It commits, unless the transaction is the user's. That one stays open, and a savepoint takes back a save that fails.
+
+- If anything goes wrong, all of it is undone, and the answer says for each change why. Rows that somebody else has changed come back as they are now. So the user sees both, and the next attempt compares with what they have seen.
+- `notSaved` is only said when it is certain: no `commit` was sent, or the database has refused it. When the connection ends during the `commit`, the outcome is `unknown`. Tables of MySQL without transactions (MyISAM) are refused, because nothing there can be undone.
+- A result outlives the connection of its session. So after a lost connection its changes can be saved in a new session, as long as the connection file is the same.
+
+**What remains.** Triggers and foreign keys change other rows when the database is told so; for `cascade` and `set null` the question says it. A deferred trigger runs with the `commit`, after the rows were read again. If a table lost its key since the catalog was read and has two rows that are equal in all columns that count, reading finds two and refuses.
+
 ## Language server
 
 The engine is a language server for editors: buffers with incremental changes, completion, hover and published diagnostics, here called marks. It counts columns in UTF-8 when the editor offers it, else in UTF-16. `querent-sql` does the work and knows nothing of the engine.
@@ -466,7 +497,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 
 **What an agent can do**
 
-- Agents can only read. Approving writes comes with task 6b.
+- Agents can only read.
 - On a production database they may only run what `querent-sql` classifies as `Read`. Everything else gets `-32003`, and `confirmed` changes nothing. Their transactions are rolled back anyway, but a rollback doesn't undo everything, see "PostgreSQL".
 - They may send only the requests that these tools need. Everything else is refused, and notifications of the language server are ignored.
 - Right before every statement and with every `querent/rows` the engine reads the profile again. If it has changed in any way, the session of the agent ends. So the user can take away a permission at once.
