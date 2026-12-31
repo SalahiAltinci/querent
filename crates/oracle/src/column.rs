@@ -25,6 +25,7 @@ impl Travel {
     pub const VECTOR: Self = Self(127);
     pub const TIMESTAMP: Self = Self(180);
     pub const TIMESTAMP_TZ: Self = Self(181);
+    pub const REF: Self = Self(111);
     pub const INTERVAL_YM: Self = Self(182);
     pub const INTERVAL_DS: Self = Self(183);
     pub const LOGICAL_ROW_ID: Self = Self(208);

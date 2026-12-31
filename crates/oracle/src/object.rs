@@ -13,14 +13,27 @@ use crate::{
 
 /// Schema and name.
 pub type TypeName = (String, String);
-pub type Types = HashMap<TypeName, Option<Arc<Shape>>>;
+/// How the server calls a type in a value.
+pub type TypeId = [u8; 16];
+
+/// What the server has said about types. Nothing for those that it doesn't show.
+#[derive(Default)]
+pub struct Types {
+    pub shapes: HashMap<TypeName, Option<Arc<Shape>>>,
+    pub names: HashMap<TypeId, Option<TypeName>>,
+}
 
 /// What an object of some type consists of. The names of the attributes aren't shown, and
 /// neither does `sqlplus`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shape {
     Xml,
-    Object(Vec<Part>),
+    Object {
+        parts: Vec<Part>,
+        /// Nothing can be under this type. Otherwise a value can be of another type than its
+        /// column, and have more attributes.
+        is_final: bool,
+    },
     List(Part),
 }
 
@@ -71,20 +84,32 @@ const LONG: u8 = 0xfe;
 /// Objects can be nested, but nobody does it this deep.
 const MOST_NESTED: usize = 32;
 
-/// The text for an object, such as `ADDRESS('Main Street', 5)`, or XML that is stored elsewhere.
-/// Nothing when the attributes can't be read.
-pub fn text(image: &[u8], name: &TypeName, types: &Types, limit: usize) -> Option<Value> {
-    if types.get(name)?.as_deref() == Some(&Shape::Xml) {
-        return xml(image, limit).ok();
+#[derive(Debug, PartialEq, Eq)]
+pub enum Text {
+    /// Such as `ADDRESS('Main Street', 5)`, or XML that is stored elsewhere.
+    Known(Value),
+    /// The value is of this type, and nobody has asked for its name yet.
+    Needs(TypeId),
+    /// The attributes can't be read.
+    Unknown,
+}
+
+pub fn text(image: &[u8], name: &TypeName, types: &Types, limit: usize) -> Text {
+    if types.shapes.get(name).and_then(Option::as_deref) == Some(&Shape::Xml) {
+        return xml(image, limit).map_or(Text::Unknown, Text::Known);
     }
     let mut printer = Printer {
         types,
         text: String::new(),
         depth: 0,
+        needs: None,
     };
-    let mut reader = Reader::new(image);
-    printer.image(&mut reader, name).ok()?;
-    Some(Value::Cell(Cell::text(&printer.text, limit)))
+    let read = printer.image(&mut Reader::new(image), name);
+    match (read, printer.needs) {
+        (Ok(()), _) => Text::Known(Value::Cell(Cell::text(&printer.text, limit))),
+        (Err(_), Some(id)) => Text::Needs(id),
+        (Err(_), None) => Text::Unknown,
+    }
 }
 
 fn length(reader: &mut Reader<'_>) -> Read<usize> {
@@ -94,8 +119,9 @@ fn length(reader: &mut Reader<'_>) -> Read<usize> {
     }
 }
 
-/// Goes to where the contents begin.
-fn head(reader: &mut Reader<'_>) -> Read<()> {
+/// Goes to where the contents begin. Tells the type if the value says of which one it is, as
+/// values of a type under that of their column do.
+fn head(reader: &mut Reader<'_>) -> Read<Option<TypeId>> {
     const ELSEWHERE: u8 = 0x10;
     const NO_PREFIX: u8 = 0x04;
     let flags = reader.u8()?;
@@ -104,11 +130,14 @@ fn head(reader: &mut Reader<'_>) -> Read<()> {
     if flags & ELSEWHERE != 0 {
         return Err(Bad::Unknown("an object outside of the row"));
     }
-    if flags & NO_PREFIX == 0 {
-        let prefix = length(reader)?;
-        reader.skip(prefix)?;
+    if flags & NO_PREFIX != 0 {
+        return Ok(None);
     }
-    Ok(())
+    let prefix = length(reader)?;
+    match reader.take(prefix)? {
+        [_, id @ ..] => Ok(id.try_into().ok()),
+        [] => Ok(None),
+    }
 }
 
 fn xml(image: &[u8], limit: usize) -> Read<Value> {
@@ -142,26 +171,43 @@ struct Printer<'a> {
     types: &'a Types,
     text: String,
     depth: usize,
+    needs: Option<TypeId>,
 }
+
+const UNKNOWN: Bad = Bad::Unknown("an object of an unknown type");
 
 impl Printer<'_> {
     fn image(&mut self, reader: &mut Reader<'_>, name: &TypeName) -> Read<()> {
-        head(reader)?;
+        let types = self.types;
+        let name = match head(reader)? {
+            None => name,
+            Some(id) => match types.names.get(&id) {
+                Some(Some(name)) => name,
+                Some(None) => return Err(UNKNOWN),
+                None => {
+                    self.needs = Some(id);
+                    return Err(UNKNOWN);
+                }
+            },
+        };
         self.contents(reader, name)
     }
 
     fn contents(&mut self, reader: &mut Reader<'_>, name: &TypeName) -> Read<()> {
-        const UNKNOWN: Bad = Bad::Unknown("an object of an unknown type");
         self.depth += 1;
         if self.depth > MOST_NESTED {
             return Err(UNKNOWN);
         }
         let types = self.types;
-        let shape = types.get(name).and_then(Option::as_deref).ok_or(UNKNOWN)?;
+        let shape = types
+            .shapes
+            .get(name)
+            .and_then(Option::as_deref)
+            .ok_or(UNKNOWN)?;
         self.text.push_str(&name.1);
         self.text.push('(');
         match shape {
-            Shape::Object(parts) => {
+            Shape::Object { parts, .. } => {
                 for (index, part) in parts.iter().enumerate() {
                     if index > 0 {
                         self.text.push_str(", ");
@@ -203,15 +249,17 @@ impl Printer<'_> {
                 self.text.push_str("NULL");
             }
             Part::Object(name) => {
-                let shape = self.types.get(name).and_then(Option::as_deref);
+                let shape = self.types.shapes.get(name).and_then(Option::as_deref);
                 match shape {
                     Some(Shape::Xml) => {
                         let length = length(reader)?;
                         let xml = xml(reader.take(length)?, usize::MAX)?;
                         self.push(xml, true, "XMLTYPE");
                     }
-                    // Objects in objects go on without a length.
-                    Some(Shape::Object(_)) if !in_list => self.contents(reader, name)?,
+                    // These go on without a length.
+                    Some(Shape::Object { is_final: true, .. }) if !in_list => {
+                        self.contents(reader, name)?
+                    }
                     _ => {
                         let length = length(reader)?;
                         let image = reader.take(length)?;
@@ -270,20 +318,38 @@ mod tests {
         let text = Part::Simple(Travel::VARCHAR, false);
         let shapes = [
             ("NUMBERS", Shape::List(number.clone())),
-            ("POINT", Shape::Object(vec![number, text])),
-            ("LOOP", Shape::Object(vec![Part::Object(name("LOOP"))])),
+            ("POINT", object(vec![number, text])),
+            ("LOOP", object(vec![Part::Object(name("LOOP"))])),
             ("XML", Shape::Xml),
         ];
         let known = |(key, shape)| (name(key), Some(Arc::new(shape)));
-        shapes.into_iter().map(known).collect()
+        Types {
+            shapes: shapes.into_iter().map(known).collect(),
+            names: HashMap::from([([7; 16], Some(name("POINT"))), ([8; 16], None)]),
+        }
     }
 
-    fn shown(image: &[u8], key: &str) -> Option<Value> {
+    fn object(parts: Vec<Part>) -> Shape {
+        Shape::Object {
+            parts,
+            is_final: true,
+        }
+    }
+
+    fn shown(image: &[u8], key: &str) -> Text {
         text(image, &name(key), &types(), 100)
     }
 
-    fn cell(text: &str) -> Option<Value> {
-        Some(Value::Cell(Cell::Text(text.to_owned())))
+    fn cell(text: &str) -> Text {
+        Text::Known(Value::Cell(Cell::Text(text.to_owned())))
+    }
+
+    #[test]
+    fn a_value_can_be_of_another_type_than_its_column() {
+        let image = |id: u8| [&[0x80, 1, 25, 17, 5][..], &[id; 16], &[2, 193, 2, 0xff]].concat();
+        assert_eq!(shown(&image(7), "NUMBERS"), cell("POINT(1, NULL)"));
+        assert_eq!(shown(&image(8), "NUMBERS"), Text::Unknown);
+        assert_eq!(shown(&image(9), "NUMBERS"), Text::Needs([9; 16]));
     }
 
     #[test]
@@ -304,13 +370,13 @@ mod tests {
 
     #[test]
     fn images_that_make_no_sense_are_no_text() {
-        assert_eq!(shown(&[0x84, 1, 5, 200, 1], "POINT"), None);
-        assert_eq!(shown(&[], "POINT"), None);
-        assert_eq!(shown(&[0x84, 1, 5], "NOBODY"), None);
+        assert_eq!(shown(&[0x84, 1, 5, 200, 1], "POINT"), Text::Unknown);
+        assert_eq!(shown(&[], "POINT"), Text::Unknown);
+        assert_eq!(shown(&[0x84, 1, 5], "NOBODY"), Text::Unknown);
         let endless = [0x84; 100];
-        assert_eq!(shown(&endless, "LOOP"), None);
+        assert_eq!(shown(&endless, "LOOP"), Text::Unknown);
         // A list that claims four billion parts.
         let long = [0x84, 1, 5, 0, 0xfe, 0xff, 0xff, 0xff, 0xff];
-        assert_eq!(shown(&long, "NUMBERS"), None);
+        assert_eq!(shown(&long, "NUMBERS"), Text::Unknown);
     }
 }

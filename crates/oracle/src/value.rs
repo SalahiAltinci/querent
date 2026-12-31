@@ -3,7 +3,7 @@
 //! Dates always look the same, whatever the session has set with `nls_date_format`. Numbers keep
 //! all of their digits, which `sqlplus` cuts to 10.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use querent_core::Cell;
 
@@ -89,6 +89,29 @@ impl Large {
         }
     }
 
+    /// How much more to read for a cell with at most `limit` characters, or none if this is
+    /// enough. The server counts in units of UTF-16, and some characters have two of them.
+    pub fn missing(&self, limit: usize) -> u64 {
+        let arrived = self.arrived();
+        let left = self.length.unwrap_or(u64::MAX).saturating_sub(arrived);
+        if !self.is_text {
+            return left.min((limit.div_ceil(2) as u64).saturating_sub(arrived));
+        }
+        let characters = self.text().chars().count();
+        let missing = limit.saturating_sub(characters) as u64;
+        let units = if arrived > characters as u64 { 2 } else { 1 };
+        left.min(missing.saturating_mul(units))
+    }
+
+    /// Without the first half of a character whose other half didn't come along.
+    fn text(&self) -> Cow<'_, str> {
+        if self.is_utf_16() {
+            Cow::Owned(utf_16(&self.start, self.has(locator::LITTLE_ENDIAN)))
+        } else {
+            String::from_utf8_lossy(&self.start)
+        }
+    }
+
     pub fn into_cell(self, limit: usize) -> Cell {
         let arrived = self.arrived();
         let missing = usize::try_from(self.length.unwrap_or(0).saturating_sub(arrived));
@@ -96,12 +119,7 @@ impl Large {
         if !self.is_text {
             return cut(&hex(&self.start, limit), limit, missing.saturating_mul(2));
         }
-        let text = if self.is_utf_16() {
-            utf_16(&self.start, self.has(locator::LITTLE_ENDIAN))
-        } else {
-            String::from_utf8_lossy(&self.start).into_owned()
-        };
-        cut(&text, limit, missing)
+        cut(&self.text(), limit, missing)
     }
 }
 
@@ -130,6 +148,9 @@ fn utf_16(bytes: &[u8], little_endian: bool) -> String {
             u16::from_be_bytes(*pair)
         }
     });
+    let is_first_half = |unit: &u16| (0xd800..0xdc00).contains(unit);
+    let mut units: Vec<u16> = units.collect();
+    units.pop_if(|last| is_first_half(last));
     char::decode_utf16(units)
         .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect()
@@ -202,6 +223,14 @@ pub fn read(reader: &mut Reader<'_>, column: &Column, fields: u8, limit: usize) 
                 return Ok(Value::NULL);
             }
             scalar(&bytes, column.travel, column.form, None, limit)
+        }
+        // Where another object is, as `sqlplus` shows it.
+        Travel::REF => {
+            let bytes = reader.bytes()?;
+            if bytes.is_empty() {
+                return Ok(Value::NULL);
+            }
+            Ok(Value::text(format!("00{}", hex(&bytes, usize::MAX / 2))))
         }
         _ => {
             let bytes = reader.bytes()?;

@@ -293,16 +293,7 @@ impl Running<'_> {
         self.last.clone_from(&row);
         let is_ready = |value: &Value| match value {
             Value::Cell(_) => true,
-            Value::Large(large) => {
-                let limit = self.longest as u64;
-                let arrived = large.arrived();
-                let limit = if large.is_text {
-                    limit
-                } else {
-                    limit.div_ceil(2)
-                };
-                arrived >= large.length.unwrap_or(u64::MAX).min(limit)
-            }
+            Value::Large(large) => large.missing(self.longest) == 0,
             _ => false,
         };
         if !self.waiting.is_empty() || !row.iter().all(is_ready) {
@@ -430,6 +421,7 @@ fn type_name(column: &Column) -> String {
             "SYS" | "PUBLIC" | "" => column.type_name.clone(),
             schema => format!("{schema}.{}", column.type_name),
         },
+        Travel::REF => format!("REF {}.{}", column.type_schema, column.type_name),
         Travel::CLOB if national => "NCLOB".to_owned(),
         Travel::CLOB => "CLOB".to_owned(),
         Travel::BLOB => "BLOB".to_owned(),

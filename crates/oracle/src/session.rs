@@ -51,9 +51,10 @@ const RIGHTS_TIME: Duration = Duration::from_secs(60);
 /// Between two lines that were printed.
 const BETWEEN_LINES: char = '\0';
 
-/// Hands over what `dbms_output` has collected. The last part is a line that didn't fit. The
-/// current schema changes in between for the reason that `server.rs` tells, and `sys_context`
-/// can't be replaced, because the names of PL/SQL itself come first.
+/// Hands over what `dbms_output` has collected: a line that didn't fit, whether there is one,
+/// because it can be empty, and the lines before it. The current schema changes in between
+/// for the reason that `server.rs` tells, and `sys_context` can't be replaced, because the names
+/// of PL/SQL itself come first.
 const READ_OUTPUT: &str = "\
 declare
   own varchar2(128) := sys_context('userenv', 'current_schema');
@@ -71,18 +72,19 @@ begin
           exit when state <> 0;
           if nvl(lengthb(lines), 0) + nvl(lengthb(line), 0) >= 32767 then
             :rest := line;
+            :more := ''Y'';
             exit;
           end if;
           lines := lines || line || chr(0);
         end loop;
         sys.dbms_output.enable(null);
         :lines := lines;
-      end;' using out :1, out :2;
+      end;' using out :1, out :2, out :3;
   exception
     when others then null;
   end;
   execute immediate 'alter session set current_schema = \"' || own || '\"';
-  :3 := own;
+  :4 := own;
 end;";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -335,7 +337,7 @@ impl OracleSession {
 
     /// Passes on what the statement has printed, and learns the current schema.
     async fn read_output(&mut self, output: Option<&mpsc::Sender<Output>>) -> Result<(), Error> {
-        let mut empty = [Bind::Text(""); 3];
+        let mut empty = [Bind::Text(""); 4];
         loop {
             let values = match self.server.block(Whose::Caller, READ_OUTPUT, &empty).await {
                 Ok(values) => values,
@@ -352,25 +354,26 @@ impl OracleSession {
                 }
                 Err(error) => return Err(error),
             };
-            empty = [Bind::Text(""); 3];
+            empty = [Bind::Text(""); 4];
             let text = |index: usize| values.get(index).and_then(Cell::as_str).unwrap_or_default();
-            let schema = text(2);
+            let schema = text(3);
             if !schema.is_empty() {
                 self.server.is_in(schema);
             }
             let Some(output) = output else {
                 return Ok(());
             };
-            let (rest, lines) = (text(0), text(1));
+            let (rest, lines) = (text(0), text(2));
             let lines = lines
                 .strip_suffix(BETWEEN_LINES)
                 .map(|lines| lines.split(BETWEEN_LINES));
-            let rest_line = Some(rest).filter(|rest| !rest.is_empty());
+            let more = !text(1).is_empty();
+            let rest_line = more.then_some(rest);
             for line in lines.into_iter().flatten().chain(rest_line) {
                 // Nobody may be listening any more.
                 let _ = output.send(Output::Notice(notice("OUTPUT", line))).await;
             }
-            if rest.is_empty() {
+            if !more {
                 return Ok(());
             }
         }

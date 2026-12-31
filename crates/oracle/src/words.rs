@@ -97,6 +97,9 @@ impl<'a> Statement<'a> {
         }
         let words = words(text, &tokens, 6);
         let kind = kind(text, &tokens, &words);
+        if is_javascript(&words) {
+            return Ok(Some(Self::javascript(text, tokens)));
+        }
         let is_plsql = matches!(kind, Kind::Block | Kind::Unit);
         let run = tokens.iter().position(|token| token.shape == Shape::Run);
         let mut whole = Self { text, kind, tokens };
@@ -121,6 +124,22 @@ impl<'a> Statement<'a> {
         let end = tokens.last().map_or(0, |token| token.end);
         whole.text = &text[..end];
         Ok(Some(whole))
+    }
+
+    /// The rest of it follows other rules than SQL, so only a `/` in the last line ends it.
+    fn javascript(text: &'a str, mut tokens: Vec<Token>) -> Self {
+        let whole = text.trim_end_matches(is_space);
+        let last = whole.rfind('\n').map_or(0, |at| at + 1);
+        let end = match whole[last..].trim_matches(is_space) {
+            "/" => whole[..last].trim_end_matches(is_space).len(),
+            _ => whole.len(),
+        };
+        tokens.retain(|token| token.end <= end);
+        Self {
+            text: &text[..end],
+            kind: Kind::Unit,
+            tokens,
+        }
     }
 
     pub fn words(&self, count: usize) -> Vec<String> {
@@ -248,6 +267,12 @@ fn words(text: &str, tokens: &[Token], count: usize) -> Vec<String> {
         .collect()
 }
 
+/// `create or replace mle module a language javascript as ...`
+fn is_javascript(words: &[String]) -> bool {
+    words.first().is_some_and(|word| word == "create")
+        && words.windows(2).any(|pair| pair == ["mle", "module"])
+}
+
 fn kind(text: &str, tokens: &[Token], words: &[String]) -> Kind {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words[..] {
@@ -341,7 +366,8 @@ fn is_word(c: char) -> bool {
 
 /// The length of a text in quotes at the beginning of `rest`: `'a'`, `n'a'`, `q'[a]'`.
 fn literal(rest: &str) -> Option<usize> {
-    let quote = rest.find('\'').filter(|at| *at <= 2)?;
+    // Only so far, because this runs for every word of a text that may be long.
+    let quote = rest.bytes().take(3).position(|byte| byte == b'\'')?;
     let mark = rest[..quote].to_ascii_lowercase();
     if matches!(mark.as_str(), "q" | "nq") {
         let open = rest[quote + 1..].chars().next()?;
@@ -434,6 +460,31 @@ mod tests {
             let error = Statement::read(text).unwrap_err();
             assert_eq!(error.kind, ErrorKind::SeveralStatements, "{text}");
         }
+    }
+
+    #[test]
+    fn a_module_in_javascript_is_one_statement() {
+        let module = "create or replace mle module if not exists m language javascript as\n\
+                      // don't; stop\nexport function f(a) { let b = a / 2; return b; }";
+        assert_eq!(read(module), (module, Kind::Unit));
+        assert_eq!(read(&format!("{module}\n / \n")), (module, Kind::Unit));
+        assert_eq!(
+            read("create table mle (module number);").1,
+            Kind::Definition
+        );
+        let two = "create table mle (module number); drop table a";
+        assert!(Statement::read(two).is_err());
+    }
+
+    /// Nothing can cancel this, because it happens before the statement is sent.
+    #[test]
+    fn a_long_text_is_read_quickly() {
+        let started = std::time::Instant::now();
+        for part in ["a + ", "q ", "( / ", "-", "\"a\"", "'a' "] {
+            let text = format!("select {} 1 from dual", part.repeat(300_000));
+            let _ = Statement::read(&text);
+        }
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 
     #[test]

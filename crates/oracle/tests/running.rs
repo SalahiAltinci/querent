@@ -254,6 +254,16 @@ async fn printed_lines_arrive_as_notices() {
         assert_eq!(printed[5000].len(), 32767);
         assert_eq!(printed[5001], "y");
         // Also from a statement that fails, and from a function in a query.
+        // The empty line is the one that doesn't fit any more.
+        let sql = "begin dbms_output.put_line(rpad('x', 32766, 'x')); dbms_output.put_line(''); \
+                   dbms_output.put_line('y'); end;";
+        let (_, ran) = run(session, sql).await;
+        let printed: Vec<_> = ran
+            .notices
+            .iter()
+            .map(|notice| notice.message.len())
+            .collect();
+        assert_eq!(printed, [32766, 0, 1]);
         let sql = "begin dbms_output.put_line('before'); raise no_data_found; end;";
         let (result, ran) = run_with(session, sql, Limits::default()).await;
         assert!(result.is_err());

@@ -19,7 +19,7 @@ use crate::{
     column::{Column, Travel},
     connect::Connected,
     error::{self, NO_MORE_ROWS, notice},
-    object::{self, Part, Shape, TypeName, Types},
+    object::{self, Part, Shape, Text, TypeId, TypeName, Types},
     value::{Large, Time, Value, Zoned},
     wire::Wire,
 };
@@ -93,7 +93,7 @@ impl Server {
             switches: false,
             cursors: Vec::new(),
             lobs: HashSet::new(),
-            types: Types::new(),
+            types: Types::default(),
             offsets: HashMap::new(),
             zone: connected.database_zone,
         }
@@ -368,9 +368,9 @@ impl Server {
             answer.columns = columns;
             define = prepare(&mut answer.columns);
             let request = if define {
-                call::define(fields, id, &answer.columns, NESTED_ROWS, long)
+                call::define(fields, id, &answer.columns, NESTED_ROWS + 1, long)
             } else {
-                call::fetch(fields, id, NESTED_ROWS)
+                call::fetch(fields, id, NESTED_ROWS + 1)
             };
             define = false;
             self.send(Whose::Driver, &request).await?;
@@ -447,11 +447,17 @@ impl Server {
             Value::Object(image) => {
                 let name = (column.type_schema.clone(), column.type_name.clone());
                 self.learn_type(&name).await?;
-                match object::text(&image, &name, &self.types, limit) {
-                    Some(Value::Cell(cell)) => Ok(cell),
-                    Some(Value::Large(large)) => self.large(large, limit).await,
-                    // Such as a type that isn't visible to this user, or `anydata`.
-                    _ => Ok(Cell::Text(format!("({})", column.type_name))),
+                loop {
+                    match object::text(&image, &name, &self.types, limit) {
+                        Text::Known(Value::Cell(cell)) => return Ok(cell),
+                        Text::Known(Value::Large(large)) => return self.large(large, limit).await,
+                        // Each one is asked for only once, so this ends.
+                        Text::Needs(id) => self.learn_name(id).await?,
+                        // Such as a type that isn't visible to this user, or `anydata`.
+                        Text::Known(_) | Text::Unknown => {
+                            return Ok(Cell::Text(format!("({})", column.type_name)));
+                        }
+                    }
                 }
             }
             Value::Cursor { id, columns } => Box::pin(self.nested(id, columns, limit)).await,
@@ -460,9 +466,13 @@ impl Server {
 
     /// The rows of a cursor inside of a row, such as `{<ID=1,NAME=a>,<ID=2,NAME=b>}`.
     async fn nested(&mut self, id: u16, columns: Vec<Column>, limit: usize) -> Result<Cell, Error> {
+        // One more shows whether there are more.
         let most = NESTED_ROWS as usize;
-        let (cursor, columns, rows) = self.rows(Some((id, columns)), limit, most).await?;
-        let more = if rows.len() >= most { ",..." } else { "" };
+        let (cursor, columns, mut rows) = self.rows(Some((id, columns)), limit, most + 1).await?;
+        let more = if rows.len() > most { ",..." } else { "" };
+        for row in rows.drain(rows.len().min(most)..) {
+            row.iter().for_each(|value| self.drop_value(value));
+        }
         let rows = self.complete(rows, &columns, limit).await;
         let freed = self.free_lobs().await;
         self.close_later(cursor);
@@ -489,18 +499,12 @@ impl Server {
             let (_, length) = self.lob(&request, &large).await?;
             large.length = Some(length);
         }
-        let limit_here = if large.is_text {
-            limit
-        } else {
-            limit.div_ceil(2)
-        };
-        let wanted = large.length.unwrap_or(0).min(limit_here as u64);
         loop {
             let arrived = large.arrived();
-            if arrived >= wanted {
+            let count = large.missing(limit).min(PIECE);
+            if count == 0 {
                 return Ok(large.into_cell(limit));
             }
-            let count = (wanted - arrived).min(PIECE);
             let request = call::read_lob(fields, &large.locator, arrived + 1, count);
             let (piece, _) = self.lob(&request, &large).await?;
             if piece.is_empty() {
@@ -598,16 +602,36 @@ impl Server {
         Ok(())
     }
 
+    /// Looks up a type of which only the server's own name is known.
+    async fn learn_name(&mut self, id: TypeId) -> Result<(), Error> {
+        let digits: String = id.iter().map(|byte| format!("{byte:02X}")).collect();
+        let rows = self
+            .ask(
+                "select owner, type_name from sys.all_types where type_oid = hextoraw(:1)",
+                &[Bind::Text(&digits)],
+            )
+            .await?;
+        let name = rows.into_iter().next().and_then(|row| {
+            let [owner, name] = <[_; 2]>::try_from(row).ok()?;
+            Some((owner?, name?))
+        });
+        if let Some(name) = &name {
+            self.learn_type(name).await?;
+        }
+        self.types.names.insert(id, name);
+        Ok(())
+    }
+
     /// Looks up a type and the types of its attributes.
     async fn learn_type(&mut self, name: &TypeName) -> Result<(), Error> {
         let mut open = vec![name.clone()];
         while let Some(name) = open.pop() {
-            if self.types.contains_key(&name) {
+            if self.types.shapes.contains_key(&name) {
                 continue;
             }
             let shape = self.shape(&name).await?;
             let parts = match &shape {
-                Some(Shape::Object(parts)) => &parts[..],
+                Some(Shape::Object { parts, .. }) => &parts[..],
                 Some(Shape::List(part)) => std::slice::from_ref(part),
                 Some(Shape::Xml) | None => &[],
             };
@@ -615,14 +639,14 @@ impl Server {
                 Part::Object(name) => Some(name.clone()),
                 Part::Simple(..) => None,
             }));
-            self.types.insert(name, shape.map(Arc::new));
+            self.types.shapes.insert(name, shape.map(Arc::new));
         }
         Ok(())
     }
 
     /// Types can change, so they are only remembered for one statement.
     pub fn forget_types(&mut self) {
-        self.types.clear();
+        self.types = Types::default();
     }
 
     async fn shape(&mut self, name: &TypeName) -> Result<Option<Shape>, Error> {
@@ -632,7 +656,7 @@ impl Server {
         }
         let binds = [Bind::Text(owner), Bind::Text(type_name)];
         let part = |row: Vec<Option<String>>| {
-            let [owner, name, modifier] = <[_; 3]>::try_from(row).ok()?;
+            let [owner, name, modifier, _] = <[_; 4]>::try_from(row).ok()?;
             // A reference is only the address of another object.
             modifier
                 .is_none()
@@ -640,7 +664,7 @@ impl Server {
         };
         let lists = self
             .ask(
-                "select elem_type_owner, elem_type_name, elem_type_mod \
+                "select elem_type_owner, elem_type_name, elem_type_mod, null \
                  from sys.all_coll_types where owner = :1 and type_name = :2",
                 &binds,
             )
@@ -650,16 +674,20 @@ impl Server {
         }
         let parts = self
             .ask(
-                "select attr_type_owner, attr_type_name, attr_type_mod \
-                 from sys.all_type_attrs where owner = :1 and type_name = :2 order by attr_no",
+                "select attr_type_owner, attr_type_name, attr_type_mod, final \
+                 from sys.all_type_attrs join sys.all_types using (owner, type_name) \
+                 where owner = :1 and type_name = :2 order by attr_no",
                 &binds,
             )
             .await?;
-        if parts.is_empty() {
+        let Some(first) = parts.first() else {
             return Ok(None);
-        }
+        };
+        let is_final = first
+            .last()
+            .is_some_and(|last| last.as_deref() == Some("YES"));
         let parts: Option<Vec<Part>> = parts.into_iter().map(part).collect();
-        Ok(parts.map(Shape::Object))
+        Ok(parts.map(|parts| Shape::Object { parts, is_final }))
     }
 
     /// Rolls back, and gives up the connection when even that is impossible.

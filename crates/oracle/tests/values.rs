@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Ran, admin, in_schema, run, run_with, value};
-use querent_core::Limits;
+use querent_core::{Cell, Limits};
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
@@ -213,6 +213,7 @@ async fn stored_objects_of_every_shape_are_readable() {
         );
         assert_eq!(texts[2][1], "∅");
         assert_eq!(texts[2][2].trim_end().len(), 3007);
+        assert_eq!(texts[2][3], "SUB_T(1, 'y')");
         assert_eq!(ran.columns.unwrap()[1].type_name, format!("{name}.OUTER_T"));
         // The rows keep their order, although some need more questions.
         let sql = "select level, case mod(level, 7) when 0 then numbers(level) end from dual \
@@ -305,4 +306,99 @@ async fn wide_rows_and_the_longest_texts_arrive_whole() {
     let sql = vec![long; 100].join(" union all ");
     assert_eq!(run(&mut *session, &sql).await.1.rows.len(), 100);
     session.close().await;
+}
+
+/// The server counts such characters twice, and cuts them in half.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn large_texts_are_cut_between_characters() {
+    in_schema(async |session, _| {
+        run(session, "create table t (a clob, b nclob)").await;
+        for text in [
+            "😀".repeat(50),
+            "ä😀".repeat(25),
+            "x".to_owned() + &"😀".repeat(49),
+        ] {
+            let insert = format!("insert into t values ('{text}', '{text}')");
+            run(session, &insert).await;
+            for cell in [1, 4, 5, 49, 50, 60] {
+                let limits = Limits {
+                    cell,
+                    ..Limits::default()
+                };
+                let (result, ran) = run_with(session, "select a, b from t", limits).await;
+                result.unwrap();
+                let expected: String = text.chars().take(cell).collect();
+                for found in &ran.rows[0] {
+                    match found {
+                        Cell::Cut { start, length } if cell < 50 => {
+                            assert_eq!(start, &expected);
+                            // Each of the others counts for one or two.
+                            assert!((50..=100).contains(length), "{length}");
+                        }
+                        Cell::Text(all) if cell >= 50 => assert_eq!(all, &expected),
+                        _ => panic!("{cell}: {found:?}"),
+                    }
+                }
+            }
+            run(session, "delete from t").await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn an_object_keeps_what_its_own_type_adds_to_that_of_the_column() {
+    in_schema(async |session, name| {
+        for sql in [
+            "create type base_t as object (a number) not final",
+            "create type sub_t under base_t (b varchar2(10)) not final",
+            "create type last_t under sub_t (c number)",
+            "create type holder as object (x number, o base_t, z number)",
+            "create type bases as table of base_t",
+            "create table t of base_t",
+            "insert into t values (last_t(1, 'y', 2))",
+        ] {
+            run(session, sql).await;
+        }
+        for (sql, expected) in [
+            ("value(o)", "LAST_T(1, 'y', 2)"),
+            ("base_t(1)", "BASE_T(1)"),
+            ("holder(7, sub_t(1, 'y'), 8)", "HOLDER(7, SUB_T(1, 'y'), 8)"),
+            ("holder(7, base_t(1), 8)", "HOLDER(7, BASE_T(1), 8)"),
+            ("holder(7, null, 8)", "HOLDER(7, NULL, 8)"),
+            (
+                "bases(base_t(1), null, last_t(2, 'z', null), base_t(3))",
+                "BASES(BASE_T(1), NULL, LAST_T(2, 'z', NULL), BASE_T(3))",
+            ),
+        ] {
+            assert_eq!(
+                value(session, &format!("select {sql} from t o")).await,
+                expected
+            );
+        }
+        let (_, ran) = run(session, "select ref(o), reftohex(ref(o)) from t o").await;
+        assert_eq!(ran.rows[0][0], ran.rows[0][1]);
+        assert_eq!(
+            ran.columns.unwrap()[0].type_name,
+            format!("REF {name}.BASE_T")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_cursor_in_a_row_shows_a_hundred_rows_and_whether_there_are_more() {
+    in_schema(async |session, _| {
+        for (rows, ends) in [(99, "<A=99>}"), (100, "<A=100>}"), (101, "<A=100>,...}")] {
+            let sql = format!(
+                "select cursor(select level a from dual connect by level <= {rows}) from dual"
+            );
+            let text = value(session, &sql).await;
+            assert!(text.ends_with(ends), "{rows}: {text}");
+        }
+    })
+    .await;
 }
