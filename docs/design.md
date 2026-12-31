@@ -44,7 +44,7 @@ A profile is everything needed to reach one database: kind, host, port, database
 
 A profile with a tunnel never connects directly, see "SSH tunnels": that could send the password to another host.
 
-Host, user and password always travel together. No code path combines a password from one place with a host from another, because an edited host would then receive the password.
+Host, user and password always travel together. No code path combines a password from one place with a host from another, because an edited host would then receive the password. With another SSH server the same host is another machine, so `edit` asks for the passwords again then, and `edit --stdin` keeps old ones only with `--yes`.
 
 `core` defines a `ProfileStore` trait: list the names, load one profile, tell whether the key is locked, unlock. The vault implements it. The engine only knows the trait, and calls it on threads where it may block.
 

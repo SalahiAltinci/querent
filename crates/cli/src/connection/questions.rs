@@ -98,7 +98,18 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
 }
 
 fn ask_server(new: &mut Profile) -> Result<(), Failure> {
+    let old = new.clone();
     ask_ssh(new)?;
+    if new.goes_another_way_than(&old) {
+        // The passwords belong to the machine at the end of the old way.
+        let agents = new.agent_login.as_mut();
+        let has_agents = agents.is_some_and(|login| login.password.take().is_some());
+        if new.password.take().is_some() || has_agents {
+            note!(
+                "Behind another SSH server is another machine, so please type the password again."
+            );
+        }
+    }
     let label = if new.ssh.is_some() {
         "Host, as the SSH server sees it"
     } else {

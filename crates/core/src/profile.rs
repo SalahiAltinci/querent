@@ -111,6 +111,18 @@ pub enum AgentAccess {
     Rows,
 }
 
+impl Profile {
+    /// Whether the way to the database leads through another machine than in `old`. A host such as
+    /// `localhost` is then another one too.
+    pub fn goes_another_way_than(&self, old: &Self) -> bool {
+        let server = |profile: &Self| {
+            let ssh = profile.ssh.as_ref()?;
+            Some((ssh.host.clone(), ssh.port.unwrap_or(22)))
+        };
+        server(self) != server(old)
+    }
+}
+
 impl SshTunnel {
     /// Understands what people type after `ssh`: `me@server`, `server:2222` or `[::1]:2222` as the
     /// host. A user or port that is named twice has to be the same.

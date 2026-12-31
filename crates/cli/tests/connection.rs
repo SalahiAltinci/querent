@@ -734,6 +734,73 @@ fn an_ssh_server_can_be_typed_as_after_the_command() {
 }
 
 #[test]
+fn a_password_does_not_move_to_a_machine_behind_another_ssh_server() {
+    let home = Home::new("");
+    let profile = |ssh: &str, password: &str| {
+        format!(
+            "kind = \"postgres\"\nhost = \"localhost\"\nuser = \"app\"\n{password}\n\
+             agent-login = {{ user = \"reader\" }}\nssh.host = \"{ssh}\""
+        )
+    };
+    let secret = "password = \"hunter2\"";
+    let first = profile("jump", secret).replace("\"reader\"", "\"reader\", password = \"hunter3\"");
+    good(&home.add("shop", &first));
+
+    let edit = |toml: &str, more: &[&str]| {
+        let arguments = [&["connection", "edit", "shop", "--stdin"], more].concat();
+        home.run_with(&arguments, toml)
+    };
+    // The file names an SSH server, so it always needs --yes for that. Without one it doesn't.
+    good(&home.run_with(
+        &["connection", "add", "near", "--stdin"],
+        &first.replace("ssh.host = \"jump\"", ""),
+    ));
+    let near = ["connection", "edit", "near", "--stdin"];
+    let error = bad(&home.run_with(&near, &profile("other", "")));
+    assert!(
+        error.contains("another machine") && error.contains("the password"),
+        "{error}"
+    );
+    assert!(home.plain("near").contains("hunter2") && !home.plain("near").contains("other"));
+    good(&edit(&profile("other", ""), &["--yes"]));
+    assert!(home.plain("shop").contains("hunter2"));
+
+    let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+    for (question, answer) in [
+        ("Is all of this right?", "y"),
+        ("Database", ""),
+        ("SSH server", "third"),
+        ("SSH port", ""),
+        ("SSH user", ""),
+        ("Host", ""),
+        ("Port", ""),
+        ("Name", ""),
+        ("User", ""),
+        (
+            "Password for app at localhost behind third (Enter or `-` for none)",
+            "",
+        ),
+        ("TLS", ""),
+        ("Your own", ""),
+        ("AI agents see", ""),
+        ("Another user", ""),
+        (
+            "Password for reader at localhost behind third (Enter or `-` for none)",
+            "",
+        ),
+        ("Production", ""),
+    ] {
+        terminal.answer(question, answer);
+    }
+    let (status, seen) = terminal.end();
+    assert!(
+        status.success() && seen.contains("type the password again"),
+        "{seen}"
+    );
+    assert!(!home.plain("shop").contains("hunter"));
+}
+
+#[test]
 fn nobody_answers_questions_for_nothing() {
     use std::os::unix::fs::PermissionsExt;
 

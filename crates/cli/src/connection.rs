@@ -287,6 +287,15 @@ fn replace(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
         note!("{origin}");
         return Err("nothing was changed. Say --yes if all of this is right".into());
     }
+    if !yes && !kept.is_empty() && content.profile.goes_another_way_than(&file.profile) {
+        return Err(format!(
+            "nothing was changed. Behind another SSH server is another machine, which would get \
+             the old secrets, because the text doesn't mention them: {}. Put new ones into the \
+             text, or say --yes to keep them",
+            kept.join(", ")
+        )
+        .into());
+    }
     let old = std::mem::replace(&mut file.profile, content.profile);
     if old == file.profile {
         out!("Nothing has changed.")?;
