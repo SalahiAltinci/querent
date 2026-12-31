@@ -12,7 +12,7 @@ use std::{
 
 use common::{
     CTRL_C, Terminal,
-    home::{Home, bad, good, text},
+    home::{Home, add_server, bad, good, sql, text, unique},
 };
 
 /// A file of its own.
@@ -26,31 +26,6 @@ fn home() -> Home {
         &format!("kind = \"sqlite\"\ndatabase = \"{path}\"\n[options]\ncreate = \"true\"\n"),
     ));
     home
-}
-
-fn add_server(home: &Home, name: &str, kind: &str, port: u16) {
-    good(&home.add(
-        name,
-        &format!(
-            "kind = \"{kind}\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"querent\"\n\
-             user = \"querent\"\npassword = \"querent\"\n"
-        ),
-    ));
-}
-
-/// The rows that a statement returns, without its header.
-fn sql(home: &Home, connection: &str, statement: &str) -> String {
-    let output = home.run(&["run", connection, statement, "--yes"]);
-    good(&output);
-    let printed = text(&output.stdout);
-    printed.lines().skip(1).collect::<Vec<_>>().join("\n")
-}
-
-fn unique(name: &str) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    format!("querent_{name}_{:x}", now.as_nanos() % 0xff_ffff_ffff)
 }
 
 fn wait_until(what: &str, condition: impl Fn() -> bool) {
@@ -363,8 +338,18 @@ fn a_file_with_statements_makes_the_same_rows_again() {
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
 fn every_type_of_mysql_survives_the_way_into_a_file_and_back() {
+    every_type_survives(33069);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn every_type_of_mariadb_survives_the_way_into_a_file_and_back() {
+    every_type_survives(33079);
+}
+
+fn every_type_survives(port: u16) {
     let home = home();
-    add_server(&home, "my", "mysql", 33069);
+    add_server(&home, "my", "mysql", port);
     let table = unique("types");
     sql(
         &home,
@@ -523,6 +508,7 @@ fn a_mistake_that_only_the_database_finds_is_told_with_its_line_on_every_server(
     for (name, kind, port, end) in [
         ("pg", "postgres", 54329, ""),
         ("my", "mysql", 33069, ""),
+        ("maria", "mysql", 33079, ""),
         ("ora", "oracle", 15219, " purge"),
     ] {
         add_server(&home, name, kind, port);
@@ -685,8 +671,14 @@ fn nothing_is_left_when_the_client_the_engine_or_the_connection_ends() {
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
 fn mysql_takes_back_a_new_table_and_refuses_one_that_can_undo_nothing() {
+    for port in [33069, 33079] {
+        takes_back_or_refuses(port);
+    }
+}
+
+fn takes_back_or_refuses(port: u16) {
     let home = home();
-    add_server(&home, "my", "mysql", 33069);
+    add_server(&home, "my", "mysql", port);
     let table = unique("undo");
     fs::write(home.path("x.csv"), "id,x\n1,a\n2,b\n").unwrap();
     sql(

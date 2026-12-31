@@ -447,7 +447,8 @@ async fn order(
     }
 }
 
-/// In PostgreSQL a table can have the rows of others below it.
+/// In PostgreSQL a table can have the rows of others below it. Partitions are left out: they are
+/// what the table consists of, and nobody expects its rows without theirs.
 async fn children(
     client: &Client,
     session: u64,
@@ -460,7 +461,8 @@ async fn children(
     }
     let sql = format!(
         "select i.inhrelid::pg_catalog.regclass from pg_catalog.pg_inherits i \
-         where i.inhparent = '{}'::pg_catalog.regclass order by 1",
+         join pg_catalog.pg_class c on c.oid = i.inhrelid \
+         where i.inhparent = '{}'::pg_catalog.regclass and not c.relispartition order by 1",
         table.replace('\'', "''")
     );
     let params = RunParams {

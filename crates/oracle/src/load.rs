@@ -59,6 +59,26 @@ fn form(type_name: &str) -> &'static str {
     }
 }
 
+/// What a column of this type makes of a value. `cast` does the same as `insert`, except that it
+/// cuts the seconds of an interval, which `insert` rounds.
+fn as_stored(form: &str, type_name: &str) -> String {
+    let digits = type_name
+        .to_ascii_uppercase()
+        .split_once("TO SECOND(")
+        .and_then(|(_, rest)| rest.trim_end_matches(')').parse::<usize>().ok());
+    match digits {
+        Some(digits) if digits < 9 => {
+            let half = format!("0.{}5", "0".repeat(digits));
+            format!(
+                "(select cast(v + case when v < interval '0' second \
+                 then interval '-{half}' second(2,9) else interval '{half}' second(2,9) end \
+                 as {type_name}) from (select {form} v from sys.dual))"
+            )
+        }
+        _ => format!("cast({form} as {type_name})"),
+    }
+}
+
 /// `2024-01-31 12:00:00 +01:00 EUROPE/BERLIN` as the moment and its zone.
 fn moment_and_zone(value: &str) -> (&str, &str) {
     match value.rsplit_once(' ') {
@@ -262,7 +282,7 @@ pub async fn convert(
             _ if is_json => "json_serialize(json(?) returning clob)".to_owned(),
             // Its digits are known to fit, and `cast` doesn't take this.
             WITH_ZONE => WITH_ZONE.to_owned(),
-            form => format!("cast({form} as {})", column.type_name),
+            form => as_stored(form, &column.type_name),
         };
         // Longer texts can't be a value of a question. Nobody can compare them then.
         let short = |row: &LoadRow| row[at].clone().filter(|value| value.len() <= LONGEST_SHORT);
