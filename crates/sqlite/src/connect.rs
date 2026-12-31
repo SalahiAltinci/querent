@@ -69,6 +69,7 @@ pub struct Files {
     /// Names and paths, from the options `attach.<name>`.
     attach: Vec<(String, PathBuf)>,
     create: bool,
+    foreign_keys: bool,
 }
 
 impl Files {
@@ -87,14 +88,18 @@ pub fn files(profile: &Profile) -> Result<Files, Error> {
         main: path(main)?,
         attach: Vec::new(),
         create: false,
+        foreign_keys: false,
     };
     for (key, value) in &profile.options {
+        let yes = || match value.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(bad(format!("the option `{key}` is `true` or `false`"))),
+        };
         if key == "create" {
-            files.create = match value.as_str() {
-                "true" => true,
-                "false" => false,
-                _ => return Err(bad("the option `create` is `true` or `false`".into())),
-            };
+            files.create = yes()?;
+        } else if key == "foreign-keys" {
+            files.foreign_keys = yes()?;
         } else if let Some(name) = key.strip_prefix("attach.") {
             if name.is_empty() || ["main", "temp"].contains(&name.to_lowercase().as_str()) {
                 return Err(bad(format!("`{key}` needs another name after the dot")));
@@ -102,7 +107,8 @@ pub fn files(profile: &Profile) -> Result<Files, Error> {
             files.attach.push((name.to_owned(), path(value)?));
         } else {
             return Err(bad(format!(
-                "SQLite has no option `{key}`. It knows `create` and `attach.<name>`"
+                "SQLite has no option `{key}`. It knows `create`, `foreign-keys` and \
+                 `attach.<name>`"
             )));
         }
     }
@@ -169,6 +175,12 @@ pub fn open(
     let mut connection =
         Connection::open_with_flags(&files.main, flags).map_err(|error| from_sqlite(error, ""))?;
     harden(&connection, agent).map_err(|error| from_sqlite(error, ""))?;
+    // The built-in library enforces them unless told otherwise, and then `drop table` deletes
+    // the rows first, which also deletes or changes rows of other tables. SQLite's own default,
+    // which `sqlite3` keeps, is not to enforce them.
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, files.foreign_keys)
+        .map_err(|error| from_sqlite(error, ""))?;
     watch(&mut connection, control, guard).map_err(|error| from_sqlite(error, ""))?;
     for (name, path) in &files.attach {
         check_file(path, create)?;

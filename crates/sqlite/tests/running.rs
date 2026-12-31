@@ -342,3 +342,50 @@ async fn a_failed_connect_leaves_the_locks_of_other_sessions_alone() {
     run(&mut *writer, "commit").await;
     assert_eq!(value(&mut *writer, "pragma integrity_check").await, "ok");
 }
+
+/// The usual way to rebuild a table. With enforced keys, `drop table` would delete its rows and
+/// with them those of the other table.
+#[tokio::test]
+async fn foreign_keys_are_enforced_only_with_the_option() {
+    let file = File::new(
+        "create table customers(id integer primary key); \
+         create table orders(customer references customers on delete cascade); \
+         insert into customers values (1); insert into orders values (1)",
+    );
+    let rebuild = [
+        "begin",
+        "create table new(id integer primary key, name text)",
+        "insert into new(id) select id from customers",
+        "drop table customers",
+        "alter table new rename to customers",
+        "commit",
+    ];
+    let mut session = file.user().await;
+    for statement in rebuild {
+        run(&mut *session, statement).await;
+    }
+    assert_eq!(
+        value(&mut *session, "select count(*) from orders").await,
+        "1"
+    );
+    run(&mut *session, "insert into orders values (99)").await;
+
+    let mut profile = file.profile();
+    profile
+        .options
+        .insert("foreign-keys".to_owned(), "true".to_owned());
+    let mut enforcing = connect(&profile, Purpose::User).await.unwrap();
+    let error = refusal(&mut *enforcing, "insert into orders values (98)").await;
+    assert_eq!(
+        error.code.as_deref(),
+        Some("SQLITE_CONSTRAINT"),
+        "{error:?}"
+    );
+    run(&mut *enforcing, "delete from customers where id = 1").await;
+    let left = value(
+        &mut *enforcing,
+        "select count(*) from orders where customer = 1",
+    )
+    .await;
+    assert_eq!(left, "0");
+}
