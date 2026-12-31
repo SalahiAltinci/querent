@@ -45,7 +45,7 @@ local function check_program()
   if ok and own and own ~= version then
     vim.health.warn(
       ('`%s` has version %s and the plugin %s'):format(path, version, own),
-      { '`:Querent build` builds the program again', 'then run `querent stop` in a terminal' }
+      { '`:Querent install` or `:Querent build` gets the new program', 'then run `querent stop` in a terminal' }
     )
   else
     vim.health.ok(('`%s`, version %s'):format(path, version))

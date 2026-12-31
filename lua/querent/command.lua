@@ -253,6 +253,12 @@ M.commands = {
       end)
     end,
   },
+  install = {
+    text = 'Download the finished program for this version of the plugin',
+    run = function()
+      require('querent.install').run()
+    end,
+  },
   keys = {
     text = 'Show the keys of this window',
     run = function()
