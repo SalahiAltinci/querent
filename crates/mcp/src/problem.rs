@@ -7,6 +7,9 @@ use crate::output::{Answer, shorten};
 
 const MAX_TEXT: usize = 4000;
 
+const READ_ONLY: &str = "Nothing was changed. Agents can only read here. Where list_connections says \
+     that you may ask for changes, request_change asks the user for them:";
+
 pub fn words(words: impl Into<String>) -> Answer {
     Answer::new(words)
 }
@@ -47,6 +50,29 @@ pub fn from_engine(error: ClientError, sql: Option<&str>) -> Answer {
     }
 }
 
+/// The error of a statement that a request for a change has run.
+pub fn of_change(error: &Error) -> String {
+    let mut data = message(error);
+    add_details(&mut data, error);
+    data
+}
+
+fn message(error: &Error) -> String {
+    let text = shorten(&error.message, MAX_TEXT).0;
+    match error.code.as_deref().unwrap_or_default() {
+        "" => text.to_owned(),
+        code => format!("{text} ({code})"),
+    }
+}
+
+fn add_details(data: &mut String, error: &Error) {
+    for (name, text) in [("Detail", &error.detail), ("Hint", &error.hint)] {
+        if let Some(text) = text {
+            *data += &format!("\n{name}: {}", shorten(text, MAX_TEXT).0);
+        }
+    }
+}
+
 fn from_database(error: &Error, sql: Option<&str>) -> Answer {
     let code = error.code.as_deref().unwrap_or_default();
     let mut answer = words(match error.kind {
@@ -63,8 +89,8 @@ fn from_database(error: &Error, sql: Option<&str>) -> Answer {
             "This connection can't be used by agents the way it is set up, and only the user can \
              change that. Tell them what is wrong and how to solve it:"
         }
-        ErrorKind::ReadOnly => "Nothing was changed. Agents can only read:",
-        _ if code == "25006" => "Nothing was changed. Agents can only read:",
+        ErrorKind::ReadOnly => READ_ONLY,
+        _ if code == "25006" => READ_ONLY,
         ErrorKind::SeveralStatements => "Nothing was run. Send one statement per call:",
         ErrorKind::Timeout if sql.is_none() => {
             "The database took too long, but not with a statement of yours: Querent was \
@@ -81,20 +107,13 @@ fn from_database(error: &Error, sql: Option<&str>) -> Answer {
         ErrorKind::Unsupported => "Querent can't do this:",
         _ => advice(code, &error.message),
     });
-    let mut data = shorten(&error.message, MAX_TEXT).0.to_owned();
-    if !code.is_empty() {
-        data += &format!(" ({code})");
-    }
+    let mut data = message(error);
     if let (Some(sql), Some(position)) = (sql, error.position) {
         let rest: String = sql.chars().skip(position).take(60).collect();
         let rest = rest.lines().next().unwrap_or_default();
         data += &format!("\nAt: {rest}");
     }
-    for (name, text) in [("Detail", &error.detail), ("Hint", &error.hint)] {
-        if let Some(text) = text {
-            data += &format!("\n{name}: {}", shorten(text, MAX_TEXT).0);
-        }
-    }
+    add_details(&mut data, error);
     answer.data = Some(data);
     answer
 }

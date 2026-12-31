@@ -1,0 +1,512 @@
+//! An AI agent asks for a change through `querent mcp` or `querent request`, and the test plays the
+//! person at `querent approve`, and at the stand-in for the window of the system.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+    thread::sleep,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use common::{
+    Terminal,
+    home::{Home, bad, good, text},
+};
+use serde_json::{Value, json};
+
+const REASON: &str = "The first order was paid";
+/// Ends every request on the screen, once all of it was shown.
+const READY: &str = "q leave";
+const IDLE: &str = "Waiting for requests";
+
+fn unique(start: &str) -> String {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let number = LAST.fetch_add(1, Ordering::Relaxed);
+    format!("{start}{:x}{number}", now.as_nanos() % (1 << 40))
+}
+
+fn server(kind: &str, port: u16) -> String {
+    format!(
+        "kind = \"{kind}\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"querent\"\n\
+         user = \"querent\"\npassword = \"querent\"\nagents = \"rows\"\nagent-changes = \"ask\"\n"
+    )
+}
+
+/// A connection `shop` to a file with the table `orders`.
+fn with_sqlite(more: &str) -> Home {
+    let home = Home::new("");
+    let file = home.path("shop.db");
+    fs::write(&file, "").unwrap();
+    let toml = format!(
+        "kind = \"sqlite\"\ndatabase = \"{}\"\nagents = \"rows\"\nagent-changes = \"ask\"\n{more}",
+        file.display()
+    );
+    good(&home.add("shop", &toml));
+    run(&home, "shop", "create table orders (id int, status text)");
+    let rows = "insert into orders values (1, 'open'), (2, 'open'), (3, 'open')";
+    run(&home, "shop", rows);
+    home
+}
+
+fn run(home: &Home, connection: &str, sql: &str) -> String {
+    good(&home.run(&["run", connection, sql, "--yes"]))
+}
+
+/// The value of a query with one row and one column.
+fn value(home: &Home, connection: &str, sql: &str) -> String {
+    let output = home.run(&["run", connection, sql]);
+    good(&output).lines().nth(1).unwrap().to_owned()
+}
+
+/// The real program as an agent starts it.
+fn agent(home: &Home, arguments: &[&str]) -> Command {
+    let mut command = home.command_of(env!("CARGO_BIN_EXE_querent"), arguments);
+    command.env("AI_AGENT", "1");
+    command
+}
+
+fn request(home: &Home, connection: &str, sql: &str) -> Child {
+    let mut command = agent(home, &["request", connection, sql, "--reason", REASON]);
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    command.stderr(Stdio::piped()).spawn().unwrap()
+}
+
+/// What the agent reads in the end.
+fn answer(request: Child) -> (bool, String) {
+    let output = request.wait_with_output().unwrap();
+    let said = text(&output.stdout) + &text(&output.stderr);
+    (output.status.success(), said)
+}
+
+/// Answers the window that isn't one, and returns what it says.
+fn window(home: &Home, answer: &str) -> String {
+    let question = home.path("state/presence.question");
+    while !question.exists() {
+        sleep(Duration::from_millis(10));
+    }
+    let text = fs::read_to_string(&question).unwrap();
+    fs::write(home.path("state/presence.answer"), answer).unwrap();
+    text
+}
+
+fn approve(home: &Home) -> Terminal {
+    let mut terminal = Terminal::sized(home.command(&["approve"]), 100);
+    terminal.expect(IDLE);
+    terminal
+}
+
+/// Agrees to the request that is on the screen.
+fn agree(home: &Home, terminal: &mut Terminal) -> String {
+    terminal.expect(READY);
+    terminal.press_until(b"a", "The window has to say this");
+    window(home, "yes")
+}
+
+fn leave(mut terminal: Terminal) -> String {
+    terminal.press(b"\x03");
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    seen
+}
+
+/// `querent mcp`, with the test as the agent.
+struct Tools {
+    program: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+    last: u64,
+    /// The messages between a call and its answer.
+    news: Vec<Value>,
+}
+
+impl Tools {
+    fn new(home: &Home) -> Self {
+        let mut command = agent(home, &["mcp"]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut program = command.spawn().unwrap();
+        let mut tools = Self {
+            input: program.stdin.take(),
+            output: BufReader::new(program.stdout.take().unwrap()),
+            program,
+            last: 0,
+            news: Vec::new(),
+        };
+        let hello = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        });
+        let id = tools.send("initialize", hello);
+        tools.answer(id);
+        let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        writeln!(tools.input.as_mut().unwrap(), "{ready}").unwrap();
+        tools
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.last += 1;
+        let id = self.last;
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(self.input.as_mut().unwrap(), "{message}").unwrap();
+        id
+    }
+
+    fn next(&mut self) -> Value {
+        let mut line = String::new();
+        assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "it ended");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn answer(&mut self, id: u64) -> Value {
+        loop {
+            let message = self.next();
+            if message["id"] == id {
+                return message;
+            }
+            self.news.push(message);
+        }
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> u64 {
+        let token = json!({"progressToken": "p"});
+        let params = json!({"name": tool, "arguments": arguments, "_meta": token});
+        self.send("tools/call", params)
+    }
+
+    /// Whether it is an error, and the text.
+    fn result(&mut self, id: u64) -> (bool, String) {
+        let answer = self.answer(id);
+        let result = &answer["result"];
+        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        (result["isError"] == true, text)
+    }
+
+    fn change(&mut self, connection: &str, statements: &str) -> u64 {
+        let arguments =
+            json!({"connection": connection, "statements": statements, "reason": REASON});
+        self.call("request_change", arguments)
+    }
+}
+
+impl Drop for Tools {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let _ = self.program.wait();
+    }
+}
+
+#[test]
+fn an_agent_gets_its_change_when_a_person_agrees_and_never_otherwise() {
+    let home = with_sqlite("");
+    let mut tools = Tools::new(&home);
+    let id = tools.call("list_connections", json!({}));
+    let (_, list) = tools.result(id);
+    assert!(
+        list.contains("ask the user for changes with request_change"),
+        "{list}"
+    );
+
+    // Nobody is there yet.
+    let update = "update orders set status = 'paid' where id = 1";
+    let id = tools.change("shop", update);
+    let (is_error, said) = tools.result(id);
+    assert!(is_error && said.contains("run `querent approve`"), "{said}");
+
+    let mut terminal = approve(&home);
+    let id = tools.change("shop", update);
+    terminal.expect("An AI agent asks for a change of `shop` (sqlite), with 1 statement.");
+    terminal.expect(&format!("| {REASON}"));
+    terminal.expect(&format!("1 | {update}"));
+    // The agent hears that nothing has happened yet.
+    let news = loop {
+        let message = tools.next();
+        assert_ne!(message["id"], id, "{message}");
+        if message["method"] == "notifications/progress" {
+            break message;
+        }
+    };
+    assert_eq!(news["params"]["progressToken"], "p");
+    assert!(news.to_string().contains("Waiting for the user"), "{news}");
+    let question = agree(&home, &mut terminal);
+    assert_eq!(
+        question,
+        format!(
+            "change the database “shop” for an AI agent, with 1 statement. It begins: {update}"
+        )
+    );
+    terminal.expect("what it changed is saved. Changed: 1 row.");
+    let (is_error, said) = tools.result(id);
+    assert!(!is_error, "{said}");
+    assert_eq!(
+        said,
+        "The statement ran, and what it changed is saved.\nChanged: 1 row."
+    );
+    let paid = "select count(*) from orders where status = 'paid'";
+    assert_eq!(value(&home, "shop", paid), "1");
+
+    let id = tools.change("shop", "delete from orders");
+    terminal.expect("changes rows, EVERY ROW of a table");
+    terminal.expect(READY);
+    terminal.press_until(b"n", "Refused. Nothing was run");
+    let (is_error, said) = tools.result(id);
+    assert!(
+        !is_error && said.contains("Don't ask for the same again"),
+        "{said}"
+    );
+
+    // An error undoes what was before it, and its text is data.
+    let id = tools.change("shop", "delete from orders; delete from nowhere");
+    agree(&home, &mut terminal);
+    terminal.expect("no such table: nowhere");
+    let (is_error, said) = tools.result(id);
+    assert!(
+        is_error && said.starts_with("Statement 2 of 2 failed. Nothing is saved."),
+        "{said}"
+    );
+    let (words, data) = said.split_once("Everything between").unwrap();
+    assert!(
+        !words.contains("nowhere") && data.contains("nowhere"),
+        "{said}"
+    );
+    assert_eq!(value(&home, "shop", "select count(*) from orders"), "3");
+    leave(terminal);
+}
+
+#[test]
+fn typing_on_agrees_to_nothing_and_a_long_request_has_to_be_seen_to_its_end() {
+    let home = with_sqlite("production = true\n");
+    let mut terminal = approve(&home);
+    let inserts: Vec<String> = (0..40)
+        .map(|n| format!("insert into orders values ({n}, 'x')"))
+        .collect();
+    let agent = request(&home, "shop", &inserts.join(";\n"));
+    terminal.expect("PRODUCTION DATABASE");
+    // The window has 50 rows, and there are more lines.
+    terminal.expect("Space for the rest");
+    // A pasted text, and an answer before the end.
+    terminal.press(b"\x1b[200~a a a\x1b[201~");
+    terminal.press_until(b" ", "Space for the rest");
+    sleep(Duration::from_secs(1));
+    terminal.press(b"a");
+    sleep(Duration::from_secs(1));
+    assert!(!home.path("state/presence.question").exists());
+    terminal.press_until(b" ", "a approve");
+    terminal.expect(READY);
+    terminal.press(b"aa");
+    terminal.press_until(b"a", "The window has to say this");
+    let question = window(&home, "cancel");
+    assert!(
+        question.starts_with("change the PRODUCTION database “shop”"),
+        "{question}"
+    );
+    terminal.expect("The user has refused. Nothing was run.");
+    let (worked, said) = answer(agent);
+    assert!(!worked && said.contains("The user has refused"), "{said}");
+    let seen = leave(terminal);
+    assert!(
+        seen.contains("insert into orders values (39, 'x')"),
+        "{seen}"
+    );
+    assert_eq!(value(&home, "shop", "select count(*) from orders"), "3");
+}
+
+#[test]
+fn a_request_that_is_taken_back_leaves_the_screen() {
+    let home = with_sqlite("");
+    let mut terminal = approve(&home);
+    let agent = request(&home, "shop", "delete from orders");
+    terminal.expect(READY);
+    // SAFETY: the test has started this program itself.
+    assert_eq!(unsafe { libc::kill(agent.id() as i32, libc::SIGINT) }, 0);
+    let (worked, said) = answer(agent);
+    assert!(!worked && said.contains("Nothing was run"), "{said}");
+    terminal.expect("This request isn't open any more.");
+    terminal.expect(IDLE);
+    leave(terminal);
+}
+
+#[test]
+fn an_agent_can_open_neither_the_requests_nor_the_window() {
+    // The engine is the one with the stand-in, so that a mistake here shows nothing to anybody.
+    let home = with_sqlite("");
+    for arguments in [&["approve"][..], &["approve", "--try"]] {
+        let refused = agent(&home, arguments).output().unwrap();
+        let said = bad(&refused);
+        assert!(
+            said.contains("only the user can use `querent approve`"),
+            "{said}"
+        );
+        // Also where there is a terminal.
+        let (status, seen) = Terminal::start(agent(&home, arguments)).end();
+        assert!(!status.success(), "{seen}");
+        assert!(seen.contains("only the user can use"), "{seen}");
+    }
+    assert!(!home.path("state/presence.question").exists());
+}
+
+#[test]
+fn the_user_can_look_at_the_window_once() {
+    let home = with_sqlite("");
+    for (reply, works) in [("yes", true), ("cancel", false)] {
+        let mut terminal = home.terminal(&["approve", "--try"]);
+        terminal.expect("show you this window once");
+        assert_eq!(
+            window(&home, reply),
+            "show you this window once. Nothing runs after it"
+        );
+        let (status, seen) = terminal.end();
+        assert_eq!(status.success(), works, "{seen}");
+        assert!(seen.contains("Nothing was run."), "{seen}");
+    }
+}
+
+/// The engine of the real program, in a temporary folder as in every test. It would have to ask the
+/// system, and doesn't.
+#[test]
+fn a_real_engine_in_a_temporary_folder_gets_no_window() {
+    let home = with_sqlite("");
+    good(&home.run(&["stop"]));
+    let request = agent(
+        &home,
+        &["request", "shop", "delete from orders", "--reason", REASON],
+    )
+    .output()
+    .unwrap();
+    let said = bad(&request);
+    assert!(said.contains("doesn't ask the system"), "{said}");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn postgres_tells_how_many_rows_and_undoes_everything() {
+    let home = Home::new("");
+    let name = unique("ask");
+    good(&home.add("admin", &server("postgres", 54329)));
+    run(
+        &home,
+        "admin",
+        &format!("create role {name} login password 'x'"),
+    );
+    run(
+        &home,
+        "admin",
+        &format!("create schema {name} authorization {name}"),
+    );
+    let shop = server("postgres", 54329)
+        .replace("user = \"querent\"", &format!("user = \"{name}\""))
+        .replace("password = \"querent\"", "password = \"x\"");
+    good(&home.add("shop", &shop));
+    let create = format!("create table {name}.t as select generate_series(1, 1000) as id");
+    run(&home, "shop", &create);
+    run(&home, "shop", &format!("analyze {name}.t"));
+
+    let mut terminal = approve(&home);
+    let agent = request(
+        &home,
+        "shop",
+        &format!("delete from {name}.t where id <= 7"),
+    );
+    terminal.expect("the plan expects about 7 rows");
+    terminal.expect(READY);
+    terminal.press_until(b"p", "Seq Scan on t");
+    agree(&home, &mut terminal);
+    terminal.expect("Changed: 7 rows.");
+    let (worked, said) = answer(agent);
+    assert!(worked && said.contains("Changed: 7 rows."), "{said}");
+    // Also what would change the schema.
+    let sql = format!("create table {name}.u (a int); delete from {name}.t; drop table nowhere");
+    let agent = request(&home, "shop", &sql);
+    agree(&home, &mut terminal);
+    terminal.expect("Statement 3 of 3 failed. Nothing is saved.");
+    assert!(!answer(agent).0);
+    let count = format!("select count(*) from {name}.t");
+    assert_eq!(value(&home, "shop", &count), "993");
+    let tables = format!("select count(*) from pg_tables where schemaname = '{name}'");
+    assert_eq!(value(&home, "shop", &tables), "1");
+    leave(terminal);
+    run(&home, "admin", &format!("drop schema {name} cascade"));
+    run(&home, "admin", &format!("drop role {name}"));
+}
+
+/// These commit by themselves at `create table`.
+fn saves_a_part(kind: &str, port: u16) {
+    let home = Home::new("");
+    good(&home.add("shop", &server(kind, port)));
+    let name = unique("ask");
+    run(
+        &home,
+        "shop",
+        &format!("create table {name} (id int primary key)"),
+    );
+    let mut terminal = approve(&home);
+    let agent = request(
+        &home,
+        "shop",
+        &format!("insert into {name} values (1); insert into {name} values (2)"),
+    );
+    terminal.expect("It runs in one transaction.");
+    agree(&home, &mut terminal);
+    terminal.expect("Changed by each statement: 1: 1 row, 2: 1 row.");
+    assert!(answer(agent).0);
+    let sql = format!("insert into {name} values (3); insert into {name} values (1)");
+    let agent = request(&home, "shop", &sql);
+    agree(&home, &mut terminal);
+    terminal.expect("Statement 2 of 2 failed. Nothing is saved.");
+    assert!(!answer(agent).0);
+    let count = format!("select count(*) from {name}");
+    assert_eq!(value(&home, "shop", &count), "2");
+    let sql = format!(
+        "insert into {name} values (4); create table {name}b (id int);\n\
+         insert into {name} values (5); insert into {name} values (1)"
+    );
+    let agent = request(&home, "shop", &sql);
+    terminal.expect("CAN'T BE UNDONE COMPLETELY");
+    agree(&home, &mut terminal);
+    terminal.expect("Statement 4 of 4 failed. Saved is only what the first 2 statements did");
+    let (worked, said) = answer(agent);
+    assert!(!worked && said.contains("the first 2 statements"), "{said}");
+    assert_eq!(value(&home, "shop", &count), "3");
+    leave(terminal);
+    run(&home, "shop", &format!("drop table {name}"));
+    run(&home, "shop", &format!("drop table {name}b"));
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn mysql_says_what_it_has_saved_by_itself() {
+    saves_a_part("mysql", 33069);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn oracle_says_what_it_has_saved_by_itself() {
+    saves_a_part("oracle", 15219);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn redis_runs_all_commands_together_and_undoes_nothing() {
+    let home = Home::new("");
+    let toml = server("redis", 63799).replace("database = \"querent\"\n", "");
+    good(&home.add("cache", &toml));
+    let key = unique("ask");
+    let mut terminal = approve(&home);
+    let agent = request(&home, "cache", &format!("set {key} 1 ex 600\nincr {key}"));
+    terminal.expect("Redis undoes nothing");
+    agree(&home, &mut terminal);
+    terminal.expect("All 2 commands ran.");
+    assert!(answer(agent).0);
+    let agent = request(&home, "cache", &format!("incr {key}\nlpush {key} a"));
+    agree(&home, &mut terminal);
+    terminal.expect("Some of the commands failed.");
+    assert!(!answer(agent).0);
+    assert_eq!(value(&home, "cache", &format!("get {key}")), "3");
+    leave(terminal);
+    run(&home, "cache", &format!("del {key}"));
+}

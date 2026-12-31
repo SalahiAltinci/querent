@@ -203,7 +203,7 @@ fn parts(answer: &str) -> (&str, &str) {
 }
 
 #[test]
-fn the_tools_explain_themselves_and_only_read() {
+fn the_tools_explain_themselves_and_say_which_one_changes_something() {
     let home = Home::new();
     let mut agent = home.agent();
     let tools = agent.ask("tools/list", json!({}));
@@ -220,12 +220,15 @@ fn the_tools_explain_themselves_and_only_read() {
             "explain",
             "list_connections",
             "list_objects",
-            "query"
+            "query",
+            "request_change"
         ]
     );
     for tool in tools {
         assert!(tool["description"].as_str().unwrap().len() > 80, "{tool}");
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        let asks = tool["name"] == "request_change";
+        assert_eq!(tool["annotations"]["readOnlyHint"], !asks);
+        assert_eq!(tool["annotations"]["destructiveHint"] == true, asks);
         let properties = tool["inputSchema"]["properties"].as_object();
         for (name, property) in properties.into_iter().flatten() {
             assert!(property["description"].is_string(), "{name} in {tool}");

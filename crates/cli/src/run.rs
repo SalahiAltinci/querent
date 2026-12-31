@@ -199,7 +199,7 @@ pub fn describe(error: ClientError, sql: &str) -> Failure {
     }
 }
 
-fn error_text(error: &Error, sql: &str) -> String {
+pub(crate) fn error_text(error: &Error, sql: &str) -> String {
     let heading = match error.kind {
         ErrorKind::Unreachable
         | ErrorKind::Tunnel

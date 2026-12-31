@@ -557,6 +557,31 @@ mod tests {
     }
 
     #[test]
+    fn the_user_learns_from_the_system_who_asks_and_where() {
+        let own = std::process::id() as i32;
+        let program = Sign::Program {
+            agent: "claude",
+            name: "cl\u{1b}[2Jaude`".to_owned(),
+            process: own,
+        };
+        let (who, folder) = describe(Some(&program), Some(1));
+        assert_eq!(who, format!("claude (process {own}, `cl?[2Jaude?`)"));
+        // Of the agent, not of the shell that it has sent somewhere else.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(folder.as_deref(), here.to_str());
+        let relay = Sign::Relay {
+            name: "ssh".to_owned(),
+            process: own,
+        };
+        let (who, folder) = describe(Some(&relay), Some(own));
+        assert!(
+            who.contains("another computer") && folder.is_none(),
+            "{who}"
+        );
+        assert!(describe(None, Some(own)).0.contains("calls itself"));
+    }
+
+    #[test]
     fn agents_are_recognized_the_way_they_really_run() {
         for (agent, name, program, arguments) in [
             // Claude Code: its app on macOS, its file on Linux, and the npm package.

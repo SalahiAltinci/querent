@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     sync::{Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
 };
 
 /// The program that takes its caller for a person, also when an agent runs the tests. Builds it,
@@ -157,6 +158,33 @@ impl Terminal {
     pub fn press(&mut self, keys: &[u8]) {
         // It may have ended already.
         let _ = self.keyboard_and_screen.write_all(keys);
+    }
+
+    /// Presses a key until a new text appears, for a program that ignores keys that come too early.
+    pub fn press_until(&mut self, key: &[u8], text: &str) {
+        for _ in 0..60 {
+            self.press(key);
+            let wait = Instant::now();
+            while wait.elapsed() < Duration::from_secs(1) {
+                if self.seen[self.answered..].contains(text) {
+                    return self.expect(text);
+                }
+                if self.has_output(100) {
+                    assert!(self.read(), "no `{text}` in `{}`", self.seen);
+                }
+            }
+        }
+        panic!("no `{text}` in `{}`", self.seen);
+    }
+
+    fn has_output(&self, milliseconds: i32) -> bool {
+        let mut ready = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&self.keyboard_and_screen),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the pointer is valid for the one entry it stands for.
+        unsafe { libc::poll(&mut ready, 1, milliseconds) != 0 }
     }
 
     /// False at the end of the program.

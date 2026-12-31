@@ -65,6 +65,17 @@ pub fn run(args: Args) -> Result<(), Failure> {
     block_on(explain(args, sql))?
 }
 
+/// The plan of a statement that somebody else has written, for a person who asks for it.
+pub(crate) async fn plan_of(connection: &str, sql: &str) -> Result<(), Failure> {
+    let args = Args {
+        connection: connection.to_owned(),
+        statement: String::new(),
+        analyze: false,
+        yes: false,
+    };
+    explain(args, sql.to_owned()).await
+}
+
 async fn explain(args: Args, sql: String) -> Result<(), Failure> {
     let client = client::connect().await?;
     let open = || async {

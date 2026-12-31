@@ -14,7 +14,7 @@ pub const HARMLESS: &str = "show you this window once. Nothing runs after it";
 const BEGINNING: usize = 90;
 const FOLLOWING: usize = 60;
 
-/// `change the PRODUCTION database "shop" for an AI agent, with 2 statements: delete from orders`
+/// The words of Querent first, then the beginning of what the agent has written.
 pub fn question(connection: &str, profile: &Profile, statements: &[ChangeStatement]) -> String {
     let kind = profile.kind;
     let production = if profile.production {
@@ -26,8 +26,6 @@ pub fn question(connection: &str, profile: &Profile, statements: &[ChangeStateme
         1 => "1 statement".to_owned(),
         count => format!("{count} statements"),
     };
-    let mut every = statements.iter().filter(|one| one.every_row);
-    let every = every.next().map_or("", |_| ", EVERY ROW of a table");
     let (first, rest) = match statements {
         [first, rest @ ..] => (beginning(&first.text, kind), rest),
         [] => (String::new(), statements),
@@ -42,17 +40,22 @@ pub fn question(connection: &str, profile: &Profile, statements: &[ChangeStateme
             names.push(name);
         }
     }
-    let following = match names.is_empty() {
+    // In front of the first statement, whose text could look like the end of the sentence.
+    let mut notes = Vec::new();
+    if statements.iter().any(|one| one.every_row) {
+        notes.push("EVERY ROW of a table".to_owned());
+    }
+    if !names.is_empty() {
+        let names = cut(&names.join(", "), FOLLOWING);
+        notes.push(format!("later ones: {names}"));
+    }
+    let notes = match notes.is_empty() {
         true => String::new(),
-        // In front of the first statement, whose text could look like the end of the sentence.
-        false => format!(
-            ", after the first one: {}",
-            cut(&names.join(", "), FOLLOWING)
-        ),
+        false => format!(" ({})", notes.join("; ")),
     };
     format!(
         "change the {production}database \u{201c}{connection}\u{201d} for an AI agent, with \
-         {count}{every}{following}. The first: {first}"
+         {count}{notes}. It begins: {first}"
     )
 }
 
@@ -131,15 +134,14 @@ mod tests {
     fn the_window_names_what_matters_before_the_words_of_the_agent() {
         assert_eq!(
             of("update orders set status = 1 where id = 2", false),
-            "change the database “shop” for an AI agent, with 1 statement. The first: update \
+            "change the database “shop” for an AI agent, with 1 statement. It begins: update \
              orders set status = 1 where id = 2"
         );
         let long = "insert into log values (1); delete from orders; drop table a; drop table b";
         assert_eq!(
             of(long, true),
-            "change the PRODUCTION database “shop” for an AI agent, with 4 statements, EVERY ROW \
-             of a table, after the first one: delete, drop table. The first: insert into log \
-             values (1)"
+            "change the PRODUCTION database “shop” for an AI agent, with 4 statements (EVERY \
+             ROW of a table; later ones: delete, drop table). It begins: insert into log values (1)"
         );
     }
 
