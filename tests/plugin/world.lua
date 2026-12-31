@@ -267,10 +267,10 @@ function M.editor(options)
       vim.g.clipboard = {
         name = 'test',
         copy = {
-          ['+'] = function(lines) _G.copied = table.concat(lines, '\n') end,
+          ['+'] = function(lines) _G.copied, _G.outside = table.concat(lines, '\n'), nil end,
           ['*'] = function() end,
         },
-        paste = { ['+'] = function() return {} end, ['*'] = function() return {} end },
+        paste = { ['+'] = function() return vim.split(_G.outside or _G.copied or '', '\n') end, ['*'] = function() return {} end },
       }
       vim.opt.rtp:prepend(%q)
       vim.o.swapfile = false
@@ -325,7 +325,9 @@ end
 --- Presses keys, as named in mappings.
 function Editor:keys(keys)
   -- As a terminal sends them.
-  keys = keys:gsub('<(%a+)>', { Up = '\27[A', Down = '\27[B', Right = '\27[C', Left = '\27[D' })
+  keys = keys
+    :gsub('<(%a+)>', { Up = '\27[A', Down = '\27[B', Right = '\27[C', Left = '\27[D', BS = '\127' })
+    :gsub('<S%-Tab>', '\27[Z')
   vim.fn.chansend(self.job, vim.api.nvim_replace_termcodes(keys, true, true, true))
 end
 

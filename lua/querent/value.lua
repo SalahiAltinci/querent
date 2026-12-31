@@ -70,34 +70,49 @@ end
 --- - `title`
 --- - `kind`: of the column
 --- - `length`: how many characters there would be, if the end is missing
+--- - `edit`: changes the value instead, if that is possible. Gets options for `edit.change`
+--- - `save`: saves the changes of the result
 function M.show(value, options)
+  local footer = options.edit and 'q closes, i changes it' or 'q closes'
+  local function show(what)
+    local window, buffer = float.show(vim.tbl_extend('keep', what, { title = options.title, footer = footer }))
+    for key, how in pairs(options.edit and { i = {}, e = {}, a = { at = 'end' }, A = { at = 'end' }, c = { is_empty = true } } or {}) do
+      vim.keymap.set('n', key, function()
+        vim.api.nvim_win_close(window, true)
+        options.edit(how)
+      end, { buffer = buffer, nowait = true, desc = 'Change this value' })
+    end
+    if options.save then
+      -- So that `:w` means the same here as in the table.
+      vim.bo[buffer].buftype = 'acwrite'
+      pcall(vim.api.nvim_buf_set_name, buffer, ('querent://whole/%d'):format(buffer))
+      vim.bo[buffer].modified = false
+      vim.api.nvim_create_autocmd('BufWriteCmd', {
+        buffer = buffer,
+        callback = vim.schedule_wrap(function()
+          pcall(vim.api.nvim_win_close, window, true)
+          options.save()
+        end),
+      })
+    end
+  end
   if value == vim.NIL then
-    float.show({
-      title = options.title,
-      lines = { 'null: there is no value' },
-      marks = { { { 0, 4, 'QuerentNull' } } },
-    })
+    show({ lines = { 'null: there is no value' }, marks = { { { 0, 4, 'QuerentNull' } } } })
     return
   end
   if value == '' then
-    float.show({
-      title = options.title,
-      lines = { 'An empty text' },
-      marks = { { { 0, 13, 'QuerentDim' } } },
-    })
+    show({ lines = { 'An empty text' }, marks = { { { 0, 13, 'QuerentDim' } } } })
     return
   end
   local is_json = options.kind == 'json' or options.kind == 'text' or options.kind == 'other'
   local formatted = is_json and M.format_json(value)
-  local footer = 'q closes, y copies a selection'
+  footer = footer .. ', y copies a selection'
   if options.length then
     footer = ('Only the beginning: it has %s characters'):format(util.count(options.length))
   end
-  float.show({
-    title = options.title,
+  show({
     lines = vim.split((formatted or value):gsub('\r\n', '\n'), '\n'),
     syntax = formatted and 'json' or nil,
-    footer = footer,
   })
 end
 

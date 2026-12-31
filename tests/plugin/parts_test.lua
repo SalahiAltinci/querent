@@ -46,7 +46,8 @@ return {
         local names = {}
         for _, entry in ipairs(places[place]) do
           names[entry[1]] = true
-          assert(keys[entry[1]] ~= nil, place .. '.' .. entry[1] .. ' has no key')
+          -- Some are commands, which nobody can give another key.
+          assert(entry.is_key or keys[entry[1]] ~= nil, place .. '.' .. entry[1] .. ' has no key')
         end
         for name in pairs(keys) do
           assert(names[name], place .. '.' .. name .. ' has no text')
@@ -85,6 +86,10 @@ return {
         QuerentError = colors.TEXT,
         QuerentWarning = colors.TEXT,
         QuerentOutcome = colors.TEXT,
+        QuerentChanged = colors.TEXT,
+        QuerentNew = colors.TEXT,
+        QuerentDeleted = colors.LESS,
+        QuerentEditing = colors.TEXT,
         QuerentTransaction = colors.TEXT,
         QuerentProduction = colors.TEXT,
         QuerentBar = colors.TEXT,

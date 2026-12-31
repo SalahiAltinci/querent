@@ -28,10 +28,22 @@ impl Dialect {
         match self {
             Self::Postgres if quoted => name.to_owned(),
             Self::Oracle if quoted => name.to_owned(),
-            Self::Oracle => name.to_uppercase(),
-            // Only the letters of ASCII, as PostgreSQL does it with UTF-8.
-            Self::Postgres => name.to_ascii_lowercase(),
-            Self::Mysql | Self::Sqlite => name.to_lowercase(),
+            // `ß` stays, because one letter never becomes two.
+            Self::Oracle => name
+                .chars()
+                .map(|char| {
+                    let mut upper = char.to_uppercase();
+                    match (upper.next(), upper.next()) {
+                        (Some(upper), None) => upper,
+                        _ => char,
+                    }
+                })
+                .collect(),
+            // Only the letters of ASCII, as PostgreSQL does it with UTF-8. In SQLite, `É` and `é`
+            // are two names, also with quotes.
+            Self::Postgres | Self::Sqlite => name.to_ascii_lowercase(),
+            // For tables this isn't enough, see `Index::pick`.
+            Self::Mysql => name.to_lowercase(),
         }
     }
 
@@ -40,9 +52,14 @@ impl Dialect {
         self.key(name, true)
     }
 
-    /// Whether `Orders` and `orders` in the catalog are two tables.
-    pub(crate) fn is_exact(self) -> bool {
-        matches!(self, Self::Postgres | Self::Oracle)
+    /// Whether `Orders` and `orders` in the catalog are two tables. `None` when that depends on the
+    /// server.
+    pub(crate) fn is_exact(self) -> Option<bool> {
+        match self {
+            Self::Postgres | Self::Oracle => Some(true),
+            Self::Sqlite => Some(false),
+            Self::Mysql => None,
+        }
     }
 
     pub(crate) fn quote_mark(self) -> char {

@@ -31,6 +31,20 @@ M.places = {
     { 'open', 'Show the whole value under the cursor' },
     { 'next_cell', 'Go to the next column' },
     { 'previous_cell', 'Go to the previous column' },
+    { 'edit', 'Change the value, at the letter under the cursor' },
+    { ':w', 'Show all changes as SQL, and save them after a yes', is_key = true },
+    { 'append', 'Change it, behind that letter' },
+    { 'append_end', 'Change it, at its end' },
+    { 'replace', 'Write a new value. In a selection: into all these rows', most = 3 },
+    { 'paste', 'Put in what was copied. In a selection: into all these rows' },
+    { 'null', 'Set it to null. In a selection: in all these rows' },
+    { 'new_row', 'Add a row, and write its first value' },
+    { 'copy_to_new', 'Add a row like this one' },
+    { 'delete_row', 'Delete the row, or don\'t any more' },
+    { 'delete_rows', 'In a selection: delete these rows' },
+    { 'undo', 'Undo a change that isn\'t saved' },
+    { 'redo', 'Do it again' },
+    { 'revert', 'Take back all changes of the row, or of the selected ones' },
     { 'copy_cell', 'Copy the value under the cursor', 'copy cell' },
     { 'copy_row', 'Copy the row as CSV', 'copy row' },
     { 'copy_selection', 'In a selection: copy these rows as CSV, or the marked text of one value' },
@@ -46,6 +60,7 @@ M.places = {
     { 'hide', 'Hide the results. `:Querent results` brings them back' },
     { 'help', 'Show these keys' },
     extra = {
+      { ':e!', 'Take back all changes, after a question' },
       { '/', 'Search in the rows. In results of over 5,000 rows only in those you have seen' },
       { 'G, gg', 'Go to the last row, to the first' },
       { 'Ctrl-W k', 'Go up to the SQL. Ctrl-W h goes to the connections' },
@@ -78,6 +93,9 @@ M.places = {
 
 --- The keys for something, as a list.
 function M.of(place, name)
+  if name:sub(1, 1) == ':' then
+    return {}
+  end
   local key = config.options.keys[place][name]
   if not key then
     return {}
@@ -119,6 +137,16 @@ end
 --- Maps the keys of a place. `actions` has a function for each name. In a buffer that belongs to
 --- the user their mappings win.
 function M.map(buffer, place, actions, is_users)
+  local all = {}
+  for _, entry in ipairs(M.places[place]) do
+    vim.list_extend(all, actions[entry[1]] and M.of(place, entry[1]) or {})
+  end
+  --- Whether a longer key begins with this one, such as `cw` with `c`. Then Neovim has to wait.
+  local function is_beginning(key)
+    return vim.iter(all):any(function(other)
+      return #other > #key and vim.startswith(other, key) and not vim.startswith(key, '<')
+    end)
+  end
   for _, entry in ipairs(M.places[place]) do
     local name, text = entry[1], entry[2]
     local action = actions[name]
@@ -127,7 +155,7 @@ function M.map(buffer, place, actions, is_users)
         if not (is_users and is_taken(buffer, mode, key)) then
           vim.keymap.set(mode, key, work, {
             buffer = buffer,
-            nowait = not is_users,
+            nowait = not is_users and not (mode == 'n' and is_beginning(key)),
             silent = true,
             desc = 'Querent: ' .. text,
           })
@@ -156,8 +184,11 @@ function M.help(place)
   local has_keys = place ~= 'sql' or vim.b[buffer].querent ~= nil
   local rows = {}
   for _, entry in ipairs(entries) do
-    local keys = {}
-    for _, key in ipairs(M.of(place, entry[1])) do
+    local keys = entry.is_key and { entry[1] } or {}
+    for index, key in ipairs(M.of(place, entry[1])) do
+      if index > (entry.most or 99) then
+        break
+      end
       local mapping = vim.fn.maparg(key, 'n', false, true)
       if vim.tbl_isempty(mapping) then
         mapping = vim.fn.maparg(key, 'x', false, true)
@@ -196,6 +227,7 @@ function M.help(place)
     lines = lines,
     marks = marks,
     footer = 'q closes, :help querent has more',
+    scrolls = 'j and k scroll, q closes, :help querent has more',
     back = buffer,
   })
 end

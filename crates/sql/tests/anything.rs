@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use proptest::prelude::*;
 use querent_core::DatabaseKind;
 use querent_sql::{
-    Dialect, Index, check, classify, complete, fill, holds_password, hover, parameters, table_at,
-    touched,
+    Dialect, Index, check, classify, complete, fill, holds_password, hover, origin, parameters,
+    table_at, touched,
 };
 
 static SHOP: LazyLock<Index> = LazyLock::new(common::shop);
@@ -61,6 +61,7 @@ proptest! {
         for mark in check(&text, dialect, Some(&index)) {
             prop_assert!(text.get(mark.at.clone()).is_some(), "{mark:?}");
         }
+        origin(&[], &text, &index, true, |_| true);
         for (cursor, _) in text.char_indices().chain([(text.len(), ' ')]) {
             let found = complete(&text, cursor, dialect, Some(&index));
             prop_assert!(found.replace.start <= cursor && found.replace.end == cursor);

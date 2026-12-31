@@ -271,14 +271,26 @@ function M.rename(old, new)
     return
   end
   -- The session of the old name ends, wherever it is.
+  local buffers = require('querent.buffers')
+  local plans = {}
   for _, session in ipairs(vim.list_extend({}, sessions.all)) do
     if session.connection == old and sessions.has_changes(session) then
-      if not require('querent.buffers').settle(session, 'Rename ' .. old) then
+      local plan = buffers.decide(session, 'Rename ' .. old)
+      if not plan then
         return
       end
+      table.insert(plans, plan)
+    end
+  end
+  for _, plan in ipairs(plans) do
+    if not buffers.carry(plan) then
+      return
     end
   end
   if terminal.querent({ 'connection', 'rename', old, new }, { title = 'Rename ' .. old, close = true }) then
+    for _, plan in ipairs(plans) do
+      buffers.discard(plan)
+    end
     require('querent.memory').rename(old, new)
     require('querent.consoles').rename(old, new)
     require('querent.buffers').rename(old, new)

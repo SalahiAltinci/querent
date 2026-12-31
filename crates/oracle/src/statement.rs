@@ -48,6 +48,8 @@ pub struct Ran {
     pub truncated: bool,
     /// Something was created, but it can't run.
     pub with_errors: bool,
+    /// Where the row is that was written last.
+    pub row_id: Option<String>,
 }
 
 pub async fn run(
@@ -153,6 +155,7 @@ impl Running<'_> {
                     rows: done.rows,
                     truncated: self.truncated,
                     with_errors: done.with_errors,
+                    row_id: done.row_id,
                 });
             }
             if self.server.wire.is_cancel_wanted() && !self.stopped {

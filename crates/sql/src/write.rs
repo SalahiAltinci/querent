@@ -1,13 +1,13 @@
 //! Writes small statements: to read a whole table, and to insert rows that somebody copies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use querent_core::{Column, ColumnSource, ValueKind};
 
 use crate::{
     Dialect,
-    parse::{From, parse},
-    token::Lexer,
+    origin::{read, uses},
+    resolve::Resolver,
 };
 
 /// A statement that reads all of a table or view.
@@ -15,7 +15,7 @@ pub fn select_all(schema: &str, relation: &str, dialect: Dialect) -> String {
     format!("select * from {}", qualified(schema, relation, dialect))
 }
 
-fn qualified(schema: &str, relation: &str, dialect: Dialect) -> String {
+pub(crate) fn qualified(schema: &str, relation: &str, dialect: Dialect) -> String {
     let relation = dialect.written(relation);
     match schema {
         // Some databases have no schemas.
@@ -86,26 +86,11 @@ pub fn single_table<'c>(
     if !is_same {
         return None;
     }
-    let mut lexer = Lexer::new(statement, 0, dialect);
-    let tokens = std::iter::from_fn(|| lexer.next()).filter(|token| !token.is_comment());
-    let parsed = parse(statement, tokens.collect(), dialect);
-    if parsed.confused {
-        return None;
-    }
-    let mut uses: HashMap<&str, usize> = HashMap::new();
-    for source in parsed.scopes.iter().flat_map(|scope| &scope.sources) {
-        if let From::Relation(path) = &source.from
-            && let Some(name) = path.last()
-        {
-            *uses.entry(&name.key).or_default() += 1;
-        }
-    }
-    // A common table expression can hold the table and be joined with itself.
-    let ctes = parsed.scopes.iter().flat_map(|scope| &scope.ctes);
-    let once = |name: &str| uses.get(name).copied().unwrap_or_default() <= 1;
-    let is_single = uses.get(&*dialect.catalog_key(&first.relation)) == Some(&1)
-        && ctes.into_iter().all(|cte| once(&cte.name.key));
-    is_single.then_some(first)
+    let (parsed, query) = read(statement, dialect)?;
+    let resolver = Resolver::new(&parsed, None, dialect);
+    let uses = uses(&parsed, &resolver, query)?;
+    let count = uses.count(&first.relation, dialect, None);
+    (count == 1 && !resolver.is_doubtful()).then_some(first)
 }
 
 fn literal(text: &mut String, value: &str, kind: ValueKind, dialect: Dialect) {
@@ -204,6 +189,7 @@ mod tests {
             "select o.id, o.name from shop.\"orders\" o join customers c on c.id = o.id",
             "select id, name from (select * from orders where id > 1) x",
             "with x as (select * from orders) select id, name from x",
+            "select id, name from orders where id in (select max(id) from orders)",
         ] {
             assert!(found(&both, statement), "{statement}");
         }
@@ -214,6 +200,9 @@ mod tests {
             "select a.id, b.name from orders a join other.orders b on true",
             "select a.id b.name from from",
             "select 1",
+            // SQLite and MariaDB name `orders` for these.
+            "select id, name from orders union all select id, name from customers",
+            "with orders as (select * from old_orders) select id, name from orders",
         ] {
             assert!(!found(&both, statement), "{statement}");
         }

@@ -395,7 +395,7 @@ return {
       editor:keys('V2j<CR>')
       editor:sees('1 row changed')
       editor:is_done()
-      editor:keys('<Esc><C-w>jp')
+      editor:keys('<Esc><C-w>jgp')
       editor:sees('•')
       editor:keys('<C-w>k4GV2j<CR>')
       editor:sees('division by zero')

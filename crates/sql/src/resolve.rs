@@ -77,6 +77,8 @@ pub(crate) struct Resolver<'a> {
     left: Cell<usize>,
     /// Some columns are missing only because of a limit.
     limited: Cell<bool>,
+    /// Two names differ only in capitals, and nobody knows whether they mean the same.
+    doubtful: Cell<bool>,
 }
 
 impl<'a> Resolver<'a> {
@@ -89,7 +91,30 @@ impl<'a> Resolver<'a> {
             working: RefCell::default(),
             left: Cell::new(MAX_COLUMNS),
             limited: Cell::new(false),
+            doubtful: Cell::new(false),
         }
+    }
+
+    /// Whether something here depends on how the server compares names, which nobody knows.
+    pub fn is_doubtful(&self) -> bool {
+        self.doubtful.get()
+    }
+
+    /// Whether two names of tables, or aliases, mean the same.
+    pub fn is_same(&self, one: &Name, other: &Name) -> bool {
+        if one.key != other.key {
+            return false;
+        }
+        let known = self
+            .index
+            .map_or(self.dialect.is_exact(), Index::exact_names);
+        if self.dialect != Dialect::Mysql || one.text == other.text {
+            return true;
+        }
+        if known.is_none() {
+            self.doubtful.set(true);
+        }
+        known != Some(true)
     }
 
     /// Whether the statement was too much to look at all of it.
@@ -102,10 +127,10 @@ impl<'a> Resolver<'a> {
         std::iter::successors(Some(scope), |&scope| self.parsed.scopes[scope].parent)
     }
 
-    fn cte(&self, scope: usize, name: &Name) -> Option<(usize, usize)> {
+    pub fn cte(&self, scope: usize, name: &Name) -> Option<(usize, usize)> {
         self.scopes(scope).find_map(|scope| {
             let ctes = &self.parsed.scopes[scope].ctes;
-            let at = ctes.iter().position(|cte| cte.name.key == name.key)?;
+            let at = ctes.iter().position(|cte| self.is_same(&cte.name, name))?;
             Some((scope, at))
         })
     }
@@ -223,7 +248,9 @@ impl<'a> Resolver<'a> {
                     let mut found = false;
                     for (number, source) in sources.iter().enumerate() {
                         let fits = qualifier.as_ref().is_none_or(|qualifier| {
-                            source.name().is_some_and(|name| name.key == qualifier.key)
+                            source
+                                .name()
+                                .is_some_and(|name| self.is_same(name, qualifier))
                         });
                         if fits {
                             found = true;
@@ -267,11 +294,11 @@ impl<'a> Resolver<'a> {
         self.scopes(scope).find_map(|scope| {
             let sources = &self.parsed.scopes[scope].sources;
             let number = sources.iter().position(|source| {
-                let named = source.name().is_some_and(|found| found.key == name.key);
+                let named = source.name().is_some_and(|found| self.is_same(found, name));
                 let in_schema = schema.is_none_or(|schema| match &source.from {
                     From::Relation(path) if source.alias.is_none() => {
                         // Without a schema in `from`, it may be the right one.
-                        path.len() < 2 || path[path.len() - 2].key == schema.key
+                        path.len() < 2 || self.is_same(&path[path.len() - 2], schema)
                     }
                     _ => false,
                 });

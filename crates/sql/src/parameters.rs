@@ -11,6 +11,7 @@ use querent_core::DatabaseKind;
 
 use crate::{
     Dialect,
+    literal::quoted,
     token::{Kind, Lexer, Token, is_word_part},
 };
 
@@ -351,21 +352,6 @@ fn written(typed: &str, style: Style, dialect: Dialect) -> Result<String, String
         Style::Value if is_number(typed) || is("true") || is("false") => typed.to_owned(),
         _ => quoted(text.as_deref().unwrap_or(typed), dialect),
     })
-}
-
-fn quoted(value: &str, dialect: Dialect) -> String {
-    let doubled = value.replace('\'', "''");
-    if value.contains('\\') && matches!(dialect, Dialect::Postgres | Dialect::Mysql) {
-        // PostgreSQL reads this in the same way, whatever `standard_conforming_strings` says. A
-        // MySQL with `no_backslash_escapes` keeps both backslashes, but it is still one text.
-        let mark = if dialect == Dialect::Postgres {
-            "E"
-        } else {
-            ""
-        };
-        return format!("{mark}'{}'", doubled.replace('\\', "\\\\"));
-    }
-    format!("'{doubled}'")
 }
 
 /// Checks an expression, or several with commas for `in (...)`, and puts parentheses around what

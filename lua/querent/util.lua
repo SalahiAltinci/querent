@@ -294,6 +294,35 @@ function M.quoted(text)
   return lines
 end
 
+--- Lets the engine answer before the next key counts, so that what somebody types without waiting
+--- lands where it belongs. Neovim keeps the keys meanwhile. Returns whether `is_done` came true.
+function M.hold(is_done, milliseconds)
+  return is_done() or (vim.wait(milliseconds or 2000, is_done, 5)) == true
+end
+
+--- As long as somebody types on without a break, in nanoseconds.
+local PAUSE = 300000000
+
+--- Ignores what somebody types on, after a key that would have begun a text and couldn't. In a table
+--- these letters are keys that do something else.
+function M.swallow()
+  local last = vim.uv.hrtime()
+  local watching = vim.api.nvim_create_namespace('')
+  vim.on_key(function(key, typed)
+    if key == '' and typed == '' then
+      return
+    end
+    local now = vim.uv.hrtime()
+    local is_over = now - last > PAUSE or typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>')
+    last = now
+    if is_over then
+      vim.on_key(nil, watching)
+      return
+    end
+    return ''
+  end, watching)
+end
+
 --- For a window that closes with `q`: another `q` right after it would begin to record a macro in
 --- the file behind, and whatever is typed from then on ends up in a register.
 function M.swallow_q()
