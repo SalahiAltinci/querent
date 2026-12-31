@@ -712,7 +712,8 @@ impl Inner {
         // The catalog may be there when the next letter comes.
         let waiting = snapshot.connection.is_some()
             && index.is_none()
-            && known.kind.and_then(Dialect::of).is_some();
+            // Redis has no catalog for completion. An unknown kind may still turn out to.
+            && known.kind != Some(DatabaseKind::Redis);
         raw(&json!({"isIncomplete": incomplete || waiting, "items": items}))
     }
 
