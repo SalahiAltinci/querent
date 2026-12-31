@@ -81,6 +81,12 @@ local function arguments(routine)
   return ('(%s)'):format(table.concat(list, ', '))
 end
 
+--- Redis has no tables. Its catalog has the beginnings of the names of its keys instead.
+local function has_keys(name)
+  local rules = connections.rules(name)
+  return rules ~= nil and rules.kind == 'redis'
+end
+
 --- What is inside of a table or view.
 local function add_relation(depth, parent)
   local known = database(parent.connection).relations[parent.schema .. '\0' .. parent.name]
@@ -98,6 +104,9 @@ local function add_relation(depth, parent)
       name = name,
       kind = kind,
     }, more or {})
+  end
+  if #relation.columns == 0 and relation.comment then
+    note(depth, parent, relation.comment, 'QuerentDim')
   end
   local primary, foreign = {}, {}
   for _, column in ipairs(relation.primaryKey and relation.primaryKey.columns or {}) do
@@ -182,6 +191,7 @@ local function add_schema(depth, parent, schema)
     if #list == 0 then
       return
     end
+    local label = title == 'tables' and has_keys(parent.connection) and 'groups of keys' or title
     local node = {
       path = parent.path .. '\0' .. title,
       connection = parent.connection,
@@ -194,7 +204,7 @@ local function add_schema(depth, parent, schema)
     if title == 'tables' and open[node.path] == nil then
       open[node.path] = true
     end
-    add(depth, node, { { title }, { ' ' .. util.count(#list), 'QuerentDim' } })
+    add(depth, node, { { label }, { ' ' .. util.count(#list), 'QuerentDim' } })
     if open[node.path] then
       for _, item in ipairs(list) do
         show(node, item)
@@ -805,7 +815,11 @@ function M.find(name)
       end
       for _, relation in ipairs(schema.relations or {}) do
         local is_view = relation.kind == 'view' or relation.kind == 'materializedView'
-        offer(is_view and 'views' or 'tables', is_view and 'view' or 'table', relation.name)
+        offer(
+          is_view and 'views' or 'tables',
+          is_view and 'view' or has_keys(name) and 'keys' or 'table',
+          relation.name
+        )
       end
       for _, routine in ipairs(schema.routines or {}) do
         offer('functions', 'function', routine.name, routine.signature or arguments(routine))

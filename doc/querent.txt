@@ -58,7 +58,8 @@ functions, types and sequences, and below a table its columns, keys, indexes,
 checks and triggers. All of this is read when you open it.
 
 If the login may not see something, a line at the top of the connection says
-what is missing.
+what is missing. Redis has no tables: its tree shows how the names of the keys
+begin, from a sample, and `r` lists the keys of a group.
 
 `r` on a table shows its first rows. This uses a session of its own, never the
 one of your file. `d` shows the SQL that creates something. `/` finds a table,
@@ -66,6 +67,11 @@ view or function by a part of its name.
 
 Adding, changing, renaming, testing and deleting run `querent connection ...`
 in a small terminal window. The password goes there and never through Neovim.
+
+A connection that goes through an SSH server says `via` and its name. When the
+server is new to you, or wants a password or a code, Querent offers to open a
+small terminal window in which `ssh` asks for it, and then goes on with what
+you wanted.
 
 ==============================================================================
 4. FILES AND CONSOLES                                        *querent-files*

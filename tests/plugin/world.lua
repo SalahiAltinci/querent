@@ -39,6 +39,11 @@ function M.add_connection(name, more, options)
   sh({ program, 'connection', 'add', name, '--stdin' }, profile(options))
 end
 
+--- A connection from the lines of its file.
+function M.add_lines(name, lines)
+  sh({ program, 'connection', 'add', name, '--stdin' }, table.concat(lines, '\n'))
+end
+
 --- As if somebody had used `querent connection edit` in a terminal.
 function M.edit_connection(name, more, options)
   options = vim.tbl_extend('force', { more = more }, options or {})

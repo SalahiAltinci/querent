@@ -16,7 +16,7 @@ use std::{
 use futures_util::FutureExt;
 use querent_core::{
     DatabaseKind, Error, ErrorKind, Limits, Purpose,
-    catalog::{Catalog, Relation, Schema},
+    catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
 };
 use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
@@ -665,16 +665,30 @@ impl Client {
                     let schema = catalog.schemas.iter().find(|s| s.name == params.schema);
                     let mut relations = schema.iter().flat_map(|schema| &schema.relations);
                     let relation = relations.find(|relation| relation.name == params.name);
-                    let (relation, dialect) = relation.zip(Dialect::of(kind)).ok_or_else(|| {
+                    let relation = relation.ok_or_else(|| {
                         let message = format!(
                             "there is no table or view `{}` in `{}` any more. Refresh the list",
                             params.name, params.schema
                         );
                         RpcError::from(Error::new(ErrorKind::NotFound, message))
                     })?;
+                    let select = match Dialect::of(kind) {
+                        Some(dialect) => select_all(&params.schema, &params.name, dialect),
+                        // For Redis, that is the command which lists a group of keys.
+                        None => {
+                            let object = ObjectPath {
+                                kind: ObjectKind::Relation,
+                                schema: params.schema,
+                                name: params.name,
+                                relation: None,
+                                signature: None,
+                            };
+                            host.definition(&params.connection, object).await?
+                        }
+                    };
                     Ok(RelationResult {
                         relation: relation.clone(),
-                        select: select_all(&params.schema, &params.name, dialect),
+                        select,
                     })
                 })
             }

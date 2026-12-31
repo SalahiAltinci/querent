@@ -240,4 +240,40 @@ return {
       world.querent('connection', 'remove', 'behind', '--yes')
     end,
   },
+  {
+    'other databases have a tree and first rows too',
+    function()
+      local file = world.file('small.db', '')
+      world.add_lines('small', { 'kind = "sqlite"', ('database = "%s"'):format(file) })
+      world.querent('run', 'small', 'create table fruit (id integer primary key, name text)')
+      world.querent('run', 'small', 'insert into fruit values (1, \'apple\')')
+      world.add_lines('cache', {
+        'kind = "redis"',
+        'host = "127.0.0.1"',
+        'port = 63799',
+        'database = "13"',
+        'password = "querent"',
+      })
+      local prefix = world.database
+      world.querent('run', 'cache', ('set %s:one 1'):format(prefix))
+      local editor = world.editor({ width = 150, height = 45 })
+      editor:command('Querent')
+      editor:sees('small SQLite')
+      editor:lua([[vim.fn.search('small SQLite')]])
+      editor:keys('l')
+      editor:sees('fruit')
+      editor:lua([[vim.fn.search('fruit')]])
+      editor:keys('r')
+      editor:sees(' 1 │ apple')
+      editor:lua([[vim.fn.search('cache Redis')]])
+      editor:keys('l')
+      editor:sees('groups of keys')
+      editor:lua([[vim.fn.search(...)]], prefix)
+      editor:keys('r')
+      editor:sees(prefix .. ':one')
+      world.querent('run', 'cache', ('del %s:one'):format(prefix))
+      world.querent('connection', 'remove', 'cache', '--yes')
+      world.querent('connection', 'remove', 'small', '--yes')
+    end,
+  },
 }
