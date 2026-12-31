@@ -1,0 +1,26 @@
+-- Added to the tables of tests/valid/postgres/setup.sql.
+create schema app; create schema other;
+create type address as (street text, city text, zip text);
+create type mood as enum ('ok', 'bad');
+create domain email_t as text check (value like '%@%');
+create table app.users (id bigint primary key, "Name" text, addr address, feeling mood, manager_id bigint references app.users(id), tags text[], meta jsonb, created timestamptz default now(), "user" text, "select" int, "naïve" int, año int, "日付" date);
+create table app.orders2 (id bigint primary key, user_id bigint references app.users(id), status text, total numeric, ordered_on date);
+create table other.accounts (id int primary key, owner text, balance numeric);
+create table other.users (id int, legacy text);
+create table app.items (order_id bigint references app.orders2(id), sku text, qty int, price numeric, primary key (order_id, sku));
+create table parts (part_id int primary key, parent_id int, name text, cost numeric);
+create table measurements (city_id int, logdate date, peak int) partition by range (logdate);
+create table measurements_2024 partition of measurements for values from ('2024-01-01') to ('2025-01-01');
+create materialized view app.stats as select user_id, count(*) n, sum(total) as sum from app.orders2 group by user_id;
+create view app.v_users as select u.id, u."Name" as name, (u.addr).city from app.users u;
+create function app.f_table(x int) returns table (a int, b text) language sql as $$ select 1, 'a' $$;
+create function app.f_out(out p int, out q text) language sql as $$ select 1, 'a' $$;
+create function app.f_set(x int) returns setof app.users language sql as $$ select * from app.users $$;
+create function app.full_name(u app.users) returns text language sql stable as $$ select u."Name" $$;
+create function wipe(int default 0) returns int language plpgsql as $$ begin delete from parts; return 1; end $$;
+create function minus(int) returns interval language plpgsql as $$ begin delete from parts; return '1 hour'::interval; end $$;
+create function rollup(int) returns int language plpgsql as $$ begin delete from parts; return 1; end $$;
+create function cube(int) returns int language plpgsql as $$ begin delete from parts; return 1; end $$;
+create materialized view mv as select 1 a;
+insert into parts values (1, null, 'x', 1);
+set search_path = app, public, other;
