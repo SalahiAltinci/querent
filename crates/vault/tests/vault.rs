@@ -422,14 +422,16 @@ fn nothing_is_read_or_written_where_others_can_write() {
         (dotfiles.clone(), 0o755),
         (dotfiles.join("shop.age"), 0o600),
     ] {
-        for bits in [0o777, 0o770] {
-            fs::set_permissions(&open, Permissions::from_mode(bits)).unwrap();
+        // On Linux the group often has only the user in it, see `group.rs`.
+        let bits = [0o777, 0o770];
+        for bits in &bits[..if cfg!(target_os = "macos") { 2 } else { 1 }] {
+            fs::set_permissions(&open, Permissions::from_mode(*bits)).unwrap();
             for error in [text(vault.load("shop")), text(vault.read("shop"))] {
                 assert!(error.contains("other users can write to"), "{error}");
                 assert!(error.contains("chmod go-w"), "{error}");
             }
             text(vault.update("shop", &file));
-            assert_eq!(mode(&open), bits, "it must not be closed quietly");
+            assert_eq!(mode(&open), *bits, "it must not be closed quietly");
         }
         fs::set_permissions(&open, Permissions::from_mode(normal)).unwrap();
         vault.load("shop").unwrap();

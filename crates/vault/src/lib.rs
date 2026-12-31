@@ -5,6 +5,7 @@
 
 mod document;
 mod file;
+mod group;
 mod key;
 
 use std::{
