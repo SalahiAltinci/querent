@@ -36,7 +36,6 @@ const OPTION_BIND: u64 = 0x08;
 const OPTION_DEFINE: u64 = 0x10;
 const OPTION_EXECUTE: u64 = 0x20;
 const OPTION_FETCH: u64 = 0x40;
-const OPTION_COMMIT: u64 = 0x100;
 const OPTION_PLSQL_BIND: u64 = 0x400;
 const OPTION_NOT_PLSQL: u64 = 0x8000;
 const OPTION_DESCRIBE: u64 = 0x2_0000;
@@ -110,7 +109,6 @@ pub struct Execute<'a> {
     /// Look for errors and columns, but don't run it. Only for queries: the server runs others
     /// all the same.
     pub only_describe: bool,
-    pub commit: bool,
     pub binds: &'a [Bind<'a>],
 }
 
@@ -132,9 +130,6 @@ pub fn execute(fields: u8, call: &Execute<'_>) -> Writer {
         options |= OPTION_EXECUTE;
         if query && call.rows > 0 {
             options |= OPTION_FETCH;
-        }
-        if call.commit {
-            options |= OPTION_COMMIT;
         }
     }
     if call.form != Form::Block {

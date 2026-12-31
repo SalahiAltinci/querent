@@ -2,7 +2,7 @@
 //! can't write where it must not.
 //!
 //! Oracle begins a transaction with the first change, and nothing ends it by itself. Here, a
-//! statement outside of a transaction is committed together with its last step, as in the other
+//! statement outside of a transaction is committed right after it, as in the other
 //! databases. A transaction that lasts begins with `set transaction`, `savepoint` or `lock
 //! table`, and ends with `commit`, `rollback`, or a statement such as `create`, which commits.
 
@@ -262,38 +262,38 @@ impl OracleSession {
         // A read-only session refuses these as statements, but not as requests.
         if let Some(commit) = statement.ends_plainly() {
             self.canceler.end();
-            if commit {
-                self.server.commit().await.map_err(unknown_outcome)?;
+            let result = if commit {
+                self.server.commit().await.map_err(unknown_outcome)
             } else {
                 self.server.rollback().await;
-            }
-            self.explicit = false;
-            return Ok(Summary::default());
+                Ok(())
+            };
+            // A commit that fails can end the transaction too: the server undoes it when a
+            // deferred constraint doesn't hold.
+            self.explicit &= self.server.in_transaction;
+            return result.map(|()| Summary::default());
         }
         let form = match statement.kind {
             Kind::Query => Form::Query,
             Kind::Block | Kind::Call => Form::Block,
             _ => Form::Other,
         };
-        let changes = matches!(statement.kind, Kind::Change | Kind::Block | Kind::Call);
-        let commit = changes && !self.explicit;
-        let was_open = self.server.in_transaction;
-        let ran = statement::run(
-            &mut self.server,
-            statement.text,
-            form,
-            commit,
-            limits,
-            output,
-        )
-        .await;
+        // Such as `commit write nowait`. Nobody could tell whether it was still in time.
+        if statement.kind == Kind::End {
+            self.canceler.end();
+        }
+        let ran = statement::run(&mut self.server, statement.text, form, limits, output).await;
+        // From here on nothing can be cancelled. So what is cancelled was never committed.
         self.canceler.end();
         if self.server.wire.lost {
             return ran.map(|_| Summary::default()).map_err(unknown_outcome);
         }
-        self.follow_transaction(statement.kind, ran.is_ok(), was_open)
-            .await?;
+        let ended = self.end_transaction(statement.kind, ran.is_ok()).await;
+        if self.server.wire.lost {
+            return ended.map(|()| Summary::default());
+        }
         self.read_output(Some(output)).await?;
+        ended?;
         let Ran {
             rows,
             mut truncated,
@@ -311,31 +311,26 @@ impl OracleSession {
         })
     }
 
-    /// Finds out whether the user's transaction goes on, and ends any other.
-    async fn follow_transaction(
-        &mut self,
-        kind: Kind,
-        succeeded: bool,
-        was_open: bool,
-    ) -> Result<(), Error> {
-        let is_open = self.server.in_transaction;
-        match kind {
-            Kind::Begin if succeeded => self.explicit = true,
-            Kind::End | Kind::Definition if succeeded => self.explicit = false,
-            // Such as a block with `commit` in it.
-            _ if was_open && !is_open => self.explicit = false,
-            _ => {}
-        }
-        if self.explicit || !is_open || self.mode != Mode::ReadWrite {
+    /// Saves what the statement has changed, unless it is part of a transaction of the user. This
+    /// is a request of its own: if it went along with the statement, a request to cancel could
+    /// arrive after the commit but before the answer.
+    async fn end_transaction(&mut self, kind: Kind, succeeded: bool) -> Result<(), Error> {
+        let begins = kind == Kind::Begin && succeeded;
+        // What ends a transaction can't be told from the words. `create table` does, also when
+        // it fails, `create private temporary table` doesn't, and a block can.
+        self.explicit = begins || (self.explicit && self.server.in_transaction);
+        if self.explicit || !self.server.in_transaction || self.mode != Mode::ReadWrite {
             return Ok(());
         }
-        // Left by `select ... for update`, by a link to another database, or by a failure.
-        if succeeded {
-            self.server.commit().await
-        } else {
+        if !succeeded {
             self.server.rollback().await;
-            Ok(())
+            return Ok(());
         }
+        let result = self.server.commit().await;
+        if result.is_err() && !self.server.wire.lost && self.server.in_transaction {
+            self.server.rollback().await;
+        }
+        result.map_err(unknown_outcome)
     }
 
     /// Passes on what the statement has printed, and learns the current schema.
@@ -500,7 +495,7 @@ fn what_stays(error: Error, kind: Kind) -> Error {
     if error.kind != ErrorKind::Cancelled || !commits {
         return error;
     }
-    error.hint("What the statement had committed before it was cancelled stays.")
+    error.hint("What the statement had committed until then stays, which can be all of it.")
 }
 
 fn unknown_outcome(error: Error) -> Error {

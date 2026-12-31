@@ -804,3 +804,156 @@ async fn a_statement_ends_when_its_connection_breaks() {
     })
     .await;
 }
+
+/// Each of these needs more questions of the driver after the first answer.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_late_request_to_cancel_changes_neither_the_schema_nor_the_next_statement() {
+    with_user(DEVELOPER, "", async |admin, login| {
+        let rights = format!("grant select any dictionary to {}", login.user);
+        run(admin, &rights).await;
+        let proxy = Proxy::with_delay(Duration::from_millis(10)).await;
+        let profile = Profile {
+            port: Some(proxy.port),
+            ..as_user(login.clone())
+        };
+        let mut session = connect(&profile, Purpose::User).await;
+        run(
+            &mut *session,
+            "create type pair as object (a number, b date)",
+        )
+        .await;
+        run(&mut *session, "create table t (a number)").await;
+        let long = "create function longer return clob is c clob; begin
+            dbms_lob.createtemporary(c, false);
+            for i in 1 .. 5 loop dbms_lob.append(c, rpad('x', 32767, 'x')); end loop;
+            return c; end;";
+        run(&mut *session, long).await;
+        let schema = login.user.to_uppercase();
+        let work = [
+            "select cursor(select 1 a from dual) from dual",
+            "select pair(1, sysdate) from dual",
+            "select longer from dual",
+            "select timestamp '2020-01-01 00:00:00 Europe/Berlin' from dual",
+            "insert into t values (1)",
+        ]
+        .map(async |sql| {
+            let mut session = connect(&profile, Purpose::User).await;
+            let canceler = session.canceler();
+            let mut done = 0;
+            for step in 0..30 {
+                let cancel = async {
+                    sleep(Duration::from_millis(step * 5)).await;
+                    canceler.cancel().await.unwrap();
+                };
+                let limits = Limits::default();
+                let ((result, ran), ()) =
+                    tokio::join!(run_with(&mut *session, sql, limits), cancel);
+                // Such as one that says that something else was cancelled.
+                assert_eq!(ran.notices, [], "{sql}, after {step}");
+                match result {
+                    Ok(_) => done += 1,
+                    Err(error) => assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}"),
+                }
+                let current = "select sys_context('userenv', 'current_schema') from dual";
+                let now = value(&mut *session, current).await;
+                assert_eq!(now, schema, "{sql}, after {step}");
+            }
+            if sql.starts_with("insert") {
+                let saved = value(&mut *session, "select count(*) from t").await;
+                assert_eq!(saved, done.to_string());
+            }
+            let open = "select value from v$mystat join v$statname using (statistic#) \
+                        where name = 'opened cursors current'";
+            let open: u32 = value(&mut *session, open).await.parse().unwrap();
+            assert!(open < 20, "{open}");
+            session.close().await;
+        });
+        futures_util::future::join_all(work).await;
+        session.close().await;
+    })
+    .await;
+}
+
+/// Neither `create private temporary table` nor its opposite commit, unlike others of the kind.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn only_what_ends_the_transaction_in_the_server_ends_it_here() {
+    in_schema(async |session, _| {
+        run(session, "create table t (a number)").await;
+        for (sql, ends) in [
+            ("create private temporary table ora$ptt_a (a number)", false),
+            ("drop table ora$ptt_a", false),
+            ("create tabel u (a number)", false),
+            ("insert into t values ('x')", false),
+            ("begin null; end;", false),
+            ("alter session set nls_language = 'AMERICAN'", false),
+            ("select * from t for update", false),
+            // Commits first, and then fails.
+            ("create table t (a number)", true),
+            ("create table u (a number)", true),
+            ("begin commit; end;", true),
+            ("begin execute immediate 'drop table u'; end;", true),
+            ("comment on table t is 'x'", true),
+            ("commit write nowait", true),
+        ] {
+            run(session, "set transaction read write").await;
+            // The table has to be there to be dropped.
+            if sql.starts_with("drop table ora$") {
+                run(
+                    session,
+                    "create private temporary table ora$ptt_a (a number)",
+                )
+                .await;
+            }
+            run(session, "insert into t values (1)").await;
+            let _ = run_with(session, sql, Limits::default()).await;
+            let expected = if ends {
+                TransactionState::Idle
+            } else {
+                TransactionState::Open
+            };
+            assert_eq!(session.transaction(), expected, "{sql}");
+            run(session, "rollback").await;
+            let kept = value(session, "select count(*) from t").await;
+            assert_eq!(kept, if ends { "1" } else { "0" }, "{sql}");
+            // Without a transaction, a statement is saved again.
+            run(session, "insert into t values (2)").await;
+            assert_eq!(session.transaction(), TransactionState::Idle);
+            run(session, "rollback").await;
+            let kept = value(session, "select count(*) from t where a = 2").await;
+            assert_eq!(kept, "1", "{sql}");
+            run(session, "delete from t").await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_commit_that_fails_ends_the_transaction() {
+    in_schema(async |session, _| {
+        let table = "create table t (a number constraint c unique deferrable initially deferred)";
+        run(session, table).await;
+        for commit in ["commit", "commit write wait"] {
+            run(session, "set transaction read write").await;
+            run(session, "insert into t values (1)").await;
+            run(session, "insert into t values (1)").await;
+            let error = fail(session, commit).await;
+            assert_eq!(error.code.as_deref(), Some("ORA-02091"), "{commit}");
+            assert_eq!(session.transaction(), TransactionState::Idle, "{commit}");
+            run(session, "insert into t values (2)").await;
+            run(session, "rollback").await;
+            assert_eq!(value(session, "select count(*) from t").await, "1");
+            run(session, "delete from t").await;
+        }
+        // The commit of a single statement can fail in the same way.
+        let twice = "insert into t select 1 from dual connect by level < 3";
+        assert_eq!(
+            fail(session, twice).await.code.as_deref(),
+            Some("ORA-02091")
+        );
+        assert_eq!(session.transaction(), TransactionState::Idle);
+    })
+    .await;
+}

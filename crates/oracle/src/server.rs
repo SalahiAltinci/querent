@@ -63,8 +63,10 @@ pub struct Server {
     pub notices: Vec<Notice>,
     /// The current schema as the caller sees it.
     pub schema: String,
-    /// The current schema right now.
+    /// The current schema right now. Empty when it isn't known.
     schema_now: String,
+    /// The request that is running also changes the current schema.
+    switches: bool,
     cursors: Vec<u16>,
     lobs: HashSet<Vec<u8>>,
     types: Types,
@@ -88,6 +90,7 @@ impl Server {
             notices: connected.notices,
             schema: String::new(),
             schema_now: String::new(),
+            switches: false,
             cursors: Vec::new(),
             lobs: HashSet::new(),
             types: Types::new(),
@@ -108,7 +111,8 @@ impl Server {
             Whose::Caller => self.schema.as_str(),
             Whose::Driver => SYS,
         };
-        if schema != self.schema_now && !schema.is_empty() {
+        self.switches = schema != self.schema_now && !schema.is_empty();
+        if self.switches {
             body.extend(call::set_schema(fields, schema));
             schema.clone_into(&mut self.schema_now);
         }
@@ -118,20 +122,27 @@ impl Server {
 
     /// Call this with the last message of each answer.
     pub async fn end(&mut self, done: &Done) -> Result<(), Error> {
-        if !self.end_only(done) {
+        self.in_transaction = done.in_transaction;
+        // The server may have dropped the whole request, also what went in front of it.
+        if self.switches && done.error.as_ref().is_some_and(error::is_cancelled) {
+            self.forget_schema();
+        }
+        self.switches = false;
+        if !self.wire.end_answer() {
             return Ok(());
         }
-        // A request to cancel came too late. Something else has to fail with it.
-        let request = call::ping(self.wire.fields);
-        self.send(Whose::Caller, &request).await?;
-        let done = self.last(&mut Answer::default()).await?;
-        self.end_only(&done);
+        // A request to cancel came too late. Something else has to fail with it, and as nobody
+        // knows how much of that the server drops, nothing that matters may go along.
+        let done = self.ping().await?;
+        self.in_transaction = done.in_transaction;
         Ok(())
     }
 
-    fn end_only(&mut self, done: &Done) -> bool {
-        self.in_transaction = done.in_transaction;
-        self.wire.end_answer()
+    async fn ping(&mut self) -> Result<Done, Error> {
+        self.wire.send(&call::ping(self.wire.fields).bytes).await?;
+        let done = self.last(&mut Answer::default()).await?;
+        self.wire.end_answer();
+        Ok(done)
     }
 
     /// Lets the server free what it keeps for values that were read. If one of them is already
@@ -147,8 +158,7 @@ impl Server {
         body.extend(call::ping(fields).bytes);
         self.wire.send(&body).await?;
         let done = self.last(&mut Answer::default()).await?;
-        self.end_only(&done);
-        Ok(())
+        self.end(&done).await
     }
 
     /// Skips to the end of an answer.
@@ -205,12 +215,9 @@ impl Server {
         } else if error::READ_ONLY.contains(&code) && self.reads_only {
             error.kind = ErrorKind::ReadOnly;
         } else if error::LAST_WORDS.contains(&code) {
-            let request = call::ping(self.wire.fields);
-            let answers = match self.send(Whose::Caller, &request).await {
-                Ok(()) => self.last(&mut Answer::default()).await,
-                Err(error) => Err(error),
-            };
-            if answers.is_ok_and(|done| done.error.is_none() && !self.end_only(&done)) {
+            // The answer to a request to cancel is a sign of life too.
+            let lives = |done: Done| done.error.as_ref().is_none_or(error::is_cancelled);
+            if self.ping().await.is_ok_and(lives) {
                 return error;
             }
             self.wire.lost = true;
@@ -262,7 +269,6 @@ impl Server {
                 form: Form::Other,
                 rows: 0,
                 only_describe: false,
-                commit: false,
                 binds: &[],
             },
         );
@@ -285,7 +291,6 @@ impl Server {
                 form: Form::Block,
                 rows: 0,
                 only_describe: false,
-                commit: false,
                 binds,
             },
         );
@@ -324,7 +329,6 @@ impl Server {
                 form: Form::Query,
                 rows: OWN_ROWS,
                 only_describe: false,
-                commit: false,
                 binds,
             },
         );
@@ -716,7 +720,6 @@ pub fn prepare(columns: &mut [Column]) -> bool {
     tell
 }
 
-/// Puts back what the server has left out because it is the same as in the row before.
 /// About how many bytes a row takes in memory.
 pub fn weight(row: &[Value]) -> usize {
     let own = |value: &Value| match value {
@@ -731,6 +734,7 @@ pub fn weight(row: &[Value]) -> usize {
         .sum()
 }
 
+/// Puts back what the server has left out because it is the same as in the row before.
 pub fn repeat(row: Vec<Value>, before: Option<&Vec<Value>>) -> Vec<Value> {
     let value = |(index, value)| match value {
         Value::Same => before

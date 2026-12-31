@@ -54,7 +54,6 @@ pub async fn run(
     server: &mut Server,
     text: &str,
     form: Form,
-    commit: bool,
     limits: Limits,
     output: &mpsc::Sender<Output>,
 ) -> Result<Ran, Error> {
@@ -76,7 +75,7 @@ pub async fn run(
         stopped: false,
         cursor: 0,
     };
-    let result = running.run(text, form, commit).await;
+    let result = running.run(text, form).await;
     let cursor = running.cursor;
     if !server.wire.lost {
         // An error here only means that the server keeps something for longer.
@@ -112,7 +111,7 @@ struct Running<'a> {
 }
 
 impl Running<'_> {
-    async fn run(&mut self, text: &str, form: Form, commit: bool) -> Result<Ran, Error> {
+    async fn run(&mut self, text: &str, form: Form) -> Result<Ran, Error> {
         let fields = self.server.wire.fields;
         let query = form == Form::Query;
         let longest = u32::try_from(self.longest).unwrap_or(u32::MAX);
@@ -122,7 +121,6 @@ impl Running<'_> {
             form,
             rows: portion,
             only_describe: false,
-            commit,
             binds: &[],
         };
         let mut request = call::execute(fields, &execute);

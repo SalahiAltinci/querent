@@ -22,11 +22,14 @@ use querent_core::{
 };
 use querent_oracle::OracleDriver;
 use tokio::{
-    io::copy_bidirectional,
-    net::{TcpListener, TcpStream},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
     sync::mpsc,
     task::AbortHandle,
-    time::sleep,
+    time::{Instant, sleep, sleep_until},
 };
 
 /// Another server, for example one with an older version, can take the place of the usual one:
@@ -255,6 +258,12 @@ pub struct Proxy {
 
 impl Proxy {
     pub async fn start() -> Self {
+        Self::with_delay(Duration::ZERO).await
+    }
+
+    /// Everything takes this long in each direction. Without it, a request to cancel hardly
+    /// ever meets the driver between two requests.
+    pub async fn with_delay(delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let bytes = Arc::<AtomicUsize>::default();
@@ -262,7 +271,7 @@ impl Proxy {
         let (counter, handles) = (Arc::clone(&bytes), Arc::clone(&connections));
         let accept = async move {
             while let Ok((client, _)) = listener.accept().await {
-                let task = tokio::spawn(serve(client, Arc::clone(&counter)));
+                let task = tokio::spawn(serve(client, Arc::clone(&counter), delay));
                 handles.lock().unwrap().push(task.abort_handle());
             }
         };
@@ -297,10 +306,42 @@ impl Drop for Proxy {
     }
 }
 
-async fn serve(mut client: TcpStream, bytes: Arc<AtomicUsize>) {
-    let mut server = TcpStream::connect(("127.0.0.1", port())).await.unwrap();
-    let result = copy_bidirectional(&mut client, &mut server).await;
-    if let Ok((sent, _)) = result {
-        bytes.fetch_add(usize::try_from(sent).unwrap(), Ordering::SeqCst);
-    }
+async fn serve(client: TcpStream, bytes: Arc<AtomicUsize>, delay: Duration) {
+    let server = TcpStream::connect(("127.0.0.1", port())).await.unwrap();
+    client.set_nodelay(true).unwrap();
+    server.set_nodelay(true).unwrap();
+    let (from_client, to_client) = client.into_split();
+    let (from_server, to_server) = server.into_split();
+    let sent = async {
+        let sent = pass_on(from_client, to_server, delay).await;
+        bytes.fetch_add(sent, Ordering::SeqCst);
+    };
+    tokio::join!(sent, pass_on(from_server, to_client, delay));
+}
+
+/// Tells how many bytes there were.
+async fn pass_on(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, delay: Duration) -> usize {
+    let (sender, mut receiver) = mpsc::channel(1024);
+    let read = async move {
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(count @ 1..) = from.read(&mut buffer).await {
+            let part = (Instant::now() + delay, buffer[..count].to_vec());
+            if sender.send(part).await.is_err() {
+                return;
+            }
+        }
+    };
+    let write = async move {
+        let mut count = 0;
+        while let Some((due, part)) = receiver.recv().await {
+            sleep_until(due).await;
+            if to.write_all(&part).await.is_err() {
+                break;
+            }
+            count += part.len();
+        }
+        let _ = to.shutdown().await;
+        count
+    };
+    tokio::join!(read, write).1
 }
