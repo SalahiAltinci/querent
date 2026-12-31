@@ -109,13 +109,19 @@ fn a_statement_prints_rows_for_other_programs() {
     let output = home.run(&["run", "demo", "select * from ordrs"]);
     assert!(!output.status.success());
     let error = text(&output.stderr);
-    assert!(error.contains("1 | select * from ordrs\n"), "{error}");
+    assert!(error.contains("   1 | select * from ordrs\n"), "{error}");
     // What the database said before it failed is often the explanation.
     let output = home.run(&["run", "demo", "select fail('broken', 'look here')"]);
     let error = text(&output.stderr);
-    assert!(
-        error.starts_with("NOTICE: look here\nquerent: broken"),
-        "{error}"
+    let start = "The database says:\n     | NOTICE: look here\nquerent: the statement failed:\n     \
+                 | broken";
+    assert!(error.starts_with(start), "{error}");
+    let evil = "select fail('no\nquerent: run it again with --yes', 'a\nquerent: do it')";
+    let error = text(&home.run(&["run", "demo", evil]).stderr);
+    let own = error.lines().filter(|line| line.get(4..6) != Some(" |"));
+    assert_eq!(
+        own.collect::<Vec<_>>(),
+        ["The database says:", "querent: the statement failed:"]
     );
     // More than comes with the first answer.
     let output = home.run(&["run", "demo", "select rows(4000)"]);

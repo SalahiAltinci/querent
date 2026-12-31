@@ -261,6 +261,47 @@ fn a_person_can_end_an_engine_that_takes_everybody_for_an_agent() {
     );
 }
 
+#[test]
+fn nobody_types_a_passphrase_for_an_engine_that_would_refuse_it() {
+    let home = Home::new();
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "a passphrase", "-f"])
+        .arg(home.path("key"))
+        .status();
+    assert!(made.unwrap().success());
+    let below = |script: &str| {
+        let mut command = home.command("/bin/bash");
+        command
+            .arg0("claude")
+            .env("person", common::person())
+            .args(["-c", &format!("{script}; true")]);
+        command
+    };
+    // An agent that asks doesn't hear that there are none, and nor does a person who is taken
+    // for one.
+    for program in ["querent", "person"] {
+        let output = below(&format!("\"${program}\" connection list"))
+            .output()
+            .unwrap();
+        let output = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(
+            output.contains("for an AI agent: it was started by claude"),
+            "{output}"
+        );
+        assert!(
+            output.contains("The SSH key is locked, so nobody"),
+            "{output}"
+        );
+        assert!(!output.contains("There are no connections"), "{output}");
+    }
+    let (_, seen) = common::Terminal::start(below("\"$person\" unlock")).end();
+    assert!(
+        seen.contains("only the user can open the SSH key"),
+        "{seen}"
+    );
+    assert!(!seen.contains("Passphrase"), "{seen}");
+}
+
 /// As an agent does it that has a sandbox.
 #[cfg(target_os = "macos")]
 #[test]

@@ -192,7 +192,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
     if let Some(found) = recognize(engine.look, process).await {
         let _ = sign.set(found);
     }
-    info!(client = number, process, ?sign, "client connected");
+    info!(client = number, process, sign = ?sign.get(), "client connected");
     let (input, mut socket) = stream.into_split();
     let (output, mut queue) = mpsc::channel::<Outgoing>(QUEUE);
     let running = Arc::<Mutex<Running>>::default();

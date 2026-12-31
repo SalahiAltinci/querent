@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use querent_protocol::{
-    Client, ClientError, ClientKind, Connector, Method, code, methods::Unlock,
-    methods::UnlockParams,
+    Client, ClientError, ClientKind, Connector, Method, code,
+    methods::{Empty, Status, Unlock, UnlockParams},
 };
 
 use crate::{
@@ -71,6 +71,15 @@ where
 
 /// Asks for the passphrase up to three times.
 pub async fn unlock(client: &Client) -> Result<(), Failure> {
+    // The engine can see an agent, or a relay, that this program doesn't see. It would refuse
+    // the right passphrase too, and a relay shouldn't get it.
+    if let Some(reason) = client.request::<Status>(Empty {})?.await?.agent {
+        return Err(format!(
+            "only the user can open the SSH key, and the engine takes this program for an AI \
+             agent: {reason}"
+        )
+        .into());
+    }
     // Hidden until the last answer is checked: the next one may be typed already.
     let mut terminal = Hidden::new()?;
     let mut attempts = 3;

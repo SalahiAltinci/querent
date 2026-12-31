@@ -18,7 +18,8 @@ use querent_core::{Profile, ProfileStore, StoreError, paths};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
-        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, TestAgentLogin,
+        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, Status,
+        TestAgentLogin,
     },
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
@@ -127,10 +128,27 @@ pub fn run(args: Args) -> Result<(), Failure> {
 }
 
 fn list() -> Result<(), Failure> {
-    let answer = block_on(async {
+    let (answer, is_agent) = block_on(async {
         let client = client::connect().await?;
-        Ok::<_, Failure>(client.request::<Connections>(Empty {})?.await?)
+        let answer = client.request::<Connections>(Empty {})?.await?;
+        let agent = client.request::<Status>(Empty {})?.await?.agent;
+        // Otherwise `connect` has said so already.
+        if let Some(reason) = agent.as_ref().filter(|_| caller::sign().is_none()) {
+            note!("The engine takes this program for an AI agent: {reason}");
+        }
+        Ok::<_, Failure>((answer, agent.is_some()))
     })??;
+    if is_agent && answer.locked {
+        note!(
+            "The SSH key is locked, so nobody can tell yet which connections an agent may see. The \
+             user can open it with `querent unlock` in a terminal."
+        );
+    } else if is_agent {
+        note!("Connections that agents may not see are left out.");
+    }
+    if answer.connections.is_empty() && is_agent {
+        return Ok(());
+    }
     if answer.connections.is_empty() {
         note!("There are no connections. `querent connection add <name>` adds one.");
         return Ok(());
@@ -176,7 +194,7 @@ fn list() -> Result<(), Failure> {
     for problem in problems {
         note!("{}", printable_lines(&problem));
     }
-    if answer.locked {
+    if answer.locked && !is_agent {
         note!("The SSH key is locked. After `querent unlock` this shows more than names.");
     }
     Ok(())
