@@ -159,17 +159,16 @@ function M.pick(options, done)
     for index = 3, 1, -1 do
       pcall(vim.api.nvim_win_close, windows[index], true)
     end
-    local cursor
     if vim.api.nvim_win_is_valid(before) then
       vim.api.nvim_set_current_win(before)
-      cursor = vim.api.nvim_win_get_cursor(before)
+      -- Insert mode ends only behind this, and Neovim moves the cursor to the left for that.
+      if vim.api.nvim_get_mode().mode:find('^i') then
+        local cursor = vim.api.nvim_win_get_cursor(before)
+        local letter = vim.fn.matchstr(vim.api.nvim_get_current_line(), '.', cursor[2])
+        vim.api.nvim_win_set_cursor(before, { cursor[1], cursor[2] + #letter })
+      end
     end
     vim.schedule(function()
-      -- Insert mode has ended only now, and Neovim has moved the cursor to the left for that. On the
-      -- first letter of a statement, the next Enter would run the one before.
-      if cursor and vim.api.nvim_win_is_valid(before) then
-        pcall(vim.api.nvim_win_set_cursor, before, cursor)
-      end
       done(item)
     end)
   end
