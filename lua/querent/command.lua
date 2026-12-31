@@ -63,11 +63,16 @@ M.commands = {
     end,
   },
   console = {
-    text = 'Write SQL for a connection, in a file that is kept',
-    complete = names,
-    run = with_connection('Open the console of', function(name)
-      require('querent.consoles').open(name)
-    end),
+    text = 'Write SQL for a connection, in a file that is kept. A second word opens another one',
+    words = 2,
+    complete = function(earlier)
+      return #earlier == 0 and names() or require('querent.consoles').others(earlier[1])
+    end,
+    run = function(name, which)
+      with_connection('Open the console of', function(chosen)
+        require('querent.consoles').open(chosen, which)
+      end)(name)
+    end,
   },
   history = {
     text = 'Show what has run before. `off`, `on` and `clear` are for one connection, or all',

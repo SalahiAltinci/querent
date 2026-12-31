@@ -70,6 +70,7 @@ M.options = {
       expand = { '<Right>', 'l' },
       collapse = { '<Left>', 'h' },
       console = 'c',
+      new_console = 'C',
       history = 'gh',
       use = 'u',
       rows = 'r',

@@ -73,6 +73,7 @@ M.places = {
     { 'expand', 'Open it' },
     { 'collapse', 'Close it, or go to what it is in' },
     { 'console', 'Write SQL for this connection, in a file that is kept', 'console' },
+    { 'new_console', 'Make another such file, with a name', 'console' },
     { 'history', 'Show what has run on this connection' },
     { 'use', 'Use this connection for the SQL file next to this window' },
     { 'rows', 'Show the first rows of a table or view' },

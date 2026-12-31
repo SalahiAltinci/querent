@@ -1,5 +1,9 @@
 --- A file for each connection in which to write SQL without thinking about files. It saves
---- itself and is still there after a restart.
+--- itself and is still there after a restart. A connection can have more of them, with names:
+---
+---     shop.sql               the first one of `shop`
+---     more/shop/cleanup.sql  another one, in a folder of its own because `shop.cleanup` can be a
+---                            connection too
 local config = require('querent.config')
 local keys = require('querent.keys')
 local util = require('querent.util')
@@ -12,19 +16,88 @@ local function folder()
   return util.real(vim.fn.stdpath('data') .. '/querent/consoles')
 end
 
-function M.path(connection)
-  return ('%s/%s.sql'):format(folder(), connection)
+--- Where the others of a connection are.
+local function folder_of(connection)
+  return ('%s/more/%s'):format(folder(), connection)
 end
 
---- The connection whose console this file is.
+--- Without a name, the first one.
+function M.path(connection, name)
+  return name and ('%s/%s.sql'):format(folder_of(connection), name) or ('%s/%s.sql'):format(folder(), connection)
+end
+
+--- The connection whose console this file is, and the name of the console if it has one.
 function M.connection_of(file)
-  local inside = vim.fs.dirname(util.real(file)) == folder()
-  return inside and file:match('([^/]+)%.sql$') or nil
+  local name = file:match('([^/]+)%.sql$')
+  if not name then
+    return nil
+  end
+  local inside, own = vim.fs.dirname(util.real(file)), folder()
+  if inside == own then
+    return name
+  elseif vim.fs.dirname(inside) == own .. '/more' then
+    return vim.fs.basename(inside), name
+  end
 end
 
---- Opens the console in a window of the user's.
-function M.open(connection)
-  local path = M.path(connection)
+--- What to call the file of a console: `console`, or `console cleanup`.
+function M.title(file)
+  local _, name = M.connection_of(file)
+  return name and 'console ' .. name or 'console'
+end
+
+--- The names of the other consoles of a connection.
+function M.others(connection)
+  local names = {}
+  for file in vim.fs.dir(folder_of(connection)) do
+    table.insert(names, file:match('^(.+)%.sql$'))
+  end
+  table.sort(names)
+  return names
+end
+
+--- All consoles with a name, as `file`, `connection` and the time of the last change, `at`.
+function M.all_others()
+  local all = {}
+  for connection in vim.fs.dir(folder() .. '/more') do
+    for _, name in ipairs(M.others(connection)) do
+      local file = M.path(connection, name)
+      local found = vim.uv.fs_stat(file)
+      if found then
+        table.insert(all, { file = file, connection = connection, at = found.mtime.sec })
+      end
+    end
+  end
+  return all
+end
+
+--- Asks for a name and opens a new console, or the one that has this name already.
+function M.add(connection)
+  local taken, number = {}, 2
+  for _, name in ipairs(M.others(connection)) do
+    taken[name] = true
+  end
+  while taken[tostring(number)] do
+    number = number + 1
+  end
+  vim.ui.input({
+    prompt = ('Name of another console for %s: '):format(connection),
+    default = tostring(number),
+  }, function(name)
+    name = name and vim.trim(name):gsub('%s+', '-')
+    if name and name ~= '' then
+      M.open(connection, name)
+    end
+  end)
+end
+
+--- Opens a console in a window of the user's.
+function M.open(connection, name)
+  if name and (name:find('[/\\%c]') or name:find('^%.') or #name > 100) then
+    util.warn('a name can\'t begin with a dot, have a slash, or have more than 100 letters')
+    return
+  end
+  local path = M.path(connection, name)
   -- Statements can hold passwords, as in `create role`.
   vim.fn.mkdir(vim.fs.dirname(path), 'p', tonumber('700', 8))
   local window = util.main_window()
@@ -151,24 +224,52 @@ vim.api.nvim_create_autocmd('QuitPre', {
   end,
 })
 
---- Moves the console after its connection got another name.
+--- Deletes a console with a name when its tab is closed and nothing is in it.
+function M.clean_up(buffer)
+  local path = vim.api.nvim_buf_get_name(buffer)
+  local _, name = M.connection_of(path)
+  if name and not table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)):find('%S') then
+    vim.uv.fs_unlink(path)
+  end
+end
+
+--- Moves the consoles after their connection got another name. Returns the new path for each old one.
 function M.rename(old, new)
-  local from, to = M.path(old), M.path(new)
-  local buffer = vim.fn.bufnr(from)
-  if buffer ~= -1 then
-    M.save(buffer)
+  local names, moved = M.others(old), {}
+  -- Those that were never written have no file yet.
+  for buffer in pairs(opened) do
+    local connection, name = M.connection_of(vim.api.nvim_buf_get_name(buffer))
+    if connection == old and name and not vim.list_contains(names, name) then
+      table.insert(names, name)
+    end
   end
-  if not vim.uv.fs_stat(from) or vim.uv.fs_stat(to) then
-    return
+  -- The first one has no name.
+  for index = 0, #names do
+    local from, to = M.path(old, names[index]), M.path(new, names[index])
+    local buffer = vim.fn.bufnr(from)
+    if buffer ~= -1 then
+      M.save(buffer)
+    end
+    if not vim.uv.fs_stat(to) then
+      vim.fn.mkdir(vim.fs.dirname(to), 'p', tonumber('700', 8))
+      local has_moved = vim.uv.fs_rename(from, to)
+      if has_moved then
+        moved[from] = to
+      end
+      if buffer ~= -1 then
+        vim.api.nvim_buf_set_name(buffer, to)
+        -- Neovim takes a new name for another file and refuses to write to it. Text that couldn't be
+        -- saved, because another Neovim has changed the file, stays as it is.
+        if not vim.bo[buffer].modified then
+          vim.api.nvim_buf_call(buffer, function()
+            vim.cmd('silent! edit!')
+          end)
+        end
+      end
+    end
   end
-  vim.uv.fs_rename(from, to)
-  if buffer ~= -1 then
-    vim.api.nvim_buf_set_name(buffer, to)
-    -- Neovim takes a new name for another file and refuses to write to it.
-    vim.api.nvim_buf_call(buffer, function()
-      vim.cmd('silent! edit!')
-    end)
-  end
+  vim.uv.fs_rmdir(folder_of(old))
+  return moved
 end
 
 return M

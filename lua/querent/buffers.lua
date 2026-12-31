@@ -9,6 +9,7 @@ local events = require('querent.events')
 local float = require('querent.float')
 local keys = require('querent.keys')
 local memory = require('querent.memory')
+local reopen = require('querent.reopen')
 local results = require('querent.results')
 local run = require('querent.run')
 local sessions = require('querent.session')
@@ -43,27 +44,39 @@ local function file_of(buffer)
   return name ~= '' and vim.bo[buffer].buftype == '' and util.real(name) or nil
 end
 
---- What to call a buffer. Says the folder too when two files have the same name.
-function M.title(buffer)
-  local file = file_of(buffer)
-  if not file then
-    return 'no name'
-  elseif consoles.connection_of(file) then
-    return 'console'
+--- What to call a file next to others. Says the folder too when two have the same name.
+local function title_of(file, others)
+  if consoles.connection_of(file) then
+    return consoles.title(file)
   end
   local name = vim.fs.basename(file)
-  for _, other in ipairs(M.tabs()) do
-    local its = other ~= buffer and file_of(other)
-    if its and vim.fs.basename(its) == name and not consoles.connection_of(its) then
+  for _, its in ipairs(others) do
+    if its ~= file and vim.fs.basename(its) == name and not consoles.connection_of(its) then
       return vim.fs.basename(vim.fs.dirname(file)) .. '/' .. name
     end
   end
   return name
 end
 
+--- The files of all tabs.
+local function files_of_tabs()
+  local files = {}
+  for _, buffer in ipairs(M.tabs()) do
+    table.insert(files, file_of(buffer))
+  end
+  return files
+end
+
+--- What to call a buffer.
+function M.title(buffer)
+  local file = file_of(buffer)
+  return file and title_of(file, files_of_tabs()) or 'no name'
+end
+
 local function label(buffer)
   local title = M.title(buffer)
-  return title == 'console' and 'the console' or title
+  local file = file_of(buffer)
+  return file and consoles.connection_of(file) and 'the ' .. title or title
 end
 
 local function show_bar(buffer)
@@ -634,7 +647,12 @@ function M.step(by)
   end
 end
 
---- Goes to a tab by its place, or lets the user pick one.
+--- Gives a buffer that was opened for that the connection that it had, as a tab at the end.
+function M.restore(buffer, connection)
+  async.go(set, buffer, connection, true)
+end
+
+--- Goes to a tab by its place, or lets the user pick one, also of those that were closed.
 function M.pick(place)
   if place > 0 then
     local buffer = M.tabs()[place]
@@ -644,12 +662,19 @@ function M.pick(place)
     return
   end
   local items, widest = {}, 0
-  for _, buffer in ipairs(M.tabs()) do
-    widest = math.max(widest, util.width(M.title(buffer)))
+  local closed = reopen.closed()
+  local files = files_of_tabs()
+  for _, its in ipairs(closed) do
+    table.insert(files, its.file)
+  end
+  widest = #files < #M.tabs() + #closed and #'no name' or 0
+  for _, file in ipairs(files) do
+    widest = math.max(widest, util.width(title_of(file, files)))
   end
   for index, buffer in ipairs(M.tabs()) do
     local name = M.state[buffer].session.connection
-    local title = M.title(buffer)
+    local file = file_of(buffer)
+    local title = file and title_of(file, files) or 'no name'
     local parts = {
       { ('%2d '):format(index), 'QuerentDim' },
       { title .. (' '):rep(widest + 2 - util.width(title)) },
@@ -660,6 +685,19 @@ function M.pick(place)
     end
     table.insert(items, { text = title .. ' ' .. name, parts = parts, buffer = buffer })
   end
+  for _, its in ipairs(closed) do
+    local title = title_of(its.file, files)
+    table.insert(items, {
+      text = title .. ' ' .. its.connection .. ' closed',
+      parts = {
+        { '   ' .. title .. (' '):rep(widest + 2 - util.width(title)), 'QuerentDim' },
+        { its.connection .. '  ', 'QuerentDim' },
+        { 'closed ' .. util.when(its.at), 'QuerentDim' },
+        { connections.is_production(its.connection) and '  PRODUCTION' or '', 'QuerentError' },
+      },
+      closed = its,
+    })
+  end
   local current = place_of(vim.api.nvim_get_current_buf())
   require('querent.picker').pick({
     title = 'Files with a connection',
@@ -667,7 +705,9 @@ function M.pick(place)
     selected = current,
     empty = 'No file has a connection yet.',
   }, function(item)
-    if item then
+    if item and item.closed then
+      reopen.open_closed(item.closed)
+    elseif item then
       vim.api.nvim_set_current_win(util.main_window())
       M.show(item.buffer)
     end
@@ -719,6 +759,9 @@ function M.close(buffer)
       end
     end
     M.discard(plan)
+    if file and consoles.connection_of(file) then
+      consoles.clean_up(buffer)
+    end
     local place = place_of(buffer)
     if not place then
       return
@@ -737,10 +780,15 @@ end
 
 --- Forgets a buffer that is gone. An open transaction stays, so that nothing is lost by a
 --- `:bdelete` that nobody can stop.
-function forget(buffer)
+---
+--- - `keeps_file`: only its connection is gone
+function forget(buffer, keeps_file)
   local state = M.state[buffer]
   if not state then
     return
+  end
+  if state.file and not keeps_file then
+    reopen.closed_now(state.file, state.session.connection, buffer)
   end
   local place = place_of(buffer)
   if place then
@@ -975,7 +1023,7 @@ function M.disconnect(buffer)
     if state.file then
       memory.set(state.file, nil)
     end
-    forget(buffer)
+    forget(buffer, true)
     offer(buffer)
   end)
 end
