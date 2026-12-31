@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use querent_core::paths;
 use querent_protocol::{
     Client, ClientError, ClientKind, Connector, Method, code,
     methods::{Empty, Status, Unlock, UnlockParams},
@@ -60,7 +61,7 @@ where
     if let Err(ClientError::Rpc(error)) = &result
         && error.code == code::LOCKED
         && caller::sign().is_none()
-        && terminal::can_ask_secret()
+        && (terminal::can_ask_secret() || is_elsewhere()?)
     {
         unlock(client).await?;
         started = Instant::now();
@@ -69,8 +70,28 @@ where
     Ok((result?, started.elapsed()))
 }
 
+/// Whether `QUERENT_SOCKET` names the engine. Anybody on a server can answer there in its place:
+/// `ssh -R` doesn't replace a socket that somebody has put there before.
+pub fn is_elsewhere() -> Result<bool, Failure> {
+    Ok(paths::foreign_socket()?.is_some())
+}
+
+/// No secret goes to an engine elsewhere, whatever it says about itself.
+pub fn refuse_to_unlock_elsewhere() -> Result<(), Failure> {
+    if is_elsewhere()? {
+        return Err(
+            "run `querent unlock` on the computer where the engine runs. \
+                    `QUERENT_SOCKET` leads to an engine that can be on another one, so the \
+                    passphrase of your SSH key doesn't go there"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Asks for the passphrase up to three times.
 pub async fn unlock(client: &Client) -> Result<(), Failure> {
+    refuse_to_unlock_elsewhere()?;
     // The engine can see an agent, or a relay, that this program doesn't see. It would refuse
     // the right passphrase too, and a relay shouldn't get it.
     if let Some(reason) = client.request::<Status>(Empty {})?.await?.agent {

@@ -50,7 +50,8 @@ pub fn from_engine(error: ClientError, sql: Option<&str>) -> Answer {
 fn from_database(error: &Error, sql: Option<&str>) -> Answer {
     let code = error.code.as_deref().unwrap_or_default();
     let mut answer = words(match error.kind {
-        ErrorKind::Unreachable
+        ErrorKind::Tunnel
+        | ErrorKind::Unreachable
         | ErrorKind::Authentication
         | ErrorKind::Tls
         | ErrorKind::NoDatabase => {
@@ -136,6 +137,14 @@ mod tests {
         };
         assert!(error(Some("select 1")).contains("Filter by an indexed column"));
         assert!(error(None).contains("not with a statement of yours"));
+    }
+
+    #[test]
+    fn a_failed_tunnel_is_not_an_error_of_the_database() {
+        let error = Error::new(ErrorKind::Tunnel, "the SSH server can't be used");
+        let answer = from_engine(ClientError::Rpc(error.into()), Some("select 1"));
+        assert!(answer.words.concat().contains("There is no connection"));
+        assert_eq!(answer.data, None);
     }
 
     #[test]

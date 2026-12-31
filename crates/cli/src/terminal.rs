@@ -100,6 +100,16 @@ pub fn printable_lines(text: &str) -> String {
     escape(text, |c| c.is_control() && c != '\n', rust_escape)
 }
 
+/// Whether somebody is typing something that the terminal doesn't show.
+pub fn is_asking_for_secret() -> bool {
+    let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the pointer is valid for writing, and is read only when the call has worked.
+    unsafe {
+        libc::tcgetattr(libc::STDIN_FILENO, modes.as_mut_ptr()) == 0
+            && modes.assume_init().c_lflag & libc::ECHO == 0
+    }
+}
+
 /// A text of somebody else in quotes, so that it can't pose as a part of the sentence.
 pub fn quoted(text: &str) -> String {
     let text = text.replace('\\', "\\\\").replace('"', "\\\"");

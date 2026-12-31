@@ -27,6 +27,9 @@ pub struct Error {
 pub enum ErrorKind {
     /// No answer from the host: unknown name, refused, or no reply in time.
     Unreachable,
+    /// The SSH server on the way to the database can't be reached, isn't known, or refuses the
+    /// user.
+    Tunnel,
     /// The database refused the user or password.
     Authentication,
     /// No agreement on TLS, or a certificate that isn't trusted.
@@ -91,7 +94,8 @@ impl Error {
     pub fn while_connected(mut self) -> Self {
         if matches!(
             self.kind,
-            ErrorKind::Unreachable
+            ErrorKind::Tunnel
+                | ErrorKind::Unreachable
                 | ErrorKind::Authentication
                 | ErrorKind::Tls
                 | ErrorKind::NoDatabase

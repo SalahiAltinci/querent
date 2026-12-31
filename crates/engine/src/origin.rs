@@ -49,7 +49,10 @@ impl Origin {
     /// Adds the way out to an error that a sandbox without network can cause.
     pub fn explain(&self, error: Error) -> Error {
         match self.note() {
-            Some(note) if error.kind == ErrorKind::Unreachable && error.hint.is_none() => {
+            Some(note)
+                if matches!(error.kind, ErrorKind::Unreachable | ErrorKind::Tunnel)
+                    && error.hint.is_none() =>
+            {
                 error.hint(note)
             }
             _ => error,

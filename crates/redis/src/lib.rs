@@ -21,6 +21,10 @@ impl Driver for RedisDriver {
         DatabaseKind::Redis
     }
 
+    fn knows_tunnels(&self) -> bool {
+        true
+    }
+
     async fn connect(
         &self,
         profile: &Profile,

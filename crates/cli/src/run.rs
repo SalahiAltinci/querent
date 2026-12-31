@@ -209,6 +209,7 @@ pub fn describe(error: ClientError, sql: &str) -> Failure {
 fn error_text(error: &Error, sql: &str) -> String {
     let heading = match error.kind {
         ErrorKind::Unreachable
+        | ErrorKind::Tunnel
         | ErrorKind::Authentication
         | ErrorKind::Tls
         | ErrorKind::NoDatabase

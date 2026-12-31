@@ -29,6 +29,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 struct Endpoint {
     address: (String, u16),
     name: String,
+    /// The Unix socket at which the server answers behind a tunnel. A tunnel is an open network,
+    /// since whoever runs the SSH server can read along, and is treated like one.
+    tunnel: Option<std::path::PathBuf>,
+}
+
+impl Endpoint {
+    /// Whether this is a Unix socket of this computer, which needs no encryption.
+    fn is_socket(&self) -> bool {
+        self.tunnel.is_none() && self.address.0.starts_with('/')
+    }
 }
 
 /// Everything to open one more connection like the first.
@@ -48,11 +58,12 @@ pub fn target(profile: &Profile, purpose: Purpose) -> Result<Target, Error> {
         .host
         .clone()
         .ok_or_else(|| bad("this connection has no `host`".to_owned()))?;
-    // Connecting to `host` directly would go around the tunnel that the profile asks for, to
-    // whatever answers there from this computer.
-    if profile.ssh.is_some() {
-        return Err(bad(
-            "this connection goes through `ssh`, which the Redis driver can't do yet".to_owned(),
+    // Connecting to `host` directly would go around the tunnel that the profile asks for, and
+    // send the password to whatever answers there from this computer.
+    if profile.ssh.is_some() && profile.tunnel_socket.is_none() {
+        return Err(Error::new(
+            ErrorKind::Internal,
+            "the connection needs an SSH tunnel, and nobody has made one",
         ));
     }
     let port = profile.port.unwrap_or(6379);
@@ -75,6 +86,7 @@ pub fn target(profile: &Profile, purpose: Purpose) -> Result<Target, Error> {
         endpoint: Endpoint {
             address: (host.clone(), port),
             name: host,
+            tunnel: profile.tunnel_socket.clone(),
         },
         tls: profile.tls,
         ca_file: profile.ca_file.clone(),
@@ -131,8 +143,10 @@ impl Connection {
 
 fn unreachable(endpoint: &Endpoint, what: impl std::fmt::Display) -> Error {
     let (host, port) = &endpoint.address;
-    let place = if host.starts_with('/') {
+    let place = if endpoint.is_socket() {
         host.clone()
+    } else if endpoint.tunnel.is_some() {
+        format!("{host}:{port} through SSH")
     } else {
         format!("{host}:{port}")
     };
@@ -145,8 +159,12 @@ fn unreachable(endpoint: &Endpoint, what: impl std::fmt::Display) -> Error {
 async fn transport(endpoint: &Endpoint) -> Result<Box<dyn Stream>, Error> {
     let (host, port) = &endpoint.address;
     #[cfg(unix)]
-    if host.starts_with('/') {
-        let stream = tokio::net::UnixStream::connect(host)
+    if let Some(path) = endpoint
+        .tunnel
+        .as_deref()
+        .or_else(|| endpoint.is_socket().then(|| std::path::Path::new(host)))
+    {
+        let stream = tokio::net::UnixStream::connect(path)
             .await
             .map_err(|e| unreachable(endpoint, e))?;
         return Ok(Box::new(stream));
@@ -173,21 +191,47 @@ async fn encrypted(target: &Target) -> Result<Box<dyn Stream>, Error> {
     // line.
     let stream = timeout(HANDSHAKE, connector.connect(name, stream))
         .await
-        .map_err(|_| Error::new(ErrorKind::Tls, silent))?
-        .map_err(|e| handshake_error(&e, &target.endpoint.name))?;
+        .map_err(|_| match target.endpoint.tunnel {
+            // The other end of a tunnel may still be looking for the server.
+            Some(_) => unreachable(&target.endpoint, "no answer in time"),
+            None => Error::new(ErrorKind::Tls, silent),
+        })?
+        // A connection that ends without a word of TLS says nothing about TLS. It is what a
+        // tunnel does when nothing listens behind it.
+        .map_err(|e| match e.get_ref() {
+            Some(_) => handshake_error(&e, &target.endpoint.name),
+            None => unreachable(&target.endpoint, &e),
+        })?;
     Ok(Box::new(stream))
 }
 
 fn is_local(host: &str) -> bool {
     host.starts_with('/')
         || host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// What the user has to know about a connection that anybody on the way can read.
+fn unencrypted(endpoint: &Endpoint) -> Option<&'static str> {
+    // Behind a tunnel, `host` is seen from the SSH server.
+    let near = is_local(&endpoint.address.0)
+        && (endpoint.tunnel.is_none() || !endpoint.address.0.starts_with('/'));
+    let warning = match endpoint.tunnel {
+        Some(_) => {
+            "the server doesn't use TLS on this port, so the way from the SSH server to it is \
+             not encrypted"
+        }
+        None => "the server doesn't use TLS on this port, so this connection is not encrypted",
+    };
+    (!near).then_some(warning)
 }
 
 /// Redis has no way to ask for TLS on a port, so `prefer` sends a `ping` in the clear, which
 /// tells nothing, and looks whether the answer is one of Redis.
 async fn stream(target: &Target) -> Result<(Box<dyn Stream>, Option<&'static str>), Error> {
-    let socket = target.endpoint.address.0.starts_with('/');
+    let socket = target.endpoint.is_socket();
     match target.tls {
         TlsMode::Disable => Ok((transport(&target.endpoint).await?, None)),
         _ if socket && target.tls == TlsMode::Prefer => {
@@ -205,10 +249,7 @@ async fn stream(target: &Target) -> Result<(Box<dyn Stream>, Option<&'static str
                     Err(protocol_refused(&message))
                 }
                 Ok(Ok(Head::Status(_) | Head::Error(_))) => {
-                    let warning = (!is_local(&target.endpoint.address.0)).then_some(
-                        "the server doesn't use TLS on this port, so this connection is not \
-                         encrypted",
-                    );
+                    let warning = unencrypted(&target.endpoint);
                     Ok((plain.into_inner(), warning))
                 }
                 _ => Ok((encrypted(target).await?, None)),
@@ -329,18 +370,42 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_profile_with_a_tunnel_never_leads_to_a_direct_connection() {
+    fn tunneled(host: &str) -> Profile {
         let mut profile = Profile::new(DatabaseKind::Redis);
-        profile.host = Some("localhost".to_owned());
+        profile.host = Some(host.to_owned());
         profile.ssh = Some(SshTunnel {
             host: "jump".to_owned(),
             port: None,
             user: None,
         });
+        profile
+    }
+
+    #[test]
+    fn a_profile_with_ssh_and_no_tunnel_never_leads_to_a_direct_connection() {
         for purpose in [Purpose::User, Purpose::Agent] {
-            let error = target(&profile, purpose).err().unwrap();
-            assert_eq!(error.kind, ErrorKind::Profile);
+            let error = target(&tunneled("localhost"), purpose).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::Internal);
+        }
+    }
+
+    #[test]
+    fn a_tunnel_is_an_open_network_and_not_a_socket_of_this_computer() {
+        for (host, warned) in [
+            ("db.example.com", true),
+            ("10.0.0.7", true),
+            // A name of the far side that looks like a path.
+            ("/run/redis.sock", true),
+            ("localhost", false),
+            ("::ffff:127.0.0.1", false),
+        ] {
+            let mut profile = tunneled(host);
+            profile.tunnel_socket = Some("/tmp/tunnel".into());
+            let endpoint = target(&profile, Purpose::User).unwrap().endpoint;
+            assert!(!endpoint.is_socket(), "{host}");
+            let warning = unencrypted(&endpoint);
+            assert_eq!(warning.is_some(), warned, "{host}");
+            assert!(warning.is_none_or(|text| text.contains("from the SSH server")));
         }
     }
 }

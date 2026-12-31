@@ -6,7 +6,7 @@ mod common;
 use std::{path::PathBuf, time::Duration};
 
 use common::{Proxy, Tls, connect, fail, port, profile, refusal, run, unique_name, user, value};
-use querent_core::{ErrorKind, Login, Profile, Purpose, Secret, TlsMode};
+use querent_core::{ErrorKind, Login, Profile, Purpose, Secret, SshTunnel, TlsMode};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
@@ -177,6 +177,54 @@ async fn a_host_that_begins_with_a_slash_is_a_unix_socket() {
     };
     let mut session = connect(&profile, Purpose::User).await;
     assert_eq!(value(&mut *session, "select 1").await, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn through_a_tunnel_certificates_are_still_checked_against_the_host() {
+    let folder = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let socket = folder.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(("127.0.0.1", port())).await.unwrap();
+                copy_bidirectional(&mut client, &mut server).await
+            });
+        }
+    });
+    let trusted = Some(certificate(&folder, "ca.pem").await);
+    let through = |host| Profile {
+        // Nothing answers there, so whatever works went through the tunnel.
+        port: Some(1),
+        ssh: Some(SshTunnel {
+            host: "jump.example.com".to_owned(),
+            port: None,
+            user: None,
+        }),
+        tunnel_socket: Some(socket.clone()),
+        ..with_tls(host, TlsMode::VerifyFull, trusted.clone())
+    };
+    let mut session = connect(&through("localhost"), Purpose::User).await;
+    assert_eq!(value(&mut *session, IS_ENCRYPTED).await, "t");
+    // This opens a second connection.
+    let canceler = session.canceler();
+    let (error, ()) = tokio::join!(fail(&mut *session, "select pg_sleep(20)"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        canceler.cancel().await.unwrap();
+    });
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+
+    // Only the machine at the end of the tunnel would know this name.
+    let error = refusal(&through("db.internal.invalid"), Purpose::User).await;
+    assert_eq!(error.kind, ErrorKind::Tls, "{error}");
+
+    let forgotten = Profile {
+        tunnel_socket: None,
+        ..through("localhost")
+    };
+    let error = refusal(&forgotten, Purpose::User).await;
+    assert_eq!(error.kind, ErrorKind::Internal, "{error}");
 }
 
 #[tokio::test(start_paused = true)]
