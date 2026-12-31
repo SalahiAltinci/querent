@@ -305,6 +305,7 @@ impl Engine {
                 .take_open(connection, entry, open, profile, purpose)
                 .await?;
             let answer = in_time(database.session.catalog()).await?;
+            let answer = answer.map_err(Error::while_connected);
             if !put_back(open, database, answer.is_err()) {
                 return answer;
             }
@@ -336,6 +337,7 @@ impl Engine {
                     .take_open(&connection, &entry, &mut open, &profile, purpose)
                     .await?;
                 let answer = in_time(database.session.definition(&object)).await?;
+                let answer = answer.map_err(Error::while_connected);
                 if !put_back(&mut open, database, answer.is_err()) {
                     break answer;
                 }
