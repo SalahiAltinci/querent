@@ -1,9 +1,9 @@
-//! The rules for agents and for production databases. Every request passes through here. Task
-//! 5 completes this module: it recognizes agents by their process and tests the rules.
+//! The rules for agents and for production databases. Every request passes through here. How an
+//! agent is recognized is in `caller.rs`.
 
 use std::time::Duration;
 
-use querent_core::{AgentAccess, Profile, Purpose};
+use querent_core::{AgentAccess, Error, ErrorKind, Profile, Purpose};
 use querent_protocol::{
     ClientKind, Method, RpcError, code,
     methods::{
@@ -11,6 +11,12 @@ use querent_protocol::{
         Status,
     },
 };
+
+use querent_sql::StatementClass;
+use serde_json::Value;
+use tokio::time::{Instant, sleep_until};
+
+use crate::{caller::Sign, signins::MAX_SESSIONS};
 
 /// What a client counts as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +45,9 @@ impl Role {
 
 /// Decides once, when the client introduces itself. `claimed` is `None` for a client that asks
 /// for something without introducing itself.
-pub fn role(claimed: Option<ClientKind>, _process: Option<i32>) -> Role {
+pub fn role(claimed: Option<ClientKind>, sign: Option<&Sign>) -> Role {
     match claimed {
+        _ if sign.is_some() => Role::Agent,
         Some(ClientKind::Agent) => Role::Agent,
         Some(ClientKind::Editor | ClientKind::Cli) | None => Role::User,
     }
@@ -105,6 +112,27 @@ pub fn hide_name(role: Role, name: &str, locked: bool, error: RpcError) -> RpcEr
     }
 }
 
+/// Files take time to decrypt, which would tell a hidden connection from a missing one. So the
+/// answer comes after a multiple of this time.
+const STEP: Duration = Duration::from_millis(100);
+
+pub async fn hide_time(role: Role, started: Instant) {
+    if role == Role::Agent {
+        let steps = started.elapsed().as_nanos() / STEP.as_nanos() + 1;
+        sleep_until(started + STEP * u32::try_from(steps).unwrap_or(1)).await;
+    }
+}
+
+pub fn too_many() -> RpcError {
+    RpcError::new(
+        code::REFUSED,
+        format!(
+            "agents have {MAX_SESSIONS} sessions already, which is the limit for all of them \
+             together. Try again when one has ended"
+        ),
+    )
+}
+
 pub fn locked() -> RpcError {
     RpcError::new(
         code::LOCKED,
@@ -120,8 +148,25 @@ pub fn check_run(
     sql: &str,
     confirmed: bool,
 ) -> Result<(), RpcError> {
-    // The sessions of agents can't write, so there is nothing to confirm.
-    if role == Role::Agent || !rules.production || confirmed {
+    if !rules.production {
+        return Ok(());
+    }
+    if role == Role::Agent {
+        // Their sessions can't write, but a rollback doesn't undo everything.
+        return if querent_sql::classify(sql, rules.kind) == StatementClass::Read {
+            Ok(())
+        } else {
+            Err(RpcError::new(
+                code::REFUSED,
+                format!(
+                    "`{connection}` is a production database, where agents may only run \
+                     statements that certainly change nothing. Querent isn't certain about this \
+                     one. A plain `select` works best"
+                ),
+            ))
+        };
+    }
+    if confirmed {
         return Ok(());
     }
     if querent_sql::classify(sql, rules.kind).may_write() {
@@ -141,9 +186,61 @@ pub fn time_limit(role: Role) -> Option<Duration> {
     }
 }
 
-/// The last look at an error before it goes to a client. Errors from connecting can contain
-/// hosts and users, which are not for agents. Task 5 decides what to keep.
-pub fn censor(_role: Role, error: RpcError) -> RpcError {
+/// What an agent learns when there is no connection to the database. The drivers name hosts,
+/// users and files in these errors, which are not for agents.
+pub fn connecting_failed(connection: &str, profile: &Profile, error: &Error) -> Error {
+    let message = match error.kind {
+        ErrorKind::Unreachable => "the database server can't be reached",
+        ErrorKind::Authentication if profile.agent_login.is_some() => {
+            "the database refused the user or password that the connection has for agents"
+        }
+        ErrorKind::Authentication => "the database refused the user or password",
+        ErrorKind::Tls => "there is no safe connection to the database server (TLS)",
+        ErrorKind::NoDatabase => "the server doesn't have the database of this connection",
+        ErrorKind::Timeout => "the database server took too long to answer",
+        ErrorKind::Unsupported => "this version of Querent can't use this connection",
+        ErrorKind::Profile
+            if profile
+                .agent_login
+                .as_ref()
+                .is_some_and(|login| login.password.is_none()) =>
+        {
+            "the login for agents of this connection has no password"
+        }
+        ErrorKind::Profile => "something in the settings of this connection is wrong",
+        _ => "connecting to the database failed",
+    };
+    Error {
+        code: error.code.clone(),
+        ..Error::new(error.kind, message)
+    }
+    .hint(format!(
+        "Trying again won't help soon. The user can see more with `querent connection test \
+         {connection}` and correct it with `querent connection edit {connection}`."
+    ))
+}
+
+/// Tells somebody who may be a person why they get less than they expect.
+pub fn explain(mut error: RpcError, sign: &Sign) -> RpcError {
+    let database = error.database_error();
+    let is_about_agents = match (error.code, &database) {
+        (code::REFUSED | code::NOT_FOUND, _) => true,
+        (code::DATABASE, Some(error)) => {
+            // The second is what PostgreSQL says about a write.
+            matches!(error.kind, ErrorKind::Profile | ErrorKind::ReadOnly)
+                || error.code.as_deref() == Some("25006")
+        }
+        _ => false,
+    };
+    if is_about_agents {
+        let reason = format!(" (Querent takes this program for an AI agent: {sign})");
+        error.message += &reason;
+        if let Some(Value::String(message)) =
+            error.data.as_mut().and_then(|data| data.get_mut("message"))
+        {
+            *message += &reason;
+        }
+    }
     error
 }
 
@@ -187,10 +284,39 @@ mod tests {
 
     #[test]
     fn agents_cannot_unlock_stop_or_send_something_unknown() {
-        for method in ["querent/unlock", "querent/shutdown", "querent/attach", "x"] {
+        for method in [
+            "querent/unlock",
+            "querent/shutdown",
+            "querent/attach",
+            "textDocument/didOpen",
+            "x",
+        ] {
             assert!(check_method(Role::Agent, method).is_err(), "{method}");
             assert!(check_method(Role::User, method).is_ok(), "{method}");
         }
+    }
+
+    #[test]
+    fn whoever_shows_the_sign_of_an_agent_is_one_whatever_they_say() {
+        let kinds = [ClientKind::Editor, ClientKind::Cli, ClientKind::Agent];
+        for claimed in kinds.map(Some).into_iter().chain([None]) {
+            assert_eq!(role(claimed, Some(&Sign::Orphan)), Role::Agent);
+        }
+        assert_eq!(role(Some(ClientKind::Agent), None), Role::Agent);
+        assert_eq!(role(Some(ClientKind::Editor), None), Role::User);
+    }
+
+    #[test]
+    fn a_person_who_is_taken_for_an_agent_learns_why() {
+        let explained = |error| explain(error, &Sign::Orphan).message;
+        let ending = "open a new terminal and try it there.)";
+        assert!(explained(no_such_connection("x")).ends_with(ending));
+        let write = Error::new(ErrorKind::Statement, "cannot execute DELETE").code("25006");
+        let write = explain(write.into(), &Sign::Orphan);
+        assert!(write.message.ends_with(ending));
+        assert!(write.database_error().unwrap().message.ends_with(ending));
+        let typo = Error::new(ErrorKind::Statement, "no such table").code("42P01");
+        assert_eq!(explained(typo.into()), "no such table");
     }
 
     #[test]

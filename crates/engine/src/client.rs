@@ -13,6 +13,7 @@ use std::{
 };
 
 use futures_util::FutureExt;
+use querent_core::Purpose;
 use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, RequestId,
     Response, RpcError, VERSION, code, encode,
@@ -34,13 +35,14 @@ use tokio::{
         Mutex as AsyncMutex,
         mpsc::{self, error::TrySendError},
     },
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
 use crate::{
     Engine,
+    caller::{self, Sign},
     catalogs::Change,
     host::{Host, rules},
     internal,
@@ -139,6 +141,8 @@ struct NotReading;
 struct Client {
     engine: Arc<Engine>,
     process: Option<i32>,
+    /// Why it counts as an agent, whatever it says.
+    sign: Option<Sign>,
     output: mpsc::Sender<Outgoing>,
     room: Room,
     /// Held while an answer is written whose size nobody knows before, so that there is only
@@ -157,13 +161,29 @@ struct Client {
 struct Hello {
     host: Host,
     language: Language,
+    claimed: ClientKind,
+}
+
+/// Looks at the program behind a client. Not longer than somebody would wait who starts Neovim.
+async fn recognize(engine: &Engine, process: Option<i32>) -> Option<Sign> {
+    const PATIENCE: Duration = Duration::from_secs(3);
+    if engine.trust_clients {
+        return None;
+    }
+    let look = tokio::task::spawn_blocking(move || caller::sign_of(process));
+    match timeout(PATIENCE, look).await {
+        Ok(Ok(sign)) => sign,
+        Ok(Err(_)) | Err(_) => Some(Sign::Unknown),
+    }
 }
 
 /// Returns when the client has gone and everything it had is cleaned up or about to be.
 pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>) {
     engine.clients.fetch_add(1, Ordering::Relaxed);
     let number = engine.next_id();
-    info!(client = number, process, "client connected");
+    // Before anything is read, because a program can become another one while it waits.
+    let sign = recognize(&engine, process).await;
+    info!(client = number, process, ?sign, "client connected");
     let (input, mut socket) = stream.into_split();
     let (output, mut queue) = mpsc::channel::<Outgoing>(QUEUE);
     let running = Arc::<Mutex<Running>>::default();
@@ -189,6 +209,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         gone,
         engine: Arc::clone(&engine),
         process,
+        sign,
         output,
         tasks: TaskTracker::new(),
         hello: OnceLock::new(),
@@ -295,7 +316,9 @@ impl Client {
                 }
             }
             _ => {
-                if let Some(hello) = self.hello.get() {
+                if let Some(hello) = self.hello.get()
+                    && policy::check_method(hello.host.role, method).is_ok()
+                {
                     // A mistake in there should cost an answer, not the user's transactions.
                     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                         hello.language.notification(method, params);
@@ -379,7 +402,7 @@ impl Client {
         }
         let role = match self.hello.get() {
             Some(hello) => hello.host.role,
-            None if method == Shutdown::NAME => policy::role(None, self.process),
+            None if method == Shutdown::NAME => policy::role(None, self.sign.as_ref()),
             None => {
                 return Err(RpcError::new(
                     code::INVALID_REQUEST,
@@ -437,7 +460,20 @@ impl Client {
                     params.confirmed,
                 )?;
                 let limits = limits(role, &session.rules, &params);
-                let answer = session.run(params, limits, cancel.clone(), self.room.clone());
+                // For the user it has to be in the queue before the next message is read.
+                let room = self.room.clone();
+                let cancel = cancel.clone();
+                let answer = if role == Role::User {
+                    session.run(params, limits, cancel, room).boxed()
+                } else {
+                    async move {
+                        match client.check_again(role, params.session, &session).await {
+                            Ok(()) => session.run(params, limits, cancel, room).await,
+                            Err(error) => (Err(error), None),
+                        }
+                    }
+                    .boxed()
+                };
                 Box::pin(async move {
                     let (result, room) = answer.await;
                     let answer = result.and_then(|mut result| {
@@ -455,11 +491,17 @@ impl Client {
             }
             Rows::NAME => {
                 let params = read::<Rows>(params)?;
-                let result = lock(&self.sessions)
-                    .values()
-                    .find_map(|session| session.results().get(params.result))
+                let (id, session, result) = lock(&self.sessions)
+                    .iter()
+                    .find_map(|(id, session)| {
+                        let result = session.results().get(params.result)?;
+                        Some((*id, Arc::clone(session), result))
+                    })
                     .ok_or_else(|| no_result(params.result))?;
                 Box::pin(async move {
+                    if let Err(error) = client.check_again(role, id, &session).await {
+                        return Err(error).into();
+                    }
                     let page = result.page(params.offset, params.limit);
                     let room = client.room.take(page.size).await;
                     let answer = raw(&page).and_then(|json| {
@@ -554,7 +596,7 @@ impl Client {
                 ),
             ));
         }
-        let role = policy::role(Some(options.client), self.process);
+        let role = policy::role(Some(options.client), self.sign.as_ref());
         let host = Host {
             engine: Arc::clone(&self.engine),
             role,
@@ -564,7 +606,15 @@ impl Client {
         };
         let shared = Arc::clone(&self.engine.language);
         let (language, capabilities) = Language::new(host.clone(), shared, params);
-        if self.hello.set(Hello { host, language }).is_err() {
+        if self
+            .hello
+            .set(Hello {
+                host,
+                language,
+                claimed: options.client,
+            })
+            .is_err()
+        {
             return Err(RpcError::new(
                 code::INVALID_REQUEST,
                 "`initialize` was already sent",
@@ -588,10 +638,39 @@ impl Client {
             clients: engine.clients.load(Ordering::Relaxed),
             sessions: engine.sessions.load(Ordering::Relaxed),
             locked: engine.with_store(|store| store.is_locked()).await?,
+            agent: match (&self.sign, self.hello.get().map(|hello| hello.claimed)) {
+                (Some(sign), _) => Some(sign.to_string()),
+                (None, Some(ClientKind::Agent)) => Some("it says so itself.".to_owned()),
+                (None, _) => None,
+            },
         })
     }
 
+    /// An agent keeps a session only as long as nobody has changed the connection, so that the
+    /// user can take away a permission at once.
+    async fn check_again(&self, role: Role, id: u64, session: &Session) -> Result<(), RpcError> {
+        if role == Role::User {
+            return Ok(());
+        }
+        let name = &session.connection;
+        let profile = self.engine.profile(role, name, Need::Rows).await;
+        let checked = profile.and_then(|profile| {
+            if self.engine.catalogs.version(&profile) == session.version {
+                return Ok(());
+            }
+            Err(RpcError::new(
+                code::NOT_FOUND,
+                format!("the user has changed `{name}`, so this session has ended. Open a new one"),
+            ))
+        });
+        if checked.is_err() {
+            lock(&self.sessions).remove(&id);
+        }
+        checked
+    }
+
     async fn connections(&self, role: Role) -> Result<ConnectionsResult, RpcError> {
+        let started = Instant::now();
         let (locked, profiles) = self
             .engine
             .with_store(|store| {
@@ -619,6 +698,7 @@ impl Client {
                     Some(ConnectionInfo {
                         name,
                         rules: Some(rules(&profile)),
+                        agent_login: profile.agent_login.is_some(),
                         problem: None,
                     })
                 }
@@ -627,10 +707,13 @@ impl Client {
                 (Role::User, Err(error)) => Some(ConnectionInfo {
                     name,
                     rules: None,
+                    agent_login: false,
                     problem: (error != querent_core::StoreError::Locked).then(|| error.to_string()),
                 }),
             })
             .collect();
+        // How long it takes would tell how many there are that an agent may not see.
+        policy::hide_time(role, started).await;
         Ok(ConnectionsResult {
             locked,
             connections,
@@ -639,20 +722,32 @@ impl Client {
 
     async fn open(&self, role: Role, connection: String) -> Result<OpenResult, RpcError> {
         let profile = self.engine.profile(role, &connection, Need::Rows).await?;
-        let database = self.engine.connect(&profile, role.purpose()).await?;
-        let catalogs = &self.engine.catalogs;
-        catalogs.mark_reachable(&connection, role.purpose());
-        let session = self.engine.next_id();
-        let rules = rules(&profile);
-        let started = Session::start(&self.engine, session, connection, rules, database);
+        let engine = &self.engine;
+        let place = match role {
+            Role::User => None,
+            Role::Agent => Some(engine.sign_ins.session().ok_or_else(policy::too_many)?),
+        };
+        let database = engine
+            .sign_in(&connection, &profile, role.purpose())
+            .await?;
+        engine.catalogs.mark_reachable(&connection, role.purpose());
+        if role == Role::User && profile.agent_login.is_none() {
+            engine.sign_ins.forget(&connection);
+            engine.catalogs.mark_reachable(&connection, Purpose::Agent);
+        }
+        let session = engine.next_id();
+        let known = (rules(&profile), engine.catalogs.version(&profile));
+        let started = Session::start(engine, session, connection, known, database, place);
         lock(&self.sessions).insert(session, Arc::new(started));
         Ok(OpenResult { session })
     }
 
     fn message(&self, id: Option<RequestId>, reply: Reply) -> Outgoing {
-        let answer = reply.answer.map_err(|error| match self.hello.get() {
-            Some(hello) => policy::censor(hello.host.role, error),
-            None => error,
+        let believed = self.hello.get().map(|hello| hello.claimed) == Some(ClientKind::Agent);
+        let answer = reply.answer.map_err(|error| match &self.sign {
+            // Somebody who says so knows it already.
+            Some(sign) if !believed => policy::explain(error, sign),
+            _ => error,
         });
         let frame = encode(&Response::new(id.clone(), answer)).unwrap_or_else(|_| {
             let error = internal("the answer is over the limit of 64 MB. Ask for less at once");

@@ -80,6 +80,9 @@ pub struct StatusResult {
     pub sessions: usize,
     /// The SSH key still needs its passphrase.
     pub locked: bool,
+    /// Why the client that asks counts as an agent, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +106,9 @@ pub struct ConnectionInfo {
     /// `None` while the connection file can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<ConnectionRules>,
+    /// Agents sign in as somebody else than the user.
+    #[serde(default)]
+    pub agent_login: bool,
     /// Why the file can't be read, unless the key is just locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,

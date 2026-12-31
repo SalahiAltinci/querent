@@ -30,7 +30,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a failure answers further requests. Completion asks with every key that is typed.
 const KEEP_FAILURE: Duration = Duration::from_secs(10);
 /// The same after a wrong password. Many servers lock an account after a few of them.
-const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
+pub const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
 
 /// Something that makes a client's idea of the databases outdated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub enum Change {
 /// Tells whether a profile has been edited, because then it can mean another database or have
 /// the right password at last. A hash with a random key, so that no password is kept.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Version(u64);
+pub struct Version(u64);
 
 pub struct Catalogs {
     /// What agents see can differ, because they may sign in as another user.
@@ -179,7 +179,7 @@ impl Catalogs {
         self.entry(connection, purpose).cached().failure = None;
     }
 
-    fn version(&self, profile: &Profile) -> Version {
+    pub fn version(&self, profile: &Profile) -> Version {
         let login = profile.agent_login.as_ref();
         let agent = login.and_then(|login| login.password.as_ref());
         let passwords = [profile.password.as_ref(), agent].map(|secret| secret.map(Secret::expose));
@@ -222,7 +222,7 @@ impl Engine {
         // begun, which the next request would start again.
         let load = tokio::spawn(async move {
             let started = Instant::now();
-            let load = engine.load(&entry, &mut open, &profile, purpose);
+            let load = engine.load(&connection, &entry, &mut open, &profile, purpose);
             let loaded = AssertUnwindSafe(load).catch_unwind().await;
             let loaded = loaded.unwrap_or_else(|_| {
                 Err(Error::new(
@@ -277,14 +277,17 @@ impl Engine {
     }
 
     async fn load(
-        &self,
+        self: &Arc<Self>,
+        connection: &str,
         entry: &Entry,
         open: &mut Option<Open>,
         profile: &Profile,
         purpose: Purpose,
     ) -> Result<Catalog, Error> {
         loop {
-            let mut database = self.take_open(entry, open, profile, purpose).await?;
+            let mut database = self
+                .take_open(connection, entry, open, profile, purpose)
+                .await?;
             let answer = in_time(database.session.catalog()).await?;
             if !put_back(open, database, answer.is_err()) {
                 return answer;
@@ -309,11 +312,12 @@ impl Engine {
             return Err(error.into());
         }
         let engine = Arc::clone(self);
+        let connection = connection.to_owned();
         // On its own, so that the session survives when the client loses patience.
         let load = tokio::spawn(async move {
             let sql = loop {
                 let mut database = engine
-                    .take_open(&entry, &mut open, &profile, purpose)
+                    .take_open(&connection, &entry, &mut open, &profile, purpose)
                     .await?;
                 let answer = in_time(database.session.definition(&object)).await?;
                 if !put_back(&mut open, database, answer.is_err()) {
@@ -332,7 +336,8 @@ impl Engine {
     /// The session that is still open, or a new one. It leaves its place while it is used, so
     /// that a panic or a timeout drops it.
     async fn take_open(
-        &self,
+        self: &Arc<Self>,
+        connection: &str,
         entry: &Entry,
         open: &mut Option<Open>,
         profile: &Profile,
@@ -346,7 +351,7 @@ impl Engine {
             });
         }
         let started = Instant::now();
-        let connected = self.connect(profile, purpose).await;
+        let connected = self.sign_in(connection, profile, purpose).await;
         entry.cached().failure = connected
             .as_ref()
             .err()

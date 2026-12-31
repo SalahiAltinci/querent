@@ -1,0 +1,269 @@
+//! What an agent tries at the socket, and what it gets.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{sync::atomic::Ordering, time::Duration};
+
+use common::{Recorder, TestEngine, TestStore, open, rpc, run, usual_store};
+use querent_core::{
+    AgentAccess, ErrorKind, Login, Profile, Secret,
+    catalog::{ObjectKind, ObjectPath},
+    demo,
+};
+use querent_protocol::{Client, ClientKind, RpcError, code, methods::*};
+use tokio::time::{Instant, sleep};
+
+const LONG: Duration = Duration::from_secs(60);
+
+/// A connection to the database that the recorder watches.
+fn watched(agents: AgentAccess) -> Profile {
+    Profile {
+        agents,
+        ..usual_store().profiles["other"].clone()
+    }
+}
+
+fn engine_with(profile: Profile) -> TestEngine {
+    let store = TestStore::new([("shop", profile)]);
+    TestEngine::with(store, Recorder::default(), LONG)
+}
+
+async fn catalog(client: &Client, connection: &str, refresh: bool) -> Result<(), RpcError> {
+    let params = CatalogParams {
+        connection: connection.to_owned(),
+        refresh,
+    };
+    let answer = client.request::<GetCatalog>(params).unwrap().await;
+    answer.map(|_| ()).map_err(|error| rpc::<()>(Err(error)))
+}
+
+fn count(engine: &TestEngine, event: &str) -> usize {
+    let events = engine.recorder.events();
+    events.iter().filter(|found| *found == event).count()
+}
+
+fn kind(error: &RpcError) -> ErrorKind {
+    error.database_error().unwrap().kind
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_way_lets_an_agent_try_a_wrong_password_twice() {
+    let engine = engine_with(watched(AgentAccess::Rows));
+    engine.recorder.refuses.store(true, Ordering::SeqCst);
+    let agent = engine.client(ClientKind::Agent).await;
+    let start = |connection: &str| {
+        let connection = connection.to_owned();
+        agent.request::<Open>(OpenParams { connection }).unwrap()
+    };
+    // It leaves before the answer is there.
+    let first = start("shop");
+    engine.recorder.wait_for("refuse").await;
+    first.cancel();
+    assert_eq!(rpc(first.await).code, code::CANCELLED);
+    // All at once, and as another client.
+    let waiting: Vec<_> = (0..5).map(|_| start("shop")).collect();
+    for answer in waiting {
+        assert_eq!(kind(&rpc(answer.await)), ErrorKind::Authentication);
+    }
+    let other = engine.client(ClientKind::Agent).await;
+    rpc(open(&other, "shop").await);
+    // The other requests that sign in.
+    for refresh in [false, true, true] {
+        let error = catalog(&agent, "shop", refresh).await.unwrap_err();
+        assert_eq!(kind(&error), ErrorKind::Authentication);
+    }
+    let object = ObjectPath::new(ObjectKind::Relation, "shop", "orders");
+    let connection = "shop".to_owned();
+    let params = DefinitionParams { connection, object };
+    rpc(agent.request::<Definition>(params).unwrap().await);
+    assert_eq!(count(&engine, "refuse"), 1);
+
+    // The user has corrected the password in the database, and it is the one that agents use.
+    engine.recorder.refuses.store(false, Ordering::SeqCst);
+    rpc(open(&agent, "shop").await);
+    let user = engine.client(ClientKind::Cli).await;
+    open(&user, "shop").await.unwrap();
+    open(&agent, "shop").await.unwrap();
+    catalog(&agent, "shop", false).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_password_of_the_user_says_nothing_about_the_one_for_agents() {
+    let login = |password: &str| Profile {
+        agent_login: Some(Login {
+            user: "agent".to_owned(),
+            password: Some(Secret::new(password.to_owned())),
+        }),
+        ..watched(AgentAccess::Rows)
+    };
+    let engine = engine_with(login("wrong"));
+    engine.recorder.refuses.store(true, Ordering::SeqCst);
+    let agent = engine.client(ClientKind::Agent).await;
+    let error = rpc(open(&agent, "shop").await);
+    assert!(error.message.contains("for agents"), "{error}");
+    engine.recorder.refuses.store(false, Ordering::SeqCst);
+    let user = engine.client(ClientKind::Cli).await;
+    open(&user, "shop").await.unwrap();
+    assert_eq!(
+        kind(&rpc(open(&agent, "shop").await)),
+        ErrorKind::Authentication
+    );
+    engine.store.change("shop", Some(login("right")));
+    open(&agent, "shop").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_that_is_taken_away_ends_the_sessions_of_agents() {
+    for change in [
+        Some(watched(AgentAccess::Schema)),
+        Some(watched(AgentAccess::None)),
+        Some(Profile {
+            host: Some("other.example.com".to_owned()),
+            ..watched(AgentAccess::Rows)
+        }),
+        None,
+    ] {
+        let engine = engine_with(watched(AgentAccess::Rows));
+        let agent = engine.client(ClientKind::Agent).await;
+        let user = engine.client(ClientKind::Cli).await;
+        let kept = open(&user, "shop").await.unwrap();
+        let read = open(&agent, "shop").await.unwrap();
+        let sessions = [read, open(&agent, "shop").await.unwrap()];
+        let result = run(&agent, read, "select rows(300)").await.unwrap();
+        let rows = RowsParams {
+            result: result.result.unwrap(),
+            offset: 0,
+            limit: 300,
+        };
+        agent.request::<Rows>(rows).unwrap().await.unwrap();
+
+        engine.store.change("shop", change);
+        rpc(agent.request::<Rows>(rows).unwrap().await);
+        for session in sessions {
+            let error = rpc(run(&agent, session, "select 1").await);
+            assert!([code::REFUSED, code::NOT_FOUND].contains(&error.code));
+            assert!(!error.message.contains("example.com"), "{error}");
+        }
+        assert_eq!(count(&engine, "run select 1"), 0);
+        // The user may have a transaction open.
+        run(&user, kept, "select 1").await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_share_a_small_number_of_sessions() {
+    let engine = engine_with(watched(AgentAccess::Rows));
+    let agents = [
+        engine.client(ClientKind::Agent).await,
+        engine.client(ClientKind::Agent).await,
+    ];
+    let mut sessions = Vec::new();
+    for number in 0..10 {
+        sessions.push(open(&agents[number % 2], "shop").await.unwrap());
+    }
+    for agent in &agents {
+        let error = rpc(open(agent, "shop").await);
+        assert_eq!(error.code, code::REFUSED);
+        assert!(error.message.contains("10 sessions"), "{error}");
+    }
+    // The user doesn't notice.
+    let user = engine.client(ClientKind::Cli).await;
+    open(&user, "shop").await.unwrap();
+    let session = sessions[0];
+    let close = agents[0].request::<Close>(CloseParams { session }).unwrap();
+    close.await.unwrap();
+    open(&agents[1], "shop").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_learns_no_host_when_connecting_fails() {
+    let engine = engine_with(Profile {
+        database: Some("unreachable".to_owned()),
+        ..watched(AgentAccess::Rows)
+    });
+    let user = engine.client(ClientKind::Cli).await;
+    let agent = engine.client(ClientKind::Agent).await;
+    let error = rpc(open(&user, "shop").await);
+    assert!(error.message.contains("db.example.com"), "{error}");
+    let errors = [
+        rpc(open(&agent, "shop").await),
+        catalog(&agent, "shop", false).await.unwrap_err(),
+        catalog(&agent, "shop", true).await.unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(kind(&error), ErrorKind::Unreachable);
+        let text = format!("{error:?}");
+        assert!(!text.contains("example.com"), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_of_an_answer_does_not_tell_whether_a_name_exists() {
+    let engine = engine_with(watched(AgentAccess::None));
+    let agent = engine.client(ClientKind::Agent).await;
+    for name in ["shop", "missing", "../wrong"] {
+        let started = Instant::now();
+        rpc(open(&agent, name).await);
+        catalog(&agent, name, false).await.unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(200), "{name}");
+    }
+    let started = Instant::now();
+    let list = agent.request::<Connections>(Empty {}).unwrap();
+    assert_eq!(list.await.unwrap().connections, []);
+    assert!(started.elapsed() >= Duration::from_millis(100));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_confirm_a_write_on_production() {
+    let engine = engine_with(Profile {
+        production: true,
+        ..watched(AgentAccess::Rows)
+    });
+    let agent = engine.client(ClientKind::Agent).await;
+    let session = open(&agent, "shop").await.unwrap();
+    for confirmed in [false, true] {
+        let params = RunParams {
+            confirmed,
+            ..RunParams::new(session, "delete from orders")
+        };
+        let error = rpc(agent.request::<Run>(params).unwrap().await);
+        assert_eq!(error.code, code::REFUSED);
+    }
+    assert_eq!(count(&engine, "run delete from orders"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_stop_the_engine_or_open_the_key() {
+    let engine = TestEngine::start();
+    let agent = engine.client(ClientKind::Agent).await;
+    let passphrase = Secret::new(common::PASSPHRASE.to_owned());
+    let unlock = agent.request::<Unlock>(UnlockParams { passphrase });
+    let stop = agent.request::<Shutdown>(Empty {});
+    assert_eq!(rpc(unlock.unwrap().await).code, code::REFUSED);
+    assert_eq!(rpc(stop.unwrap().await).code, code::REFUSED);
+    sleep(Duration::from_millis(50)).await;
+    let status = agent.request::<Status>(Empty {}).unwrap().await.unwrap();
+    assert!(status.agent.is_some());
+    let user = engine.client(ClientKind::Editor).await;
+    let status = user.request::<Status>(Empty {}).unwrap().await.unwrap();
+    assert_eq!(status.agent, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_sees_whether_it_has_a_login_of_its_own() {
+    let own = Profile {
+        agent_login: Some(Login {
+            user: "agent".to_owned(),
+            password: None,
+        }),
+        ..demo::profile()
+    };
+    let store = TestStore::new([("own", own), ("shared", demo::profile())]);
+    let engine = TestEngine::with(store, Recorder::default(), LONG);
+    let agent = engine.client(ClientKind::Agent).await;
+    let list = agent.request::<Connections>(Empty {}).unwrap();
+    let found = list.await.unwrap().connections;
+    let logins: Vec<bool> = found.iter().map(|found| found.agent_login).collect();
+    assert_eq!(logins, [true, false]);
+}

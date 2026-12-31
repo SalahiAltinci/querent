@@ -1,6 +1,8 @@
 //! The real program: starting the engine, sharing it, and what it prints.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -26,7 +28,7 @@ impl Home {
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_querent"));
+        let mut command = Command::new(common::person());
         command
             .args(arguments)
             .env("QUERENT_DEMO", "1")

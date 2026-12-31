@@ -6,7 +6,7 @@ use querent_protocol::{
 };
 
 use crate::{
-    Failure,
+    Failure, caller,
     client::{self, block_on},
     terminal::{self, out},
 };
@@ -14,7 +14,11 @@ use crate::{
 pub fn status() -> Result<(), Failure> {
     block_on(async {
         let connector = Connector::from_environment()?.only_running();
-        let client = connector.connect(ClientKind::Cli).await?;
+        let kind = match caller::sign() {
+            None => ClientKind::Cli,
+            Some(_) => ClientKind::Agent,
+        };
+        let client = connector.connect(kind).await?;
         let status = client.request::<Status>(Empty {})?.await?;
         out!("version   {}", status.version)?;
         out!("process   {}", status.pid)?;
@@ -27,11 +31,17 @@ pub fn status() -> Result<(), Failure> {
             "SSH key   {}",
             if status.locked { "locked" } else { "open" }
         )?;
+        // The engine and this program can come to different results, and either is enough.
+        let own = caller::sign().map(ToString::to_string);
+        if let Some(reason) = own.or(status.agent) {
+            out!("caller    an AI agent: {}", terminal::printable(&reason))?;
+        }
         Ok(())
     })?
 }
 
 pub fn stop() -> Result<(), Failure> {
+    caller::refuse_agents("stop")?;
     block_on(async {
         let connector = Connector::from_environment()?.only_running();
         let stream = match connector.open().await {
@@ -52,6 +62,7 @@ pub fn stop() -> Result<(), Failure> {
 }
 
 pub fn unlock() -> Result<(), Failure> {
+    caller::refuse_agents("unlock")?;
     block_on(async {
         let client = client::connect().await?;
         if !client.request::<Status>(Empty {})?.await?.locked {

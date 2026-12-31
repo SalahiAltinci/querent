@@ -36,6 +36,8 @@ pub const PASSPHRASE: &str = "phrase-hunter3";
 /// Fixed profiles behind a passphrase.
 pub struct TestStore {
     pub profiles: BTreeMap<String, Profile>,
+    /// What the user has changed since the engine started. `None` for a removed connection.
+    pub changes: Mutex<BTreeMap<String, Option<Profile>>>,
     pub locked: AtomicBool,
     /// Like a file with a mistake. Fails to load once the key is open.
     pub damaged: Option<&'static str>,
@@ -49,9 +51,15 @@ impl TestStore {
         let profiles = profiles.into_iter();
         Self {
             profiles: profiles.map(|(name, p)| (name.to_owned(), p)).collect(),
+            changes: Mutex::default(),
             locked: AtomicBool::new(false),
             damaged: None,
         }
+    }
+
+    pub fn change(&self, name: &str, profile: Option<Profile>) {
+        let mut changes = self.changes.lock().unwrap();
+        changes.insert(name.to_owned(), profile);
     }
 }
 
@@ -62,7 +70,12 @@ impl ProfileStore for TestStore {
     }
 
     fn load(&self, name: &str) -> Result<Profile, StoreError> {
-        match self.profiles.get(name) {
+        let changes = self.changes.lock().unwrap();
+        let profile = match changes.get(name) {
+            Some(changed) => changed.as_ref(),
+            None => self.profiles.get(name),
+        };
+        match profile {
             _ if self.damaged == Some(name) && !self.is_locked() => {
                 Err(StoreError::Other(DAMAGE.to_owned()))
             }
@@ -243,6 +256,7 @@ impl Session for Recorded {
 pub struct TestEngine {
     pub folder: TempDir,
     pub recorder: Arc<Recorder>,
+    pub store: Arc<TestStore>,
     pub task: JoinHandle<Result<Outcome, StartError>>,
 }
 
@@ -269,19 +283,22 @@ impl TestEngine {
     pub fn with_log(store: TestStore, recorder: Recorder, idle_exit: Duration, log: bool) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let recorder = Arc::new(recorder);
+        let store = Arc::new(store);
         let options = Options {
             state_dir: folder.path().to_owned(),
-            store: Arc::new(store),
+            store: Arc::clone(&store) as Arc<dyn ProfileStore>,
             drivers: vec![
                 Arc::new(DemoDriver),
                 Arc::clone(&recorder) as Arc<dyn Driver>,
             ],
             idle_exit,
             log,
+            trust_clients: true,
         };
         Self {
             folder,
             recorder,
+            store,
             task: tokio::spawn(querent_engine::run(options)),
         }
     }

@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "querent_cli"
+
+# With a name of its own, because cargo can't document two things under the same name.
+[[bin]]
+name = "querent"
+path = "src/main.rs"
+
 [dependencies]
 clap.workspace = true
 libc.workspace = true

@@ -8,8 +8,29 @@ use std::{
         fd::{FromRawFd, OwnedFd},
         unix::process::CommandExt,
     },
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    sync::OnceLock,
 };
+
+/// The program that takes its caller for a person, also when an agent runs the tests. Builds it,
+/// because `cargo test --test` doesn't, and an old one would test old code.
+pub fn person() -> &'static str {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    let program = PROGRAM.get_or_init(|| {
+        let folder = Path::new(env!("CARGO_BIN_EXE_querent")).parent().unwrap();
+        let mut build = Command::new(env!("CARGO"));
+        build
+            .args(["build", "--quiet", "--locked", "--example", "person"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        if folder.ends_with("release") {
+            build.arg("--release");
+        }
+        assert!(build.status().unwrap().success());
+        folder.join("examples/person")
+    });
+    program.to_str().unwrap()
+}
 
 pub const CTRL_C: &[u8] = b"\x03";
 

@@ -15,7 +15,7 @@ pub struct Args {
     idle_exit: u64,
 }
 
-pub fn run(args: Args) -> Result<(), Failure> {
+pub fn run(args: Args, trust_clients: bool) -> Result<(), Failure> {
     let state_dir = paths::state_dir()?;
     let vault = Vault::new(paths::config_dir()?, paths::ssh_key()?);
     let demo = std::env::var("QUERENT_DEMO").ok();
@@ -25,6 +25,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
         drivers: drivers::all(),
         idle_exit: Duration::from_secs(args.idle_exit),
         log: true,
+        trust_clients,
     };
     if block_on(querent_engine::run(options))?? == Outcome::AlreadyRunning {
         // Not an error: whoever starts an engine wants one to run.

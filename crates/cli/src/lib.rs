@@ -1,5 +1,6 @@
 //! The `querent` program. Each subcommand has a module of its own.
 
+mod caller;
 mod client;
 mod connection;
 mod control;
@@ -48,9 +49,11 @@ enum Command {
 /// Any error is a text for the user by the time it gets here.
 type Failure = Box<dyn std::error::Error>;
 
-fn main() -> ExitCode {
+/// `trust_clients` turns off the rules for agents, which only the tests may do.
+pub fn main(trust_clients: bool) -> ExitCode {
+    caller::look(trust_clients);
     let command = Arguments::parse().command;
-    let result = prepare(&command).and_then(|()| run_command(command));
+    let result = prepare(&command).and_then(|()| run_command(command, trust_clients));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -73,7 +76,7 @@ fn prepare(command: &Command) -> Result<(), Failure> {
     }
 }
 
-fn run_command(command: Command) -> Result<(), Failure> {
+fn run_command(command: Command, trust_clients: bool) -> Result<(), Failure> {
     match command {
         Command::Run(args) => run::run(args),
         Command::Connection(args) => connection::run(args),
@@ -82,6 +85,6 @@ fn run_command(command: Command) -> Result<(), Failure> {
         Command::Stop => control::stop(),
         Command::Lsp => lsp::run(),
         Command::Mcp(args) => mcp::run(args),
-        Command::Engine(args) => engine::run(args),
+        Command::Engine(args) => engine::run(args, trust_clients),
     }
 }

@@ -22,7 +22,7 @@ use querent_protocol::{
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
 
 use crate::{
-    Failure,
+    Failure, caller,
     client::{self, block_on},
     hidden::Hidden,
     run::describe,
@@ -93,6 +93,20 @@ enum Command {
 }
 
 pub fn run(args: Args) -> Result<(), Failure> {
+    // These work on the files, where no rule holds back an agent. The others ask the engine.
+    let own_work = match args.command {
+        Command::List | Command::Test { .. } => None,
+        Command::Add { .. } => Some("add"),
+        Command::Edit { .. } => Some("edit"),
+        Command::Show { .. } => Some("show"),
+        Command::Rename { .. } => Some("rename"),
+        Command::Remove { .. } => Some("remove"),
+        Command::Share { .. } => Some("share"),
+        Command::Unshare { .. } => Some("unshare"),
+    };
+    if let Some(name) = own_work {
+        caller::refuse_agents(&format!("connection {name}"))?;
+    }
     let vault = Vault::new(paths::config_dir()?, paths::ssh_key()?);
     match args.command {
         Command::List => list(),
@@ -124,6 +138,7 @@ fn list() -> Result<(), Failure> {
         name,
         rules,
         problem,
+        ..
     } in answer.connections
     {
         let mut row = [

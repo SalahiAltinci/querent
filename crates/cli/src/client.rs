@@ -7,7 +7,11 @@ use querent_protocol::{
     methods::UnlockParams,
 };
 
-use crate::{Failure, hidden::Hidden, terminal};
+use crate::{
+    Failure, caller,
+    hidden::Hidden,
+    terminal::{self, note},
+};
 
 pub const ASK_PASSPHRASE: &str = "Passphrase of the SSH key: ";
 
@@ -25,7 +29,14 @@ pub fn block_on<F: Future>(work: F) -> std::io::Result<F::Output> {
 /// Connects to the engine, and starts it if there is none.
 pub async fn connect() -> Result<Client, Failure> {
     let connector = Connector::from_environment()?;
-    Ok(connector.connect(ClientKind::Cli).await?)
+    let kind = match caller::sign() {
+        None => ClientKind::Cli,
+        Some(sign) => {
+            note!("Querent takes this program for an AI agent: {sign}");
+            ClientKind::Agent
+        }
+    };
+    Ok(connector.connect(kind).await?)
 }
 
 /// Sends a request that may need a connection file. If the SSH key is locked, asks for its
@@ -49,6 +60,7 @@ where
     let mut result = client.request::<M>(params.clone())?.await;
     if let Err(ClientError::Rpc(error)) = &result
         && error.code == code::LOCKED
+        && caller::sign().is_none()
         && terminal::can_ask_secret()
     {
         unlock(client).await?;

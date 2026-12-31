@@ -21,7 +21,7 @@ use querent_protocol::{
 use querent_sql::StatementClass;
 use serde_json::json;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -29,7 +29,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::{
-    Engine, policy,
+    Engine,
+    catalogs::Version,
+    policy,
     results::{Collector, FIRST_ROWS, Results},
     room::{Room, Taken},
 };
@@ -49,6 +51,8 @@ pub struct Session {
     pub connection: String,
     /// As they were when the session was opened.
     pub rules: ConnectionRules,
+    /// Of the profile, also from that moment.
+    pub version: Version,
     jobs: mpsc::UnboundedSender<Job>,
     results: Arc<Mutex<Results>>,
 }
@@ -73,6 +77,8 @@ struct Worker {
     connection: String,
     rules: ConnectionRules,
     results: Arc<Mutex<Results>>,
+    /// The place among the sessions of agents, until the connection to the database is closed.
+    _place: Option<OwnedSemaphorePermit>,
 }
 
 impl Session {
@@ -81,8 +87,9 @@ impl Session {
         engine: &Arc<Engine>,
         session: u64,
         connection: String,
-        rules: ConnectionRules,
+        (rules, version): (ConnectionRules, Version),
         database: Box<dyn Database>,
+        place: Option<OwnedSemaphorePermit>,
     ) -> Self {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let results = Arc::<Mutex<Results>>::default();
@@ -93,11 +100,13 @@ impl Session {
             connection: connection.clone(),
             rules,
             results: Arc::clone(&results),
+            _place: place,
         };
         engine.workers.spawn(worker.work(database, receiver));
         Self {
             connection,
             rules,
+            version,
             jobs,
             results,
         }

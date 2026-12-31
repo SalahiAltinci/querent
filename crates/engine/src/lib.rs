@@ -1,15 +1,18 @@
 //! The engine: the one process that holds connections and passwords. Editors, agents and the
 //! shell are clients of its socket. See "Engine lifecycle" and "Protocol" in `docs/design.md`.
 
+pub mod caller;
 mod catalogs;
 mod client;
 mod host;
 mod language;
 mod log;
 mod policy;
+mod process;
 mod results;
 mod room;
 mod session;
+mod signins;
 mod startup;
 
 use std::{
@@ -37,6 +40,7 @@ use tracing::{info, warn};
 use self::{
     catalogs::Catalogs,
     policy::{Need, Role},
+    signins::SignIns,
     startup::Listening,
 };
 
@@ -62,6 +66,9 @@ pub struct Options {
     /// Send what this process logs to a file in the state folder, and nothing about a crash to
     /// the terminal but its place. This is for the whole process.
     pub log: bool,
+    /// Believe clients who say that they aren't an agent, without looking at their process. Only
+    /// for tests, which an agent may run. No setting of the `querent` program leads here.
+    pub trust_clients: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +84,8 @@ struct Engine {
     store: Arc<dyn ProfileStore>,
     drivers: Vec<Arc<dyn Driver>>,
     catalogs: Catalogs,
+    sign_ins: SignIns,
+    trust_clients: bool,
     language: Arc<language::Shared>,
     started: Instant,
     clients: AtomicUsize,
@@ -105,6 +114,8 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
         store: options.store,
         drivers: options.drivers,
         catalogs: Catalogs::default(),
+        sign_ins: SignIns::default(),
+        trust_clients: options.trust_clients,
         language: Arc::default(),
         started: Instant::now(),
         clients: AtomicUsize::new(0),
@@ -196,6 +207,7 @@ impl Engine {
 
     /// Reads a profile for a client that needs it for this.
     async fn profile(&self, role: Role, name: &str, need: Need) -> Result<Profile, RpcError> {
+        let started = Instant::now();
         let owned = name.to_owned();
         let (loaded, locked) = self
             .with_store(move |store| {
@@ -207,13 +219,17 @@ impl Engine {
                 (loaded, store.is_locked())
             })
             .await?;
-        loaded
+        let profile = loaded
             .map_err(|error| store_error(error, name))
             .and_then(|profile| {
                 policy::check_connection(role, name, &profile, need)?;
                 Ok(profile)
             })
-            .map_err(|error| policy::hide_name(role, name, locked, error))
+            .map_err(|error| policy::hide_name(role, name, locked, error));
+        if profile.is_err() {
+            policy::hide_time(role, started).await;
+        }
+        profile
     }
 
     /// Runs something slow with the store, without holding up anybody else.
@@ -227,6 +243,7 @@ impl Engine {
             .map_err(|_| internal("reading the connection files failed"))
     }
 
+    /// Only for [`Engine::sign_in`].
     async fn connect(
         &self,
         profile: &Profile,
