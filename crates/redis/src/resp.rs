@@ -65,45 +65,89 @@ async fn line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<String, Error>
 }
 
 /// The next value. Attributes and messages that the server pushes by itself are skipped.
-pub async fn head(reader: &mut (impl AsyncBufRead + Unpin + Send)) -> Result<Head, Error> {
-    loop {
-        let line = line(reader).await?;
-        let mut rest = line.chars();
-        let Some(mark) = rest.next() else {
-            return Err(protocol("an empty line"));
-        };
-        let rest = rest.as_str();
-        let length = || {
-            rest.parse::<i64>()
-                .map_err(|_| protocol("a length that is no number"))
-        };
-        let size = |length: i64| usize::try_from(length).map_err(|_| protocol("a length below -1"));
-        return Ok(match mark {
-            '+' => Head::Status(rest.to_owned()),
-            '-' => Head::Error(rest.to_owned()),
-            ':' => Head::Integer(length()?),
-            ',' | '(' => Head::Number(rest.to_owned()),
-            '#' => Head::Number((rest == "t").to_string()),
-            '_' => Head::Null,
-            '$' | '*' if rest == "-1" => Head::Null,
-            '$' => Head::Text(size(length()?)?),
-            '=' => Head::Verbatim(size(length()?)?),
-            '!' => Head::BlobError(size(length()?)?),
-            '*' | '~' => Head::Array(size(length()?)?),
-            '%' => Head::Map(size(length()?)?),
-            '|' => {
-                let count = size(length()?)?.saturating_mul(2);
-                skip(reader, count).await?;
-                continue;
-            }
-            '>' => {
-                let count = size(length()?)?;
-                skip(reader, count).await?;
-                continue;
-            }
-            _ => return Err(protocol("a line with an unknown first character")),
-        });
+pub async fn head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Head, Error> {
+    Ok(pass(reader, 0).await?.unwrap_or(Head::Null))
+}
+
+/// Reads this many values and forgets them.
+pub async fn skip(reader: &mut (impl AsyncBufRead + Unpin), count: usize) -> Result<(), Error> {
+    if count > 0 {
+        pass(reader, count).await?;
     }
+    Ok(())
+}
+
+/// Forgets `left` values, or with `left` of 0 returns the first line of the next one. It counts
+/// what is still to be forgotten instead of calling itself: a server decides how deep lists,
+/// attributes and messages are nested, and the stack has an end.
+async fn pass(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    mut left: usize,
+) -> Result<Option<Head>, Error> {
+    let skipping = left > 0;
+    loop {
+        let head = match first_line(reader).await? {
+            Line::Value(head) => head,
+            // What it holds comes before the value that it belongs to.
+            Line::Extra(values) => {
+                left = left.saturating_add(values);
+                continue;
+            }
+        };
+        if left == 0 {
+            return Ok(Some(head));
+        }
+        left -= 1;
+        match head {
+            Head::Text(length) | Head::Verbatim(length) | Head::BlobError(length) => {
+                text(reader, length, 0).await?;
+            }
+            Head::Array(more) => left = left.saturating_add(more),
+            Head::Map(more) => left = left.saturating_add(more.saturating_mul(2)),
+            _ => {}
+        }
+        if skipping && left == 0 {
+            return Ok(None);
+        }
+    }
+}
+
+enum Line {
+    Value(Head),
+    /// An attribute or a pushed message, which holds this many values.
+    Extra(usize),
+}
+
+async fn first_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Line, Error> {
+    let line = line(reader).await?;
+    let mut rest = line.chars();
+    let Some(mark) = rest.next() else {
+        return Err(protocol("an empty line"));
+    };
+    let rest = rest.as_str();
+    let length = || {
+        rest.parse::<i64>()
+            .map_err(|_| protocol("a length that is no number"))
+    };
+    let size = |length: i64| usize::try_from(length).map_err(|_| protocol("a length below -1"));
+    Ok(Line::Value(match mark {
+        '+' => Head::Status(rest.to_owned()),
+        '-' => Head::Error(rest.to_owned()),
+        ':' => Head::Integer(length()?),
+        ',' | '(' => Head::Number(rest.to_owned()),
+        '#' => Head::Number((rest == "t").to_string()),
+        '_' => Head::Null,
+        '$' | '*' if rest == "-1" => Head::Null,
+        '$' => Head::Text(size(length()?)?),
+        '=' => Head::Verbatim(size(length()?)?),
+        '!' => Head::BlobError(size(length()?)?),
+        '*' | '~' => Head::Array(size(length()?)?),
+        '%' => Head::Map(size(length()?)?),
+        // Pairs.
+        '|' => return Ok(Line::Extra(size(length()?)?.saturating_mul(2))),
+        '>' => return Ok(Line::Extra(size(length()?)?)),
+        _ => return Err(protocol("a line with an unknown first character")),
+    }))
 }
 
 /// The bytes of a string whose head has been read, keeping at most `keep` of them.
@@ -137,33 +181,6 @@ pub async fn text(
         bytes,
         characters: total,
     })
-}
-
-/// Reads this many values and forgets them.
-pub async fn skip(
-    reader: &mut (impl AsyncBufRead + Unpin + Send),
-    count: usize,
-) -> Result<(), Error> {
-    let mut left = count;
-    while left > 0 {
-        left -= 1;
-        match head_without_extras(reader).await? {
-            Head::Text(length) | Head::Verbatim(length) | Head::BlobError(length) => {
-                text(reader, length, 0).await?;
-            }
-            Head::Array(more) => left = left.saturating_add(more),
-            Head::Map(more) => left = left.saturating_add(more.saturating_mul(2)),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// For [`skip`], which [`head`] calls for what it leaves out.
-fn head_without_extras<'a, R: AsyncBufRead + Unpin + Send>(
-    reader: &'a mut R,
-) -> std::pin::Pin<Box<dyn Future<Output = Result<Head, Error>> + Send + 'a>> {
-    Box::pin(head(reader))
 }
 
 /// A whole value, as far as the budget reaches.
@@ -206,6 +223,21 @@ pub struct Budget {
     pub values: usize,
 }
 
+/// What is kept of a line even when the budget is used up: enough for `OK`, `QUEUED` and the
+/// code of an error. Times the number of values it is still a limit on the whole.
+const SHORT: usize = 128;
+
+impl Budget {
+    /// A line of the server counts like a string, or millions of long ones would fill the
+    /// memory.
+    fn line(&mut self, mut line: String) -> String {
+        line.truncate(line.floor_char_boundary(self.bytes.max(SHORT)));
+        line.shrink_to_fit();
+        self.bytes = self.bytes.saturating_sub(line.len());
+        line
+    }
+}
+
 /// Reads the value that begins with `head`.
 pub fn value<'a, R: AsyncBufRead + Unpin + Send>(
     reader: &'a mut R,
@@ -219,10 +251,10 @@ pub fn value<'a, R: AsyncBufRead + Unpin + Send>(
         }
         budget.values = budget.values.saturating_sub(1);
         Ok(match head {
-            Head::Status(text) => Value::Status(text),
-            Head::Error(text) => Value::Error(text),
+            Head::Status(text) => Value::Status(budget.line(text)),
+            Head::Error(text) => Value::Error(budget.line(text)),
             Head::Integer(number) => Value::Integer(number),
-            Head::Number(number) => Value::Number(number),
+            Head::Number(number) => Value::Number(budget.line(number)),
             Head::Null => Value::Null,
             Head::Text(length) => {
                 let text = text(reader, length, budget.bytes).await?;
@@ -239,7 +271,8 @@ pub fn value<'a, R: AsyncBufRead + Unpin + Send>(
             }
             Head::BlobError(length) => {
                 let text = text(reader, length, LINE).await?;
-                Value::Error(String::from_utf8_lossy(&text.bytes).into_owned())
+                let message = String::from_utf8_lossy(&text.bytes).into_owned();
+                Value::Error(budget.line(message))
             }
             Head::Array(count) => {
                 let mut items = Vec::new();
@@ -354,6 +387,39 @@ mod tests {
         assert_eq!((first.bytes.len(), first.characters), (3, 3));
         assert_eq!(items[2], Value::More);
         assert_eq!(items.len(), 3);
+    }
+
+    /// A server can nest these as it likes, which must not use the stack.
+    #[tokio::test]
+    async fn attributes_in_attributes_use_no_stack() {
+        for (open, close) in [("|1\r\n", ":1\r\n:1\r\n"), (">1\r\n", ":1\r\n")] {
+            // The stack of a test thread holds only a few thousand calls of an `async fn`.
+            let deep = 200_000;
+            let mut bytes = open.repeat(deep);
+            bytes.push_str(&close.repeat(deep));
+            bytes.push_str("+OK\r\n");
+            let found = read(bytes.as_bytes(), all()).await.unwrap();
+            assert_eq!(found, Value::Status("OK".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn long_lines_count_against_the_budget() {
+        let bytes = format!(
+            "*3\r\n+{long}\r\n-{long}\r\n+OK\r\n",
+            long = "x".repeat(5000)
+        );
+        let found = read(bytes.as_bytes(), all()).await.unwrap();
+        let Value::Array(items) = found else { panic!() };
+        let kept: usize = items
+            .iter()
+            .map(|item| match item {
+                Value::Status(text) | Value::Error(text) => text.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(kept <= 1000 + SHORT + 2, "{kept}");
+        assert_eq!(items[2], Value::Status("OK".into()));
     }
 
     #[tokio::test]
