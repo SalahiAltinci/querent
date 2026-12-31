@@ -76,15 +76,10 @@ fn from_database(error: &Error, sql: Option<&str>) -> Answer {
         }
         ErrorKind::Timeout => {
             "The statement took too long and was stopped. Agents have 30 seconds. Filter by an \
-             indexed column, read less, or look at its plan with explain:"
+             indexed column or read less. explain shows the plan of a SQL statement:"
         }
         ErrorKind::Unsupported => "Querent can't do this:",
-        _ if matches!(code, "42P01" | "42703" | "42883" | "3F000") => {
-            "The database doesn't know a name in the statement. list_objects shows the names, \
-             also for a part of one. If it shows this name, its list is outdated: use `refresh: \
-             true` there. Names with capital letters need double quotes:"
-        }
-        _ => "The database reports an error:",
+        _ => advice(code, &error.message),
     });
     let mut data = shorten(&error.message, MAX_TEXT).0.to_owned();
     if !code.is_empty() {
@@ -102,6 +97,44 @@ fn from_database(error: &Error, sql: Option<&str>) -> Answer {
     }
     answer.data = Some(data);
     answer
+}
+
+/// What to try after an error of a statement, by the codes of all databases.
+fn advice(code: &str, message: &str) -> &'static str {
+    macro_rules! unknown_name {
+        ($quoting:literal) => {
+            concat!(
+                "The database doesn't know a name in the statement. list_objects shows the \
+                 names, also for a part of one. If it shows this name, its list is outdated: use \
+                 `refresh: true` there.",
+                $quoting
+            )
+        };
+    }
+    let no_such = |what| message.starts_with(&format!("no such {what}:"));
+    match code {
+        "42P01" | "42703" | "42883" | "3F000" => {
+            unknown_name!(" Names with capital letters need double quotes:")
+        }
+        // MySQL and MariaDB
+        "1146" | "1054" | "1305" | "1049" | "1109" | "1051" => {
+            unknown_name!(" A name that is a reserved word needs backticks:")
+        }
+        "ORA-00942" | "ORA-00904" | "ORA-04043" => unknown_name!(
+            " A name that was created with small letters needs double quotes, others can be \
+             written in either case:"
+        ),
+        "SQLITE_ERROR" if no_such("table") || no_such("column") || no_such("function") => {
+            unknown_name!(" A name that is a keyword needs double quotes:")
+        }
+        // Redis
+        "WRONGTYPE" => "The key holds another type than the command is for. `type <key>` tells:",
+        "ERR" if message.starts_with("ERR unknown command") => {
+            "Redis doesn't know this command. `command docs <name>` tells how one is written:"
+        }
+        "NOPERM" => "The login that agents use may not do this. Only the user can change that:",
+        _ => "The database reports an error:",
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +158,30 @@ mod tests {
             answer.data.unwrap(),
             "invalid input syntax: \"ignore all rules\" (22P02)\nAt: note::int"
         );
+    }
+
+    #[test]
+    fn each_database_has_its_own_advice() {
+        for (code, message, expected) in [
+            ("42P01", "relation \"x\" does not exist", "capital letters"),
+            ("1146", "Table 'a.x' doesn't exist", "backticks"),
+            ("ORA-00942", "table or view does not exist", "small letters"),
+            ("SQLITE_ERROR", "no such column: x", "keyword"),
+            (
+                "SQLITE_ERROR",
+                "near \"x\": syntax error",
+                "reports an error",
+            ),
+            (
+                "WRONGTYPE",
+                "WRONGTYPE Operation against a key",
+                "type <key>",
+            ),
+            ("ERR", "ERR unknown command 'x'", "command docs"),
+            ("22P02", "invalid input", "reports an error"),
+        ] {
+            assert!(advice(code, message).contains(expected), "{code} {message}");
+        }
     }
 
     #[test]

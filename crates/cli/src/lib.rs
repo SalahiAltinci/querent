@@ -6,6 +6,7 @@ mod connection;
 mod control;
 mod drivers;
 mod engine;
+mod explain;
 mod hidden;
 mod interrupt;
 mod lsp;
@@ -31,6 +32,8 @@ struct Arguments {
 enum Command {
     /// Run one statement and print its result
     Run(run::Args),
+    /// Show how the database would run a statement
+    Explain(explain::Args),
     /// Manage the connections
     Connection(connection::Args),
     /// Open the SSH key, so that the engine can read the connection files
@@ -73,6 +76,7 @@ pub fn main(trust_clients: bool) -> ExitCode {
 fn run_command(command: Command, trust_clients: bool) -> Result<(), Failure> {
     match command {
         Command::Run(args) => run::run(args),
+        Command::Explain(args) => explain::run(args),
         Command::Connection(args) => connection::run(args),
         Command::Unlock => control::unlock(),
         Command::Status => control::status(),

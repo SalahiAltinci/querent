@@ -95,7 +95,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
 
 /// Runs the statement. The first Ctrl-C cancels it in the database, so that the answer tells
 /// what became of it. The next one doesn't wait for that.
-async fn execute(client: &Client, params: RunParams) -> Result<RunResult, ClientError> {
+pub(crate) async fn execute(client: &Client, params: RunParams) -> Result<RunResult, ClientError> {
     // Without a handler Ctrl-C ends this program, and then the engine cancels the statement.
     let caught = Caught::new().ok();
     let mut answer = client.request::<Run>(params)?;
@@ -158,7 +158,7 @@ fn count(rows: u64) -> String {
     }
 }
 
-fn print_notices(notices: &[Notice]) {
+pub(crate) fn print_notices(notices: &[Notice]) {
     if notices.is_empty() {
         return;
     }
@@ -244,7 +244,11 @@ fn error_text(error: &Error, sql: &str) -> String {
     text
 }
 
-fn write_table(output: &mut impl Write, columns: &[Column], rows: &[Row]) -> io::Result<()> {
+pub(crate) fn write_table(
+    output: &mut impl Write,
+    columns: &[Column],
+    rows: &[Row],
+) -> io::Result<()> {
     let names: Vec<String> = columns
         .iter()
         .map(|column| printable(&column.name))
@@ -306,7 +310,11 @@ fn table_cell(cell: &Cell) -> String {
     short + "…"
 }
 
-fn write_tabs(output: &mut impl Write, columns: &[Column], rows: &[Row]) -> io::Result<()> {
+pub(crate) fn write_tabs(
+    output: &mut impl Write,
+    columns: &[Column],
+    rows: &[Row],
+) -> io::Result<()> {
     let names: Vec<String> = columns
         .iter()
         .map(|column| tab_text(&column.name))

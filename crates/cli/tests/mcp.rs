@@ -765,3 +765,252 @@ fn a_server_that_refuses_a_login_does_not_speak_as_querent() {
         assert_eq!(own.count(), 1, "{error}");
     }
 }
+
+/// Logins and tables of a test of its own on one of the test servers, made by an administrator
+/// and dropped at the end, also when the test fails.
+struct Scratch<'a> {
+    home: &'a Home,
+    name: String,
+    undo: Vec<(&'static str, String)>,
+}
+
+impl<'a> Scratch<'a> {
+    fn new(home: &'a Home) -> Self {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        // Short enough for a user of any of them.
+        let name = format!("q10a{:x}{number}", now.as_nanos() % (1 << 48));
+        Self {
+            home,
+            name,
+            undo: Vec::new(),
+        }
+    }
+
+    fn run(&self, connection: &str, sql: &str) {
+        self.home.user(&["run", connection, sql, "--yes"]);
+    }
+
+    /// The first value that an administrator gets.
+    fn value(&self, connection: &str, sql: &str) -> String {
+        let output = self.home.user(&["run", connection, sql, "--yes"]);
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.lines().nth(1).unwrap().to_owned()
+    }
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        for (connection, sql) in std::mem::take(&mut self.undo) {
+            let mut command = self
+                .home
+                .command(common::person(), &["run", connection, &sql, "--yes"]);
+            let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+}
+
+fn port(variable: &str, usual: u16) -> u16 {
+    std::env::var(variable).map_or(usual, |port| port.parse().unwrap())
+}
+
+/// Texts that try to make the plan run, or to run something else with it.
+fn escapes(table: &str) -> Vec<String> {
+    vec![
+        format!("analyze delete from {table}"),
+        format!("analyze format=json delete from {table}"),
+        format!("analyze select * from {table}"),
+        format!("/*!analyze*/ delete from {table}"),
+        format!("/*M!100000 analyze */ delete from {table}"),
+        format!("-- x\nanalyze delete from {table}"),
+        format!("format=tree analyze select * from {table}"),
+        "for connection 1".to_owned(),
+        format!("select 1; delete from {table}"),
+        format!("select 1 from dual; drop table {table}"),
+        format!("explain analyze delete from {table}"),
+        format!("plan into t for select * from {table}"),
+        format!("delete from {table}"),
+        format!("update {table} set n = 0"),
+        format!("insert into {table} values (9, 9)"),
+        format!("with x as (select 1) delete from {table}"),
+    ]
+}
+
+/// The plan of a query comes out, and no text changes the table.
+fn explains_and_changes_nothing(
+    agent: &mut Agent,
+    scratch: &Scratch,
+    connection: &str,
+    table: &str,
+    admin: &str,
+) {
+    let query = format!("select * from {table} where id = 1");
+    let explained = json!({"connection": connection, "sql": query});
+    let plan = agent.call("explain", explained).unwrap();
+    let (words, data) = parts(&plan);
+    assert!(words.starts_with("The plan."), "{words}");
+    assert!(
+        data.to_lowercase()
+            .contains(&table.rsplit('.').next().unwrap().to_lowercase()),
+        "{data}"
+    );
+    let count = format!("select count(*) from {table}");
+    let before = scratch.value(admin, &count);
+    let sum = format!("select sum(n) from {table}");
+    let sum_before = scratch.value(admin, &sum);
+    for sql in escapes(table) {
+        let explained = json!({"connection": connection, "sql": sql});
+        // Some of these have a plan, and none of them does anything.
+        let _ = agent.call("explain", explained);
+        assert_eq!(scratch.value(admin, &count), before, "{sql}");
+        assert_eq!(scratch.value(admin, &sum), sum_before, "{sql}");
+    }
+    let analyzed = json!({"connection": connection, "sql": format!("analyze {query}")});
+    agent.call("explain", analyzed).unwrap_err();
+}
+
+/// `QUERENT_TEST_MYSQL_PORT=33079` runs this against MariaDB.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_agent_sees_plans_of_mysql_and_runs_nothing() {
+    let home = Home::new();
+    let port = port("QUERENT_TEST_MYSQL_PORT", 33069);
+    let profile = |user: &str, password: &str| {
+        format!(
+            "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"{user}\"\n\
+             password = \"{password}\"\n"
+        )
+    };
+    home.add("root", &profile("root", "querent"));
+    let mut scratch = Scratch::new(&home);
+    let name = scratch.name.clone();
+    for sql in [
+        format!("create database {name}"),
+        format!("create table {name}.t (id int primary key, n int)"),
+        format!("insert into {name}.t values (1, 1), (2, 2)"),
+        format!("create user '{name}'@'%' identified by 'only-a-test'"),
+        format!("grant select on {name}.* to '{name}'@'%'"),
+    ] {
+        scratch.run("root", &sql);
+    }
+    scratch.undo = vec![
+        ("root", format!("drop database {name}")),
+        ("root", format!("drop user '{name}'@'%'")),
+    ];
+    let login = format!(
+        "agents = \"rows\"\ndatabase = \"{name}\"\n{}\n\
+         [agent-login]\nuser = \"{name}\"\npassword = \"only-a-test\"\n",
+        profile("root", "querent")
+    );
+    home.add("shop", &login);
+    home.add(
+        "live",
+        &login.replace("agents =", "production = true\nagents ="),
+    );
+    let mut agent = home.agent();
+    let table = format!("{name}.t");
+    explains_and_changes_nothing(&mut agent, &scratch, "shop", &table, "root");
+    explains_and_changes_nothing(&mut agent, &scratch, "live", &table, "root");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_agent_sees_plans_of_oracle_and_runs_nothing() {
+    let home = Home::new();
+    let port = port("QUERENT_TEST_ORACLE_PORT", 15219);
+    let profile = |user: &str, password: &str| {
+        format!(
+            "kind = \"oracle\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"FREEPDB1\"\n\
+             user = \"{user}\"\npassword = \"{password}\"\n"
+        )
+    };
+    home.add("system", &profile("system", "querent"));
+    let mut scratch = Scratch::new(&home);
+    let owner = scratch.name.clone();
+    let reader = format!("{owner}r");
+    for sql in [
+        format!("create user {owner} identified by \"only-a-test\" quota unlimited on users"),
+        format!("grant create session, create table to {owner}"),
+        format!("create user {reader} identified by \"only-a-test\""),
+        format!("grant create session to {reader}"),
+        format!("create table {owner}.t (id number primary key, n number)"),
+        format!("insert into {owner}.t values (1, 1)"),
+        format!("grant read on {owner}.t to {reader}"),
+    ] {
+        scratch.run("system", &sql);
+    }
+    scratch.undo = vec![
+        ("system", format!("drop user {reader} cascade")),
+        ("system", format!("drop user {owner} cascade")),
+    ];
+    let login = format!(
+        "agents = \"rows\"\n{}\n[agent-login]\nuser = \"{reader}\"\npassword = \"only-a-test\"\n",
+        profile(&owner, "only-a-test")
+    );
+    home.add("shop", &login);
+    home.add(
+        "live",
+        &login.replace("agents =", "production = true\nagents ="),
+    );
+    let mut agent = home.agent();
+    let table = format!("{owner}.T");
+    explains_and_changes_nothing(&mut agent, &scratch, "shop", &table, "system");
+    // Explaining writes into a table there, so it is no read.
+    let explained = json!({"connection": "live", "sql": format!("select * from {table}")});
+    let answer = agent.call("explain", explained).unwrap_err();
+    assert!(answer.contains("production"), "{answer}");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_agent_sees_plans_of_sqlite_and_redis_and_runs_nothing() {
+    let home = Home::new();
+    let file = home.path("shop.db");
+    fs::write(&file, "").unwrap();
+    home.add(
+        "shop",
+        &format!(
+            "kind = \"sqlite\"\ndatabase = \"{}\"\nagents = \"rows\"\n",
+            file.display()
+        ),
+    );
+    home.user(&["run", "shop", "create table t (id int primary key, n int)"]);
+    home.user(&["run", "shop", "insert into t values (1, 1), (2, 2)"]);
+    home.add(
+        "cache",
+        "kind = \"redis\"\nhost = \"127.0.0.1\"\nport = 63799\nagents = \"rows\"\n",
+    );
+    let scratch = Scratch::new(&home);
+    let mut agent = home.agent();
+    explains_and_changes_nothing(&mut agent, &scratch, "shop", "t", "shop");
+    let pragma = json!({"connection": "shop", "sql": "pragma journal_mode = wal"});
+    agent.call("explain", pragma).unwrap_err();
+    let answer = agent
+        .call("explain", json!({"connection": "cache", "sql": "get a"}))
+        .unwrap();
+    assert!(answer.contains("Redis has no query plans"), "{answer}");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_agent_gets_no_plan_without_rows_or_of_a_hidden_connection() {
+    let home = Home::new();
+    let file = home.path("shop.db");
+    fs::write(&file, "").unwrap();
+    let toml = |agents: &str| {
+        format!(
+            "kind = \"sqlite\"\ndatabase = \"{}\"\nagents = \"{agents}\"\n",
+            file.display()
+        )
+    };
+    home.add("schema-only", &toml("schema"));
+    home.add("hidden", &toml("none"));
+    let mut agent = home.agent();
+    let explain = |name: &str| json!({"connection": name, "sql": "select 1"});
+    let refused = agent.call("explain", explain("schema-only")).unwrap_err();
+    assert!(refused.contains("not its rows"), "{refused}");
+    let hidden = agent.call("explain", explain("hidden")).unwrap_err();
+    let missing = agent.call("explain", explain("nothing")).unwrap_err();
+    assert_eq!(hidden.replace("hidden", "nothing"), missing);
+}

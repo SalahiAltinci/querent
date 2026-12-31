@@ -1675,6 +1675,7 @@ dependencies = [
  "querent-postgres",
  "querent-protocol",
  "querent-redis",
+ "querent-sql",
  "querent-sqlite",
  "querent-vault",
  "roxmltree",

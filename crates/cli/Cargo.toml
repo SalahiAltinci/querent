@@ -25,6 +25,7 @@ querent-mysql.workspace = true
 querent-oracle.workspace = true
 querent-postgres.workspace = true
 querent-redis.workspace = true
+querent-sql.workspace = true
 querent-sqlite.workspace = true
 querent-protocol.workspace = true
 querent-vault.workspace = true
