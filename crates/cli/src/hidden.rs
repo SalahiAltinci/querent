@@ -37,6 +37,16 @@ static HIDDEN: AtomicPtr<Modes> = AtomicPtr::new(ptr::null_mut());
 
 impl Hidden {
     pub fn new() -> io::Result<Self> {
+        Self::with(true)
+    }
+
+    /// For a line editor: Ctrl-C arrives as a key, so that the editor can say what it leaves
+    /// undone. Signals that others send still show the terminal again and end the program.
+    pub fn for_editing() -> io::Result<Self> {
+        Self::with(false)
+    }
+
+    fn with(ctrl_c_is_a_signal: bool) -> io::Result<Self> {
         let terminal = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
         let mut normal = MaybeUninit::uninit();
         // SAFETY: the pointer is valid for writing one `termios`.
@@ -49,6 +59,9 @@ impl Hidden {
         hidden.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::IEXTEN);
         hidden.c_cc[libc::VMIN] = 1;
         hidden.c_cc[libc::VTIME] = 0;
+        if !ctrl_c_is_a_signal {
+            hidden.c_lflag &= !libc::ISIG;
+        }
         // Ctrl-C still sends its signal. Stopping the program would show the terminal again.
         hidden.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
         hidden.c_cc[libc::VQUIT] = libc::_POSIX_VDISABLE;
@@ -99,6 +112,28 @@ impl Hidden {
             ErrorKind::UnexpectedEof => end_of_input(),
             _ => error,
         })
+    }
+
+    /// Whether a key arrives within this time.
+    pub fn has_input(&self, milliseconds: i32) -> bool {
+        // `select`, because `poll` on macOS can't watch `/dev/tty`: it says at once that the
+        // file is not valid, and reading then blocks.
+        let file = self.terminal.as_raw_fd();
+        if usize::try_from(file).is_ok_and(|file| file >= libc::FD_SETSIZE) {
+            return true;
+        }
+        let mut time = libc::timeval {
+            tv_sec: 0,
+            tv_usec: (milliseconds * 1000) as libc::suseconds_t,
+        };
+        // SAFETY: all zeros is an empty `fd_set`, the file is below its size, and all pointers
+        // are valid for the call or null.
+        unsafe {
+            let mut files: libc::fd_set = MaybeUninit::zeroed().assume_init();
+            libc::FD_SET(file, &mut files);
+            let none = ptr::null_mut();
+            libc::select(file + 1, &mut files, none, none, &mut time) > 0
+        }
     }
 
     pub fn say(&mut self, line: &str) -> io::Result<()> {

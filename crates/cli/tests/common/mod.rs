@@ -1,6 +1,9 @@
 //! A terminal for tests, with the program in it and the test as the person.
 #![allow(dead_code, reason = "not every test uses all of it")]
 
+pub mod home;
+pub mod screen;
+
 use std::{
     fs::File,
     io::{Read, Write},
@@ -44,19 +47,22 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn start(mut command: Command) -> Self {
+    pub fn start(command: Command) -> Self {
+        Self::sized(command, 0)
+    }
+
+    /// A terminal that tells its width. With 0 it tells none, and nothing is wrapped.
+    pub fn sized(mut command: Command, columns: u16) -> Self {
         let (mut ours, mut theirs) = (-1, -1);
         let nothing = std::ptr::null_mut();
-        // SAFETY: the two numbers are valid for writing, and the other arguments may be null.
-        let opened = unsafe {
-            libc::openpty(
-                &mut ours,
-                &mut theirs,
-                nothing,
-                nothing.cast(),
-                nothing.cast(),
-            )
-        };
+        // SAFETY: all zeros is a valid `winsize`.
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        size.ws_col = columns;
+        size.ws_row = if columns == 0 { 0 } else { 50 };
+        // SAFETY: the two numbers are valid for writing, the size for reading, and the other
+        // arguments may be null.
+        let opened =
+            unsafe { libc::openpty(&mut ours, &mut theirs, nothing, nothing.cast(), &mut size) };
         assert_eq!(opened, 0);
         // SAFETY: `openpty` has just created both, and nobody else owns them.
         let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
@@ -150,14 +156,41 @@ impl Terminal {
 
     /// Waits for a new question and answers it.
     pub fn answer(&mut self, question: &str, answer: &str) {
+        self.expect(question);
+        self.press(format!("{answer}\n").as_bytes());
+    }
+
+    /// Waits for a new question, which a key is then pressed at. In a narrow terminal the words
+    /// of a question are on several lines, so the line breaks count as blanks.
+    pub fn expect(&mut self, question: &str) {
+        let question = &question.replace("\r\n", " ");
         let end = loop {
-            if let Some(at) = self.seen[self.answered..].find(question) {
-                break self.answered + at + question.len();
+            let rest = self.seen[self.answered..].replace("\r\n", " ");
+            if let Some(at) = rest.find(question) {
+                break at + question.len();
             }
             assert!(self.read(), "no `{question}` in `{}`", self.seen);
         };
-        self.answered = end;
-        self.press(format!("{answer}\n").as_bytes());
+        // A `\r\n` that counts as one blank stands for two bytes.
+        let mut left = end;
+        let mut at = self.answered;
+        while left > 0 {
+            let rest = &self.seen[at..];
+            if rest.starts_with("\r\n") {
+                at += 2;
+                left -= 1;
+            } else {
+                let width = rest.chars().next().map_or(1, char::len_utf8);
+                at += width;
+                left = left.saturating_sub(width);
+            }
+        }
+        self.answered = at;
+    }
+
+    /// Everything that has been on the terminal so far.
+    pub fn seen(&self) -> &str {
+        &self.seen
     }
 
     pub fn end(mut self) -> (ExitStatus, String) {

@@ -6,9 +6,7 @@ use std::{
     io::{self, BufRead, IsTerminal, Write},
 };
 
-use querent_core::{Secret, text::escape};
-
-use crate::hidden::Hidden;
+use querent_core::text::escape;
 
 /// Whether somebody is there to answer a question.
 pub fn can_ask() -> bool {
@@ -19,11 +17,6 @@ pub fn can_ask() -> bool {
 /// can be a file or a pipe.
 pub fn can_ask_secret() -> bool {
     io::stderr().is_terminal() && File::open("/dev/tty").is_ok()
-}
-
-/// Asks one question without showing what is typed.
-pub fn ask_secret(question: &str) -> io::Result<Secret> {
-    Hidden::new()?.ask(question)
 }
 
 /// Like `println!`, but returns errors instead of ending the program with them. When nobody
@@ -52,22 +45,6 @@ pub fn write_out(text: fmt::Arguments<'_>) -> io::Result<()> {
 
 pub fn write_note(text: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr(), "{text}");
-}
-
-/// Asks a question. Ctrl-D is an error, because an empty answer often means "as it is".
-pub fn ask(question: &str) -> io::Result<String> {
-    loop {
-        write!(io::stderr(), "{question}")?;
-        let mut answer = Vec::new();
-        if io::stdin().lock().read_until(b'\n', &mut answer)? == 0 {
-            note!("");
-            return Err(end_of_input());
-        }
-        match str::from_utf8(&answer) {
-            Ok(answer) => return Ok(answer.trim().to_owned()),
-            Err(_) => note!("  {NOT_UTF8}"),
-        }
-    }
 }
 
 /// For a terminal that is set to another encoding.

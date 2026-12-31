@@ -1680,6 +1680,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-width",
+ "zeroize",
 ]
 
 [[package]]

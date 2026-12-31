@@ -80,8 +80,8 @@ pub enum DatabaseKind {
     Demo,
 }
 
-/// As in `psql`: what `sslmode` means there.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// As in `psql`: what `sslmode` means there. Ordered from the laxest to the strictest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TlsMode {
     Disable,

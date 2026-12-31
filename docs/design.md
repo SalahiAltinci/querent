@@ -70,6 +70,16 @@ Host, user and password always travel together. No code path combines a password
 - The private key defaults to `~/.ssh/id_ed25519`, `QUERENT_SSH_KEY` overrides it. ssh-agent can't decrypt, so the key file itself is needed. An engine keeps the open key. When a file isn't encrypted for it and another key is at the path by now, it forgets the old one and counts as locked. ECDSA and hardware keys don't work with age and get a clear error.
 - The `age` crate marks SSH recipients as deprecated, because they are not safe against future quantum computers. This was decided on purpose: these are passwords that can be changed, and the SSH key is what the user already has everywhere. Allow the deprecation in one module only.
 
+## Adding connections
+
+- `add` and `edit` ask one question at a time, with a line editor of their own (`connection/console.rs`): Up goes back a question, Esc and Ctrl-C leave without saving anything, text is broken between words, also in the narrow window of an editor, and an answer that is longer than the line scrolls instead of wrapping.
+- At the question for the database or the host, a whole address is taken as well: `postgres://`, `mysql://`, `redis://`, `rediss://`, those of JDBC for PostgreSQL, MySQL, MariaDB, Oracle, Redis and SQLite, `sqlite:///path`, and `host:port`. Only what a person types is read as an address, never a value from a file. What is understood is shown without the password, and only the rest is asked; going back asks also what the address had answered.
+- Of the parameters of an address only those for the user, the password and TLS are used. The others are named and left out, because many of them name files or classes. `rediss://` and `ssl=true` of JDBC mean `verify-full`, as those programs check the certificate then; of several TLS settings the strictest counts.
+- A password in an address is used. It was on the screen while it was typed, and is overwritten there when Enter is pressed. No error about an address quotes it, because a password with a `/` or `?` breaks it apart.
+- What a connection can't work without is asked again: the host, the user for PostgreSQL, MySQL and Oracle, the file for SQLite, a service or SID for Oracle.
+- Passwords from the file don't move to a machine behind another SSH server. Those typed in the same run do.
+- The connection is saved after the last answer. Then `add` and `edit` offer to test it through the engine, and after a test that fails to change the answers.
+
 ## Engine lifecycle
 
 - State folder: `$QUERENT_STATE_DIR`, else `$XDG_STATE_HOME/querent`, else `~/.local/state/querent`, mode 0700. It holds `engine.sock` (0600), a lock file and the log.

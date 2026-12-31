@@ -176,8 +176,19 @@ impl Vault {
         &self,
         name: &str,
         profile: &Profile,
-        mut readers: Vec<PublicKey>,
+        readers: Vec<PublicKey>,
     ) -> Result<Vec<PublicKey>, StoreError> {
+        Ok(self.create_file(name, profile, readers)?.readers)
+    }
+
+    /// Like `create`, and returns the file, so that it can be changed again with `save` while
+    /// the key is still locked.
+    pub fn create_file(
+        &self,
+        name: &str,
+        profile: &Profile,
+        mut readers: Vec<PublicKey>,
+    ) -> Result<ConnectionFile, StoreError> {
         check_name(name)?;
         let own = self.own_key()?.public;
         if !readers.contains(&own) {
@@ -192,7 +203,13 @@ impl Vault {
                 self.problem(name, &format!("cannot write it: {error}"))
             }
         })?;
-        Ok(readers)
+        let path = fs::canonicalize(self.path(name))
+            .map_err(|error| self.problem(name, &format!("cannot find it again: {error}")))?;
+        Ok(ConnectionFile {
+            profile: profile.clone(),
+            readers,
+            version: Version::new(path, &content),
+        })
     }
 
     /// Whether the user could still open the file after a change. If not, `update` refuses.
@@ -213,12 +230,22 @@ impl Vault {
     /// Writes a file back that was read before, for the keys in `readers`. Refuses when somebody
     /// else has changed it since, and when the user couldn't open the result.
     pub fn update(&self, name: &str, changed: &ConnectionFile) -> Result<(), StoreError> {
+        self.write_over(name, changed).map(|_| ())
+    }
+
+    /// Like `update`, and `file` can then be changed and saved again.
+    pub fn save(&self, name: &str, file: &mut ConnectionFile) -> Result<(), StoreError> {
+        file.version = self.write_over(name, file)?;
+        Ok(())
+    }
+
+    fn write_over(&self, name: &str, changed: &ConnectionFile) -> Result<Version, StoreError> {
         self.check_readers(name, changed)?;
         let content = seal(name, &changed.profile, &changed.readers)?;
         self.close_folders()?;
         let current = || self.read_content(name).ok().map(|(_, version)| version);
         match file::replace(&self.folder, &changed.version, &content, current) {
-            Ok(true) => Ok(()),
+            Ok(true) => Ok(changed.version.with_content(&content)),
             Ok(false) => Err(self.has_changed(name)),
             Err(error) => Err(self.problem(name, &format!("cannot write it: {error}"))),
         }

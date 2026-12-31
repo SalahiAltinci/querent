@@ -4,14 +4,16 @@
 //! can't do it for them, and they ask for the passphrase of the SSH key again each time. Only
 //! `list` and `test` ask the engine, because they are about what it can use.
 
+mod address;
 mod changes;
+mod console;
 mod login;
 mod questions;
 mod shown;
 
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
 };
 
@@ -25,6 +27,7 @@ use querent_protocol::{
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
 
+use self::console::{Console, say};
 use crate::{
     Failure, caller,
     client::{self, block_on},
@@ -101,6 +104,24 @@ enum Command {
 }
 
 pub fn run(args: Args) -> Result<(), Failure> {
+    // A person reads the errors, perhaps in the small window of an editor.
+    command(args).map_err(|error| match console::width() {
+        Some(width) if width > "querent: ".len() => {
+            console::wrap(&message(error), width - "querent: ".len()).into()
+        }
+        _ => error,
+    })
+}
+
+/// An error as text, with everything that a database has said about it.
+fn message(error: Failure) -> String {
+    match error.downcast::<ClientError>() {
+        Ok(error) => describe(*error, "").to_string(),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn command(args: Args) -> Result<(), Failure> {
     // These work on the files, where no rule holds back an agent. The others ask the engine.
     let own_work = match args.command {
         Command::List | Command::Test { .. } | Command::Login { .. } => None,
@@ -214,25 +235,87 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
         let content = read_stdin(name)?;
         (content.profile, content.readers)
     } else if terminal::can_ask() {
-        (questions::ask(None)?, Vec::new())
+        let mut console = Console::new()?;
+        (questions::ask(&mut console, None)?, Vec::new())
     } else {
         return Err("run this in a terminal, or use --stdin to read the connection as TOML".into());
     };
     questions::check(&profile)?;
-    let readers = vault.create(name, &profile, readers)?;
-    out!("Added `{name}`.")?;
-    if readers.len() > 1 {
-        out!("{}", list_readers(name, &readers, &own.public))?;
+    let file = vault.create_file(name, &profile, readers)?;
+    tell(&format!("Added `{name}`."))?;
+    if file.readers.len() > 1 {
+        out!("{}", list_readers(name, &file.readers, &own.public))?;
     }
     if !own.has_passphrase {
-        let key = paths::ssh_key()?;
-        note!(
-            "\nThe SSH key has no passphrase, so every program that you run can open this file. \
-             This adds one:\n  ssh-keygen -p -f {}",
-            for_shell(&key)
-        );
+        note_missing_passphrase()?;
     }
+    if from_stdin {
+        return Ok(());
+    }
+    offer_test(vault, name, file)
+}
+
+fn note_missing_passphrase() -> Result<(), Failure> {
+    let key = paths::ssh_key()?;
+    say(&format!(
+        "\nThe SSH key has no passphrase, so every program that you run can open the \
+         connection files. This adds one:\n  ssh-keygen -p -f {}",
+        for_shell(&key)
+    ));
     Ok(())
+}
+
+/// Prints to stdout, broken between words when that is a terminal.
+fn tell(text: &str) -> io::Result<()> {
+    match console::width().filter(|_| io::stdout().is_terminal()) {
+        Some(width) => out!("{}", console::wrap(text, width)),
+        None => out!("{text}"),
+    }
+}
+
+/// Offers to try a new or changed connection, and to change the answers when it doesn't work.
+fn offer_test(vault: &Vault, name: &str, mut file: ConnectionFile) -> Result<(), Failure> {
+    let kept = format!(
+        "Kept `{name}` as it is. `querent connection edit {name}` changes it, `querent \
+         connection test {name}` tries it again."
+    );
+    loop {
+        let mut console = Console::new()?;
+        if console.confirm("Test it now?", true)? != Some(Some(true)) {
+            return Ok(());
+        }
+        // The test asks for the passphrase itself, and Ctrl-C has to end a long wait.
+        drop(console);
+        say(&format!(
+            "Connecting to `{name}`. Ctrl-C stops waiting, and `{name}` stays saved."
+        ));
+        let Err(error) = test(name.to_owned()) else {
+            return Ok(());
+        };
+        say(&format!(
+            "It didn't work:\n{}",
+            printable_lines(&message(error))
+        ));
+        let mut console = Console::new()?;
+        if console.confirm("Change the answers?", true)? != Some(Some(true)) {
+            say(&kept);
+            return Ok(());
+        }
+        let profile = match questions::ask(&mut console, Some(&file.profile)) {
+            Ok(profile) => profile,
+            Err(error) => {
+                say(&format!("{error}. {kept}"));
+                return Ok(());
+            }
+        };
+        drop(console);
+        questions::check(&profile)?;
+        let old = std::mem::replace(&mut file.profile, profile);
+        if old != file.profile {
+            vault.save(name, &mut file)?;
+            print_changes(name, &old, &file.profile)?;
+        }
+    }
 }
 
 fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
@@ -245,9 +328,10 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
     questions::check_unasked(&file.profile).map_err(|error| {
         format!("{error}. `querent connection edit {name} --stdin` can correct it")
     })?;
+    let mut console = Console::new()?;
     if let Some(origin) = doubts(vault, name, &file)? {
-        note!("{origin}");
-        if !terminal::confirm("Is all of this right?")? {
+        say(&origin);
+        if console.confirm("Is all of this right?", false)? != Some(Some(true)) {
             return Err(format!(
                 "nothing was changed. `querent connection unshare {name} --key <fingerprint>` \
                  takes the connection away from a key, and `querent connection edit {name} \
@@ -256,15 +340,17 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
             .into());
         }
     }
-    let profile = questions::ask(Some(&file.profile))?;
+    let profile = questions::ask(&mut console, Some(&file.profile))?;
+    drop(console);
     questions::check(&profile)?;
     let old = std::mem::replace(&mut file.profile, profile);
     if old == file.profile {
-        out!("Nothing has changed.")?;
+        tell("Nothing has changed.")?;
         return Ok(());
     }
-    vault.update(name, &file)?;
-    print_changes(name, &old, &file.profile)
+    vault.save(name, &mut file)?;
+    print_changes(name, &old, &file.profile)?;
+    offer_test(vault, name, file)
 }
 
 /// `edit --stdin`
@@ -337,10 +423,12 @@ fn doubts(vault: &Vault, name: &str, file: &ConnectionFile) -> Result<Option<Str
 fn print_changes(name: &str, old: &Profile, new: &Profile) -> Result<(), Failure> {
     let changed = changes::changed(old, new).join(", ");
     let what = if changed.is_empty() { "" } else { ": " };
-    out!("Changed `{name}`{what}{changed}. Open sessions go on as before.")?;
+    tell(&format!(
+        "Changed `{name}`{what}{changed}. Open sessions go on as before."
+    ))?;
     let passwords = changes::passwords(old, new);
     if !passwords.is_empty() {
-        out!("{passwords}")?;
+        tell(&passwords)?;
     }
     Ok(())
 }
@@ -498,7 +586,7 @@ fn test(name: String) -> Result<(), Failure> {
         let session = opened.session;
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
-        out!("Connected to `{name}` in {elapsed} ms.")?;
+        tell(&format!("Connected to `{name}` in {elapsed} ms."))?;
         if caller::sign().is_none() {
             test_agent_login(&client, name).await?;
         }
@@ -567,7 +655,7 @@ async fn test_agent_login(client: &Client, name: String) -> Result<(), Failure> 
     match client.request::<TestAgentLogin>(params)?.await {
         Ok(tested) => {
             if tested.exists {
-                out!("The login for AI agents works too.")?;
+                tell("The login for AI agents works too.")?;
             }
             Ok(())
         }

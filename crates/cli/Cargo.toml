@@ -30,6 +30,7 @@ querent-vault.workspace = true
 rpassword.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 unicode-width.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
