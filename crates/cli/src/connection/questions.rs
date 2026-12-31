@@ -150,14 +150,13 @@ fn choices<T>(names: &[(&str, T)]) -> String {
     names.join(", ")
 }
 
-/// `y` and `pos` are enough when only one choice starts like that.
-fn matching<T: Copy>(names: &[(&str, T)], answer: &str) -> Option<T> {
+/// `y` and `pos` are enough when only one choice starts like that. Two names of one choice,
+/// as `mysql` and `mariadb`, don't make `m` unclear.
+fn matching<T: Copy + PartialEq>(names: &[(&str, T)], answer: &str) -> Option<T> {
     let answer = answer.to_ascii_lowercase();
     let mut found = names.iter().filter(|(name, _)| name.starts_with(&answer));
-    match (found.next(), found.next()) {
-        (Some((_, value)), None) => Some(*value),
-        _ => None,
-    }
+    let (_, value) = found.next()?;
+    found.all(|(_, other)| other == value).then_some(*value)
 }
 
 pub fn choose<T: Copy + PartialEq>(
@@ -963,4 +962,19 @@ fn check_characters(key: &str, value: Option<&str>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_choice_can_be_cut_short_while_it_stays_clear() {
+        let all: Vec<(&str, DatabaseKind)> = KINDS.iter().chain(&MORE_KINDS).copied().collect();
+        assert_eq!(matching(&all, "m"), Some(DatabaseKind::Mysql));
+        assert_eq!(matching(&all, "Po"), Some(DatabaseKind::Postgres));
+        assert_eq!(matching(&all, "x"), None);
+        assert_eq!(matching(&AGENTS, ""), None);
+        assert_eq!(matching(&AGENTS, "s"), Some(AgentAccess::Schema));
+    }
 }
