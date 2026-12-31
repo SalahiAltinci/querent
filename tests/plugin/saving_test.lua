@@ -911,8 +911,33 @@ return {
           world.close_all(holder)
         end
       end
-      -- Copying waits for nothing.
+      -- The first half of a key waits no longer than its selection. The next key, much later, is a new one.
       local editor = during_a_save('above', 'up')
+      editor:lua([[
+        local read = vim.fn.getcharstr
+        vim.fn.getcharstr = function(...)
+          _G.is_reading = true
+          local key = read(...)
+          _G.is_reading = false
+          return key
+        end
+      ]])
+      editor:keys('g')
+      editor:until_true('return _G.is_reading == true')
+      let_go(editor)
+      editor:sees('please select again')
+      editor:until_true('return _G.is_reading == false')
+      -- As if the usual pause was over.
+      editor:lua([[require('querent.util').PAUSE = 0]])
+      editor:keys('V')
+      editor:until_true([[return vim.api.nvim_get_mode().mode == 'V']])
+      editor:keys('kgn')
+      editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+      equal(#marked(editor), 2)
+      world.close_all(holder)
+
+      -- Copying waits for nothing.
+      editor = during_a_save('above', 'up')
       editor:keys('y')
       editor:sees('3 rows as CSV')
       equal(editor:lua('return _G.copied'), '3,n3\n4,n4\n5,n5\n')
@@ -933,6 +958,43 @@ return {
       ]])
       editor:sees('please select again')
       equal(editor:lua([[return vim.api.nvim_get_mode().mode]]), 'n')
+    end,
+  },
+  {
+    'the reason of a conflict comes onto the screen when it ends a selection',
+    function()
+      for _, keys in ipairs({ '', 'Vk' }) do
+        people()
+        local editor = world.with('shop', 'select * from p order by id;\n', { width = 110, height = 14 })
+        editor:keys('<CR>')
+        editor:sees('row 1 ')
+        editor:keys('<C-w>j')
+        editor:sees('i change')
+        editor:lua([[
+          local util = require('querent.util')
+          local hold = util.hold
+          util.hold = function(is_done) return hold(is_done, 60000) end
+        ]])
+        editor:keys('G<Tab>AX<CR>')
+        editor:sees('*BoX')
+        local other = world.with('shop', "begin;\nupdate p set name = 'Other' where id = 3;\ncommit;\n")
+        other:keys('<CR>')
+        other:sees('transaction open')
+        other:keys('j<CR>')
+        other:sees('1 row')
+        other:is_done()
+        save(editor)
+        editor:sees('saving…')
+        editor:keys(keys)
+        if keys ~= '' then
+          editor:until_true([[return vim.api.nvim_get_mode().mode == 'V' and vim.fn.line('v') ~= vim.fn.line('.')]])
+        end
+        other:keys('j<CR>')
+        editor:sees("! `name` is 'Other' in the database now, not 'Bo'")
+        editor:sees('`:w` again writes yours over it')
+        editor:sees(keys == '' and 'not saved: ' or 'Please select again')
+        world.close_all()
+      end
     end,
   },
 }
