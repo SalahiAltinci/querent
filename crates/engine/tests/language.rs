@@ -546,3 +546,112 @@ async fn agents_have_no_use_for_a_language_server() {
     let error = common::rpc(client.request::<StatementAt>(params).unwrap().await);
     assert_eq!(error.code, code::REFUSED);
 }
+
+/// Uses up the stack or the memory if a limit is missing, so it runs only in a virtual machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn stress_the_engine_survives_queries_that_use_each_other() {
+    if std::env::var_os("QUERENT_STRESS").is_none() {
+        return;
+    }
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("demo").await;
+    for from in ["t@ x", "t@ x, t@ y"] {
+        for length in [30, 300, 5_000] {
+            let mut text = "with t0 as (select 1 as a)".to_owned();
+            for at in 1..length {
+                let from = from.replace('@', &(at - 1).to_string());
+                text += &format!(",\nt{at} as (select * from {from})");
+            }
+            text += &format!("\nselect  from t{};", length - 1);
+            editor.open(&text).await;
+            editor.at("textDocument/completion", length, 7).await;
+            editor.at("textDocument/hover", length, 15).await;
+            let answer = editor.statement_at(length, 3).await;
+            assert_eq!(answer["result"]["class"], "read");
+            editor.close().await;
+        }
+    }
+}
+
+/// Several clients that edit, close, open and attach at random while the schema changes. In the
+/// end, each has the marks of its last text. Takes minutes, so it runs only in a virtual machine:
+/// `scripts/vm.sh run 'QUERENT_STRESS=1 cargo test -p querent-engine --test language stress'`
+#[tokio::test(flavor = "multi_thread")]
+async fn stress_the_last_text_decides_about_the_marks() {
+    if std::env::var_os("QUERENT_STRESS").is_none() {
+        return;
+    }
+    let texts = [
+        ("select * form orders;", 1),
+        ("select * from orders;", 0),
+        ("select * from ordrs;\nselect id from nowhere;", 2),
+        ("select nope from orders;\nselect 1;", 1),
+    ];
+    for round in 0..150_u64 {
+        let engine = TestEngine::start();
+        let changes = async {
+            let client = engine.client(ClientKind::Cli).await;
+            for number in 0..40 {
+                for connection in ["demo", "other"] {
+                    let session = open(&client, connection).await.unwrap();
+                    run(&client, session, "begin").await.unwrap();
+                    let create = format!("create table t{number} (id int)");
+                    run(&client, session, &create).await.unwrap();
+                    run(&client, session, "commit").await.unwrap();
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        };
+        let clients = futures_util::future::join_all((0..4_u64).map(|number| {
+            let engine = &engine;
+            async move {
+                let mut seed = round * 4 + number + 1;
+                let mut random = move |below: u64| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed % below
+                };
+                let mut editor = Editor::start(engine).await;
+                let mut last = 0;
+                editor.attach("demo").await;
+                editor.open(texts[0].0).await;
+                for step in 0..30 {
+                    match random(6) {
+                        0 => {
+                            editor.close().await;
+                            last = random(4) as usize;
+                            editor.open(texts[last].0).await;
+                        }
+                        1 => {
+                            let connection = ["demo", "other"][random(2) as usize];
+                            editor.attach(connection).await;
+                        }
+                        2 => sleep(Duration::from_millis(random(400))).await,
+                        _ => {
+                            last = random(4) as usize;
+                            let params = json!({
+                                "textDocument": {"uri": URI, "version": step},
+                                "contentChanges": [{"text": texts[last].0}],
+                            });
+                            editor.notify("textDocument/didChange", params).await;
+                        }
+                    }
+                }
+                (editor, texts[last].1)
+            }
+        }));
+        // Each change of the schema makes the marks wait again, so they count only after the last.
+        let ((), clients) = tokio::join!(changes, clients);
+        for (number, (mut editor, expected)) in clients.into_iter().enumerate() {
+            let mut all = std::mem::take(&mut editor.marks);
+            while let Ok(frame) = timeout(Duration::from_secs(1), editor.reader.next()).await {
+                let message: Value = serde_json::from_slice(&frame.unwrap().unwrap()).unwrap();
+                all.push_back(message["params"].clone());
+            }
+            let marks = all.back().map_or(0, |last| messages(last).len());
+            assert_eq!(marks, expected, "round {round}, client {number}: {all:?}");
+        }
+    }
+}
