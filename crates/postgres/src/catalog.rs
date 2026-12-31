@@ -229,6 +229,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
         );
         notice.code = Some("42501".to_owned());
         wire.notices.push(notice);
+        catalog.missing = missing.into_iter().map(str::to_owned).collect();
     }
 
     // How types are written depends on the search path of the user.

@@ -16,7 +16,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use crate::{Client, ClientError, ClientKind};
+use crate::{Client, ClientError, ClientKind, methods::InitializationOptions};
 
 pub const SOCKET_NAME: &str = "engine.sock";
 
@@ -101,11 +101,20 @@ impl Connector {
     }
 
     pub async fn connect(&self, kind: ClientKind) -> Result<Client, ConnectError> {
+        let mut options = InitializationOptions {
+            client: kind,
+            ..InitializationOptions::default()
+        };
+        // On another machine they are somewhere else.
+        if !self.foreign {
+            options.config_dir = paths::config_dir().ok();
+            options.ssh_key = paths::ssh_key().ok();
+        }
         // An engine that is just being stopped may still accept a client and then hang up.
         let mut attempts = 3;
         loop {
             attempts -= 1;
-            match Client::initialize(self.open().await?, kind).await {
+            match Client::introduce(self.open().await?, options.clone()).await {
                 Err(ClientError::Closed) if attempts > 0 && self.program.is_some() => {
                     sleep(Duration::from_millis(50)).await;
                 }
@@ -155,10 +164,48 @@ impl Connector {
                 return Err(ConnectError::DidNotStart);
             }
             if start {
-                engine = Some(spawn(program).map_err(ConnectError::Spawn)?);
+                engine = Some(self.spawn(program).map_err(ConnectError::Spawn)?);
             }
             sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Starts the engine so that it outlives this program and the terminal.
+    fn spawn(&self, program: &Path) -> std::io::Result<Child> {
+        let mut command = Command::new(program);
+        command
+            .arg(OsString::from("engine"))
+            .current_dir("/")
+            .env_clear()
+            .envs(self.environment())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `detach` only makes system calls that are allowed between fork and exec, and
+        // doesn't allocate.
+        unsafe { command.pre_exec(detach) };
+        command.spawn()
+    }
+
+    /// All that the engine gets to know from whoever happens to start it. Everybody else uses
+    /// the same engine later, and their settings must not depend on that.
+    fn environment(&self) -> Vec<(&'static str, OsString)> {
+        let folders = [
+            (
+                "QUERENT_STATE_DIR",
+                self.socket.parent().map(Path::to_owned),
+            ),
+            // If there is none, the engine says so when somebody starts it in a terminal.
+            ("QUERENT_CONFIG_DIR", paths::config_dir().ok()),
+            ("QUERENT_SSH_KEY", paths::ssh_key().ok()),
+        ];
+        let folders = folders
+            .into_iter()
+            .filter_map(|(name, path)| Some((name, path?.into_os_string())));
+        let same = ["HOME", "QUERENT_DEMO"]
+            .into_iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?)));
+        folders.chain(same).collect()
     }
 
     /// The folder of the socket can belong to somebody who created it first. The process at
@@ -189,21 +236,6 @@ pub fn check_socket_path(path: &Path) -> Result<(), String> {
          The path is `{}`",
         path.display()
     ))
-}
-
-/// Starts the engine so that it outlives this program and the terminal.
-fn spawn(program: &Path) -> std::io::Result<Child> {
-    let mut command = Command::new(program);
-    command
-        .arg(OsString::from("engine"))
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: `detach` only makes system calls that are allowed between fork and exec, and
-    // doesn't allocate.
-    unsafe { command.pre_exec(detach) };
-    command.spawn()
 }
 
 /// Leaves the session of the terminal, so that closing it doesn't end the engine, and keeps
@@ -242,6 +274,34 @@ mod tests {
             };
             let error = connector.open().await.unwrap_err();
             assert!(matches!(error, ConnectError::OtherUser(_)), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_engine_does_not_inherit_the_environment_of_whoever_starts_it() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("program");
+        fs::write(
+            &program,
+            "#!/bin/sh\nset > \"$QUERENT_STATE_DIR/seen\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let connector = Connector {
+            socket: folder.path().join(SOCKET_NAME),
+            program: Some(program),
+            foreign: false,
+        };
+        // Cargo sets this one for tests.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let error = connector.open().await.unwrap_err();
+        assert!(matches!(error, ConnectError::DidNotStart), "{error:?}");
+        let seen = fs::read_to_string(folder.path().join("seen")).unwrap();
+        assert!(!seen.contains("CARGO"), "{seen}");
+        for name in ["HOME=", "QUERENT_CONFIG_DIR=", "QUERENT_SSH_KEY="] {
+            assert!(seen.lines().any(|line| line.starts_with(name)), "{seen}");
         }
     }
 

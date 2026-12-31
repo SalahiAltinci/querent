@@ -16,15 +16,19 @@ use std::{
 
 use querent_core::{Profile, ProfileStore, StoreError, paths};
 use querent_protocol::{
-    ClientError,
-    methods::{Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams},
+    Client, ClientError, code,
+    methods::{
+        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, Status,
+        TestAgentLogin,
+    },
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
 
 use crate::{
-    Failure,
+    Failure, caller,
     client::{self, block_on},
     hidden::Hidden,
+    memory,
     run::describe,
     terminal::{self, note, out, printable, printable_lines, quoted},
 };
@@ -88,11 +92,26 @@ enum Command {
         #[arg(long, value_name = "KEY OR FILE", allow_hyphen_values = true)]
         key: String,
     },
-    /// Connect to the database and disconnect again
+    /// Connect to the database and disconnect again, also with the login for AI agents
     Test { name: String },
 }
 
 pub fn run(args: Args) -> Result<(), Failure> {
+    // These work on the files, where no rule holds back an agent. The others ask the engine.
+    let own_work = match args.command {
+        Command::List | Command::Test { .. } => None,
+        Command::Add { .. } => Some("add"),
+        Command::Edit { .. } => Some("edit"),
+        Command::Show { .. } => Some("show"),
+        Command::Rename { .. } => Some("rename"),
+        Command::Remove { .. } => Some("remove"),
+        Command::Share { .. } => Some("share"),
+        Command::Unshare { .. } => Some("unshare"),
+    };
+    if let Some(name) = own_work {
+        caller::refuse_agents(&format!("connection {name}"))?;
+        memory::protect()?;
+    }
     let vault = Vault::new(paths::config_dir()?, paths::ssh_key()?);
     match args.command {
         Command::List => list(),
@@ -109,10 +128,27 @@ pub fn run(args: Args) -> Result<(), Failure> {
 }
 
 fn list() -> Result<(), Failure> {
-    let answer = block_on(async {
+    let (answer, is_agent) = block_on(async {
         let client = client::connect().await?;
-        Ok::<_, Failure>(client.request::<Connections>(Empty {})?.await?)
+        let answer = client.request::<Connections>(Empty {})?.await?;
+        let agent = client.request::<Status>(Empty {})?.await?.agent;
+        // Otherwise `connect` has said so already.
+        if let Some(reason) = agent.as_ref().filter(|_| caller::sign().is_none()) {
+            note!("The engine takes this program for an AI agent: {reason}");
+        }
+        Ok::<_, Failure>((answer, agent.is_some()))
     })??;
+    if is_agent && answer.locked {
+        note!(
+            "The SSH key is locked, so nobody can tell yet which connections an agent may see. The \
+             user can open it with `querent unlock` in a terminal."
+        );
+    } else if is_agent {
+        note!("Connections that agents may not see are left out.");
+    }
+    if answer.connections.is_empty() && is_agent {
+        return Ok(());
+    }
     if answer.connections.is_empty() {
         note!("There are no connections. `querent connection add <name>` adds one.");
         return Ok(());
@@ -124,6 +160,7 @@ fn list() -> Result<(), Failure> {
         name,
         rules,
         problem,
+        ..
     } in answer.connections
     {
         let mut row = [
@@ -157,7 +194,7 @@ fn list() -> Result<(), Failure> {
     for problem in problems {
         note!("{}", printable_lines(&problem));
     }
-    if answer.locked {
+    if answer.locked && !is_agent {
         note!("The SSH key is locked. After `querent unlock` this shows more than names.");
     }
     Ok(())
@@ -426,20 +463,38 @@ fn test(name: String) -> Result<(), Failure> {
         let params = OpenParams {
             connection: name.clone(),
         };
-        let (opened, elapsed) = client::timed_request::<Open>(&client, params)
-            .await
-            .map_err(|error| match error.downcast::<ClientError>() {
-                // With the hints of the database.
-                Ok(error) => describe(*error, ""),
-                Err(other) => other,
-            })?;
+        let (opened, elapsed) = client::timed_request::<Open>(&client, params).await?;
         let elapsed = elapsed.as_millis();
         let session = opened.session;
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
         out!("Connected to `{name}` in {elapsed} ms.")?;
+        if caller::sign().is_none() {
+            test_agent_login(&client, name).await?;
+        }
         Ok(())
     })?
+}
+
+/// Agents only learn that their login doesn't work. Here the user sees why.
+async fn test_agent_login(client: &Client, name: String) -> Result<(), Failure> {
+    let params = OpenParams { connection: name };
+    match client.request::<TestAgentLogin>(params)?.await {
+        Ok(tested) => {
+            if tested.exists {
+                out!("The login for AI agents works too.")?;
+            }
+            Ok(())
+        }
+        // The engine takes the user for an agent, and has just tried that login.
+        Err(ClientError::Rpc(error)) if error.code == code::REFUSED => Ok(()),
+        Err(error) => {
+            let text = describe(error, "").to_string();
+            // Without the line that says that it doesn't work.
+            let text = text.split_once('\n').map_or(&*text, |(_, reason)| reason);
+            Err(format!("the login for AI agents doesn't work:\n{text}").into())
+        }
+    }
 }
 
 /// A file whose own list of readers can be used to write it again.

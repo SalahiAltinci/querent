@@ -81,6 +81,10 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
         }
     }
     new.access = choose("Your own access", &ACCESS, new.access)?;
+    note!(
+        "An AI agent with `schema` gets no rows, but some data is part of a schema: default values, \
+         enum values, conditions, names of partitions, and about how many rows there are."
+    );
     new.agents = choose("AI agents see", &AGENTS, new.agents)?;
     if has_server(new.kind) && new.agents != AgentAccess::None {
         ask_agent_login(&mut new)?;

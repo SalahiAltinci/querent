@@ -36,9 +36,13 @@ pub const PASSPHRASE: &str = "phrase-hunter3";
 /// Fixed profiles behind a passphrase.
 pub struct TestStore {
     pub profiles: BTreeMap<String, Profile>,
+    /// What the user has changed since the engine started. `None` for a removed connection.
+    pub changes: Mutex<BTreeMap<String, Option<Profile>>>,
     pub locked: AtomicBool,
     /// Like a file with a mistake. Fails to load once the key is open.
     pub damaged: Option<&'static str>,
+    /// How long it takes to load one that exists. Only one at a time.
+    pub slow: Option<Mutex<Duration>>,
 }
 
 /// The text of the error for the damaged file.
@@ -49,9 +53,16 @@ impl TestStore {
         let profiles = profiles.into_iter();
         Self {
             profiles: profiles.map(|(name, p)| (name.to_owned(), p)).collect(),
+            changes: Mutex::default(),
             locked: AtomicBool::new(false),
             damaged: None,
+            slow: None,
         }
+    }
+
+    pub fn change(&self, name: &str, profile: Option<Profile>) {
+        let mut changes = self.changes.lock().unwrap();
+        changes.insert(name.to_owned(), profile);
     }
 }
 
@@ -62,14 +73,24 @@ impl ProfileStore for TestStore {
     }
 
     fn load(&self, name: &str) -> Result<Profile, StoreError> {
-        match self.profiles.get(name) {
+        let changes = self.changes.lock().unwrap();
+        let profile = match changes.get(name) {
+            Some(changed) => changed.as_ref(),
+            None => self.profiles.get(name),
+        };
+        match profile {
             _ if self.damaged == Some(name) && !self.is_locked() => {
                 Err(StoreError::Other(DAMAGE.to_owned()))
             }
             _ if self.damaged == Some(name) => Err(StoreError::Locked),
             None => Err(StoreError::NotFound(name.to_owned())),
             Some(_) if self.is_locked() => Err(StoreError::Locked),
-            Some(profile) => Ok(profile.clone()),
+            Some(profile) => {
+                if let Some(slow) = &self.slow {
+                    std::thread::sleep(*slow.lock().unwrap());
+                }
+                Ok(profile.clone())
+            }
         }
     }
 
@@ -95,6 +116,8 @@ pub struct Recorder {
     pub catalogs: Option<Arc<Semaphore>>,
     /// The server takes its time to say that the password is wrong.
     pub refuses: AtomicBool,
+    /// How long it takes to notice that the database `unreachable` is that.
+    pub silence: Duration,
     /// How long the statement `stubborn` ignores that it is cancelled.
     pub stubborn: Duration,
 }
@@ -140,6 +163,8 @@ impl Driver for Recorder {
         purpose: Purpose,
     ) -> Result<Box<dyn Session>, Error> {
         if profile.database.as_deref() == Some("unreachable") {
+            self.events.lock().unwrap().push("no answer".to_owned());
+            tokio::time::sleep(self.silence).await;
             // As a driver should do it: with the host, without the password.
             let host = profile.host.clone().unwrap_or_default();
             return Err(Error::new(
@@ -243,6 +268,7 @@ impl Session for Recorded {
 pub struct TestEngine {
     pub folder: TempDir,
     pub recorder: Arc<Recorder>,
+    pub store: Arc<TestStore>,
     pub task: JoinHandle<Result<Outcome, StartError>>,
 }
 
@@ -269,19 +295,23 @@ impl TestEngine {
     pub fn with_log(store: TestStore, recorder: Recorder, idle_exit: Duration, log: bool) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let recorder = Arc::new(recorder);
+        let store = Arc::new(store);
         let options = Options {
             state_dir: folder.path().to_owned(),
-            store: Arc::new(store),
+            store: Arc::clone(&store) as Arc<dyn ProfileStore>,
+            files: None,
             drivers: vec![
                 Arc::new(DemoDriver),
                 Arc::clone(&recorder) as Arc<dyn Driver>,
             ],
             idle_exit,
             log,
+            trust_clients: true,
         };
         Self {
             folder,
             recorder,
+            store,
             task: tokio::spawn(querent_engine::run(options)),
         }
     }

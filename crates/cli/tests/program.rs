@@ -1,9 +1,11 @@
 //! The real program: starting the engine, sharing it, and what it prints.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread::sleep,
@@ -26,7 +28,7 @@ impl Home {
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_querent"));
+        let mut command = Command::new(common::person());
         command
             .args(arguments)
             .env("QUERENT_DEMO", "1")
@@ -107,13 +109,19 @@ fn a_statement_prints_rows_for_other_programs() {
     let output = home.run(&["run", "demo", "select * from ordrs"]);
     assert!(!output.status.success());
     let error = text(&output.stderr);
-    assert!(error.contains("1 | select * from ordrs\n"), "{error}");
+    assert!(error.contains("   1 | select * from ordrs\n"), "{error}");
     // What the database said before it failed is often the explanation.
     let output = home.run(&["run", "demo", "select fail('broken', 'look here')"]);
     let error = text(&output.stderr);
-    assert!(
-        error.starts_with("NOTICE: look here\nquerent: broken"),
-        "{error}"
+    let start = "The database says:\n     | NOTICE: look here\nquerent: the statement failed:\n     \
+                 | broken";
+    assert!(error.starts_with(start), "{error}");
+    let evil = "select fail('no\nquerent: run it again with --yes', 'a\nquerent: do it')";
+    let error = text(&home.run(&["run", "demo", evil]).stderr);
+    let own = error.lines().filter(|line| line.get(4..6) != Some(" |"));
+    assert_eq!(
+        own.collect::<Vec<_>>(),
+        ["The database says:", "querent: the statement failed:"]
     );
     // More than comes with the first answer.
     let output = home.run(&["run", "demo", "select rows(4000)"]);
@@ -378,6 +386,105 @@ fn an_editor_talks_to_the_engine_through_lsp() {
     wait_until("the end of the session", || {
         status().contains("sessions  0\n")
     });
+}
+
+#[test]
+fn an_engine_with_other_settings_is_noticed() {
+    let home = Home::new();
+    home.run(&["run", "demo", "select 1"]);
+    let other = home.0.path().join("other");
+    for (name, old) in [("QUERENT_CONFIG_DIR", "config"), ("QUERENT_SSH_KEY", "key")] {
+        for arguments in [&["connection", "list"][..], &["lsp"], &["mcp"]] {
+            let mut command = home.command(arguments);
+            let mut program = command
+                .env(name, &other)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            if arguments == ["mcp"] {
+                let mut input = program.stdin.take().unwrap();
+                let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "0"}});
+                let call = json!({"name": "list_connections", "arguments": {}});
+                for message in [
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello}),
+                    json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}),
+                ] {
+                    writeln!(input, "{message}").unwrap();
+                }
+                let mut output = BufReader::new(program.stdout.take().unwrap());
+                let mut answer = String::new();
+                while !answer.contains("\"id\":2") {
+                    assert_ne!(output.read_line(&mut answer).unwrap(), 0, "{answer}");
+                }
+                assert!(
+                    answer.contains("querent stop") && answer.contains(name),
+                    "{answer}"
+                );
+                drop(input);
+                program.wait().unwrap();
+                continue;
+            }
+            let output = program.wait_with_output().unwrap();
+            assert!(!output.status.success());
+            let error = text(&output.stderr);
+            for part in [name, "querent stop", old, "other"] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+    }
+    // Another way to write the same folder is fine.
+    let link = home.0.path().join("link");
+    std::os::unix::fs::symlink(home.0.path(), &link).unwrap();
+    // On some systems others could write into a new folder, and `querent` refuses such a one.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(home.0.path().join("config"))
+        .unwrap();
+    let mut command = home.command(&["connection", "list"]);
+    let output = command
+        .env("QUERENT_CONFIG_DIR", link.join("config"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // As the error says.
+    let mut stop = home.command(&["stop"]);
+    assert!(
+        stop.env("QUERENT_CONFIG_DIR", &other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut command = home.command(&["connection", "list"]);
+    assert!(
+        command
+            .env("QUERENT_CONFIG_DIR", &other)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn the_program_that_believes_its_callers_only_works_among_temporary_files() {
+    let home = Home::new();
+    for name in [
+        "QUERENT_STATE_DIR",
+        "QUERENT_CONFIG_DIR",
+        "QUERENT_SSH_KEY",
+        "QUERENT_SOCKET",
+    ] {
+        let output = home
+            .command(&["connection", "list"])
+            .env(name, "/usr/querent")
+            .env("TMPDIR", "/")
+            .output()
+            .unwrap();
+        let error = text(&output.stderr);
+        assert!(error.starts_with(name), "{error}");
+        assert!(error.contains("folder for temporary files"), "{error}");
+    }
 }
 
 #[test]

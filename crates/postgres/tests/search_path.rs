@@ -243,6 +243,7 @@ async fn a_table_of_the_server_that_nobody_may_read_costs_only_its_part_of_the_c
                         run(&mut *session, "begin").await;
                     }
                     let catalog = session.catalog().await.unwrap();
+                    assert!(catalog.missing.iter().any(|missing| missing == what));
                     let public = catalog
                         .schemas
                         .iter()

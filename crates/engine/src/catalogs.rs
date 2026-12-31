@@ -28,9 +28,13 @@ const KEEP_SESSION: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a failure answers further requests. Completion asks with every key that is typed.
-const KEEP_FAILURE: Duration = Duration::from_secs(10);
+pub const KEEP_FAILURE: Duration = Duration::from_secs(10);
 /// The same after a wrong password. Many servers lock an account after a few of them.
-const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
+pub const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
+
+/// Changes that somebody makes without Querent show only in a new catalog. An agent believes what
+/// it reads, and doesn't know the database as the user does.
+const OLDEST_FOR_AGENTS: Duration = Duration::from_secs(5 * 60);
 
 /// Something that makes a client's idea of the databases outdated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +48,7 @@ pub enum Change {
 /// Tells whether a profile has been edited, because then it can mean another database or have
 /// the right password at last. A hash with a random key, so that no password is kept.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Version(u64);
+pub struct Version(u64);
 
 pub struct Catalogs {
     /// What agents see can differ, because they may sign in as another user.
@@ -108,11 +112,16 @@ impl Entry {
     fn known(
         &self,
         profile: Version,
+        purpose: Purpose,
         since: Option<Instant>,
     ) -> Option<Result<Arc<Catalog>, Error>> {
         let cached = self.cached();
         let fresh = cached.profile == Some(profile)
             && cached.loaded >= since
+            && (purpose == Purpose::User
+                || cached
+                    .loaded
+                    .is_some_and(|loaded| loaded.elapsed() < OLDEST_FOR_AGENTS))
             && cached.loaded > cached.changed;
         if let Some(catalog) = cached.catalog.as_ref().filter(|_| fresh) {
             return Some(Ok(Arc::clone(catalog)));
@@ -155,6 +164,12 @@ impl Failure {
     }
 }
 
+/// The refusal of a login for agents is remembered with the login, see `signins.rs`. Another
+/// connection may have the same one, and then it ends for both at the same time.
+fn is_kept_here(error: &Error, purpose: Purpose) -> bool {
+    purpose == Purpose::User || error.kind != ErrorKind::Authentication
+}
+
 impl Catalogs {
     pub fn changes(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
@@ -179,7 +194,7 @@ impl Catalogs {
         self.entry(connection, purpose).cached().failure = None;
     }
 
-    fn version(&self, profile: &Profile) -> Version {
+    pub fn version(&self, profile: &Profile) -> Version {
         let login = profile.agent_login.as_ref();
         let agent = login.and_then(|login| login.password.as_ref());
         let passwords = [profile.password.as_ref(), agent].map(|secret| secret.map(Secret::expose));
@@ -207,13 +222,13 @@ impl Engine {
         let entry = self.catalogs.entry(connection, purpose);
         let version = self.catalogs.version(&profile);
         let since = refresh.then(Instant::now);
-        if let Some(known) = entry.known(version, since) {
+        if let Some(known) = entry.known(version, purpose, since) {
             return Ok(known?);
         }
         // Waiting is up to the client: once it has lost patience, nobody needs its turn.
         let mut open = Arc::clone(&entry.session).lock_owned().await;
         // Somebody else may have loaded it while this request waited.
-        if let Some(known) = entry.known(version, since) {
+        if let Some(known) = entry.known(version, purpose, since) {
             return Ok(known?);
         }
         let engine = Arc::clone(self);
@@ -222,7 +237,7 @@ impl Engine {
         // begun, which the next request would start again.
         let load = tokio::spawn(async move {
             let started = Instant::now();
-            let load = engine.load(&entry, &mut open, &profile, purpose);
+            let load = engine.load(&connection, &entry, &mut open, &profile, purpose);
             let loaded = AssertUnwindSafe(load).catch_unwind().await;
             let loaded = loaded.unwrap_or_else(|_| {
                 Err(Error::new(
@@ -250,10 +265,11 @@ impl Engine {
                 Err(error) => {
                     // Unless it is known already, because there was not even a connection.
                     let mut cached = entry.cached();
-                    if cached
-                        .failure
-                        .as_ref()
-                        .is_none_or(|old| old.started < started)
+                    if is_kept_here(&error, purpose)
+                        && cached
+                            .failure
+                            .as_ref()
+                            .is_none_or(|old| old.started < started)
                     {
                         cached.failure = Some(Failure::new(version, started, false, &error));
                     }
@@ -277,14 +293,17 @@ impl Engine {
     }
 
     async fn load(
-        &self,
+        self: &Arc<Self>,
+        connection: &str,
         entry: &Entry,
         open: &mut Option<Open>,
         profile: &Profile,
         purpose: Purpose,
     ) -> Result<Catalog, Error> {
         loop {
-            let mut database = self.take_open(entry, open, profile, purpose).await?;
+            let mut database = self
+                .take_open(connection, entry, open, profile, purpose)
+                .await?;
             let answer = in_time(database.session.catalog()).await?;
             if !put_back(open, database, answer.is_err()) {
                 return answer;
@@ -309,11 +328,12 @@ impl Engine {
             return Err(error.into());
         }
         let engine = Arc::clone(self);
+        let connection = connection.to_owned();
         // On its own, so that the session survives when the client loses patience.
         let load = tokio::spawn(async move {
             let sql = loop {
                 let mut database = engine
-                    .take_open(&entry, &mut open, &profile, purpose)
+                    .take_open(&connection, &entry, &mut open, &profile, purpose)
                     .await?;
                 let answer = in_time(database.session.definition(&object)).await?;
                 if !put_back(&mut open, database, answer.is_err()) {
@@ -332,7 +352,8 @@ impl Engine {
     /// The session that is still open, or a new one. It leaves its place while it is used, so
     /// that a panic or a timeout drops it.
     async fn take_open(
-        &self,
+        self: &Arc<Self>,
+        connection: &str,
         entry: &Entry,
         open: &mut Option<Open>,
         profile: &Profile,
@@ -346,10 +367,11 @@ impl Engine {
             });
         }
         let started = Instant::now();
-        let connected = self.connect(profile, purpose).await;
+        let connected = self.sign_in(connection, profile, purpose).await;
         entry.cached().failure = connected
             .as_ref()
             .err()
+            .filter(|error| is_kept_here(error, purpose))
             .map(|error| Failure::new(version, started, true, error));
         Ok(Open {
             session: connected?,
@@ -409,6 +431,23 @@ mod tests {
     use querent_core::{DatabaseKind, Login};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_gets_no_old_catalog() {
+        let version = Catalogs::default().version(&Profile::new(DatabaseKind::Demo));
+        let entry = Entry::default();
+        *entry.cached() = Cached {
+            profile: Some(version),
+            catalog: Some(Arc::default()),
+            loaded: Some(Instant::now()),
+            ..Cached::default()
+        };
+        let known = |purpose| entry.known(version, purpose, None).is_some();
+        tokio::time::advance(OLDEST_FOR_AGENTS - Duration::from_secs(1)).await;
+        assert!(known(Purpose::Agent) && known(Purpose::User));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!known(Purpose::Agent) && known(Purpose::User));
+    }
 
     #[test]
     fn a_new_password_or_option_makes_another_version_of_a_profile() {

@@ -56,7 +56,7 @@ impl Home {
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
-        self.command_of(env!("CARGO_BIN_EXE_querent"), arguments)
+        self.command_of(common::person(), arguments)
     }
 
     fn run(&self, arguments: &[&str]) -> Output {
@@ -163,6 +163,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     assert!(status.success() && seen.contains("Added `shop`."), "{seen}");
     assert!(!seen.contains("hunter"), "{seen}");
     assert!(!seen.contains("no passphrase"), "{seen}");
+    assert!(seen.contains("some data is part of a schema"), "{seen}");
 
     let error = bad(&home.run(&["connection", "show", "shop"]));
     assert!(error.contains("the SSH key is locked"), "{error}");
@@ -238,7 +239,7 @@ fn ctrl_c_at_a_hidden_question_leaves_the_terminal_usable() {
     let home = Home::new(PASSPHRASE);
     good(&home.add("shop", "kind = \"demo\""));
     for arguments in ["connection show shop", "unlock"] {
-        let program = env!("CARGO_BIN_EXE_querent");
+        let program = common::person();
         let script = format!("trap : INT; {program} {arguments}; echo status=$?; stty -a");
         let mut terminal = Terminal::start(home.command_of("sh", &["-c", &script]));
         terminal.wait_for("Passphrase");
@@ -809,7 +810,7 @@ fn a_text_replaces_a_connection_and_keeps_what_it_cannot_know() {
 fn a_locked_connection_can_be_replaced_too() {
     let home = Home::new(PASSPHRASE);
     good(&home.add("shop", "kind = \"demo\""));
-    let program = env!("CARGO_BIN_EXE_querent");
+    let program = common::person();
     let script = format!(
         "printf 'kind = \"demo\"\\nproduction = true' | {program} connection edit shop --stdin"
     );
@@ -925,7 +926,7 @@ fn a_question_stands_next_to_what_it_is_about() {
         ("edit shop", "all of this right?"),
         (&*share, "with its passwords?"),
     ] {
-        let program = env!("CARGO_BIN_EXE_querent");
+        let program = common::person();
         let script = format!("{program} connection {command} > log");
         let mut terminal = Terminal::start(home.command_of("sh", &["-c", &script]));
         terminal.answer(question, "n");

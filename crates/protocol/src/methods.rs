@@ -1,5 +1,7 @@
 //! The requests that the engine knows, with the types of their parameters and results.
 
+use std::path::PathBuf;
+
 use querent_core::{
     Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
     TransactionState,
@@ -46,6 +48,9 @@ methods! {
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
+    /// Signs in as agents do, if they have a login of their own, and tells the user what is wrong
+    /// with it. If it works, agents may use it again at once.
+    TestAgentLogin = "querent/testAgentLogin", OpenParams => TestAgentLoginResult;
 }
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
@@ -60,12 +65,18 @@ pub enum ClientKind {
 
 /// `initializationOptions` of the `initialize` request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct InitializationOptions {
     pub client: ClientKind,
     /// Missing means that the client uses only the Language Server Protocol.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<u32>,
+    /// Which files this client would use, so that it notices an engine that uses others because
+    /// somebody has started it with other settings. Missing for an engine on another machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_key: Option<PathBuf>,
 }
 
 /// No parameters, or nothing to say in return.
@@ -76,6 +87,7 @@ pub struct Empty {}
 #[serde(rename_all = "camelCase")]
 pub struct StatusResult {
     pub version: String,
+    /// 0 for an agent, which has no use for it.
     pub pid: u32,
     pub uptime_seconds: u64,
     /// Including the one that asks.
@@ -83,6 +95,12 @@ pub struct StatusResult {
     pub sessions: usize,
     /// The SSH key still needs its passphrase.
     pub locked: bool,
+    /// Why the client that asks counts as an agent, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// What a person should know about this engine, for example that it lives in a sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +124,9 @@ pub struct ConnectionInfo {
     /// `None` while the connection file can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<ConnectionRules>,
+    /// Agents sign in as somebody else than the user.
+    #[serde(default)]
+    pub agent_login: bool,
     /// Why the file can't be read, unless the key is just locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -131,6 +152,13 @@ pub struct OpenParams {
 #[serde(rename_all = "camelCase")]
 pub struct OpenResult {
     pub session: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestAgentLoginResult {
+    /// False when there is none, so nothing was tried.
+    pub exists: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

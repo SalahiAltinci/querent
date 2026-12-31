@@ -27,7 +27,10 @@ pub enum Statement {
     Write {
         affected: u64,
     },
-    ChangeSchema,
+    ChangeSchema {
+        /// As in PostgreSQL, a read-only session can create a temporary table.
+        temporary: bool,
+    },
     Begin,
     Commit,
     Rollback,
@@ -79,7 +82,10 @@ pub fn parse(text: &str) -> Result<Statement, Error> {
         "commit" | "end" => Ok(Statement::Commit),
         "rollback" => Ok(Statement::Rollback),
         "insert" | "delete" | "update" | "truncate" => parser.write(word),
-        "create" | "alter" | "drop" => Ok(Statement::ChangeSchema),
+        "create" | "alter" | "drop" => Ok(Statement::ChangeSchema {
+            temporary: word == "create"
+                && (parser.accept_word("temporary") || parser.accept_word("temp")),
+        }),
         _ => Err(unexpected(&first).hint(
             "The demo database knows only a few statements, for example \
              `select * from orders` and `select rows(100)`.",

@@ -1,12 +1,25 @@
-//! Tools that let AI agents look into databases, as an MCP server. A client of the engine like
-//! any other. Task 5 fills this in.
+//! `querent mcp`: a server of the Model Context Protocol on stdin and stdout, which gives AI
+//! agents tools to look into the databases. It is a client of the engine like any other, and all
+//! rules for agents are there. Nothing here protects anything, it only explains.
 
-// In Cargo.toml from the start, so that Cargo.lock doesn't change in several tasks at once.
-// Remove a line as soon as the crate is really used.
-use querent_core as _;
-use querent_protocol as _;
-use rmcp as _;
-use schemars as _;
-use serde as _;
-use serde_json as _;
-use tokio as _;
+mod objects;
+mod output;
+mod problem;
+mod tools;
+
+use querent_protocol::Connector;
+use rmcp::ServiceExt;
+
+/// Serves one agent until it closes stdin.
+pub async fn serve(connector: Connector) -> Result<(), String> {
+    let failed = |error: String| format!("the connection to the agent broke: {error}");
+    let server = tools::Tools::new(connector)
+        .serve(rmcp::transport::stdio())
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    server
+        .waiting()
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    Ok(())
+}

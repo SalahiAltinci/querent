@@ -58,6 +58,7 @@ pub fn catalog(sql: &str, kind: DatabaseKind, search: &[&str]) -> Catalog {
         server: "Test".to_owned(),
         default_schemas: search.iter().map(|&name| name.to_owned()).collect(),
         schemas,
+        missing: Vec::new(),
     }
 }
 

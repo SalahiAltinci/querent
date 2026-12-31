@@ -43,6 +43,10 @@ impl Editor {
     }
 
     async fn with(engine: &TestEngine, capabilities: Value) -> Self {
+        Self::with_options(engine, capabilities, json!({})).await
+    }
+
+    async fn with_options(engine: &TestEngine, capabilities: Value, options: Value) -> Self {
         let (reader, writer) = engine.stream().await.into_split();
         let mut editor = Self {
             reader: FrameReader::new(reader),
@@ -51,7 +55,12 @@ impl Editor {
             marks: VecDeque::new(),
             capabilities: Value::Null,
         };
-        let params = json!({"processId": null, "rootUri": null, "capabilities": capabilities});
+        let params = json!({
+            "processId": null,
+            "rootUri": null,
+            "capabilities": capabilities,
+            "initializationOptions": options,
+        });
         let answer = editor.request("initialize", params).await;
         editor.capabilities = answer["result"]["capabilities"].clone();
         editor.notify("initialized", json!({})).await;
@@ -654,4 +663,51 @@ async fn stress_the_last_text_decides_about_the_marks() {
             assert_eq!(marks, expected, "round {round}, client {number}: {all:?}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_gets_nothing_from_the_language_server() {
+    let engine = TestEngine::start();
+    let options = json!({"client": "agent"});
+    let mut agent = Editor::with_options(&engine, json!({}), options).await;
+    assert_eq!(agent.capabilities, json!({}));
+    let mut user = Editor::start(&engine).await;
+    // The same as for the user below, who gets marks for it.
+    let text = "select * from nope";
+    agent.open(text).await;
+    assert_eq!(agent.attach("demo").await["error"]["code"], code::REFUSED);
+    let refused = [
+        "textDocument/completion",
+        "textDocument/hover",
+        "querent/statementAt",
+        "workspace/executeCommand",
+    ];
+    for method in refused {
+        let place = json!({"line": 0, "character": 9});
+        let params = json!({"uri": URI, "textDocument": {"uri": URI}, "position": place});
+        let answer = agent.request(method, params).await;
+        assert_eq!(answer["error"]["code"], code::REFUSED, "{method}: {answer}");
+    }
+    agent.change(2, 0, (14, 18), "nothing").await;
+    user.open(text).await;
+    user.attach("demo").await;
+    while messages(&user.marks().await).is_empty() {}
+    assert!(agent.is_quiet().await);
+    agent.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agent_creates_is_rolled_back_and_changes_no_marks() {
+    let engine = TestEngine::start();
+    let mut user = Editor::start(&engine).await;
+    user.open("select * from nope").await;
+    user.attach("demo").await;
+    while messages(&user.marks().await).is_empty() {}
+    let agent = engine.client(ClientKind::Agent).await;
+    let session = open(&agent, "demo").await.unwrap();
+    // PostgreSQL lets a read-only transaction do this.
+    run(&agent, session, "create temporary table nope (id int)")
+        .await
+        .unwrap();
+    assert!(user.is_quiet().await);
 }

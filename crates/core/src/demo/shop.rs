@@ -49,6 +49,7 @@ pub fn rows(relation: &str) -> (Vec<Column>, Rows) {
 
 pub fn catalog() -> Catalog {
     Catalog {
+        missing: Vec::new(),
         server: "Querent demo".to_owned(),
         default_schemas: vec![SCHEMA.to_owned()],
         schemas: vec![Schema {

@@ -9,6 +9,7 @@ pub mod paths;
 mod profile;
 mod secret;
 mod statement;
+pub mod text;
 mod value;
 
 pub use driver::{

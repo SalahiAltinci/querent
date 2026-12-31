@@ -1,16 +1,21 @@
 //! The engine: the one process that holds connections and passwords. Editors, agents and the
 //! shell are clients of its socket. See "Engine lifecycle" and "Protocol" in `docs/design.md`.
 
+pub mod caller;
 mod catalogs;
 mod client;
 mod host;
 mod language;
 mod log;
+mod origin;
 mod policy;
+mod process;
 mod results;
 mod room;
 mod session;
+mod signins;
 mod startup;
+mod temporary;
 
 use std::{
     path::PathBuf,
@@ -28,6 +33,7 @@ use querent_protocol::{RpcError, START_TIMEOUT, code};
 use tokio::{
     net::{UnixStream, unix::OwnedWriteHalf},
     signal::unix::{SignalKind, signal},
+    sync::{Semaphore, SemaphorePermit},
     task::JoinSet,
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -35,12 +41,16 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
 use self::{
+    caller::Sign,
     catalogs::Catalogs,
     policy::{Need, Role},
+    signins::SignIns,
     startup::Listening,
 };
 
-pub use startup::StartError;
+pub use origin::Origin;
+pub use startup::{StartError, is_engine_of};
+pub use temporary::is_temporary;
 
 pub const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
 
@@ -52,16 +62,30 @@ const GOODBYE: Duration = Duration::from_secs(10);
 // A client that starts the next engine waits until this one has ended.
 const _: () = assert!(GOODBYE.as_secs() * 2 <= START_TIMEOUT.as_secs());
 
+pub struct Files {
+    pub config_dir: PathBuf,
+    pub ssh_key: PathBuf,
+}
+
+/// How many connection files agents read at the same time.
+const LOADS_OF_AGENTS: usize = 4;
+
 pub struct Options {
     /// Holds the socket, the lock file and the log.
     pub state_dir: PathBuf,
     pub store: Arc<dyn ProfileStore>,
+    /// What `store` reads. Clients that would use other files are told. `None` to accept all.
+    pub files: Option<Files>,
     pub drivers: Vec<Arc<dyn Driver>>,
     /// Exit after this long without clients.
     pub idle_exit: Duration,
     /// Send what this process logs to a file in the state folder, and nothing about a crash to
     /// the terminal but its place. This is for the whole process.
     pub log: bool,
+    /// Believe clients who say that they aren't an agent, without looking at their process. Only
+    /// for tests, which an agent may run. No setting of the `querent` program leads here, and
+    /// such an engine only starts in a folder for temporary files.
+    pub trust_clients: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +96,20 @@ pub enum Outcome {
     AlreadyRunning,
 }
 
+/// Finds out why the program behind a client counts as an agent, if it does.
+type Look = fn(Option<i32>) -> Option<Sign>;
+
 /// What all clients share.
 struct Engine {
     store: Arc<dyn ProfileStore>,
     drivers: Vec<Arc<dyn Driver>>,
     catalogs: Catalogs,
+    sign_ins: SignIns,
+    files: Option<Files>,
+    look: Look,
+    /// Who has started this engine, if that limits it.
+    origin: Origin,
+    loads_of_agents: Semaphore,
     language: Arc<language::Shared>,
     started: Instant,
     clients: AtomicUsize,
@@ -91,6 +124,9 @@ struct Engine {
 
 /// Runs until somebody stops the engine or nobody has used it for a while.
 pub async fn run(options: Options) -> Result<Outcome, StartError> {
+    if options.trust_clients && !is_temporary(&options.state_dir) {
+        return Err(StartError::Trusting(options.state_dir));
+    }
     let Some(mut listening) = Listening::start(&options.state_dir)? else {
         return Ok(Outcome::AlreadyRunning);
     };
@@ -101,20 +137,17 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     let idle_exit = options.idle_exit.min(LONGEST_IDLE);
     let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
-    let engine = Arc::new(Engine {
-        store: options.store,
-        drivers: options.drivers,
-        catalogs: Catalogs::default(),
-        language: Arc::default(),
-        started: Instant::now(),
-        clients: AtomicUsize::new(0),
-        sessions: AtomicUsize::new(0),
-        next_id: AtomicU64::new(1),
-        workers: TaskTracker::new(),
-        stop: CancellationToken::new(),
-        farewell: Mutex::default(),
-    });
+    let mut engine = Engine::new(options.store, options.drivers, |_| None);
+    engine.files = options.files;
+    if !options.trust_clients {
+        engine.look = caller::sign_of;
+        engine.origin = Origin::find();
+    }
     info!(pid = std::process::id(), "engine started");
+    if let Some(note) = engine.origin.note() {
+        warn!("{note}");
+    }
+    let engine = Arc::new(engine);
 
     let mut clients = JoinSet::new();
     let mut unused_since = Instant::now();
@@ -190,12 +223,47 @@ fn admit(engine: &Arc<Engine>, clients: &mut JoinSet<()>, stream: UnixStream) {
 }
 
 impl Engine {
+    fn new(store: Arc<dyn ProfileStore>, drivers: Vec<Arc<dyn Driver>>, look: Look) -> Self {
+        Self {
+            store,
+            drivers,
+            catalogs: Catalogs::default(),
+            sign_ins: SignIns::default(),
+            files: None,
+            look,
+            origin: Origin::Fine,
+            loads_of_agents: Semaphore::new(LOADS_OF_AGENTS),
+            language: Arc::default(),
+            started: Instant::now(),
+            clients: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            workers: TaskTracker::new(),
+            stop: CancellationToken::new(),
+            farewell: Mutex::default(),
+        }
+    }
+
+    /// Waits until few enough agents read connection files. The caller keeps the place until its
+    /// answer may go out. Otherwise many requests at once would take longer for names that exist,
+    /// because decrypting keeps the computer busy, and tell them from missing ones.
+    async fn place_to_load(&self, role: Role) -> Option<SemaphorePermit<'_>> {
+        match role {
+            Role::User => None,
+            // It is never closed, so this can't fail.
+            Role::Agent => self.loads_of_agents.acquire().await.ok(),
+        }
+    }
+
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Reads a profile for a client that needs it for this.
     async fn profile(&self, role: Role, name: &str, need: Need) -> Result<Profile, RpcError> {
+        let _place = self.place_to_load(role).await;
+        // Not before, because the place could be free after a time that isn't a whole step.
+        let started = Instant::now();
         let owned = name.to_owned();
         let (loaded, locked) = self
             .with_store(move |store| {
@@ -207,13 +275,17 @@ impl Engine {
                 (loaded, store.is_locked())
             })
             .await?;
-        loaded
+        let profile = loaded
             .map_err(|error| store_error(error, name))
             .and_then(|profile| {
                 policy::check_connection(role, name, &profile, need)?;
                 Ok(profile)
             })
-            .map_err(|error| policy::hide_name(role, name, locked, error))
+            .map_err(|error| policy::hide_name(role, name, locked, error));
+        if profile.is_err() {
+            policy::hide_time(role, started).await;
+        }
+        profile
     }
 
     /// Runs something slow with the store, without holding up anybody else.
@@ -227,6 +299,7 @@ impl Engine {
             .map_err(|_| internal("reading the connection files failed"))
     }
 
+    /// Only for [`Engine::sign_in`].
     async fn connect(
         &self,
         profile: &Profile,

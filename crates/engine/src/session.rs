@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use querent_core::{
     Access, Cancel, Error, ErrorKind, Limits, Notice, Session as Database, TransactionState,
 };
@@ -21,7 +21,7 @@ use querent_protocol::{
 use querent_sql::StatementClass;
 use serde_json::json;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -30,7 +30,7 @@ use tracing::info;
 
 use crate::{
     Engine,
-    catalogs::Change,
+    catalogs::{Change, Version},
     language::Unseen,
     policy,
     results::{Collector, FIRST_ROWS, Results},
@@ -52,6 +52,8 @@ pub struct Session {
     pub connection: String,
     /// As they were when the session was opened.
     pub rules: ConnectionRules,
+    /// Of the profile, also from that moment.
+    pub version: Version,
     jobs: mpsc::UnboundedSender<Job>,
     results: Arc<Mutex<Results>>,
 }
@@ -59,12 +61,16 @@ pub struct Session {
 /// With the memory that it takes until the client has read it.
 pub type RunAnswer = (Result<RunResult, RpcError>, Option<Taken>);
 
+/// Whether the client may still do this. Comes last of all, when it is the turn of the statement.
+pub type Check = BoxFuture<'static, Result<(), RpcError>>;
+
 enum Job {
     Run {
         params: RunParams,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
+        check: Check,
         answer: oneshot::Sender<RunAnswer>,
     },
     Close(oneshot::Sender<()>),
@@ -76,6 +82,9 @@ struct Worker {
     connection: String,
     rules: ConnectionRules,
     results: Arc<Mutex<Results>>,
+    /// The place among the sessions of agents, until the connection to the database is closed.
+    /// Only agents need one.
+    place: Option<OwnedSemaphorePermit>,
 }
 
 impl Session {
@@ -84,8 +93,9 @@ impl Session {
         engine: &Arc<Engine>,
         session: u64,
         connection: String,
-        rules: ConnectionRules,
+        (rules, version): (ConnectionRules, Version),
         database: Box<dyn Database>,
+        place: Option<OwnedSemaphorePermit>,
     ) -> Self {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let results = Arc::<Mutex<Results>>::default();
@@ -96,11 +106,13 @@ impl Session {
             connection: connection.clone(),
             rules,
             results: Arc::clone(&results),
+            place,
         };
         engine.workers.spawn(worker.work(database, receiver));
         Self {
             connection,
             rules,
+            version,
             jobs,
             results,
         }
@@ -113,6 +125,7 @@ impl Session {
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
+        check: Check,
     ) -> impl Future<Output = RunAnswer> + use<> {
         let (answer, receiver) = oneshot::channel();
         let lost = lost(&self.connection);
@@ -121,6 +134,7 @@ impl Session {
             limits,
             cancel,
             room,
+            check,
             answer,
         });
         async move {
@@ -188,7 +202,7 @@ impl Worker {
         let mut closing = None;
         let mut usable = true;
         while let Some(job) = jobs.recv().await {
-            let (params, limits, cancel, room, answer) = match job {
+            let (params, limits, cancel, room, check, answer) = match job {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
@@ -198,12 +212,18 @@ impl Worker {
                     limits,
                     cancel,
                     room,
+                    check,
                     answer,
-                } => (params, limits, cancel, room, answer),
+                } => (params, limits, cancel, room, check, answer),
             };
-            if cancel.is_cancelled() {
+            let checked = cancel.run_until_cancelled(check).await;
+            let refused = if cancel.is_cancelled() {
                 let error = Error::new(ErrorKind::Cancelled, "cancelled before it started");
-                let error = failure(error, database.transaction(), &[]);
+                Some(failure(error, database.transaction(), &[]))
+            } else {
+                checked.and_then(Result::err)
+            };
+            if let Some(error) = refused {
                 let _ = answer.send((Err(error), None));
                 continue;
             }
@@ -221,7 +241,9 @@ impl Worker {
                     let error = failure(error, TransactionState::Idle, &[]);
                     ((Err(error), None), false)
                 });
-            if result.0.is_ok()
+            // What an agent does is rolled back, so nobody ever sees it.
+            if self.place.is_none()
+                && result.0.is_ok()
                 && querent_sql::classify(&params.sql, self.rules.kind) == StatementClass::Schema
             {
                 schema_changed = true;

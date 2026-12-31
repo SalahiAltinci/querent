@@ -113,9 +113,11 @@ impl Engine {
         let task = runtime.spawn(querent_engine::run(Options {
             state_dir: folder.path().to_owned(),
             store: Arc::new(Store),
+            files: None,
             drivers: vec![Arc::new(DemoDriver), Arc::new(Stuck)],
             idle_exit: Duration::from_secs(60),
             log: false,
+            trust_clients: true,
         }));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !folder.path().join("engine.sock").exists() {
@@ -130,13 +132,14 @@ impl Engine {
     }
 
     fn run(&self, arguments: &[&str]) -> Terminal {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_querent"));
+        let mut command = Command::new(common::person());
         command
             .arg("run")
             .args(arguments)
             .env("QUERENT_SOCKET", self.folder.path().join("engine.sock"))
             .env("QUERENT_STATE_DIR", self.folder.path())
-            .env("QUERENT_CONFIG_DIR", self.folder.path());
+            .env("QUERENT_CONFIG_DIR", self.folder.path())
+            .env("QUERENT_SSH_KEY", self.folder.path().join("key"));
         Terminal::start(command)
     }
 }
