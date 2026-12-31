@@ -160,8 +160,9 @@ pub fn check_run(
                 code::REFUSED,
                 format!(
                     "`{connection}` is a production database, where agents may only run \
-                     statements that certainly change nothing. Querent isn't certain about this \
-                     one. A plain `select` works best"
+                     statements that certainly change nothing, and Querent isn't certain about \
+                     this one. If it refuses even a plain `select` without functions, no other \
+                     way to write it helps"
                 ),
             ))
         };

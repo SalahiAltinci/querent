@@ -217,7 +217,7 @@ So the login of agents should only be able to read. That also keeps them away fr
 
 The catalog describes the objects of a database: schemas with relations (tables, views and so on), their columns, keys, indexes, checks and triggers, plus routines, types and sequences. Names are stored exactly as the database stores them, without quotes. Quoting is the job of `querent-sql`. A driver loads the catalog with a fixed number of queries, whatever the number of tables. The default schemas include those that the database searches without being told, such as `pg_catalog`, which PostgreSQL searches first. The first one is therefore not always where a new table goes.
 
-The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed. It remembers the catalog of each connection, separately for the user and for agents, who may sign in as somebody else. `missing` in a catalog names the kinds of objects that the database user may not read about; whoever shows a catalog should say so. It loads the catalog again when a client asks for a fresh one, when the profile has changed, or after a statement that `querent-sql` classifies as changing the schema, once its transaction has ended.
+The engine loads catalogs and definitions over a session of its own, so they also work while the user's session is busy or its transaction has failed. It remembers the catalog of each connection, separately for the user and for agents, who may sign in as somebody else. `missing` in a catalog names the kinds of objects that the database user may not read about; whoever shows a catalog should say so. It loads the catalog again when a client asks for a fresh one, when the profile has changed, when an agent asks and it is older than 5 minutes, or after a statement that `querent-sql` classifies as changing the schema, once its transaction has ended.
 
 Only one load per connection runs at a time, and everybody who waits for it shares its result, also an error. A failure answers further requests for ten seconds, a wrong password for ten minutes, because completion asks with every key and many servers lock an account after a few failed attempts. Asking for a fresh catalog, a changed profile or a session that opens successfully ends this. A refusal of agents is remembered with their login instead, see below. A load that has begun goes on when its client loses patience; one that waits for its turn doesn't.
 
@@ -287,13 +287,16 @@ So the recognition is a help against accidents, not a wall. What protects even w
 
 | Tool | What it does |
 |---|---|
-| `list_connections` | Names, kinds, and whether rows are allowed. |
-| `list_objects` | Tables, views, functions and types, with columns, keys and estimated rows. `search` looks at names, columns and comments. When it gets too long, only names, then pages. |
-| `describe_object` | The SQL definition, and which tables point to it. |
+| `list_connections` | Names, kinds, whether rows are allowed, and that a production database refuses all statements that don't certainly read. |
+| `list_objects` | Tables, views, functions and types, with columns, keys and estimated rows. `search` looks at names, columns, enum values and comments. When not everything fits, each object gets a part of its columns, those that the search has found first. With less than 60 characters for each, there are only names, in pages. Without `search` and `schema` there are then only the schemas and their number of objects. |
+| `describe_object` | The SQL definition, and which tables point to it. `offset` reads on in a long one. |
 | `query` | One statement. 100 rows by default and at most 1,000; 500 characters of a value by default and at most 10,000. |
 | `explain` | The plan without running the statement. Only PostgreSQL so far. It sends `explain (costs on) <statement>`: behind the parentheses PostgreSQL takes `analyze` for a syntax error. |
 
 - The descriptions of the tools and their parameters are the whole manual for an agent. Try a change to them with a real one.
+- An unknown parameter is an error that names those that exist. An agent that writes `limit: 5` would otherwise get 100 rows and not notice.
+- When the engine ends during a call, tools that only read the catalog try once more by themselves. `query` and `explain` say that calling again helps.
+- A catalog can be up to 5 minutes old. Whenever a name is missing, in a list or for the database, the answer names `refresh: true`.
 - Each call opens a connection to the engine of its own. An agent that does nothing keeps neither the engine nor the open key alive.
 - An answer has at most about 30,000 characters of data. It says what is missing and how to ask for less.
 - First come Querent's own words, then everything from the database between two tags with a random number: rows, names, comments, definitions, notices and errors. A row is a JSON array on one line. Characters that nobody can see are written as `\uXXXX`. So a text in a table can't pretend to be the end of the data. It can still be believed by an agent; the tags only make it possible to tell.

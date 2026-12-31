@@ -32,6 +32,10 @@ pub const KEEP_FAILURE: Duration = Duration::from_secs(10);
 /// The same after a wrong password. Many servers lock an account after a few of them.
 pub const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
 
+/// Changes that somebody makes without Querent show only in a new catalog. An agent believes what
+/// it reads, and doesn't know the database as the user does.
+const OLDEST_FOR_AGENTS: Duration = Duration::from_secs(5 * 60);
+
 /// Something that makes a client's idea of the databases outdated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -108,11 +112,16 @@ impl Entry {
     fn known(
         &self,
         profile: Version,
+        purpose: Purpose,
         since: Option<Instant>,
     ) -> Option<Result<Arc<Catalog>, Error>> {
         let cached = self.cached();
         let fresh = cached.profile == Some(profile)
             && cached.loaded >= since
+            && (purpose == Purpose::User
+                || cached
+                    .loaded
+                    .is_some_and(|loaded| loaded.elapsed() < OLDEST_FOR_AGENTS))
             && cached.loaded > cached.changed;
         if let Some(catalog) = cached.catalog.as_ref().filter(|_| fresh) {
             return Some(Ok(Arc::clone(catalog)));
@@ -213,13 +222,13 @@ impl Engine {
         let entry = self.catalogs.entry(connection, purpose);
         let version = self.catalogs.version(&profile);
         let since = refresh.then(Instant::now);
-        if let Some(known) = entry.known(version, since) {
+        if let Some(known) = entry.known(version, purpose, since) {
             return Ok(known?);
         }
         // Waiting is up to the client: once it has lost patience, nobody needs its turn.
         let mut open = Arc::clone(&entry.session).lock_owned().await;
         // Somebody else may have loaded it while this request waited.
-        if let Some(known) = entry.known(version, since) {
+        if let Some(known) = entry.known(version, purpose, since) {
             return Ok(known?);
         }
         let engine = Arc::clone(self);
@@ -422,6 +431,23 @@ mod tests {
     use querent_core::{DatabaseKind, Login};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_gets_no_old_catalog() {
+        let version = Catalogs::default().version(&Profile::new(DatabaseKind::Demo));
+        let entry = Entry::default();
+        *entry.cached() = Cached {
+            profile: Some(version),
+            catalog: Some(Arc::default()),
+            loaded: Some(Instant::now()),
+            ..Cached::default()
+        };
+        let known = |purpose| entry.known(version, purpose, None).is_some();
+        tokio::time::advance(OLDEST_FOR_AGENTS - Duration::from_secs(1)).await;
+        assert!(known(Purpose::Agent) && known(Purpose::User));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!known(Purpose::Agent) && known(Purpose::User));
+    }
 
     #[test]
     fn a_new_password_or_option_makes_another_version_of_a_profile() {

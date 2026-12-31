@@ -8,6 +8,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -172,6 +173,15 @@ impl Drop for Agent {
     }
 }
 
+/// What a tool needs to know.
+fn about(tool: &str, connection: &str, sql: &str) -> Value {
+    match tool {
+        "query" | "explain" => json!({"connection": connection, "sql": sql}),
+        "describe_object" => json!({"connection": connection, "name": "people"}),
+        _ => json!({"connection": connection}),
+    }
+}
+
 /// The text between the tags, and the text before them.
 fn parts(answer: &str) -> (&str, &str) {
     let (words, rest) = answer
@@ -297,6 +307,53 @@ fn a_cancelled_call_ends_the_statement() {
 }
 
 #[test]
+fn an_engine_that_ends_during_a_statement_is_explained() {
+    let home = Home::new();
+    let mut agent = home.agent();
+    let arguments = json!({"connection": "demo", "sql": "select sleep(25)"});
+    let slow = agent.start(
+        "tools/call",
+        json!({"name": "query", "arguments": arguments}),
+    );
+    let started = Instant::now();
+    loop {
+        let status = home.user(&["status"]).stdout;
+        if String::from_utf8(status).unwrap().contains("sessions  1\n") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    home.user(&["stop"]);
+    let answer = agent.answer(slow);
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Calling the tool again") || text.contains("cancelled"),
+        "{text}"
+    );
+    agent.query("demo", "select 1").unwrap();
+}
+
+#[test]
+fn a_parameter_that_does_not_exist_is_refused() {
+    let home = Home::new();
+    let mut agent = home.agent();
+    for (tool, wrong, right) in [
+        ("query", "limit", "max_rows"),
+        ("list_objects", "query", "search"),
+        ("describe_object", "object", "name"),
+        ("explain", "analyze", "sql"),
+    ] {
+        let mut arguments = about(tool, "demo", "select 1");
+        arguments[wrong] = json!("5");
+        let answer = agent.ask("tools/call", json!({"name": tool, "arguments": arguments}));
+        let text = answer.to_string();
+        assert!(text.contains("unknown field"), "{text}");
+        assert!(text.contains(wrong) && text.contains(right), "{text}");
+    }
+}
+
+#[test]
 fn a_locked_key_is_explained() {
     let home = Home::new();
     home.add("shop", "kind = \"postgres\"\nhost = \"127.0.0.1\"\n");
@@ -322,7 +379,10 @@ struct Database<'a> {
 impl<'a> Database<'a> {
     fn new(home: &'a Home) -> Self {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let name = format!("querent_mcp_{:x}", now.as_nanos());
+        // Two tests can begin in the same moment.
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        let name = format!("querent_mcp_{:x}_{number}", now.as_nanos());
         let database = Self { home, name };
         let name = &database.name;
         for sql in [
@@ -499,8 +559,8 @@ fn an_agent_sees_only_what_the_user_allows() {
 
     for tool in ["query", "explain", "list_objects", "describe_object"] {
         let mut error = |connection: &str| {
-            let arguments = json!({"connection": connection, "sql": sql, "name": "people"});
-            let error = agent.call(tool, arguments).unwrap_err();
+            let error = agent.call(tool, about(tool, connection, &sql)).unwrap_err();
+            assert!(error.contains("no connection named"), "{error}");
             error.replace(connection, "x")
         };
         assert_eq!(error("hidden"), error("missing"), "{tool}");
@@ -529,7 +589,7 @@ fn no_answer_contains_a_password_or_where_the_server_is() {
     let mut agent = home.agent();
     for connection in ["wrong", "nowhere", "gone"] {
         for tool in ["query", "list_objects", "describe_object", "explain"] {
-            let arguments = json!({"connection": connection, "sql": "select 1", "name": "x"});
+            let arguments = about(tool, connection, "select 1");
             let error = agent.call(tool, arguments).unwrap_err();
             assert!(error.contains("There is no connection: "), "{error}");
             for secret in [
@@ -588,4 +648,66 @@ fn the_user_can_test_the_login_of_agents_and_make_it_work() {
 
     let (works, output) = test("powerful");
     assert!(!works && output.contains("is a superuser"), "{output}");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_agent_finds_out_that_its_list_is_outdated() {
+    let home = Home::new();
+    let database = Database::new(&home);
+    let name = &database.name;
+    let mut agent = home.agent();
+    let list = json!({"connection": "shop", "schema": name});
+    let found = agent.call("list_objects", list.clone()).unwrap();
+    assert!(found.contains("name text"), "{found}");
+    // Over another connection, as if with `psql`.
+    home.sql(&format!("alter table {name}.people rename name to title"));
+    let sql = format!("select name from {name}.people where name > ''");
+    let error = agent.query("shop", &sql).unwrap_err();
+    assert!(error.contains("`refresh: true`"), "{error}");
+    let mut refresh = list;
+    refresh["refresh"] = json!(true);
+    let found = agent.call("list_objects", refresh).unwrap();
+    assert!(found.contains("title text"), "{found}");
+
+    let wrong = json!({"connection": "shop", "schema": "querent_mpc"});
+    let found = agent.call("list_objects", wrong).unwrap();
+    let (words, data) = parts(&found);
+    assert!(words.contains("no schema with this name"), "{words}");
+    assert!(data.contains(name), "{data}");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_long_definition_can_be_read_in_parts() {
+    let home = Home::new();
+    let database = Database::new(&home);
+    let name = &database.name;
+    let lines: String = (0..2000)
+        .map(|n| format!("  -- line {n} of a function\r\n"))
+        .collect();
+    let body = format!("begin\r\n{lines}  return 1;\r\nend");
+    home.sql(&format!(
+        "create function {name}.long() returns int language plpgsql as $x$ {body} $x$"
+    ));
+    let mut agent = home.agent();
+    let mut offset = 0;
+    let mut all = String::new();
+    loop {
+        let object =
+            json!({"connection": "shop", "name": "long", "schema": name, "offset": offset});
+        let found = agent.call("describe_object", object).unwrap();
+        let (words, data) = parts(&found);
+        assert!(!data.contains("u000d"), "{data}");
+        all += data;
+        let Some((_, next)) = words.split_once("`offset: ") else {
+            break;
+        };
+        offset = next.split_once('`').unwrap().0.parse().unwrap();
+    }
+    assert!(offset > 0);
+    for n in [0, 999, 1999] {
+        assert!(all.contains(&format!("-- line {n} of")), "{n}");
+    }
+    assert!(all.contains("return 1;"));
 }

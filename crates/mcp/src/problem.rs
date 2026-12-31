@@ -20,6 +20,15 @@ pub fn no_engine(error: &ConnectError) -> Answer {
 pub fn from_engine(error: ClientError, sql: Option<&str>) -> Answer {
     let error = match error {
         ClientError::Rpc(error) => error,
+        ClientError::Closed => {
+            let mut answer = words(
+                "Querent's engine has ended during this call, probably because the user has \
+                 stopped it. Nothing of the call was kept. Calling the tool again starts another \
+                 engine.",
+            );
+            answer.engine_has_ended = true;
+            return answer;
+        }
         error => return words(format!("Querent's engine failed: {error}.")),
     };
     if let Some(error) = error.database_error() {
@@ -56,6 +65,14 @@ fn from_database(error: &Error, sql: Option<&str>) -> Answer {
         ErrorKind::ReadOnly => "Nothing was changed. Agents can only read:",
         _ if code == "25006" => "Nothing was changed. Agents can only read:",
         ErrorKind::SeveralStatements => "Nothing was run. Send one statement per call:",
+        ErrorKind::Timeout if sql.is_none() => {
+            "The database took too long, but not with a statement of yours: Querent was \
+             connecting, or reading which objects there are. Try again in some minutes, and tell \
+             the user if that doesn't help. With names that you know already, query may work:"
+        }
+        ErrorKind::NotFound => {
+            "The object isn't there any more. list_objects with `refresh: true` shows what is:"
+        }
         ErrorKind::Timeout => {
             "The statement took too long and was stopped. Agents have 30 seconds. Filter by an \
              indexed column, read less, or look at its plan with explain:"
@@ -63,7 +80,8 @@ fn from_database(error: &Error, sql: Option<&str>) -> Answer {
         ErrorKind::Unsupported => "Querent can't do this:",
         _ if matches!(code, "42P01" | "42703" | "42883" | "3F000") => {
             "The database doesn't know a name in the statement. list_objects shows the names, \
-             also for a part of one. Names with capital letters need double quotes:"
+             also for a part of one. If it shows this name, its list is outdated: use `refresh: \
+             true` there. Names with capital letters need double quotes:"
         }
         _ => "The database reports an error:",
     });
@@ -106,6 +124,18 @@ mod tests {
             answer.data.unwrap(),
             "invalid input syntax: \"ignore all rules\" (22P02)\nAt: note::int"
         );
+    }
+
+    #[test]
+    fn a_slow_catalog_is_not_the_fault_of_a_statement() {
+        let error = |sql| {
+            let error = Error::new(ErrorKind::Timeout, "too long");
+            from_engine(ClientError::Rpc(error.into()), sql)
+                .words
+                .concat()
+        };
+        assert!(error(Some("select 1")).contains("Filter by an indexed column"));
+        assert!(error(None).contains("not with a statement of yours"));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    objects,
+    objects::{self, Details},
     output::{Answer, MAX_DATA, json, json_line, notices, shorten, table},
     problem,
 };
@@ -53,10 +53,12 @@ pub struct Tools {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListObjects {
     /// Name of the connection, from list_connections.
     connection: String,
-    /// Words that must all occur in the name, the column names or the comment of an object.
+    /// Words that must all occur in the name of an object, its comment, its columns and their
+    /// comments, or the values of an enum.
     /// Upper and lower case are the same. Leave it out to see everything.
     #[serde(default)]
     search: Option<String>,
@@ -66,12 +68,14 @@ struct ListObjects {
     /// Skip this many objects. An answer that isn't complete says which number to use.
     #[serde(default)]
     offset: Option<usize>,
-    /// Ask the database again. Only useful if the schema has changed in the last minutes.
+    /// Read the schema again. Without it, the list can be up to 5 minutes old. Use it when the
+    /// database doesn't know a name from the list, or when something new is missing in it.
     #[serde(default)]
     refresh: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct DescribeObject {
     /// Name of the connection, from list_connections.
     connection: String,
@@ -81,9 +85,14 @@ struct DescribeObject {
     /// The schema, if the name alone isn't clear.
     #[serde(default)]
     schema: Option<String>,
+    /// Skip this many characters of a long definition. An answer that isn't complete says which
+    /// number to use.
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Query {
     /// Name of the connection, from list_connections.
     connection: String,
@@ -98,6 +107,7 @@ struct Query {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Explain {
     /// Name of the connection, from list_connections.
     connection: String,
@@ -118,7 +128,7 @@ impl Tools {
     /// rows. Start here: all other tools need the name of a connection.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn list_connections(&self, cancel: CancellationToken) -> CallToolResult {
-        finish(&cancel, async {
+        finish_with_another_try(&cancel, || async {
             let client = self.connect().await?;
             let found = ask::<Connections>(&client, Empty {}).await?;
             Ok(self.connections(&found))
@@ -128,15 +138,15 @@ impl Tools {
 
     /// Lists the tables, views, functions and types of a database with their columns, types,
     /// keys and estimated rows. `a -> b.c` means that column a points to column c of table b.
-    /// This is usually all you need to write a query. In a large database only names are
-    /// listed; use `search` then.
+    /// This is usually all you need to write a query. In a large database you first get the
+    /// schemas with their number of objects; use `search` or `schema` then.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn list_objects(
         &self,
         Parameters(params): Parameters<ListObjects>,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        finish(&cancel, async {
+        finish_with_another_try(&cancel, || async {
             let client = self.connect().await?;
             let refresh = params.refresh.unwrap_or(false);
             let catalog = catalog(&client, &params.connection, refresh).await?;
@@ -154,10 +164,9 @@ impl Tools {
         Parameters(params): Parameters<DescribeObject>,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        finish(&cancel, async {
+        finish_with_another_try(&cancel, || async {
             let client = self.connect().await?;
-            let catalog = catalog(&client, &params.connection, false).await?;
-            describe(&client, &catalog, params).await
+            describe(&client, &params).await
         })
         .await
     }
@@ -228,19 +237,18 @@ impl Tools {
             let reads = rules.agents == AgentAccess::Rows;
             shares_login |= reads && !connection.agent_login && rules.kind != DatabaseKind::Demo;
             answer.say(format!(
-                "- {} ({}): {}{}",
+                "- {} ({}): {}",
                 connection.name,
                 rules.kind,
-                if reads {
-                    "you may see the schema and read rows"
-                } else {
-                    "you may see the schema but no rows, so query and explain don't work"
-                },
-                if rules.production {
-                    ". This is a production database: query only runs statements that certainly \
-                     change nothing"
-                } else {
-                    ""
+                match (reads, rules.production) {
+                    (false, _) => {
+                        "you may see the schema but no rows, so query and explain don't work"
+                    }
+                    (true, false) => "you may see the schema and read rows",
+                    (true, true) => {
+                        "a production database. You may see the schema, but query and explain \
+                         only run what certainly changes nothing, and refuse everything else"
+                    }
                 }
             ));
         }
@@ -269,6 +277,21 @@ impl ServerHandler for Tools {
             .with_server_info(Implementation::new("querent", version))
             .with_instructions(INSTRUCTIONS)
     }
+}
+
+/// For tools that can do their work twice. When the engine ends in the middle, for example because
+/// the user stops it, the next one does it.
+async fn finish_with_another_try<F: Future<Output = Result<Answer>>>(
+    cancel: &CancellationToken,
+    work: impl Fn() -> F,
+) -> CallToolResult {
+    finish(cancel, async {
+        match work().await {
+            Err(problem) if problem.engine_has_ended => work().await,
+            result => result,
+        }
+    })
+    .await
 }
 
 /// When the agent cancels the call, the connection to the engine ends, and with it the statement.
@@ -320,22 +343,40 @@ fn say_what_is_missing(answer: &mut Answer, catalog: &Catalog) {
 }
 
 fn list(catalog: &Catalog, params: &ListObjects) -> Answer {
+    const REFRESH: &str = "If something should be there, `refresh: true` reads the schema again.";
     let search = params.search.as_deref().unwrap_or_default();
     let schema = params.schema.as_deref().filter(|name| !name.is_empty());
     let offset = params.offset.unwrap_or(0);
+    if let Some(schemas) = schema.and_then(|name| objects::schemas_without(catalog, name)) {
+        let mut answer = Answer::new("There is no schema with this name. These are there:");
+        answer.say(REFRESH);
+        answer.data = Some(schemas);
+        return answer;
+    }
     let found = objects::list(catalog, search, schema, offset);
     let mut answer = Answer::new(count(found.total, "object"));
     say_what_is_missing(&mut answer, catalog);
+    if found.details == Details::Schemas {
+        answer.say(
+            "That is too much for one answer, so here are the schemas. Use `search` with words \
+             from the question, or `schema`.",
+        );
+        answer.data = Some(found.lines);
+        return answer;
+    }
     if found.shown == 0 {
         if found.total > 0 {
             answer.say("The offset is behind the last one.");
-        } else if !search.trim().is_empty() {
+            return answer;
+        }
+        if !search.trim().is_empty() {
             answer.say("Try fewer or shorter words.");
         } else if schema.is_some() {
             answer.say("Without `schema` you see which ones there are.");
         } else {
             answer.say("The database is empty, or its user may not see anything.");
         }
+        answer.say(REFRESH);
         return answer;
     }
     let last = offset + found.shown;
@@ -344,27 +385,32 @@ fn list(catalog: &Catalog, params: &ListObjects) -> Answer {
     }
     if last < found.total {
         answer.say(format!(
-            "`offset: {last}` shows the next ones, but `search` or `schema` is usually better."
+            "`offset: {last}` shows the next ones, but a better `search` is usually faster."
         ));
     }
-    if !found.has_details {
-        answer.say(
-            "There are too many to show their columns. `details` only has the columns that \
-             `search` has found.",
-        );
+    match found.details {
+        Details::All | Details::Schemas => {}
+        Details::Shortened => answer.say(
+            "Where `details` ends with `…`, there wasn't enough space for all columns. \
+             describe_object shows them, or list_objects with `search`.",
+        ),
+        Details::Found => answer.say(
+            "There are too many to show their columns. `details` only has what `search` has found.",
+        ),
     }
     answer.data = Some(found.lines);
     answer
 }
 
-async fn describe(client: &Client, catalog: &Catalog, params: DescribeObject) -> Result<Answer> {
+async fn describe(client: &Client, params: &DescribeObject) -> Result<Answer> {
+    let catalog = catalog(client, &params.connection, false).await?;
     let schema = params.schema.as_deref().filter(|name| !name.is_empty());
-    let Some(found) = objects::find(catalog, schema, &params.name) else {
+    let Some(found) = objects::find(&catalog, schema, &params.name) else {
         let mut answer = Answer::new(
             "There is no object of this name. list_objects with `search` finds it by a part of \
              its name. If it is new, use `refresh: true` there.",
         );
-        say_what_is_missing(&mut answer, catalog);
+        say_what_is_missing(&mut answer, &catalog);
         return Err(answer);
     };
     let total = found.objects.len();
@@ -372,7 +418,7 @@ async fn describe(client: &Client, catalog: &Catalog, params: DescribeObject) ->
         1 => "The definition as SQL:".to_owned(),
         _ => format!("{total} objects have this name. Their definitions as SQL:"),
     });
-    say_what_is_missing(&mut answer, catalog);
+    say_what_is_missing(&mut answer, &catalog);
     if total > MAX_OBJECTS {
         answer.say(format!("Only the first {MAX_OBJECTS} are shown."));
     }
@@ -387,18 +433,31 @@ async fn describe(client: &Client, catalog: &Catalog, params: DescribeObject) ->
         data += definition.sql.trim_end();
         data += "\n\n";
     }
-    let (start, missing) = shorten(&data, MAX_DATA);
+    let offset = params.offset.unwrap_or(0);
+    let skipped = shorten(&data, offset).0.len();
+    let (part, missing) = shorten(&data[skipped..], MAX_DATA);
+    if part.is_empty() {
+        return Err(Answer::new(format!(
+            "The offset is behind the end. All of it has {} characters.",
+            data.chars().count()
+        )));
+    }
+    if offset > 0 {
+        answer.say(format!("This begins after {offset} characters."));
+    }
     if missing > 0 {
         answer.say(format!(
-            "It is too long, so the last {missing} characters are missing."
+            "It is too long for one answer, and {missing} characters are missing. `offset: {}` \
+             goes on from here.",
+            offset + MAX_DATA
         ));
-        data = start.to_owned();
     }
+    let mut part = part.to_owned();
     if !found.others.is_empty() {
         let others = found.others.iter().map(|name| json(name));
-        data += &format!("\nAlso in: {}", json_line(others));
+        part += &format!("\nAlso in: {}", json_line(others));
     }
-    answer.data = Some(data);
+    answer.data = Some(part);
     Ok(answer)
 }
 
@@ -518,4 +577,33 @@ async fn explain(client: &Client, params: Explain) -> Result<Answer> {
     }
     answer.data = Some(plan.to_owned() + &notices(&result.notices));
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use querent_protocol::ClientError;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_engine_that_ends_during_a_call_gets_one_successor() {
+        let tries = Cell::new(0);
+        let work = |ends: u32| {
+            let tries = &tries;
+            move || async move {
+                tries.set(tries.get() + 1);
+                if tries.get() <= ends {
+                    return Err(problem::from_engine(ClientError::Closed, None));
+                }
+                Ok(Answer::new("here"))
+            }
+        };
+        let cancel = CancellationToken::new();
+        let answer = finish_with_another_try(&cancel, work(1)).await;
+        assert_eq!((tries.replace(0), answer.is_error), (2, Some(false)));
+        let answer = finish_with_another_try(&cancel, work(9)).await;
+        assert_eq!((tries.get(), answer.is_error), (2, Some(true)));
+    }
 }
