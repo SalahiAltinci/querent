@@ -180,11 +180,12 @@ vim.api.nvim_create_autocmd('QuitPre', {
     if util.role(window) or util.is_float(window) then
       return
     end
-    local own = {}
+    local own, all = {}, {}
     for _, other in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
       local role = util.role(other)
       if role then
         own[role] = other
+        table.insert(all, other)
       elseif other ~= window and not util.is_float(other) then
         return
       end
@@ -192,7 +193,7 @@ vim.api.nvim_create_autocmd('QuitPre', {
     if close_tab(window) then
       return
     end
-    for _, other in pairs(own) do
+    for _, other in ipairs(all) do
       vim.api.nvim_win_close(other, false)
     end
     bring_back = function()

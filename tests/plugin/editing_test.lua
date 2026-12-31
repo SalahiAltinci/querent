@@ -1453,4 +1453,169 @@ return {
       editor:sees("name: 'two' in 2 rows, 'three' in 1 row")
     end,
   },
+  {
+    'each window on a result keeps its own row and a key belongs to the one where it is pressed',
+    function()
+      --- The rows and columns of all windows with rows, from the first one on, and which has the cursor.
+      local function places(editor)
+        return editor:lua([[
+          local results, found, here = require('querent.results'), {}, nil
+          local cursor = vim.api.nvim_get_current_win()
+          for _, window in ipairs(vim.api.nvim_list_wins()) do
+            local tab = results.tab_of(vim.api.nvim_win_get_buf(window))
+            if tab and vim.api.nvim_win_get_config(window).relative == '' then
+              table.insert(found, vim.api.nvim_win_get_cursor(window)[1] - 2)
+              here = window == cursor and #found or here
+            end
+          end
+          return { found, here }
+        ]])
+      end
+      local function deleted(editor)
+        return editor:lua([[
+          local tab = require('querent.buffers').current_session().current
+          local rows = vim.tbl_keys(tab.edits and tab.edits.deleted or {})
+          table.sort(rows)
+          return rows
+        ]])
+      end
+      for _, split in ipairs({ '<C-w>s', '<C-w>v', ':tab split<CR>' }) do
+        for _, is_first in ipairs({ true, false }) do
+          people()
+          local editor = rows_of(PEOPLE, { height = 44, width = 150 })
+          editor:keys('j')
+          editor:sees('row 2 · ')
+          editor:keys(split)
+          editor:until_true([[return #vim.fn.win_findbuf(vim.api.nvim_get_current_buf()) == 2]])
+          if not is_first then
+            editor:keys(split:find('tab') and 'gt' or '<C-w>w')
+            if not split:find('tab') then
+              editor:lua([[
+                local wins = vim.fn.win_findbuf(require('querent.buffers').current_session().current.buffer)
+                vim.api.nvim_set_current_win(math.max(unpack(wins)))
+              ]])
+            end
+          end
+          local what = split .. tostring(is_first)
+          editor:keys('jj')
+          editor:until_true([[return vim.api.nvim_win_get_cursor(0)[1] == 6]])
+          local before = places(editor)
+          equal({ before[1][before[2]], before[1][3 - before[2]] }, { 4, 2 }, what)
+          editor:keys('dd')
+          editor:sees('1 deleted')
+          equal(deleted(editor), { 4 }, what)
+          editor:keys('u')
+          editor:sees_no('not saved')
+          editor:keys('<Tab>sNew<CR>')
+          editor:sees('*New')
+          equal(value_of(editor, 4, 2), 'New', what)
+          editor:keys('uyc')
+          editor:sees('the value copied')
+          equal(editor:lua('return _G.copied'), 'Cy', what)
+          editor:keys('kp')
+          editor:sees('1 changed')
+          equal(value_of(editor, 3, 2), 'Cy', what)
+          editor:keys('uVjgn')
+          editor:sees('2 changed')
+          equal({ value_of(editor, 3, 2), value_of(editor, 4, 2), value_of(editor, 2, 2) }, { vim.NIL, vim.NIL, vim.NIL }, what)
+          editor:keys('u')
+          editor:sees_no('not saved')
+          equal(places(editor), { before[2] == 1 and { places(editor)[1][1], 2 } or { 2, places(editor)[1][2] }, before[2] }, what)
+          -- A new row moves only this one.
+          editor:keys('yp')
+          editor:sees('1 new')
+          local now = places(editor)[1]
+          equal({ now[before[2]], now[3 - before[2]] }, { 5, 2 }, what)
+          editor:keys('U')
+          editor:sees_no('not saved')
+          world.close_all()
+        end
+      end
+    end,
+  },
+  {
+    'two windows on a result keep their rows when it is saved and read again',
+    function()
+      local function rows_shown(editor)
+        return editor:lua([[
+          local results, found = require('querent.results'), {}
+          for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+            local tab = results.tab_of(vim.api.nvim_win_get_buf(window))
+            if tab and vim.api.nvim_win_get_config(window).relative == '' then
+              local row = vim.api.nvim_win_get_cursor(window)[1] - 2
+              table.insert(found, results.cells(tab, row)[1])
+            end
+          end
+          return found
+        ]])
+      end
+      people()
+      local editor = rows_of('select p.*, 1 as one from p order by name', { height = 44, width = 110 })
+      -- Ada, Bo, Cy, Eva: the upper one on Eva, the lower one on Bo.
+      editor:keys('<C-w>s4G')
+      editor:sees('row 4 · ')
+      editor:keys('<C-w>j2G')
+      editor:sees('row 2 · ')
+      equal(rows_shown(editor), { '2', '3' })
+      -- Bo goes to the end, and the statement runs again by itself.
+      editor:keys('<Tab>sZoe<CR>:w<CR>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      editor:is_done()
+      editor:until_true([[return require('querent.results').cells(require('querent.buffers').current_session().current, 4)[2] == 'Zoe'
+        and #vim.fn.win_findbuf(vim.api.nvim_get_current_buf()) == 2]])
+      equal(rows_shown(editor), { '2', '3' })
+      editor:keys('dd')
+      editor:sees('1 deleted')
+      editor:keys(':w<CR>')
+      editor:sees("where id = 3")
+      editor:answers('<CR>')
+      editor:sees_no('Save on')
+      editor:keys('u<C-w>k')
+      editor:sees_no('not saved')
+      editor:keys('dd:w<CR>')
+      editor:sees('where id = 2')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      editor:is_done()
+      equal(rows_shown(editor)[2], '3')
+      -- The statement runs again from the file.
+      sql("insert into p values (0, 'Aaa', null)")
+      editor:lua([[vim.api.nvim_set_current_win(vim.fn.bufwinid(require('querent.buffers').tabs()[1]))]])
+      editor:keys('<CR>')
+      editor:sees('Aaa')
+      editor:is_done()
+      equal(rows_shown(editor)[2], '3')
+      -- And all changes are taken back.
+      editor:lua([[
+        local wins = vim.fn.win_findbuf(require('querent.buffers').current_session().current.buffer)
+        vim.api.nvim_set_current_win(math.max(unpack(wins)))
+      ]])
+      editor:keys('gn')
+      editor:sees('1 changed')
+      local before = rows_shown(editor)
+      editor:keys(':e!<CR>')
+      editor:sees('Take back')
+      editor:answers('y')
+      editor:sees_no('not saved')
+      equal(rows_shown(editor), before)
+      world.close_all()
+
+      -- More rows.
+      sql('drop table if exists many')
+      sql('create table many as select g as id, null::text as name from generate_series(1, 6000) g')
+      sql('alter table many add primary key (id)')
+      editor = rows_of('select * from many order by id', { height = 44 })
+      editor:keys('<C-w>s300G<C-w>j20G')
+      editor:sees('row 20 · ')
+      editor:keys('M')
+      editor:sees('6,000 rows')
+      editor:is_done()
+      equal(rows_shown(editor), { '300', '20' })
+      editor:keys('5900G')
+      editor:sees('row 5,900 · ')
+      equal(rows_shown(editor)[1], '300')
+    end,
+  },
 }

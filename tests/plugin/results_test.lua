@@ -261,9 +261,9 @@ return {
         -- As if only the first rows were here yet.
         tab.lines = 1000
         results.go_to_row(tab, 450000)
-        _G.early = { vim.api.nvim_win_get_cursor(0)[1], tab.wanted }
+        _G.early = { vim.api.nvim_win_get_cursor(0)[1], tab.wanted.row }
         tab.lines = 500000
-        results.go_to_row(tab, tab.wanted)
+        results.go_to_row(tab, tab.wanted.row)
       ]])
       equal(editor:lua('return _G.early'), { 1002, 450000 })
       editor:sees('row 450,000 ')

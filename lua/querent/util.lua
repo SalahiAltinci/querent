@@ -303,7 +303,24 @@ end
 --- Lets the engine answer before the next key counts, so that what somebody types without waiting
 --- lands where it belongs. Neovim keeps the keys meanwhile. Returns whether `is_done` came true.
 function M.hold(is_done, milliseconds)
-  return is_done() or (vim.wait(milliseconds or 2000, is_done, 5)) == true
+  if is_done() then
+    return true
+  end
+  M.holds = (M.holds or 0) + 1
+  local worked = vim.wait(milliseconds or 2000, is_done, 5)
+  M.holds = M.holds - 1
+  if M.holds == 0 and M.when_released then
+    vim.schedule(M.when_released)
+  end
+  return worked == true
+end
+
+--- Called some time after the last key was held back.
+M.when_released = nil
+
+--- Whether a key is held back at this moment.
+function M.is_holding()
+  return (M.holds or 0) > 0
 end
 
 --- A text without one line break at its end. Whoever copies whole lines gets that break too and
@@ -317,20 +334,26 @@ end
 M.PAUSE = 300000000
 
 --- Ignores what somebody types on, after a key that would have begun a text and couldn't. In a table
---- these letters are keys that do something else.
-function M.swallow()
+--- these letters are keys that do something else. `explain` says why, with the first of them.
+function M.swallow(explain)
   local last = vim.uv.hrtime()
+  local window = vim.api.nvim_get_current_win()
   local watching = vim.api.nvim_create_namespace('')
   vim.on_key(function(key, typed)
     if key == '' and typed == '' then
       return
     end
     local now = vim.uv.hrtime()
-    local is_over = now - last > M.PAUSE or typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>')
+    -- In another window, keys mean something else.
+    local is_over = now - last > M.PAUSE or vim.api.nvim_get_current_win() ~= window or typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>')
     last = now
     if is_over then
       vim.on_key(nil, watching)
       return
+    end
+    if explain then
+      vim.schedule(explain)
+      explain = nil
     end
     return ''
   end, watching)

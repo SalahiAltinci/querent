@@ -687,6 +687,7 @@ function M.change(options)
     original = whole
     window.fill(whole)
   end)
+  results().flush_pastes()
   return true
 end
 
@@ -725,6 +726,7 @@ local function with_origin(place, check, work, begins_text)
   else
     work(place, origin)
   end
+  results().flush_pastes()
 end
 
 local function check_cell(place, origin)
@@ -1146,6 +1148,22 @@ local function changes_of(tab)
   return list, rows
 end
 
+--- Forgets changes to values that the database has by now, because another program has written the same.
+local function forget_same(tab)
+  local edits = tab.edits
+  for row, its in pairs(edits and edits.cells or {}) do
+    for column, value in pairs(its) do
+      if results().cell_of(tab, row, column) == value then
+        its[column] = nil
+      end
+    end
+    edits.cells[row] = next(its) and its or nil
+  end
+  if edits then
+    refresh(tab)
+  end
+end
+
 --- What to do about a value that somebody else has changed.
 local function way_out(problem, is_deleted_here)
   local key = keys.first('results', 'revert')
@@ -1161,8 +1179,8 @@ end
 --- Notes at each row why it can't be saved. Returns the first reason.
 local function note_problems(tab, list, rows)
   tab.problems = {}
-  local window = vim.fn.bufwinid(tab.buffer)
-  local room = math.max(30, (window ~= -1 and vim.api.nvim_win_get_width(window) or vim.o.columns) - 8)
+  local window = results().window_of(tab)
+  local room = math.max(30, (window and vim.api.nvim_win_get_width(window) or vim.o.columns) - 8)
   local first
   for _, problem in ipairs(list) do
     util.without_null(problem)
@@ -1372,7 +1390,11 @@ local function describe(order, tab, found, rows, is_whole, renewed)
     )
   end
   local changed = M.count(tab)
-  local texts, repeats = by_column(tab, rows)
+  -- A change that makes no statement counts nowhere.
+  local with = vim.tbl_map(function(statement)
+    return rows[statement.change + 1]
+  end, found.statements)
+  local texts, repeats = by_column(tab, with)
   if changed >= 10 or repeats then
     for _, text in ipairs(texts) do
       say(text, 'QuerentInfo', '  ')
@@ -1580,7 +1602,21 @@ local function carry_out(order, tab)
   if not is_done then
     if answer.result then
       results().refill(tab, answer, false)
+      forget_same(tab)
     end
+    if tab.unsaved == 0 then
+      clear(tab)
+      tab.unsure = nil
+      refresh(tab)
+      util.say('the database has these values by now, so there is nothing left to save.' .. lost)
+      return true
+    end
+    -- Without those of rows that need no change any more.
+    local had_problems = #(answer.problems or {}) > 0
+    answer.problems = vim.tbl_filter(function(problem)
+      local row = rows[problem.change + 1]
+      return row == nil or row > tab.count or M.touches(tab, row, row)
+    end, answer.problems or {})
     if #(answer.problems or {}) > 0 then
       local reason = note_problems(tab, answer.problems, rows)
       if lost == '' then
@@ -1588,6 +1624,8 @@ local function carry_out(order, tab)
       else
         util.warn(('not saved: %s.%s'):format(reason, lost))
       end
+    elseif had_problems then
+      util.warn('not saved yet: somebody else has written some of these values meanwhile. Save once more for the others.' .. lost)
     else
       local text = answer.error and client.describe({ message = answer.error.message, data = answer.error })
       util.warn(('not saved: %s. %s.%s'):format(text or 'the engine doesn\'t say why', STILL_HERE, lost))

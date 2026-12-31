@@ -4,12 +4,21 @@
 
 use querent_core::catalog::{Relation, RelationColumn, TypeKind};
 
-use crate::{Dialect, Index};
+use crate::{
+    Dialect, Index,
+    literal::{Class, class},
+};
 
 /// More would be no help in a message.
 const MOST_SHOWN: usize = 8;
 
-/// Why this column can't have the value, if that is certain.
+/// Why this column can't have the value, if that is certain. It may miss something, but never refuses
+/// what the database takes. So it leaves to the database:
+///
+/// - letters outside of ASCII, in the value or in the list: MySQL gives the text of a check back
+///   garbled, and takes `e` for `é` in many collations
+/// - checks of columns that aren't texts, because `01` can be the number that `'1'` means
+/// - checks of SQLite, which has a setting that ignores them
 pub(crate) fn not_allowed(
     index: &Index,
     relation: &Relation,
@@ -17,11 +26,14 @@ pub(crate) fn not_allowed(
     value: &str,
 ) -> Option<String> {
     let values = enum_values(index, &column.type_name).or_else(|| {
+        let is_text = matches!(
+            class(index, &column.type_name),
+            Class::Text | Class::National
+        );
         // A trigger can make something else of it before.
-        let checks = relation
-            .checks
-            .iter()
-            .filter(|_| relation.triggers.is_empty());
+        let is_certain =
+            is_text && relation.triggers.is_empty() && index.dialect != Dialect::Sqlite;
+        let checks = relation.checks.iter().filter(|_| is_certain);
         let mut lists = checks
             .filter_map(|check| values_of_check(&check.expression, &column.name, index.dialect));
         lists.next()
@@ -30,7 +42,12 @@ pub(crate) fn not_allowed(
     let same = |text: &str| text.trim_end().to_lowercase();
     // MySQL also takes the number of a value.
     let is_number = index.dialect == Dialect::Mysql && value.trim().parse::<f64>().is_ok();
-    if is_number || value.is_empty() || values.iter().any(|one| same(one) == same(value)) {
+    let is_plain = value.is_ascii() && values.iter().all(|one| one.is_ascii());
+    if !is_plain
+        || is_number
+        || value.is_empty()
+        || values.iter().any(|one| same(one) == same(value))
+    {
         return None;
     }
     let shown: Vec<String> = values

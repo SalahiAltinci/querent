@@ -1447,6 +1447,10 @@ async fn a_copy_of_a_row_gets_the_digits_that_the_result_hides() {
     }
 }
 
+fn add_value(value: &str) -> [RowChange; 1] {
+    [insert(&[(0, Some("1")), (1, Some(value))])]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_value_that_the_table_refuses_is_known_before_the_question() {
@@ -1463,6 +1467,11 @@ async fn a_value_that_the_table_refuses_is_known_before_the_question() {
         let result = result.unwrap();
         let add = |status| [insert(&[(0, Some("1")), (1, Some(status))])];
         let problems = shop.changes(result, &add("nwe")).await.problems;
+        if kind == "sqlite" {
+            // It has a setting that ignores checks, so the answer comes only when saving.
+            assert_eq!(problems, []);
+            continue;
+        }
         assert_eq!(problems.len(), 1, "{kind}");
         assert!(
             problems[0].message.contains("only `new`, `it's`"),
@@ -1484,6 +1493,33 @@ async fn a_value_that_the_table_refuses_is_known_before_the_question() {
         let result = shop.run(&format!("select * from {table}")).await.result;
         let saved = shop.save(result.unwrap(), &add("nwe")).await;
         assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+    // What isn't plain is left to the database: letters that MySQL gives back garbled or takes for
+    // others, and numbers that can be written in several ways.
+    for (kind, column, value) in [
+        ("mysql", "varchar(20) check (v in ('é','new'))", "é"),
+        ("mariadb", "varchar(20) check (v in ('é','new'))", "é"),
+        ("mysql", "enum('é','new')", "e"),
+        ("mysql", "enum('low','high')", "2"),
+        ("mysql", "enum('low','high')", "HIGH"),
+        ("postgres", "int check (v::text in ('1','2'))", "01"),
+        ("oracle", "number check (v in ('1','2'))", "1.0"),
+        ("sqlite", "int check (v in ('1','2'))", "01"),
+    ] {
+        let shop = home.open(kind).await;
+        let table = shop.table("w");
+        shop.run(&format!(
+            "create table {table} (id int primary key, v {column})"
+        ))
+        .await;
+        let result = shop.run(&format!("select * from {table}")).await.result;
+        let saved = shop.save(result.unwrap(), &add_value(value)).await;
+        assert_eq!(
+            saved.outcome,
+            SaveOutcome::Saved,
+            "{kind} {column}: {saved:?}"
+        );
         shop.run(&format!("drop table {table}")).await;
     }
     let shop = home.open("postgres").await;

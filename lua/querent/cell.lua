@@ -262,6 +262,8 @@ function M.edit(options)
   --- What the user had made of it when the window went away by itself.
   local captured
   local is_selected = false
+  --- Where typing begins, for a paste that comes before it has begun.
+  local first_place
   --- Letters that take the place of the selected value, and aren't in the buffer yet.
   local typed
 
@@ -444,6 +446,23 @@ function M.edit(options)
     vim.api.nvim_put(lines_of_it, 'c', false, true)
   end
 
+  function self.paste_first(lines_of_it)
+    if is_selected then
+      empty()
+      first_place = { 1, 0 }
+    end
+    local at = first_place or { 1, 0 }
+    vim.api.nvim_buf_set_text(buffer, at[1] - 1, at[2], at[1] - 1, at[2], lines_of_it)
+    local line = at[1] + #lines_of_it - 1
+    local column = #lines_of_it[#lines_of_it] + (#lines_of_it == 1 and at[2] or 0)
+    first_place = { line, column }
+    resize()
+    vim.api.nvim_win_set_cursor(window, first_place)
+    if not M.is_typing() then
+      vim.cmd.startinsert({ bang = column >= #vim.api.nvim_buf_get_lines(buffer, line - 1, line, false)[1] })
+    end
+  end
+
   function self.is_here()
     return not over and before ~= nil and vim.api.nvim_get_current_buf() == buffer and M.is_typing()
   end
@@ -495,6 +514,7 @@ function M.edit(options)
       line, column = breaks + 1, #part:match('[^\n]*$')
     end
     vim.api.nvim_win_set_cursor(window, { line, column })
+    first_place = { line, column }
     if not M.is_typing() then
       vim.cmd.startinsert({ bang = column >= #lines[line] })
     end
@@ -738,6 +758,16 @@ function M.paste(lines)
     return false
   end
   open.paste(vim.split(util.without_last_break(table.concat(lines, '\n')), '\n', { plain = true }))
+  return true
+end
+
+--- The same right after the window has opened, when Neovim hasn't begun to type yet. Returns whether
+--- there is such a window.
+function M.paste_first(lines)
+  if not open then
+    return false
+  end
+  open.paste_first(vim.split(util.without_last_break(table.concat(lines, '\n')), '\n', { plain = true }))
   return true
 end
 

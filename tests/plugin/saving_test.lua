@@ -206,7 +206,7 @@ return {
       editor:keys(':w<CR>')
       editor:sees('Nobody knows whether the last attempt has worked')
       editor:answers('y')
-      editor:sees("is 'AdaX' in the database now")
+      editor:sees('nothing left to save')
       world.querent('connection', 'remove', 'drops', '--yes')
     end,
   },
@@ -685,6 +685,112 @@ return {
       editor:answers('y')
       editor:sees('1 row saved')
       equal(sql('select its from spans'), '1 day')
+    end,
+  },
+  {
+    'an answer that gives changes up covers no newer ones',
+    function()
+      people()
+      local editor = open()
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      -- While the question is open, a program of the user changes something.
+      local function change_behind(keys, title)
+        editor:keys(keys)
+        editor:sees(title)
+        editor:lua([[
+          local tab = require('querent.session').all[1].tabs[1]
+          tab.edits.cells[2] = { nil, 'newer' }
+          tab.unsaved, tab.turn = 2, tab.turn + 1
+        ]])
+      end
+      for _, case in ipairs({ { 'gX', 'Close this result', 'd' }, { ':qa<CR>', 'Leave Neovim', 'd' }, { ':e!<CR>', 'Take back all changes', 'y' } }) do
+        change_behind(case[1], case[2])
+        editor:answers(case[3])
+        editor:sees('other changes since the question')
+        equal(editor:lua([[return require('querent.session').all[1].tabs[1].unsaved]]), 2, case[2])
+        editor:lua([[require('querent.util').clear_message()]])
+      end
+      equal(editor.ended, nil)
+    end,
+  },
+  {
+    'a key that is held back finds a row whose key the save has changed',
+    function()
+      people()
+      sql("create or replace function waits() returns trigger language plpgsql as 'begin perform pg_advisory_xact_lock_shared(79); return coalesce(new, old); end'")
+      sql('create trigger waits before update or delete on p for each row execute function waits()')
+      local holder = world.with('shop', 'select pg_advisory_lock(79);\nselect pg_advisory_unlock(79);\n')
+      local function let_go()
+        holder:keys('2G<CR>')
+        holder:sees('pg_advisory_unlock ')
+        holder:is_done()
+      end
+      local function lock()
+        holder:keys('1G<CR>')
+        holder:sees('pg_advisory_lock ')
+        holder:is_done()
+      end
+      local editor = open()
+      editor:lua([[
+        local util = require('querent.util')
+        local hold = util.hold
+        util.hold = function(is_done) return hold(is_done, 60000) end
+      ]])
+      -- The keys move up by one, so the old key of Ada is another row now.
+      editor:keys('s2<CR>js3<CR>js4<CR>gg')
+      editor:sees('3 changed')
+      lock()
+      save(editor)
+      editor:sees('saving…')
+      editor:keys('dd')
+      vim.wait(200)
+      let_go()
+      editor:sees('×  2 │ Ada')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      -- A row that goes takes the key with it, and says so.
+      editor:keys('ggdd')
+      editor:sees('1 deleted')
+      lock()
+      save(editor)
+      editor:sees('saving…')
+      editor:keys('gn')
+      vim.wait(200)
+      let_go()
+      editor:sees('So it did nothing')
+      editor:sees_no('not saved')
+      -- What is pasted after a key that has to wait goes into the value that it opens.
+      editor:answers('gg<Tab>gn')
+      editor:sees('1 changed')
+      lock()
+      save(editor)
+      editor:sees('saving…')
+      editor:keys('jA\27[200~ und mehr\27[201~')
+      vim.wait(200)
+      let_go()
+      editor:sees('Bo und mehr')
+      editor:keys('<CR>')
+      editor:sees('*Bo und mehr')
+    end,
+  },
+  {
+    'a change that somebody else has made as well counts no more',
+    function()
+      people()
+      local editor = open()
+      editor:keys('<Tab>ssame<CR>jssame<CR>jssame<CR>')
+      editor:sees('3 changed')
+      sql("update p set name = 'same' where id = 1")
+      save(editor)
+      editor:sees('2 changed, not saved')
+      editor:sees('Save once more for the others')
+      editor:keys(':w<CR>')
+      editor:sees('2 rows of p on shop: 2 changed')
+      editor:sees("name: 'same' in 2 rows")
+      editor:answers('y')
+      editor:sees('2 rows saved')
+      equal(names(), 'same same same')
     end,
   },
 }
