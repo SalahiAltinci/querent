@@ -87,7 +87,7 @@ return {
   {
     'two problems in a line are counted and a failed statement is said once',
     function()
-      local editor = write()
+      local editor = write({ width = 130 })
       editor:keys('iselect nmae, town from customers;<Esc>')
       editor:sees('nmae')
       editor:sees('(and 1 more)')

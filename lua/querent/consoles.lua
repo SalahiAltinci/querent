@@ -33,7 +33,7 @@ function M.open(connection)
   if known ~= -1 and vim.api.nvim_buf_is_loaded(known) then
     vim.api.nvim_win_set_buf(window, known)
   else
-    vim.cmd.edit({ vim.fn.fnameescape(path), magic = { file = false } })
+    vim.cmd.edit({ path, magic = { file = false } })
   end
   return vim.api.nvim_get_current_buf()
 end

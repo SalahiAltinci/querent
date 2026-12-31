@@ -176,7 +176,7 @@ return {
     function()
       world.file('a%{1+1}%#Error#b.sql', 'select 1;\n')
       local editor = world.editor({ width = 120 })
-      editor:lua([[vim.cmd.edit({ vim.fn.fnameescape(...), magic = { file = false } })]], world.folder .. '/files/a%{1+1}%#Error#b.sql')
+      editor:lua([[vim.cmd.edit({ ..., magic = { file = false } })]], world.folder .. '/files/a%{1+1}%#Error#b.sql')
       editor:command('Querent connect shop')
       editor:sees('1 a%{1+1}%#Error#b.sql shop')
       editor:keys('Gccselect 5 as "%{2+2}%*";<Esc><CR>')
@@ -217,7 +217,7 @@ return {
       world.close_all()
       vim.system({ world.program, 'stop' }, { env = env }):wait()
       add('late', '')
-      local again = world.editor({ env = env, file = file, width = 120 })
+      local again = world.editor({ env = env, file = file, width = 150 })
       again:sees('PRODUCTION red')
       again:sees('locked')
       again:command('Querent')
@@ -260,6 +260,7 @@ return {
         width = 130,
         before = 'vim.o.mouse = "a"',
       })
+      editor:sees('g? keys')
       editor:click('g? keys')
       editor:sees('Run the statement under the cursor')
       editor:keys('q')

@@ -31,7 +31,7 @@ M.options = {
       help = 'g?',
     },
     results = {
-      open = { '<CR>', '<2-LeftMouse>' },
+      open = { '<CR>', '<2-LeftRelease>' },
       copy = 'Y',
       copy_cell = 'yc',
       copy_row = 'yy',

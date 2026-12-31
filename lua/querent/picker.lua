@@ -37,7 +37,8 @@ end
 --- - `selected`: the number of the item to begin with, or its `text`
 ---
 --- Calls `done` with the item, or with nothing. Returns a function that exchanges the items, for
---- when more is known. The chosen one stays chosen.
+--- when more is known. The chosen one stays chosen. Without items, `loading` says that they are still
+--- on their way: an Enter then waits for them. The function closes the list if it gets nothing.
 function M.pick(options, done)
   local items = options.items
   local width = 56
@@ -49,7 +50,7 @@ function M.pick(options, done)
     width = math.max(width, util.width(text) + 4)
   end
   width = math.min(width, vim.o.columns - 6)
-  local height = math.max(1, math.min(#items, 15, vim.o.lines - 9))
+  local height = math.max(1, math.min(options.loading and 15 or #items, 15, vim.o.lines - 9))
   local place = float.place(width, height + 2, {
     title = options.title,
     footer = 'Type to search, arrows move, Enter takes, Esc leaves',
@@ -77,7 +78,9 @@ function M.pick(options, done)
   )
   vim.wo[windows[2]].cursorline = true
   vim.wo[windows[2]].wrap = false
-  vim.wo[windows[2]].winhighlight = 'CursorLine:QuerentSelected'
+  for _, window in ipairs(windows) do
+    vim.wo[window].winhighlight = 'NormalFloat:QuerentFloat,CursorLine:QuerentSelected'
+  end
   vim.wo[windows[3]].wrap = false
   for _, buffer in ipairs({ frame, list, input }) do
     vim.bo[buffer].bufhidden = 'wipe'
@@ -135,7 +138,7 @@ function M.pick(options, done)
       lines[index] = text
     end
     if #lines == 0 then
-      lines = { ' ' .. (#items == 0 and options.empty or 'Nothing has this name.') }
+      lines = { ' ' .. (#items == 0 and (options.loading or options.empty) or 'Nothing has this name.') }
       highlights = { { { 0, #lines[1], 'QuerentDim' } } }
     end
     vim.api.nvim_buf_clear_namespace(list, marks, 0, -1)
@@ -145,6 +148,8 @@ function M.pick(options, done)
   end
 
   local finished = false
+  --- Enter was pressed before there was anything to choose.
+  local is_waiting = false
   local function finish(item)
     if finished then
       return
@@ -195,6 +200,8 @@ function M.pick(options, done)
     end
     if shown[selected] then
       finish(shown[selected])
+    else
+      is_waiting = options.loading and #items == 0
     end
   end)
   map({ '<Esc>', '<C-c>' }, function()
@@ -227,6 +234,9 @@ function M.pick(options, done)
   return function(new)
     if finished then
       return
+    elseif not new then
+      finish(nil)
+      return
     end
     read()
     local chosen = shown[selected] and shown[selected].text
@@ -234,6 +244,13 @@ function M.pick(options, done)
     shown = matching(items, typed)
     if not (chosen and choose(chosen)) then
       selected = 1
+      if not chosen and typed == '' and type(options.selected) == 'string' then
+        choose(options.selected)
+      end
+    end
+    if is_waiting and shown[selected] then
+      finish(shown[selected])
+      return
     end
     draw()
   end

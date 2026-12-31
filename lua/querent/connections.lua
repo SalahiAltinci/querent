@@ -127,16 +127,12 @@ end
 --- Lets the user choose a connection. Returns its name. Opens at once with the list that is known,
 --- because whoever types on would otherwise type into their file.
 function M.pick(title, current)
-  if not M.list then
-    M.load()
-  end
-  if not M.list then
-    util.warn(M.problem)
-    return nil
-  end
   local add = { text = 'add a connection', parts = { { '+ Add a connection', 'QuerentDim' } } }
   local function items()
     local list, widest = {}, 0
+    if not M.list then
+      return list
+    end
     for _, connection in ipairs(M.list) do
       widest = math.max(widest, #connection.name)
     end
@@ -152,11 +148,18 @@ function M.pick(title, current)
     return list
   end
   local item = async.wait(function(done)
-    local update = picker.pick({ title = title, items = items(), selected = current }, done)
+    local update = picker.pick({
+      title = title,
+      items = items(),
+      selected = current,
+      loading = not M.list and 'loading ...' or nil,
+    }, done)
     async.go(function()
-      if M.load() then
-        update(items())
+      local list, problem = M.load()
+      if problem then
+        util.warn(problem)
       end
+      update(list and items() or nil)
     end)
   end)
   if item and item.text == add.text then

@@ -655,13 +655,13 @@ function M.close(buffer)
       return
     end
     local other = order[place + 1] or order[place - 1]
-    forget(buffer)
     for _, window in ipairs(vim.fn.win_findbuf(buffer)) do
       if not other then
         other = vim.api.nvim_create_buf(true, false)
       end
       M.show(other, window)
     end
+    forget(buffer)
     vim.api.nvim_buf_delete(buffer, { force = true })
   end)
 end

@@ -417,7 +417,8 @@ end
 --- The window with the list in this tab page.
 function M.window()
   for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if util.role(window) == 'sidebar' then
+    -- For a moment there can be a file in it, see `buffers.lua`.
+    if util.role(window) == 'sidebar' and vim.api.nvim_win_get_buf(window) == buffer then
       return window
     end
   end
@@ -903,7 +904,8 @@ local function set_up()
       toggle()
     end
   end, { buffer = buffer, desc = 'Querent: Open or close with a click on the arrow' })
-  vim.keymap.set('n', '<2-LeftMouse>', function()
+  vim.keymap.set('n', '<2-LeftMouse>', '<LeftMouse>', { buffer = buffer, desc = 'Go there' })
+  vim.keymap.set('n', '<2-LeftRelease>', function()
     local node, column = clicked()
     if not node or node.places or (node.opens and column <= node.arrow + 3) then
       return

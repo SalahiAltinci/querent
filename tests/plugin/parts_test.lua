@@ -109,6 +109,11 @@ return {
               ('%s on %s: %s has only %.1f'):format(scheme, background, group, contrast)
             )
           end
+          local float = vim.api.nvim_get_hl(0, { name = 'QuerentFloat' })
+          for _, group in ipairs({ 'QuerentKey', 'QuerentWarning', 'QuerentDim', 'QuerentFloat' }) do
+            local its = vim.api.nvim_get_hl(0, { name = group })
+            assert(colors.contrast(its.fg, float.bg) >= colors.LESS, scheme .. ': ' .. group)
+          end
           local current = vim.api.nvim_get_hl(0, { name = 'QuerentTabCurrent' }).bg
           local other = vim.api.nvim_get_hl(0, { name = 'QuerentTab' }).bg
           assert(colors.contrast(current, other) >= 1.2, scheme .. ': the current tab looks like the others')

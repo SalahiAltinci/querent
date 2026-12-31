@@ -253,6 +253,8 @@ end
 
 --- Presses keys, as named in mappings.
 function Editor:keys(keys)
+  -- As a terminal sends them.
+  keys = keys:gsub('<(%a+)>', { Up = '\27[A', Down = '\27[B', Right = '\27[C', Left = '\27[D' })
   vim.fn.chansend(self.job, vim.api.nvim_replace_termcodes(keys, true, true, true))
 end
 

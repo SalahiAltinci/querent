@@ -637,6 +637,9 @@ local function add(tab, buffer)
       util.say('rows can\'t be changed here yet')
     end, { buffer = tab.buffer, nowait = true, desc = 'Nothing yet' })
   end
+  -- The window of a value opens when the button is up. Otherwise Neovim would take the way from here
+  -- to there for a selection.
+  vim.keymap.set('n', '<2-LeftMouse>', '<LeftMouse>', { buffer = tab.buffer, desc = 'Go there' })
   vim.keymap.set('n', '<LeftRelease>', function()
     M.click(tab)
   end, { buffer = tab.buffer, desc = 'Do what the hint says' })

@@ -131,13 +131,13 @@ return {
   {
     'closing a tab asks about a write that still runs',
     function()
-      local editor = world.with('shop', 'create table slowly as select pg_sleep(20);\n')
+      local editor = world.with('shop', 'create table slowly as select pg_sleep(20) is null as done;\n')
       editor:keys('<CR>')
       editor:sees('running')
       editor:keys('gX')
       editor:sees('may change data is still running')
       editor:answers('<CR>')
-      editor:sees('running')
+      editor:sees_no('may change data is still running')
       editor:keys('gX')
       editor:sees('may change data is still running')
       editor:answers('c')

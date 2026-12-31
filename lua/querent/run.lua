@@ -332,7 +332,9 @@ local function run_all(order, statements, agreed, options)
       row = options.row,
     }
     if err then
-      if err.code == 'stopped' and order.session.closed then
+      local is_cancelled = err.code == 'stopped'
+        or (type(err.data) == 'table' and err.data.kind == 'cancelled')
+      if is_cancelled and order.session.closed then
         return give_up(stopped(order), #statements - number + 1)
       elseif err.code == client.OUTDATED or err.code == client.NEEDS_CONFIRMATION then
         -- Somebody has changed the connection within this very moment.

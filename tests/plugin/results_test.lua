@@ -252,8 +252,9 @@ return {
       editor:keys('4000G')
       editor:sees('row 4,000 ')
       editor:keys('M')
-      editor:sees('500,000 rows')
+      editor:sees('500,000 rows · ')
       editor:sees('row 4,000 ')
+      editor:until_true([[return require('querent.buffers').current_session().current.lines == 500000]])
       editor:lua([[
         local results = require('querent.results')
         local tab = require('querent.buffers').current_session().current

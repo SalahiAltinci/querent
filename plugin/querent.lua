@@ -69,22 +69,17 @@ vim.api.nvim_create_autocmd('BufReadPost', {
   end,
 })
 
--- `:mksession` writes down the windows of Querent, but nothing can be read from such a name. They
+-- `:mksession` writes down the windows of Querent, but only as empty buffers with these names. They
 -- go away, and `:Querent` opens them again.
-vim.api.nvim_create_autocmd('BufReadCmd', {
-  group = group,
-  pattern = 'querent://*',
-  callback = function(event)
-    vim.bo[event.buf].buftype = 'nofile'
-    vim.bo[event.buf].bufhidden = 'wipe'
-    vim.b[event.buf].querent_restored = true
-  end,
-})
 vim.api.nvim_create_autocmd('SessionLoadPost', {
   group = group,
   callback = function()
+    local function is_empty_shell(buffer)
+      return vim.api.nvim_buf_get_name(buffer):find('^querent://') ~= nil
+        and vim.bo[buffer].buftype ~= 'nofile'
+    end
     for _, window in ipairs(vim.api.nvim_list_wins()) do
-      if vim.b[vim.api.nvim_win_get_buf(window)].querent_restored then
+      if is_empty_shell(vim.api.nvim_win_get_buf(window)) then
         local page = vim.api.nvim_win_get_tabpage(window)
         if #vim.api.nvim_tabpage_list_wins(page) > 1 then
           vim.api.nvim_win_close(window, true)
@@ -94,7 +89,7 @@ vim.api.nvim_create_autocmd('SessionLoadPost', {
       end
     end
     for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.b[buffer].querent_restored then
+      if is_empty_shell(buffer) then
         vim.api.nvim_buf_delete(buffer, { force = true })
       end
     end

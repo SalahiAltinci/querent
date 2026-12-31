@@ -14,7 +14,7 @@ return {
       editor:until_true([[return not require('querent.client').is_running()]])
       editor:keys('$x')
       editor:command('Querent connect shop')
-      editor:sees('sql shop')
+      editor:until_true([[return vim.b.querent == 'shop']])
       editor:keys('A where id = 1<Esc>')
       editor:sees('t where id = 1')
       editor:keys('<CR>')
@@ -226,7 +226,8 @@ return {
     function()
       local editor = world.with('shop', 'select 1 as one,\r\n  2 as two;\nselect 3 as three;\r\n')
       editor:keys('G<CR>')
-      editor:sees(' three')
+      editor:sees('row 1 · three')
+      editor:is_done()
       editor:keys('gg<CR>')
       editor:sees(' one │ two')
     end,

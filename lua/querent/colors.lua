@@ -70,17 +70,26 @@ local function group(name)
   return found
 end
 
+--- What was set last, as Neovim says it.
+local last = {}
+
+--- Called at the start and after each change of the color scheme.
 function M.set()
   local light = vim.o.background == 'light'
   local normal = group('Normal')
   local back = normal.bg or (light and 0xffffff or 0x000000)
   local front = readable(normal.fg or (light and 0x000000 or 0xffffff), { back }, M.TEXT)
+  -- Some schemes have white windows over a black screen, on which no color can be read as well.
   local float = group('NormalFloat').bg or back
+  if M.contrast(front, float) < M.TEXT + 1 then
+    float = back
+  end
   local bar = group('WinBar').bg or back
   local function define(name, its)
-    -- The user can have set it already.
-    its.default = true
+    -- The user, or their scheme, can have set it. What is still there from the last scheme goes.
+    its.default = not last[name] or not vim.deep_equal(vim.api.nvim_get_hl(0, { name = name }), last[name])
     vim.api.nvim_set_hl(0, name, its)
+    last[name] = vim.api.nvim_get_hl(0, { name = name })
   end
   --- A group with the color of another one, readable on the backgrounds where it is used.
   local function text(name, from, least, more)
@@ -93,6 +102,7 @@ function M.set()
       }, more or {})
     )
   end
+  define('QuerentFloat', { fg = front, bg = float, ctermfg = normal.ctermfg, ctermbg = normal.ctermbg })
   text('QuerentTitle', 'Normal', M.TEXT, { bold = true, cterm = { bold = true } })
   text('QuerentInfo', 'Normal', M.TEXT)
   text('QuerentHeader', 'Normal', M.TEXT, { bold = true, cterm = { bold = true } })

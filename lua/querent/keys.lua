@@ -89,7 +89,7 @@ local NAMES = {
   ['<CR>'] = 'Enter',
   ['<Tab>'] = 'Tab',
   ['<S-Tab>'] = 'Shift-Tab',
-  ['<2-LeftMouse>'] = 'double click',
+  ['<2-LeftRelease>'] = 'double click',
 }
 
 function M.readable(key)
