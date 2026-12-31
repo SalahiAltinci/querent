@@ -18,6 +18,7 @@ querent-mcp = { path = "crates/mcp" }
 querent-postgres = { path = "crates/postgres" }
 querent-protocol = { path = "crates/protocol" }
 querent-sql = { path = "crates/sql" }
+querent-sqlite = { path = "crates/sqlite" }
 querent-vault = { path = "crates/vault" }
 
 # "legacy" is what age calls recipients that a quantum computer could break, SSH keys among them.
@@ -34,6 +35,8 @@ postgres-protocol = "0.6.13"
 proptest = "1.12"
 rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
 rpassword = "8"
+# "bundled" builds SQLite from source, so no library has to be installed.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "column_decltype", "column_metadata", "hooks", "limits"] }
 # ring instead of the default aws-lc, which needs cmake and a C toolchain to build.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

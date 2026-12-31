@@ -26,6 +26,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
+| `crates/sqlite` | `querent-sqlite` | SQLite driver. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
@@ -213,6 +214,28 @@ What an agent can still do, because a rollback doesn't undo it or it isn't a wri
 - Whatever functions were written for that are in other languages than SQL and PL/pgSQL, or that run with the rights of their owner (`security definer`). Such a function of a superuser can also write files and run programs.
 
 So the login of agents should only be able to read. That also keeps them away from the user's sessions.
+
+### SQLite
+
+- SQLite is built into the program. Each session has a thread of its own that owns the connection, because every call blocks. A crash on that thread loses the connection, not the engine.
+- `database` is the path of the file, absolute or beginning with `~/`. A missing file is an error. The option `create = "true"` lets the user's own session make it. Options `attach.<name> = "<path>"` attach further files, which are schemas of the catalog, also for agents. There are no other options.
+- The text is split before SQLite prepares anything, because it carries out some pragmas while it prepares them. A statement with parameters is refused.
+- Values are written as `sqlite3` writes them, blobs as `X'0AFF'`. A column without a declared type gets the type of its first value. Texts that aren't UTF-8 are shown with U+FFFD and a notice.
+- Foreign keys are enforced, unlike in `sqlite3`, which leaves that to `pragma foreign_keys`.
+- A statement waits up to 5 seconds for another program that is writing, then fails with "the database is locked". Cancelling and the time limit end the wait.
+- Files can come from anywhere, so every session turns on the defensive mode, turns off `trusted_schema` and the two-argument `fts3_tokenizer`, checks cell sizes, maps no memory, and loads no extensions. All sessions together may use 1 GB of memory.
+- The driver's own queries are pragmas and reads of `sqlite_schema`. It uses no table functions such as `pragma_table_info`, whose names a view in the file could take.
+- A database in WAL mode needs its `-wal` and `-shm` files also for reading. If they aren't there and the folder can't be written to, the file can't be opened, and the error says why. When the folder can be written to, reading makes them, also for agents.
+- With `access = "read-only"` the file is opened for reading only, and statements that SQLite doesn't call read-only are refused, `vacuum into` among them.
+
+An agent's session opens the file for reading only, also the attached ones, and each statement runs in a transaction that is rolled back. An authorizer refuses everything that isn't `select`, reading a column, calling a function (not `load_extension` or `fts3_tokenizer`) or one of the pragmas that only report. So there is no `attach`, no temporary table, no `begin` and no pragma with a value. No further database can be attached at all, which also stops `vacuum into`. One exception: `rtree` prepares statements that write to its own tables as soon as it is used. They are allowed to be prepared and can't run, because the file is open for reading and the defensive mode keeps everybody but the module away from these tables. Texts and blobs are limited to 64 MB, and what a statement sorts or keeps aside stays in memory, under the limit of 1 GB, so that it can't fill the disk.
+
+What an agent can still do:
+
+- Read the whole file, and the paths of the files through `pragma database_list`.
+- Keep the file busy with a long read until the time limit, which makes writers wait in the rollback journal mode.
+- Use memory up to the limit and a processor until its statement ends. The limit is shared, so the user's statements can fail for lack of memory meanwhile. A single step that takes very long, such as a huge function, ends only when it is done.
+- A new virtual table that another program creates while an agent is connected may be refused until the next connection, if its module prepares writes.
 
 ## Catalog
 

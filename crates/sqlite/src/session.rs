@@ -1,0 +1,412 @@
+//! A session: a thread that owns the connection, and the async side that sends it work.
+//!
+//! In a session for an agent the file is open for reading only, an authorizer refuses whatever
+//! is not reading, and every statement runs in a transaction that is rolled back.
+
+use std::{
+    collections::HashSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use querent_core::{
+    Access, Cancel, Error, ErrorKind, Limits, Output, Profile, Purpose, Session, Summary,
+    TransactionState,
+    catalog::{Catalog, ObjectPath},
+};
+use rusqlite::{Connection, InterruptHandle, hooks::AuthAction};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+use crate::{
+    catalog,
+    connect::{self, Files},
+    error::{from_sqlite, internal},
+    run,
+};
+
+const CONNECT: Duration = Duration::from_secs(15);
+/// The longest that the catalog or a definition may take.
+const CATALOG: Duration = Duration::from_secs(30);
+
+/// What the canceler and the handlers of SQLite share with the thread.
+#[derive(Default)]
+pub struct Control {
+    cancelled: AtomicBool,
+    deadline: Mutex<Option<Instant>>,
+    /// True while a request to cancel may interrupt. It is held while interrupting, so that
+    /// none arrives at what the driver does afterwards.
+    running: Mutex<bool>,
+    interrupt: OnceLock<InterruptHandle>,
+}
+
+impl Control {
+    fn start(&self, time: Option<Duration>) {
+        let mut running = lock(&self.running);
+        self.cancelled.store(false, Ordering::SeqCst);
+        *lock(&self.deadline) = time.map(|time| Instant::now() + time);
+        *running = true;
+    }
+
+    /// Returns why the work was stopped, if it was.
+    fn finish(&self) -> Option<ErrorKind> {
+        let mut running = lock(&self.running);
+        *running = false;
+        let cancelled = self.cancelled.swap(false, Ordering::SeqCst);
+        let late = lock(&self.deadline)
+            .take()
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        match (cancelled, late) {
+            (true, _) => Some(ErrorKind::Cancelled),
+            (false, true) => Some(ErrorKind::Timeout),
+            (false, false) => None,
+        }
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+            || lock(&self.deadline).is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn interrupt(&self) {
+        let running = lock(&self.running);
+        if *running {
+            self.cancelled.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.interrupt.get() {
+                handle.interrupt();
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the authorizer reads and writes.
+#[derive(Default)]
+pub struct Guard {
+    /// Set while the statement of an agent is prepared and runs.
+    pub agent: AtomicBool,
+    pub denied: AtomicBool,
+    /// The statement inserts, updates or deletes rows of a table of the user.
+    pub rows_changed: AtomicBool,
+    pub schema_changed: AtomicBool,
+    /// For agents, the shadow tables of virtual tables.
+    pub shadows: OnceLock<HashSet<String>>,
+}
+
+impl Guard {
+    /// The module `rtree` prepares its statements that write as soon as it is used, also for
+    /// reading. They never run: the file is open for reading, and in defensive mode nobody but
+    /// the module itself may write to these tables.
+    pub fn is_for_shadow_table(&self, action: &AuthAction<'_>) -> bool {
+        use AuthAction as A;
+        let (A::Insert { table_name } | A::Delete { table_name } | A::Update { table_name, .. }) =
+            action
+        else {
+            return false;
+        };
+        self.shadows
+            .get()
+            .is_some_and(|shadows| shadows.contains(*table_name))
+    }
+
+    pub fn note(&self, action: &AuthAction<'_>) {
+        use AuthAction as A;
+        match action {
+            A::Insert { table_name } | A::Delete { table_name } | A::Update { table_name, .. }
+                if !table_name.starts_with("sqlite_") =>
+            {
+                self.rows_changed.store(true, Ordering::Relaxed);
+            }
+            A::CreateTable { .. }
+            | A::CreateTempTable { .. }
+            | A::CreateIndex { .. }
+            | A::CreateTempIndex { .. }
+            | A::CreateView { .. }
+            | A::CreateTempView { .. }
+            | A::CreateTrigger { .. }
+            | A::CreateTempTrigger { .. }
+            | A::CreateVtable { .. }
+            | A::DropTable { .. }
+            | A::DropTempTable { .. }
+            | A::DropIndex { .. }
+            | A::DropTempIndex { .. }
+            | A::DropView { .. }
+            | A::DropTempView { .. }
+            | A::DropTrigger { .. }
+            | A::DropTempTrigger { .. }
+            | A::DropVtable { .. }
+            | A::AlterTable { .. } => self.schema_changed.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+}
+
+/// What the thread owns.
+struct Worker {
+    connection: Connection,
+    purpose: Purpose,
+    access: Access,
+    control: Arc<Control>,
+    guard: Arc<Guard>,
+    attached: Vec<String>,
+}
+
+impl Worker {
+    /// Runs work that can be cancelled and has a time limit.
+    fn limited<T>(
+        &mut self,
+        time: Option<Duration>,
+        work: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.control.start(time);
+        let result = work(self);
+        let stopped = self.control.finish();
+        result.map_err(|mut error| {
+            // An interrupted statement and a wait for a lock that was given up look alike.
+            let interrupted =
+                error.kind == ErrorKind::Cancelled || error.code.as_deref() == Some("SQLITE_BUSY");
+            match stopped {
+                Some(ErrorKind::Timeout) if interrupted => {
+                    Error::new(ErrorKind::Timeout, "the statement took too long")
+                }
+                Some(ErrorKind::Cancelled) if interrupted => {
+                    Error::new(ErrorKind::Cancelled, "cancelled")
+                }
+                _ => {
+                    if error.kind == ErrorKind::Cancelled {
+                        error.kind = ErrorKind::Statement;
+                    }
+                    error
+                }
+            }
+        })
+    }
+
+    fn run(
+        &mut self,
+        statement: &str,
+        limits: Limits,
+        output: &mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        let agent = self.purpose == Purpose::Agent;
+        let read_only = !agent && self.access == Access::ReadOnly;
+        if agent {
+            self.connection
+                .execute_batch("begin")
+                .map_err(|error| from_sqlite(error, ""))?;
+        }
+        let result = self.limited(limits.time, |worker| {
+            worker.guard.denied.store(false, Ordering::Relaxed);
+            worker.guard.agent.store(agent, Ordering::Relaxed);
+            run::statement(
+                &worker.connection,
+                &worker.control,
+                &worker.guard,
+                read_only,
+                statement,
+                limits,
+                output,
+            )
+        });
+        self.guard.agent.store(false, Ordering::Relaxed);
+        if agent && !self.connection.is_autocommit() {
+            self.connection
+                .execute_batch("rollback")
+                .map_err(|error| from_sqlite(error, ""))?;
+        }
+        result.map_err(|error| {
+            if self.guard.denied.load(Ordering::Relaxed) {
+                Error::new(
+                    ErrorKind::ReadOnly,
+                    "agents may only read, and this statement does something else",
+                )
+                .detail(error.message)
+            } else {
+                error
+            }
+        })
+    }
+
+    fn transaction(&self) -> TransactionState {
+        if self.purpose == Purpose::Agent || self.connection.is_autocommit() {
+            TransactionState::Idle
+        } else {
+            TransactionState::Open
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut Worker) + Send>;
+
+pub struct SqliteSession {
+    jobs: std::sync::mpsc::Sender<Job>,
+    control: Arc<Control>,
+    transaction: TransactionState,
+    lost: bool,
+}
+
+impl SqliteSession {
+    pub async fn open(profile: &Profile, purpose: Purpose) -> Result<Self, Error> {
+        let files: Files = connect::files(profile)?;
+        let profile = profile.clone();
+        let control = Arc::new(Control::default());
+        let shared = Arc::clone(&control);
+        let (jobs, inbox) = std::sync::mpsc::channel::<Job>();
+        let (ready, opened) = oneshot::channel();
+        let spawned = thread::Builder::new()
+            .name("querent-sqlite".to_owned())
+            .spawn(move || {
+                let guard = Arc::new(Guard::default());
+                let attached = files.attached_names();
+                let connection = connect::open(&profile, purpose, &files, &shared, &guard);
+                let mut worker = match connection {
+                    Ok(connection) => {
+                        let _ = shared.interrupt.set(connection.get_interrupt_handle());
+                        if ready.send(Ok(())).is_err() {
+                            return;
+                        }
+                        Worker {
+                            connection,
+                            purpose,
+                            access: profile.access,
+                            control: shared,
+                            guard,
+                            attached,
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                for job in inbox {
+                    job(&mut worker);
+                }
+            });
+        if let Err(error) = spawned {
+            return Err(internal(&format!("can't start a thread: {error}")));
+        }
+        match timeout(CONNECT, opened).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(_)) => return Err(internal("opening the database crashed")),
+            Err(_) => {
+                let message = "opening the file took too long";
+                return Err(Error::new(ErrorKind::Unreachable, message));
+            }
+        }
+        Ok(Self {
+            jobs,
+            control,
+            transaction: TransactionState::Idle,
+            lost: false,
+        })
+    }
+
+    /// Runs `work` on the thread. A crash there, which a damaged file could cause, loses the
+    /// connection.
+    async fn call<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut Worker) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let (answer, answered) = oneshot::channel();
+        let job: Job = Box::new(move |worker| {
+            let result = catch_unwind(AssertUnwindSafe(|| work(worker)));
+            let _ = answer.send(result.ok().map(|result| (result, worker.transaction())));
+        });
+        if self.jobs.send(job).is_ok()
+            && let Ok(Some((result, transaction))) = answered.await
+        {
+            self.transaction = transaction;
+            return result;
+        }
+        self.lost = true;
+        Err(Error::new(
+            ErrorKind::Lost,
+            "a part of the driver crashed. Whether the statement took effect is unknown",
+        ))
+    }
+}
+
+impl Drop for SqliteSession {
+    fn drop(&mut self) {
+        // The thread ends when the channel closes, and dropping the connection rolls back.
+        self.control.interrupt();
+    }
+}
+
+struct Canceler(Arc<Control>);
+
+#[async_trait]
+impl Cancel for Canceler {
+    async fn cancel(&self) -> Result<(), Error> {
+        self.0.interrupt();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Session for SqliteSession {
+    async fn run(
+        &mut self,
+        statement: &str,
+        limits: Limits,
+        output: mpsc::Sender<Output>,
+    ) -> Result<Summary, Error> {
+        let statement = statement.to_owned();
+        self.call(move |worker| worker.run(&statement, limits, &output))
+            .await
+    }
+
+    fn canceler(&self) -> Arc<dyn Cancel> {
+        Arc::new(Canceler(Arc::clone(&self.control)))
+    }
+
+    fn transaction(&self) -> TransactionState {
+        self.transaction
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    async fn catalog(&mut self) -> Result<Catalog, Error> {
+        self.call(|worker| {
+            worker.limited(Some(CATALOG), |worker| {
+                catalog::load(&worker.connection, &worker.attached)
+            })
+        })
+        .await
+    }
+
+    async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
+        let object = object.clone();
+        self.call(move |worker| {
+            worker.limited(Some(CATALOG), |worker| {
+                catalog::definition(&worker.connection, &object)
+            })
+        })
+        .await
+    }
+
+    async fn close(mut self: Box<Self>) {
+        let _ = self
+            .call(|worker| {
+                if !worker.connection.is_autocommit() {
+                    let _ = worker.connection.execute_batch("rollback");
+                }
+                Ok(())
+            })
+            .await;
+    }
+}
