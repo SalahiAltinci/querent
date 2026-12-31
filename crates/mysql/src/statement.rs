@@ -1,7 +1,12 @@
 //! Runs one statement and passes on its rows as they arrive.
 
+use std::{pin::pin, sync::atomic::Ordering, time::Duration};
+
 use querent_core::{Column, Error, ErrorKind, Limits, Output, Row, Summary};
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep_until},
+};
 
 use crate::{
     connect::Canceler,
@@ -17,6 +22,10 @@ const BATCH_BYTES: usize = 512 * 1024;
 /// connection, and a result that is just over the limit ends by itself.
 const EXTRA_ROWS: usize = 2_000;
 const EXTRA_BYTES: usize = 1024 * 1024;
+/// Further rows can take any time to come, so they don't get more than this.
+const EXTRA_TIME: Duration = Duration::from_millis(100);
+/// Rows that have arrived don't wait longer than this for more of them.
+const BATCH_TIME: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Default)]
 pub struct Ran {
@@ -115,17 +124,54 @@ async fn rows(
     let mut batch: Vec<Row> = Vec::new();
     let mut bytes = 0;
     let mut count = 0;
-    let mut extra = (0, 0);
+    // A statement that may write has to finish, because stopping it would undo the write.
+    let may_stop = !limits.may_write;
     let mut asked = false;
+    let mut extra = (0, 0);
+    // When the first row past the limit has come, and the first row of the batch.
+    let mut over_since: Option<Instant> = None;
+    let mut batch_since = Instant::now();
     loop {
-        let packet = wire.read().await?;
+        let packet = {
+            // Kept while other things happen, because half of a packet can't be read again.
+            let mut read = pin!(wire.read());
+            loop {
+                let stop_at = over_since
+                    .filter(|_| may_stop && !asked)
+                    .map(|since| since + EXTRA_TIME);
+                tokio::select! {
+                    packet = &mut read => break packet?,
+                    () = sleep_until(batch_since + BATCH_TIME), if !batch.is_empty() => {
+                        closed |= output
+                            .send(Output::Rows(std::mem::take(&mut batch)))
+                            .await
+                            .is_err();
+                        bytes = 0;
+                    }
+                    () = sleep_until(stop_at.unwrap_or(batch_since)), if stop_at.is_some() => {
+                        asked = true;
+                        // If it can't be stopped, the rest is read to its end.
+                        let _ = canceler.kill_query().await;
+                    }
+                    // Nobody wants the rows that may still come.
+                    () = output.closed(), if may_stop && !asked => {
+                        ran.summary.truncated = true;
+                        asked = true;
+                        let _ = canceler.kill_query().await;
+                    }
+                }
+            }
+        };
         if packet.first() == Some(&0xff) {
             let error = server_error(&packet);
             let ours = error
                 .code
                 .as_deref()
                 .is_some_and(|code| code == INTERRUPTED || TOO_LONG.contains(&code));
-            if asked && ours {
+            // The server holds rows back until it has some kilobytes of them, so the ones that
+            // show that there are enough may only arrive when the time limit stops the statement.
+            let enough = may_stop && ran.summary.truncated && canceler.asked.load(Ordering::SeqCst);
+            if (asked || enough) && ours {
                 ran.stopped = true;
                 break;
             }
@@ -151,6 +197,9 @@ async fn rows(
                 .iter()
                 .map(|cell| cell.as_str().map_or(1, str::len))
                 .sum::<usize>();
+            if batch.is_empty() {
+                batch_since = Instant::now();
+            }
             batch.push(row);
             count += 1;
             if batch.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
@@ -163,12 +212,12 @@ async fn rows(
             continue;
         }
         ran.summary.truncated = true;
-        // A statement that may write has to finish, because stopping it would undo the write.
-        if !limits.may_write && !asked {
+        if may_stop && !asked {
+            let since = *over_since.get_or_insert_with(Instant::now);
             extra = (extra.0 + 1, extra.1 + packet.len());
-            if extra.0 > EXTRA_ROWS || extra.1 > EXTRA_BYTES {
+            // The timer above doesn't get its turn while rows keep coming.
+            if extra.0 > EXTRA_ROWS || extra.1 > EXTRA_BYTES || since.elapsed() >= EXTRA_TIME {
                 asked = true;
-                // If it can't be stopped, the rest is read to its end.
                 let _ = canceler.kill_query().await;
             }
         }

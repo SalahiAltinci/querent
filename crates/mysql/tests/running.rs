@@ -598,3 +598,57 @@ async fn a_dropped_session_stops_its_statement() {
     })
     .await;
 }
+
+/// A query whose first `matching` rows come at once, while each of the other rows up to 100
+/// takes 50 ms to be passed over. The server sends rows on when it has some kilobytes of them.
+fn slow_tail(matching: usize, width: usize) -> String {
+    format!("select i, repeat('x', {width}) from t where i <= {matching} or sleep(0.05) = 7")
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_read_ends_at_the_limit_also_when_further_rows_come_slowly() {
+    in_database(async |s, _| {
+        run(s, "create table t (i int primary key)").await;
+        let values: Vec<String> = (1..=100).map(|i| format!("({i})")).collect();
+        run(s, &format!("insert into t values {}", values.join(","))).await;
+        let soon = Duration::from_secs(2);
+
+        // Rows past the limit have arrived.
+        let started = Instant::now();
+        let (result, ran) = run_with(s, &slow_tail(30, 2_000), limit(10, false)).await;
+        assert!(result.unwrap().truncated);
+        assert_eq!(ran.rows.len(), 10);
+        assert!(started.elapsed() < soon, "{:?}", started.elapsed());
+
+        // They are still with the server when the time is up.
+        let limits = Limits {
+            time: Some(Duration::from_secs(1)),
+            ..limit(10, false)
+        };
+        let (result, ran) = run_with(s, &slow_tail(11, 1), limits).await;
+        assert!(result.unwrap().truncated);
+        assert_eq!(ran.rows.len(), 10);
+
+        // Rows are passed on while the statement goes on, which ends when nobody listens.
+        let (sender, mut receiver) = mpsc::channel(4);
+        let started = Instant::now();
+        let listen = async {
+            let mut rows = 0;
+            while rows == 0 {
+                if let Some(Output::Rows(more)) = receiver.recv().await {
+                    rows += more.len();
+                }
+            }
+            drop(receiver);
+            started.elapsed()
+        };
+        let sql = slow_tail(11, 2_000);
+        let (result, first) = tokio::join!(s.run(&sql, limit(1_000, false), sender), listen);
+        assert!(first < soon, "{first:?}");
+        assert!(result.unwrap().truncated);
+        assert!(started.elapsed() < soon, "{:?}", started.elapsed());
+        assert_eq!(value(s, "select count(*) from t").await, "100");
+    })
+    .await;
+}
