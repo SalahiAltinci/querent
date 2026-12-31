@@ -898,3 +898,106 @@ fn a_test_does_not_use_a_login_that_agents_cannot_use() {
     let said = bad(&home.run(&["connection", "test", "seen"]));
     assert!(said.contains("login for AI agents doesn't work"), "{said}");
 }
+
+/// After a test of a changed connection that fails, the old values are offered first.
+#[test]
+fn a_failed_test_of_a_change_offers_to_put_the_old_values_back() {
+    let home = Home::new("");
+    let [good_file, other_file] = ["good.db", "other.db"].map(|name| home.path(name));
+    fs::write(&good_file, "").unwrap();
+    fs::write(&other_file, "").unwrap();
+    good(&home.add(
+        "shop",
+        &format!("kind = \"sqlite\"\ndatabase = \"{}\"", good_file.display()),
+    ));
+    let original = fs::read(home.path("config/connections/shop.age")).unwrap();
+    let missing = home.path("missing.db").display().to_string();
+    let change = |answers: &[(&str, &str)]| {
+        let mut terminal = Terminal::sized(home.command(&["connection", "edit", "shop"]), 100);
+        answer(
+            &mut terminal,
+            &[
+                ("Database (", ""),
+                ("File", &missing),
+                ("Your own", ""),
+                ("AI agents", ""),
+                ("Production", ""),
+                ("Test it now?", ""),
+            ],
+        );
+        answer(&mut terminal, answers);
+        finish(terminal, 100)
+    };
+    // Enter puts them back, and so does Esc: the file is the one from before.
+    let text = change(&[("Put the old values back", "")]);
+    assert!(text.contains("`shop` is as it was before."), "{text}");
+    assert_eq!(
+        fs::read(home.path("config/connections/shop.age")).unwrap(),
+        original
+    );
+    let mut terminal = Terminal::sized(home.command(&["connection", "edit", "shop"]), 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("File", &missing),
+            ("Your own", ""),
+            ("AI agents", ""),
+            ("Production", ""),
+            ("Test it now?", ""),
+        ],
+    );
+    press(&mut terminal, "[back]", ESC);
+    finish(terminal, 100);
+    assert_eq!(
+        fs::read(home.path("config/connections/shop.age")).unwrap(),
+        original
+    );
+    // Changing the answers, leaving them, and putting back what was there before the change.
+    let mut terminal = Terminal::sized(home.command(&["connection", "edit", "shop"]), 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("File", &missing),
+            ("Your own", ""),
+            ("AI agents", ""),
+            ("Production", ""),
+            ("Test it now?", ""),
+            ("[back]", "change"),
+        ],
+    );
+    press(&mut terminal, "Database (", ESC);
+    answer(&mut terminal, &[("[back]", "back")]);
+    finish(terminal, 100);
+    assert_eq!(
+        fs::read(home.path("config/connections/shop.age")).unwrap(),
+        original
+    );
+    let text = change(&[("[back]", "keep")]);
+    assert!(text.contains("has the new values"), "{text}");
+    assert!(home.plain("shop").contains("missing.db"));
+    // Changed again after another failed test, until it works.
+    let [other, gone] = [other_file, home.path("gone.db")].map(|path| path.display().to_string());
+    let mut terminal = Terminal::sized(home.command(&["connection", "edit", "shop"]), 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("File", &gone),
+            ("Your own", ""),
+            ("AI agents", ""),
+            ("Production", ""),
+            ("Test it now?", ""),
+            ("[back]", "change"),
+            ("Database (", ""),
+            ("File", &other),
+            ("Your own", ""),
+            ("AI agents", ""),
+            ("Production", ""),
+            ("Test it now?", ""),
+        ],
+    );
+    let text = finish(terminal, 100);
+    assert!(text.contains("Connected to `shop`"), "{text}");
+}

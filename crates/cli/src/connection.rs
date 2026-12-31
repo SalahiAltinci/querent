@@ -30,6 +30,7 @@ use querent_protocol::{
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
 
 use self::console::{Console, say};
+use self::questions::Stop;
 use crate::{
     Failure, caller,
     client::{self, block_on},
@@ -266,7 +267,7 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     if from_stdin {
         return Ok(());
     }
-    offer_test(vault, name, file)
+    offer_test(vault, name, file, None)
 }
 
 fn note_missing_passphrase() -> Result<(), Failure> {
@@ -285,9 +286,15 @@ fn tell(text: &str) -> io::Result<()> {
 }
 
 /// Offers to try a new or changed connection, and to change the answers when it doesn't work.
-fn offer_test(vault: &Vault, name: &str, mut file: ConnectionFile) -> Result<(), Failure> {
+/// `before` is what the file of a changed connection held until now, encrypted.
+fn offer_test(
+    vault: &Vault,
+    name: &str,
+    mut file: ConnectionFile,
+    before: Option<&[u8]>,
+) -> Result<(), Failure> {
     let kept = format!(
-        "Kept `{name}` as it is. `querent connection edit {name}` changes it, `querent \
+        "`{name}` has the new values. `querent connection edit {name}` changes it, `querent \
          connection test {name}` tries it again."
     );
     loop {
@@ -309,15 +316,40 @@ fn offer_test(vault: &Vault, name: &str, mut file: ConnectionFile) -> Result<(),
         // With an SSH server that only wants to be signed in, the answers are fine.
         let is_right = why.contains("querent connection login");
         let mut console = Console::new()?;
-        if console.confirm("Change the answers?", !is_right)? != Some(Some(true)) {
-            say(&kept);
-            return Ok(());
-        }
-        let profile = match questions::ask(&mut console, Some(&file.profile)) {
-            Ok(profile) => profile,
-            Err(error) => {
-                say(&format!("{error}. {kept}"));
+        let profile = loop {
+            if let Some(before) = before {
+                let choices = [("back", 0), ("keep", 1), ("change", 2)];
+                let question = "Put the old values back, keep the new ones, or change them?";
+                match questions::choose(&mut console, question, &choices, u8::from(is_right)) {
+                    // Esc leaves without changing anything.
+                    Ok(0) | Err(Stop::Leave) => {
+                        vault.put_back(name, &mut file, before)?;
+                        tell(&format!("`{name}` is as it was before."))?;
+                        return Ok(());
+                    }
+                    Ok(1) => {
+                        tell(&kept)?;
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(Stop::Back) => continue,
+                    Err(Stop::Failed(error)) => return Err(error),
+                }
+            } else if console.confirm("Change the answers?", !is_right)? != Some(Some(true)) {
+                tell(&format!(
+                    "Kept `{name}` as it is. `querent connection edit {name}` changes it, \
+                     `querent connection test {name}` tries it again."
+                ))?;
                 return Ok(());
+            }
+            match questions::ask(&mut console, Some(&file.profile)) {
+                Ok(profile) => break profile,
+                // Back to the choices, where the old values still are one of them.
+                Err(error) if before.is_some() => say(&error.to_string()),
+                Err(error) => {
+                    say(&format!("{error}. `{name}` stays as it is."));
+                    return Ok(());
+                }
             }
         };
         drop(console);
@@ -360,9 +392,10 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
         tell("Nothing has changed.")?;
         return Ok(());
     }
+    let before = vault.sealed(name)?;
     vault.save(name, &mut file)?;
     print_changes(name, &old, &file.profile)?;
-    offer_test(vault, name, file)
+    offer_test(vault, name, file, Some(&before))
 }
 
 /// `edit --stdin`

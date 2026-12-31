@@ -239,13 +239,35 @@ impl Vault {
         Ok(())
     }
 
+    /// The file as it is on the disk, encrypted: what `put_back` writes again.
+    pub fn sealed(&self, name: &str) -> Result<Vec<u8>, StoreError> {
+        Ok(self.read_content(name)?.0)
+    }
+
+    /// Writes back what `sealed` has returned, unless the file has changed since `file` was
+    /// read or saved. It needs no key, and no password in the clear.
+    pub fn put_back(
+        &self,
+        name: &str,
+        file: &mut ConnectionFile,
+        sealed: &[u8],
+    ) -> Result<(), StoreError> {
+        file.version = self.replace(name, &file.version, sealed)?;
+        Ok(())
+    }
+
     fn write_over(&self, name: &str, changed: &ConnectionFile) -> Result<Version, StoreError> {
         self.check_readers(name, changed)?;
         let content = seal(name, &changed.profile, &changed.readers)?;
+        self.replace(name, &changed.version, &content)
+    }
+
+    /// Writes content over the file of a version, and returns the new one.
+    fn replace(&self, name: &str, old: &Version, content: &[u8]) -> Result<Version, StoreError> {
         self.close_folders()?;
         let current = || self.read_content(name).ok().map(|(_, version)| version);
-        match file::replace(&self.folder, &changed.version, &content, current) {
-            Ok(true) => Ok(changed.version.with_content(&content)),
+        match file::replace(&self.folder, old, content, current) {
+            Ok(true) => Ok(old.with_content(content)),
             Ok(false) => Err(self.has_changed(name)),
             Err(error) => Err(self.problem(name, &format!("cannot write it: {error}"))),
         }
