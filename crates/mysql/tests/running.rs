@@ -696,3 +696,25 @@ async fn a_very_long_row_is_cut_like_any_long_value() {
     })
     .await;
 }
+
+/// An interrupted `sleep` ends like any other.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_statement_that_may_write_and_was_stopped_is_not_silently_a_success() {
+    let mut session = admin().await;
+    let limits = Limits {
+        time: Some(Duration::from_millis(400)),
+        ..Limits::default()
+    };
+    for sql in ["do sleep(3)", "select sleep(3)"] {
+        match run_with(&mut *session, sql, limits).await {
+            (Ok(_), ran) => assert!(
+                ran.notices
+                    .iter()
+                    .any(|n| n.message.contains("asked to stop")),
+                "{sql}: {ran:?}"
+            ),
+            (Err(error), _) => assert_eq!(error.kind, ErrorKind::Timeout, "{sql}: {error:?}"),
+        }
+    }
+}

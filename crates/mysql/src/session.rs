@@ -354,10 +354,22 @@ impl MysqlSession {
         }
         self.tell(&ran, output).await;
         // A statement that is interrupted can end like any other, with a wrong result.
-        if self.canceler.asked.load(Ordering::SeqCst) && !limits.may_write && !ran.stopped {
-            return Err(
-                Error::new(ErrorKind::Cancelled, "the statement was cancelled").code(INTERRUPTED),
+        if self.canceler.asked.load(Ordering::SeqCst) && !ran.stopped {
+            if !limits.may_write {
+                return Err(
+                    Error::new(ErrorKind::Cancelled, "the statement was cancelled")
+                        .code(INTERRUPTED),
+                );
+            }
+            // An error would say that nothing was written, which nobody knows.
+            let mut warning = notice(
+                "WARNING",
+                "the statement was asked to stop and ended normally all the same",
             );
+            warning.detail = Some(
+                "It may have ended early, and what it wrote may have taken effect.".to_owned(),
+            );
+            self.notices.push(warning);
         }
         Ok(ran.summary)
     }
