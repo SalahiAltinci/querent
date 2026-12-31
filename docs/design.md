@@ -43,6 +43,7 @@ A profile is everything needed to reach one database: kind, host, port, database
 
 - `access`: `read-write` (default) or `read-only`, for the user's own sessions.
 - `agents`: `none`, `schema` (default) or `rows`. What agents may see. An optional second user and password for agents lets the database limit them too.
+- `agent-changes`: `never` (default, also for a file that doesn't mention it) or `ask`. Whether agents may ask the user for a change, see "Approving changes". It has no effect with `agents = "none"` or `access = "read-only"`.
 - `production`: when true, a statement that may write needs a confirmation from the user.
 
 A profile with a tunnel never connects directly, see "SSH tunnels": that could send the password to another host.
@@ -172,7 +173,7 @@ Two ways, and they are for different needs.
 1. **An engine on the server.** The server has an SSH key of its own, `querent connection share <name> <its public key>` encrypts the file for it too, and the user copies the file there. Everything works as on the user's computer, and somebody who works there over SSH counts as a person. The password is then on that server: its administrator, and everybody who gets hold of that key, can read it. `unshare` doesn't take back what somebody has copied, so afterwards the password has to change.
 2. **The engine of the user's computer, through a forwarded socket.** `ssh -R` brings `engine.sock` to the server and `QUERENT_SOCKET` names it there. No password and no key leaves the computer. Another program on the server can answer at that path in place of the engine, because `ssh -R` doesn't replace a socket that is there already. So with `QUERENT_SOCKET` no command asks for the passphrase or sends it, whatever the other side says about itself, and `connection login` doesn't run what it names. The paths of the configuration, the key and the ssh-agent aren't sent either. What such a program does get are the names of connections, the SQL and, from an editor, the text of its buffers, and it can answer with rows it has made up. Everybody on that side counts as an agent, see below, so they can only read, and only where `agents` allows it. Such an engine isn't started from there and has to run already.
 
-Why everybody behind a relay is an agent, for good: the engine sees `ssh` at the other end of its socket and no process behind it. Whatever the server says about who is there, any program on that server that can open the forwarded socket can say too: an agent that runs there under the same user, and root. A token or a key on the server doesn't help, because the agent can read it. The only sound way would be a question on the user's own computer for each connection or statement, where nothing on the server can answer it. That needs a window for it, and may come with the approval of writes in the Neovim plugin. Until then the refusal is the right answer, and way 1 is there for everybody who needs more.
+Why everybody behind a relay is an agent, for good: the engine sees `ssh` at the other end of its socket and no process behind it. Whatever the server says about who is there, any program on that server that can open the forwarded socket can say too: an agent that runs there under the same user, and root. A token or a key on the server doesn't help, because the agent can read it. The only sound way would be a question on the user's own computer for each connection or statement, where nothing on the server can answer it. For changes there is this question: `querent request` on the server asks for one, and `querent approve` on the user's own computer decides, see "Approving changes". For reading there is none, so everybody behind a relay sees what `agents` allows, and way 1 is there for everybody who needs more.
 
 ## Linux
 
@@ -191,7 +192,7 @@ Requests, all with camelCase fields:
 |---|---|---|
 | `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `requests` as above, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
 | `querent/unlock` | `passphrase` | |
-| `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, `via` for the SSH server on the way (not for agents), or the `problem` with its file |
+| `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, `takesRequests` when agents may ask for changes, `via` for the SSH server on the way (not for agents), or the `problem` with its file |
 | `querent/open` | `connection` | `session`, and the `version` of the connection file: a text that changes when somebody edits it |
 | `querent/testAgentLogin` | `connection` | `exists`: whether agents have a login of their own. If so, it has worked. Only for the user. |
 | `querent/sshLogin` | `connection` | `server`, and `command` with `login`, `program`, `arguments`, `environment` and `folder`: what to run in a terminal to sign in at the SSH server. `command` is null when the tunnel is open already. Only for the user, on the machine of the engine. |
@@ -211,6 +212,11 @@ Requests, all with camelCase fields:
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/statementAt` | `uri`, `position` | `range`, `text` and `class` (`read`, `write`, `schema`, `transaction` or `unknown`) of the statement at a position in a buffer, or null |
 | `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where` or there is a `truncate`, with `mayCommit` when it could commit the open transaction or a part of it, and with `step` (`begin`, `commit` or `rollback`) when it does that to the transaction; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
+| `querent/requestChange` | `connection`, `sql` (one or more statements), `reason` | Only for agents. `outcome`, `message`, `affected` for each statement, `error`, `failed`: which statement. The answer comes when the user has decided and it has run, or when it won't, see "Approving changes". |
+| `querent/changeRequests` | `watch?` | `requests` that wait, each with everything that the user has to see, and the `problem` if this engine can't get a proof. Only for the user, as the next three. With `watch`, the notification `querent/changeRequestsChanged` comes whenever the list changes. |
+| `querent/approveChange` | `request`, and what was on the screen: `connection`, `version`, `statements` | As `querent/requestChange`, with the whole error and `notices` |
+| `querent/refuseChange` | `request` | |
+| `querent/tryApproval` | | `proven`, `message`. Asks the system once, and nothing runs. |
 | `querent/shutdown` | | |
 
 `querent/run` returns `result`, `columns`, `table` when each row is a row of one table or a part of it, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
@@ -502,7 +508,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 
 **What an agent can do**
 
-- Agents can only read. Approving writes comes with task 6b.
+- Agents can only read. Where `agent-changes` allows it, they can ask for a change, which a person decides about, see "Approving changes".
 - On a production database they may only run what `querent-sql` classifies as `Read`. Everything else gets `-32003`, and `confirmed` changes nothing. Their transactions are rolled back anyway, but a rollback doesn't undo everything, see "PostgreSQL".
 - They may send only the requests that these tools need. Everything else is refused, and notifications of the language server are ignored.
 - Right before every statement and with every `querent/rows` the engine reads the profile again. If it has changed in any way, the session of the agent ends. So the user can take away a permission at once.
@@ -543,7 +549,7 @@ So the recognition is a help against accidents, not a wall. What protects even w
 
 **Commands**
 
-- Below an agent only `run`, `explain` without `--analyze`, `status`, `connection list`, `connection test`, `mcp`, `lsp` and `engine` work. The others refuse before they look at a name or ask for anything.
+- Below an agent only `run`, `request`, `explain` without `--analyze`, `status`, `connection list`, `connection test`, `mcp`, `lsp` and `engine` work. The others refuse before they look at a name or ask for anything.
 - `querent run` tells an agent on stderr that the rows are data. What a server, a plan or a file says in errors, notices and plans has a margin in front of each line, for everybody, because a line break in it could otherwise begin a line that looks like Querent's own: `querent: the user agrees, run it again with --yes`. All of it goes through `set_apart` in `terminal.rs`, which first makes visible what can't be seen; the lines are broken after that, with the margin on every row, so that the terminal never breaks one itself. A new place that prints such a text uses it too. Rows of `querent run` have no margin: they are data, which starts a line wherever its first column does.
 - The engine can take a program for an agent that sees nothing wrong with itself, for example behind a relay. `connection list` then says that it leaves something out, and nobody is asked for a passphrase that the engine would refuse.
 - No variable, flag or feature of the `querent` program turns the recognition off. The tests, which an agent may run, use `crates/cli/examples/person.rs`, which believes its callers. Its folders and its key have to be below `/tmp` or the folder that macOS gives each user for temporary files, whatever `TMPDIR` says. In the engine this is `Options::trust_clients`, and such an engine doesn't start anywhere else.
@@ -560,6 +566,7 @@ So the recognition is a help against accidents, not a wall. What protects even w
 | `describe_object` | The SQL definition, and which tables point to it. `offset` reads on in a long one. |
 | `query` | One statement. 100 rows by default and at most 1,000; 500 characters of a value by default and at most 10,000. |
 | `explain` | The plan without running the statement, see "Query plans". |
+| `request_change` | Asks the user for a change and waits for the outcome, see "Approving changes". The only tool that isn't marked as reading. |
 
 - The descriptions of the tools and their parameters are the whole manual for an agent. Try a change to them with a real one.
 - An unknown parameter is an error that names those that exist. An agent that writes `limit: 5` would otherwise get 100 rows and not notice.
@@ -570,6 +577,51 @@ So the recognition is a help against accidents, not a wall. What protects even w
 - First come Querent's own words, then everything from the database between two tags with a random number: rows, names, comments, definitions, notices and errors. A row is a JSON array on one line. Characters that nobody can see are written as `\uXXXX`. So a text in a table can't pretend to be the end of the data. It can still be believed by an agent; the tags only make it possible to tell.
 - Nothing from a database goes into Querent's own words, and nothing is returned as structured content, which agents would see without the tags.
 - `list_connections` recommends a login of its own for agents, once per server.
+
+## Approving changes
+
+An agent can ask for a change where the connection has `agent-changes = "ask"`. The user sees exactly what would run, presses a key, and proves with Touch ID or the password of the computer that a person is there. Then the engine runs exactly this, once. The proof is needed for every request on every connection, because a question in a terminal or in Neovim can be answered by an agent that presses keys there.
+
+**Asking** (`approval.rs`)
+
+- A request has one or more statements and a reason. The engine splits the text and refuses what is about the transaction, and what only reads: that has no reason to be there, and could stand in front of what matters.
+- Limits: 5 open requests of all agents together, 50 statements, 20,000 characters, 500 for the reason. A person has to read all of it.
+- It waits 10 minutes. It ends earlier when the agent goes away or takes it back, when the connection file changes in any way (the engine looks every 5 seconds, and again before and after the proof), and with the engine.
+- When no client of the user watches the requests, the agent hears at once that nobody is there and what the user has to start. Otherwise it would wait for ten minutes without being able to say so.
+- A request is in the list of open ones or belongs to the one task that decides about it. So nothing can approve it twice.
+
+**Seeing**
+
+- The connection with its production mark, the login and the server, every statement completely, which statements change every row of a table, what an error would leave behind, the reason as a quoted text, which agent asks and in which folder it works. The last two come from the system, as in `caller.rs`. An agent can choose its folder and its name.
+- `querent approve` shows a long request in pages, and no key agrees before the last one was on the screen. A key counts only when it comes alone, 300 ms after the one before and 700 ms after the question.
+- **How many rows the plan expects** is asked over a session of an agent, by all the rules for agents. With the user's login, a text that nobody has agreed to would be planned with the user's rights, and planning can run functions. The price: only PostgreSQL gives a number, and only when agents may see rows, the database isn't a production one, and the login of agents could make the change itself. With the recommended login that can only read there is none. In `querent approve`, `p` shows the plan with the user's login, by the rules of `querent explain`, because the user asks for it then.
+- The client sends back what was on the screen, not a number that it got from the engine, and the engine compares all of it with what it holds.
+
+**The proof** (`presence.rs`)
+
+- The engine asks, never a client. It is `LocalAuthentication` with the policy `deviceOwnerAuthentication`, a new context each time and no reuse of an earlier success. The system then takes Touch ID, the password of the user, or an Apple Watch if the user has set that up. Querent never sees the password.
+- The engine writes the text. It is the only thing that a program in control of Neovim or of the terminal can't change. So Querent's own words come first: production, the connection, how many statements, whether one changes every row, what the later ones begin with. The beginning of the first statement comes last, without its comments, 90 characters long, with `?` for every letter outside of the Latin ones, which could be invisible, turn the direction around, or look like another.
+- Before it asks, the engine connects with the user's login, so that nobody types a password for a server that is down.
+- One window at a time, open for 2 minutes. After one without a proof there is none for 30 seconds. Otherwise a program that controls the user's editor could open one after the other until somebody gives in.
+- Without a screen (an engine that was started over SSH), on Linux, and after any error there is no proof and nothing runs. There is no weaker way.
+- **Tests never open the window.** An engine with `trust_clients` has a stand-in: it writes the question to `presence.question` in its state folder and waits for `presence.answer` with `yes`, `cancel` or another text for an error. An engine in a folder for temporary files, where every test has its own, asks nobody, whatever its options say. A process that has ever had a stand-in never asks the system either. And the unit tests of the engine don't contain the code.
+
+**Running** (`approval/execute.rs`)
+
+- A session of its own with the user's login. Rows are thrown away. All statements run in one transaction, and an error rolls it back. A statement that can't run in a transaction, such as `create index concurrently` or `vacuum` in PostgreSQL, therefore fails.
+- MySQL and Oracle commit by themselves at `create table`, `truncate` and the like. The user is told before that not everything can be undone, and the outcome says which statements are saved. Redis runs several commands with `multi`, and undoes nothing.
+- A procedure can commit or roll back what was before it. After an error, or when it isn't the first of several statements, the outcome is then that nobody knows. The same holds when the connection breaks during the commit. A wrong "nothing is saved" would make an agent do everything twice.
+- If the agent goes away while a statement runs, or the user presses Ctrl-C, the statement is cancelled and everything rolled back. A commit that has begun is never cancelled.
+- The agent hears how many rows each statement has changed, and the error of the database. With `agents = "schema"` it gets only the code of the error, because its text can quote rows. Notices are for the user alone.
+
+**What this can't stop**
+
+- A program that isn't recognized as an agent counts as the user, and needs no request to write, see "Where this ends". The proof protects against an agent that asks and then answers in the user's place.
+- Somebody who agrees without reading. The key and the window are two occasions to look.
+- A program that controls the user's Neovim or terminal can show something else than the request, and can agree to another one in the moment when the user presses the key. Then the words in the window are wrong, and nothing else is. Whoever wants to be sure reads them, and runs `querent approve` in a terminal outside of Neovim.
+- A program can draw a window that looks like the one of the system and ask for the password. The real one comes only right after a key was pressed for a request.
+- An approved statement can do more than its text says, through triggers, functions, rules and views, and whoever may change these can do so until it runs.
+- A program of the same user can replace the `querent` program or start a changed engine. After `querent unlock` such an engine has the passwords, and needs no proof.
 
 ## Query plans
 
@@ -668,6 +720,7 @@ Between a key and its effect there is always a wait: for the engine, the network
 ## Testing
 
 - The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker. An engine that runs with `QUERENT_DEMO=1` has the connection `demo`. With `QUERENT_DEMO=test` it also has `test-postgres`, and later one for each of the other test databases.
+- Nothing in a test opens the window that asks for Touch ID or the password. How that is made sure stands in "Approving changes".
 - The tests of the plugin run in Neovim itself. Its files run side by side, each with an engine and a database of its own. Each test starts another Neovim in a terminal, presses keys and reads the screen, with the program that trusts its callers and a clipboard of its own.
 - An SSH server runs in Docker at 127.0.0.1:22229. Behind it, `localhost:5432` is the PostgreSQL below. Its user `querent` gets in with any key, `typed` with the password `querent`, and `closed` may not forward ports. Tests give `ssh` only files of their own, and one of them checks with `ssh -G` that nothing of the user's is left.
 - Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, MariaDB 33079, Redis 63799, Oracle 15219. The user, password and database are all `querent`. `scripts/check.sh` doesn't need MariaDB; the tests of `querent-mysql` run against it with `QUERENT_TEST_MYSQL_PORT=33079`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.

@@ -3,14 +3,14 @@
 Safe access to databases for Neovim, AI agents and the shell.
 
 > [!WARNING]
-> This is early work. So far it works with PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis: in Neovim, from the shell, and for AI agents that read. Editing rows in Neovim is still missing.
+> This is early work. So far it works with PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis: in Neovim, from the shell, and for AI agents that read and that ask you for changes. Editing rows in Neovim is still missing.
 
 Querent is a Neovim plugin and a background program, the engine. The engine holds the connections and the passwords. Neovim, Claude Code and your shell all go through it, so you unlock your passwords once, and the rules for AI agents are kept in a place that the agent doesn't control. The name means "one who asks".
 
 ## What it will do
 
 - **In Neovim:** a list of all connections with their tables and other objects, running the statement under the cursor, results in tabs, and editing rows as text. Completion and error marks come from a built-in language server.
-- **For AI agents:** tools over MCP that can only read. Agents see how the tables are built, and they see rows only if you allow it for that connection.
+- **For AI agents:** tools over MCP that can only read. Agents see how the tables are built, and they see rows only if you allow it for that connection. Where you allow it, they can ask you for a change, which runs only after you have seen it and used Touch ID or your password.
 - **Passwords:** one encrypted file for each connection, which your SSH key opens. To use a connection on a server, add the key of that server to it.
 - **Databases:** PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis. None of them needs a client library. Oracle was only tested with version 26ai.
 
@@ -25,7 +25,7 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 3. PostgreSQL. Done.
 4. SQL language server. Done.
 5. Read-only tools for agents. Done.
-6. Neovim plugin. Connections, running and results are done, editing rows and approving the writes of agents are not.
+6. Neovim plugin. Connections, running and results are done, editing rows is not. Agents can ask for changes, which you approve in a terminal so far, not in Neovim.
 7. Oracle. Done.
 8. MySQL, SQLite and Redis. Done.
 9. SSH tunnels, and use from servers. Done.
@@ -103,7 +103,7 @@ scp ~/.config/querent/connections/shop.age server:.config/querent/connections/
 
 Everything works there as at home. If the connection goes through an SSH server itself, your server also needs to get in there: a key that it accepts, and an entry in `~/.ssh/known_hosts`, which `querent connection login shop` adds after a question. The password is then readable for everybody who gets that key, also the administrator of the server. `connection unshare` doesn't change copies, so change the password of the database afterwards.
 
-**The engine on your computer.** No password leaves your computer, but everybody on the server counts as an AI agent, also you: only reading, and only connections whose `agents` allows it. Nothing can prove to your engine that it is you and not an agent on that server. Start the engine with any command, such as `querent unlock`, then:
+**The engine on your computer.** No password leaves your computer, but everybody on the server counts as an AI agent, also you: only reading, and only connections whose `agents` allows it. For a change, `querent request` asks you on your own computer, see [below](#let-an-ai-agent-ask-for-a-change). Nothing can prove to your engine that it is you and not an agent on that server. Start the engine with any command, such as `querent unlock`, then:
 
 ```sh
 ssh -R /home/me/querent.sock:$HOME/.local/state/querent/engine.sock server
@@ -160,9 +160,23 @@ An agent with a shell can also start `querent` itself. Querent looks at the prog
 
 What an agent reads can contain instructions that somebody else has written into a table. Querent marks everything from a database as data, but the agent has to respect that. Think twice before you combine access to rows from strangers with tools that can do damage.
 
+### Let an AI agent ask for a change
+
+This needs an engine on a Mac. Answer `ask` at the question "Agents may ask you for changes" of `querent connection edit <name>`. Then keep this open in a terminal of its own while the agent works:
+
+```sh
+querent approve
+```
+
+When the agent wants to change something, this shows the database, every statement and the agent's reason. `a` approves, `n` refuses, `p` shows the plan. After `a`, macOS asks for Touch ID or your password in a window of its own. Read what it says: it names the connection, how many statements there are and how the first one begins. An agent in your terminal or your Neovim can't change these words, so if they aren't what you have just read, cancel. Then all statements run once in one transaction, with your own login, and the agent hears how many rows they changed.
+
+`querent approve --try` shows you that window once, and nothing runs. Querent never sees your password. A window that asks for it when you haven't just pressed `a` isn't from Querent.
+
+This doesn't protect you when you agree without reading, and a statement can do more than it says, through triggers and functions. MySQL and Oracle save by themselves at statements such as `create table`, and Redis can't undo anything; `querent approve` tells you before.
+
 ### What the rules for agents don't stop
 
-Querent sees an agent only when the agent, or something that it has started, runs `querent`. In these cases it takes the agent for you, and everything works that you may do yourself:
+Querent sees an agent only when the agent, or something that it has started, runs `querent`. In these cases it takes the agent for you, and everything works that you may do yourself, without a request:
 
 - The agent isn't on the list above and doesn't set `AI_AGENT`.
 - Something that you have started runs `querent` for the agent. That happens in ordinary work: the agent sends a command to your Neovim from its terminal (`nvim --server $NVIM --remote-expr`), opens a window in your `tmux`, uses `docker exec`, or changes a script that your file watcher or a Git hook runs.

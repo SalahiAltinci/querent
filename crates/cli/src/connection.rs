@@ -201,6 +201,7 @@ fn list() -> Result<(), Failure> {
         name,
         rules,
         problem,
+        takes_requests,
         ..
     } in answer.connections
     {
@@ -215,6 +216,9 @@ fn list() -> Result<(), Failure> {
             row[1] = rules.kind.to_string();
             row[2] = questions::name_of(&questions::ACCESS, rules.access).to_owned();
             row[3] = questions::name_of(&questions::AGENTS, rules.agents).to_owned();
+            if takes_requests {
+                row[3] += ", may ask";
+            }
             row[4] = if rules.production { "yes" } else { "no" }.to_owned();
         } else if problem.is_some() {
             "(problem)".clone_into(&mut row[1]);

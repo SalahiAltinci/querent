@@ -212,6 +212,9 @@ fn an_agent_gets_its_change_when_a_person_agrees_and_never_otherwise() {
         "{list}"
     );
 
+    let listed = good(&home.run(&["connection", "list"]));
+    assert!(listed.contains("rows, may ask"), "{listed}");
+
     // Nobody is there yet.
     let update = "update orders set status = 'paid' where id = 1";
     let id = tools.change("shop", update);

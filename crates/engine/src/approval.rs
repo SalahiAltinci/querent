@@ -433,7 +433,7 @@ impl Engine {
             )));
         }
         let kind = profile.kind;
-        let mut statements = tokio::task::spawn_blocking(move || statements(&sql, kind))
+        let statements = tokio::task::spawn_blocking(move || statements(&sql, kind))
             .await
             .map_err(|_| internal("reading the statements failed"))??;
         if approvals.watchers.load(Ordering::SeqCst) == 0 {
@@ -450,7 +450,11 @@ impl Engine {
                  agents together. Try again when they have decided about one"
             ))
         })?;
-        self.estimate(&connection, &profile, &mut statements).await;
+        // On its own, because a statement must not be left halfway when the agent goes away.
+        let estimate = Arc::clone(self).estimate(connection.clone(), profile.clone(), statements);
+        let statements = tokio::spawn(estimate)
+            .await
+            .map_err(|_| internal("asking for the plans of the statements failed"))?;
         let shown = ChangeRequest {
             request: self.next_id(),
             version: self.catalogs.version(&profile),
@@ -474,50 +478,47 @@ impl Engine {
     /// statement can run functions. So there is often no answer: only PostgreSQL has these
     /// numbers, and it plans a change only for a login that may do it.
     async fn estimate(
-        self: &Arc<Self>,
-        connection: &str,
-        profile: &Profile,
-        statements: &mut [ChangeStatement],
-    ) {
+        self: Arc<Self>,
+        connection: String,
+        profile: Profile,
+        mut statements: Vec<ChangeStatement>,
+    ) -> Vec<ChangeStatement> {
         if profile.kind != DatabaseKind::Postgres
             || profile.agents != AgentAccess::Rows
             || profile.production
         {
-            return;
+            return statements;
         }
-        let work = async {
-            let signed_in = self.sign_in_with_place(connection, profile).await;
-            let Ok((mut database, _place)) = signed_in else {
-                return;
-            };
-            for statement in statements.iter_mut() {
-                if statement.class != StatementClass::Write {
-                    continue;
-                }
-                let sql = format!("explain (format json) {}", statement.text);
-                let limits = Limits {
-                    rows: 1,
-                    cell: 1_000_000,
-                    time: Some(PLANS),
-                    may_write: false,
-                };
-                let mut collector = Collector::default();
-                let never = CancellationToken::new();
-                let ended =
-                    session::run(&mut *database, &sql, limits, &never, &mut collector).await;
-                if matches!(ended, Ended::Normally(Ok(_))) {
-                    let plan = collector.rows.first().and_then(|row| row.first());
-                    let plan = plan.and_then(|cell| cell.as_str());
-                    statement.estimate = plan.and_then(question::rows_of_plan);
-                }
-                if database.is_lost() {
-                    return;
-                }
-            }
-            database.close().await;
-        };
+        let end = Instant::now() + PLANS;
+        let signed_in = timeout(PLANS, self.sign_in_with_place(&connection, &profile)).await;
         // Without the numbers the user sees everything else.
-        let _ = timeout(PLANS, work).await;
+        let Ok(Ok((mut database, _place))) = signed_in else {
+            return statements;
+        };
+        let changes = |one: &&mut ChangeStatement| one.class == StatementClass::Write;
+        for statement in statements.iter_mut().filter(changes) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || database.is_lost() {
+                break;
+            }
+            let sql = format!("explain (format json) {}", statement.text);
+            let limits = Limits {
+                rows: 1,
+                cell: 1_000_000,
+                time: Some(left),
+                may_write: false,
+            };
+            let mut collector = Collector::default();
+            let never = CancellationToken::new();
+            let ended = session::run(&mut *database, &sql, limits, &never, &mut collector).await;
+            if matches!(ended, Ended::Normally(Ok(_))) {
+                let plan = collector.rows.first().and_then(|row| row.first());
+                let plan = plan.and_then(|cell| cell.as_str());
+                statement.estimate = plan.and_then(question::rows_of_plan);
+            }
+        }
+        let _ = timeout(CLOSE_TIMEOUT, database.close()).await;
+        statements
     }
 
     /// The profile, if it is still the one that the request was made for.
