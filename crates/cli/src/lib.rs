@@ -7,6 +7,7 @@ mod control;
 mod drivers;
 mod engine;
 mod explain;
+mod format;
 mod hidden;
 mod interrupt;
 mod lsp;
@@ -34,6 +35,8 @@ enum Command {
     Run(run::Args),
     /// Show how the database would run a statement
     Explain(explain::Args),
+    /// Format a file of SQL
+    Format(format::Args),
     /// Manage the connections
     Connection(connection::Args),
     /// Open the SSH key, so that the engine can read the connection files
@@ -80,6 +83,7 @@ fn run_command(command: Command, trust_clients: bool) -> Result<(), Failure> {
     match command {
         Command::Run(args) => run::run(args),
         Command::Explain(args) => explain::run(args),
+        Command::Format(args) => format::run(args),
         Command::Connection(args) => connection::run(args),
         Command::Unlock => control::unlock(),
         Command::Status => control::status(),
