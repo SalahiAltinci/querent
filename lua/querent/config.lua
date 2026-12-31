@@ -26,7 +26,7 @@ M.options = {
     sql = {
       run = '<CR>',
       run_file = 'g<CR>',
-      run_always = '<C-CR>',
+      run_always = { '<C-CR>', '<D-CR>' },
       run_typing = '<C-j>',
       cancel = '<C-c>',
       connection = 'gs',
@@ -36,6 +36,8 @@ M.options = {
       close = 'gX',
       history = 'gh',
       table = 'gd',
+      history_always = '<D-e>',
+      table_always = '<D-b>',
       help = 'g?',
     },
     results = {

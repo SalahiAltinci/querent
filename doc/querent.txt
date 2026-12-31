@@ -8,7 +8,13 @@ CONTENTS                                                  *querent-contents*
     2. First steps ........................... |querent-first-steps|
     3. Connections ........................... |querent-connections|
     4. Files and consoles .................... |querent-files|
+         more consoles ....................... |querent-console|
+         the files of the last time .......... |querent-reopen|
+         going to a table .................... |querent-table|
     5. Running statements .................... |querent-run|
+         while typing ........................ |querent-typing|
+         parameters such as `:id` .............. |querent-parameters|
+         the history ......................... |querent-history|
     6. Results ............................... |querent-results|
     7. Changing rows ......................... |querent-editing|
     8. Transactions .......................... |querent-transactions|
@@ -19,7 +25,8 @@ CONTENTS                                                  *querent-contents*
    13. Keys .................................. |querent-keys|
    14. Options ............................... |querent-options|
    15. Colors ................................ |querent-colors|
-   16. When something doesn't work ........... |querent-problems|
+   16. Coming from DataGrip .................. |querent-datagrip|
+   17. When something doesn't work ........... |querent-problems|
 
 ==============================================================================
 1. INSTALL                                                 *querent-install*
@@ -93,10 +100,15 @@ console of the other connection. The files are in
 `stdpath('data')/querent/consoles`. Renaming a connection renames its console,
 and deleting a connection keeps it.
 
-A connection can have more of them, each with a name: `C` in the list of
-connections asks for it, and `:Querent console shop cleanup` opens or makes
-one. They are in the folder `more` next to the first ones. An empty one goes
-away when you close its tab.
+A connection can have more of them, each with a name. `C` in the list of
+connections shows those that there are, and a name that none of them has makes
+a new one. So does `:Querent console shop cleanup`. They stand below their
+connection in the list, where `Enter` opens one, `n` gives it another name and
+`D` deletes it. The files are in the folder `more` next to the first ones. An
+empty one goes away when you close its tab.
+
+A console saves itself half a second after you stop typing, and whenever
+something in it runs. It has no swap file.
 
                                                               *querent-tabs*
 All open files with a connection are tabs in the bar at the top of the window:
@@ -116,22 +128,29 @@ has a `Tx`.
 Neovim's own tab pages, |tabpage|, stay as they are.
 
                                                             *querent-reopen*
-Nothing opens by itself. When no file with a connection is open, `:Querent`
-offers at the top what was open the last time: `Enter reopens 4 files of
-yesterday`. They come back in their order, with their connections, and the
-cursor is where it was. With several Neovims, each one has its own list, and
-up to three are offered. Files that are gone are left out, and so are those that another
-Neovim has open with a swap file, or has left behind in a crash.
+Nothing opens by itself. When you have opened no file yet, `:Querent` offers at
+the top what was open the last time: `Enter reopens orders, report, console +2
+· yesterday`. The files come back in their order, with the connections that
+they have now, and the cursor is where it was. Tabs that you closed in the last
+two minutes before leaving come back too, because `:q` closes one after the
+other. With several Neovims, each one has its own list, and up to three are
+offered. Files that are gone are left out, and so are those that are open in
+another Neovim.
+
+After a crash, or when the window of the terminal was closed, a file can have
+text that wasn't saved, in Neovim's |swap-file|. Then a question offers to
+restore it. Until you decide, the file is in the list of `gb`, where it says
+`has unsaved text`.
 
 The lists are in `stdpath('state')/querent/open`, one for each Neovim, for 30
 days. The files that you have closed are in `closed.jsonl` next to it, and
-`:Querent tabs` shows them also when no file is open. Both
-have paths, names of connections and places of cursors, no SQL. Other users
-can't read them.
+`:Querent tabs` shows them also when no file is open. Both have paths, names
+of connections and places of cursors, no SQL. Other users can't read them.
 
                                                                *querent-table*
 `gd` on the name of a table or view shows it in the list of connections, with
-its columns. On everything else, `gd` does what it does in Neovim, |gd|.
+its columns. On everything else, `gd` does what it does in Neovim, |gd|. "Go to
+definition" in the menu of the right mouse button does it too.
 
 ==============================================================================
 5. RUNNING STATEMENTS                                          *querent-run*
@@ -168,23 +187,33 @@ Alacritty, foot, iTerm2, and WezTerm with `enable_kitty_keyboard`. tmux passes
 it on with `set -g extended-keys on`. Ghostty on Linux keeps this key for
 itself unless you change that.
 
+A line break in a pasted text runs nothing. Most terminals mark what is pasted.
+Without that, `Ctrl-J` is a line break when another key comes at the same time.
+
                                                           *querent-parameters*
-A statement can have parameters: `:id`, `?` and `$1`, in SQLite also `@id` and
-`$id`. Before it runs, a window asks for all their values and shows below what
-will run. `Enter` goes to the next one and runs it after the last. What you
-typed the last time is there in grey, and `Enter` takes it. Neovim forgets it
-when it ends.
+A statement can have parameters: `:id`, `?`, `?1` and `$1`, in SQLite also
+`@id` and `$id`. Before it runs, a window asks for all their values and shows
+below what will run. `Enter` goes to the next one and runs it after the last,
+and `Ctrl-J` runs it at once. What you typed the last time is there in grey,
+and `Enter` takes it. A click goes to a value.
+
+What you type right after the key that runs it is the value already. Only
+`Enter`, `Tab` and `Ctrl-J` do nothing in the first moment, so that nothing
+runs before you can have seen it.
 
     42  -1.5          a number
     null true false   as they are
-    =now()            an expression: everything behind the `=`. It can also be
-                      several values with commas, as in `in (:ids)`
+    =now()            an expression: everything behind the `=`
+    ='SE', 'TR'       several values, for `in (:ids)`
+    =date '2026-01-15'  a date, which Oracle needs in this form
     '42'  ''          a text, here one of digits and an empty one
     007  O'Brien      anything else is a text and gets its quotes by itself
 
 What runs is the finished statement. It is also what the question for a
 production database shows, what an error points into, and what the history
-keeps. The file stays as it is.
+keeps. The file stays as it is. The values stand behind the outcome in the
+file and in the name of the result. The rows for other values take the place of
+the last ones, unless you keep those with `gp` or they have changes.
 
 Nothing is asked for a `?` that is an operator of PostgreSQL, as in
 `doc ? 'key'`, for `:new.id` in a trigger of Oracle, or in Redis. When
@@ -195,7 +224,8 @@ Querent takes something for a parameter that is none, the option
 `gh` or `:Querent history` lists what has run in your files, on all
 connections, the newest first. Type to search in the whole statements. `Enter`
 puts the statement into the file, below the one at the cursor, and never runs
-it. `gh` on a connection in the list at the left shows only what ran there.
+it. A click chooses, and a second one takes. `gh` on a connection in the list
+at the left shows only what ran there.
 
 Each connection keeps at least its last 1,000 statements, in
 `stdpath('state')/querent/history`, unless they are very long together, and
@@ -207,12 +237,19 @@ program that you start can. Statements can have personal data in them:
     :Querent history on      does it again
     :Querent history clear   deletes what is there
 
-A statement that holds a password isn't written down, as far as Querent can
-see that: `create role ... password`, `identified by`, `set password`, `auth`
-in Redis, `password=` in a text, and a value for a column with such a name.
-What a password looks like elsewhere, nobody can know. The option `history`
-turns all of it off. Renaming a connection renames its history, and deleting a
-connection keeps it.
+When a statement could hold a password, only its first word is written down,
+and the list says `not kept: it could hold a password`. That is so for every
+statement with a value in it and a word such as `password`, `pass`, `token`,
+`secret`, `auth` or `api_key`, also as a part of a longer name, in a text or in
+a comment. This is a help and no promise: a password that nothing around it
+calls one is kept. And your SQL files and consoles hold what you have typed
+anyway.
+
+The values of parameters are kept with the statement, to suggest them the next
+time. The option `history` turns all of it off. Renaming a connection renames
+its history, and deleting a connection keeps it. When a connection for which it
+is off gets another name in a shell, it stays off for the new one, and a
+message says so.
 
 ==============================================================================
 6. RESULTS                                                 *querent-results*
@@ -505,7 +542,7 @@ your files a mapping of yours always wins, also a global one;
   In a file with a connection: `keys.sql` ~
     run              `<CR>`      run the statement, or the selection
     run_file         `g<CR>`     run the whole file
-    run_always       `<C-CR>`    the same as `run`, also while typing
+    run_always       `<C-CR>` `<D-CR>`   the same as `run`, also while typing
     run_typing       `<C-j>`     while typing: run the statement
     cancel           `<C-c>`     cancel what runs
     connection       `gs`        use another connection
@@ -515,6 +552,8 @@ your files a mapping of yours always wins, also a global one;
     close            `gX`        close this tab
     history          `gh`        what has run before
     table            `gd`        show the table in the list of connections
+    history_always   `<D-e>`     the same as `history`, also while typing
+    table_always     `<D-b>`     the same as `table`, also while typing
     help             `g?`        show the keys
 
   In the results: `keys.results` ~
@@ -558,7 +597,7 @@ your files a mapping of yours always wins, also a global one;
     expand           `<Right>` `l`    open
     collapse         `<Left>` `h`     close, or go to what it is in
     console          `c`         write SQL for this connection
-    new_console      `C`         the same, in another file with a name
+    new_console      `C`         list its consoles, or make another one
     history          `gh`        what has run on this connection
     use              `u`         use it for the file next to the list
     rows             `r`         first rows of a table
@@ -567,9 +606,9 @@ your files a mapping of yours always wins, also a global one;
     refresh          `R`         ask the database again
     add              `a`         add a connection
     edit             `e`         change it
-    rename           `n`         give it another name
+    rename           `n`         give it another name, also a console
     test             `t`         test it
-    remove           `D`         delete it
+    remove           `D`         delete it, also a console
     hide             `q`         hide the window
     help             `g?`        show the keys
 
@@ -626,7 +665,27 @@ darker. To change one, set the group after the color scheme.
     QuerentError              an error
 
 ==============================================================================
-16. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
+16. COMING FROM DATAGRIP                                  *querent-datagrip*
+
+    What you want                 DataGrip      here ~
+    Run the statement             Cmd-Enter     `Enter`, while typing `Ctrl-J`
+    See what ran before           a history     `gh`, or Cmd-E
+    Go to a table                 Cmd-B         `gd`, or Cmd-B
+    Another console               a new query   `C` at the left
+    The files of yesterday        open again    `:Querent`, then `Enter`
+    Back to a closed file         recent files  `gb`
+    Values for `:id`              a window      a window, |querent-parameters|
+    Change a value in the rows    double click  `i`, and `Ctrl-S` saves
+    Keep a result                 pin the tab   `gp`
+
+`Cmd-Enter`, `Cmd-E` and `Cmd-B` work here too, also while typing, if the
+terminal passes them on. That needs the keyboard protocol of kitty, see
+|querent-typing|, and that the terminal doesn't use these keys itself. Ghostty
+does for `Cmd-Enter`; `keybind = super+enter=unbind` in its configuration
+changes that.
+
+==============================================================================
+17. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
 
 `:checkhealth querent` looks for the program and the engine, and says what to
 do. Some things it can tell:

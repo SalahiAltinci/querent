@@ -371,14 +371,19 @@ local function days_ago(time, now)
   return math.floor((noon(now) - noon(time)) / 86400 + 0.5)
 end
 
---- A time in few letters: `14:05`, `yesterday 14:05`, `28 Dec 14:05`, `28 Dec 2025`.
-function M.when(time, now)
+--- A time in few letters: `14:05`, `yesterday 14:05`, `28 Dec 14:05`, `28 Dec 2025`. If it has to be
+--- `short`: `14:05`, `Thu 14:05`, `28 Dec`.
+function M.when(time, now, short)
   now = now or os.time()
   local ago, date = days_ago(time, now), os.date('*t', time)
   local clock = ('%02d:%02d'):format(date.hour, date.min)
   local day = ('%d %s'):format(date.day, MONTHS[date.month])
   if ago == 0 then
     return clock
+  elseif short then
+    return ago > 0 and ago < 7 and DAYS[date.wday]:sub(1, 3) .. ' ' .. clock
+      or ago > 180 and ('%s %d'):format(MONTHS[date.month], date.year)
+      or day
   elseif ago == 1 then
     return 'yesterday ' .. clock
   elseif ago > 180 or ago < 0 then

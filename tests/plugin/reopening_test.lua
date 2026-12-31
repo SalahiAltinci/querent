@@ -57,7 +57,8 @@ return {
       vim.wait(300)
       equal(tabs(next_day), {})
       next_day:command('Querent')
-      next_day:sees('Enter reopens 2 files')
+      next_day:sees('Enter reopens day1,')
+      next_day:sees('day2')
       next_day:sees('yesterday')
       equal(tabs(next_day), {})
       next_day:type('<CR>')
@@ -87,22 +88,22 @@ return {
       assert(first:has_ended())
       local third = world.editor({ env = env })
       third:command('Querent')
-      third:sees('Enter reopens 2 files')
-      third:sees_no('1 file of')
+      third:sees('Enter reopens left1')
+      third:sees_no('right1')
       second:command('qall')
       assert(second:has_ended())
       third:command('Querent')
       third:sees_no('reopens')
       third:command('Querent')
-      third:sees('1 file of')
+      third:sees('reopens right1')
       third:type('<CR>')
       third:sees('right1.sql')
       equal(tabs(third), { 'right1.sql live' })
       -- The other one is still there for the next.
       local fourth = world.editor({ env = env })
       fourth:command('Querent')
-      fourth:sees('Enter reopens 2 files')
-      fourth:sees_no('1 file of')
+      fourth:sees('Enter reopens left1')
+      fourth:sees_no('reopens right1')
     end,
   },
   {
@@ -134,8 +135,11 @@ return {
       editor:sees('shop PostgreSQL')
       editor:command('call search("shop PostgreSQL")')
       editor:type('C')
-      editor:sees('Name of another console for shop: 2')
-      editor:type('<BS>clean up<CR>')
+      editor:sees('Consoles of shop')
+      editor:sees('+ New console 2')
+      editor:type('clean up')
+      editor:sees('+ New console clean-up')
+      editor:type('<CR>')
       editor:sees('console clean-up')
       editor:type('iselect 1;<Esc>')
       local path = home .. '/consoles/more/shop/clean-up.sql'
@@ -180,10 +184,188 @@ return {
       third:command('set swapfile')
       third:command('Querent')
       -- The second one has the file open with its connection, but not the other one.
-      third:sees('Enter reopens 2 files')
+      third:sees('Enter reopens swap1')
       third:type('<CR>')
-      third:sees('swap1.sql was left out')
+      third:sees('swap1: open in another Neovim, so not here')
       equal(tabs(third), { 'swap2.sql shop' })
+    end,
+  },
+  {
+    'text that a crash has left is offered, and nothing of it gets lost before the file is saved',
+    function()
+      local env = world.fresh_home()
+      local options = { env = env, before = 'vim.o.directory = "' .. env.XDG_STATE_HOME .. '//"' }
+      local first = world.editor(options)
+      first:command('set swapfile')
+      open_files(first, 'crash', { 'shop', 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      local path = world.folder .. '/files/crash2.sql'
+      local second = world.editor(options)
+      second:command('Querent')
+      second:sees('Enter reopens crash1')
+      second:type('<CR>')
+      second:sees('crash2.sql has text that wasn\'t saved')
+      -- Later: it stays where one finds it.
+      second:answers('<CR>')
+      second:sees_no('wasn\'t saved')
+      equal(tabs(second), { 'crash1.sql shop' })
+      second:type('gb')
+      second:sees('crash2.sql  shop  has unsaved text')
+      second:type('crash2<CR>')
+      second:sees('Restore it')
+      second:answers('r')
+      second:sees('select 777;')
+      equal(tabs(second), { 'crash1.sql shop', 'crash2.sql shop' })
+      equal(vim.fn.readfile(path)[1], 'select 1;')
+      equal(second:lua('return #vim.fn.swapfilelist() > 0'), true)
+      second:command('w')
+      second:until_true('return not vim.bo.modified')
+      equal(vim.fn.readfile(path)[1], 'select 777;')
+      equal(second:lua('return #vim.iter(vim.fn.swapfilelist()):filter(function(f) return vim.fn.swapinfo(f).pid == 0 end):totable()'), 0)
+    end,
+  },
+  {
+    'a file comes back with the connection that it has now, or not at all without one',
+    function()
+      local env = world.fresh_home()
+      local first = world.editor({ env = env })
+      open_files(first, 'moved', { 'live', 'live', 'live' })
+      first:command('qall')
+      assert(first:has_ended())
+      local second = world.editor({ env = env, file = world.folder .. '/files/moved1.sql' })
+      second:until_true('return vim.b.querent == "live"')
+      second:command('Querent connect shop')
+      second:until_true('return vim.b.querent == "shop"')
+      second:command('edit ' .. world.folder .. '/files/moved2.sql')
+      second:until_true('return vim.b.querent == "live"')
+      second:command('Querent disconnect')
+      second:sees('no connection')
+      second:command('qall!')
+      assert(second:has_ended())
+      local third = world.editor({ env = env })
+      third:command('Querent')
+      third:sees('reopens moved1')
+      third:command('call search("moved3") | normal! 0')
+      third:lua([[
+        local reopen = require('querent.reopen')
+        for _, offer in ipairs(reopen.offers()) do
+          if #offer.files == 2 then reopen.open(offer) end
+        end
+      ]])
+      third:until_true('return #require("querent.buffers").tabs() == 2')
+      equal(tabs(third), { 'moved1.sql shop', 'moved3.sql live' })
+    end,
+  },
+  {
+    'a short visit to one file hides no larger list, and tabs closed one after the other come back',
+    function()
+      local env = world.fresh_home()
+      local first = world.editor({ env = env })
+      open_files(first, 'many', { 'shop', 'shop', 'shop' })
+      for _ = 1, 2 do
+        first:type(':q<CR>')
+        vim.wait(300)
+      end
+      first:until_true('return #require("querent.buffers").tabs() == 1')
+      first:type(':q<CR>')
+      assert(first:has_ended())
+      local file = world.file('visit.sql', 'select 1;\n')
+      for _ = 1, 3 do
+        local visit = world.editor({ env = env, file = file })
+        visit:command('Querent connect shop')
+        visit:until_true('return vim.b.querent == "shop"')
+        visit:command('qall')
+        assert(visit:has_ended())
+      end
+      local later = world.editor({ env = env, width = 160 })
+      later:command('Querent')
+      later:sees('Enter reopens visit')
+      later:sees('Enter reopens many1, many2, many3')
+      equal(#later:lua('return vim.tbl_map(function(o) return o.text end, require("querent.reopen").offers())'), 2)
+      later:command('qall')
+      -- Also when Neovim began with a file.
+      local with_file = world.editor({ env = env, file = file, width = 160 })
+      with_file:until_true('return vim.b.querent == "shop"')
+      with_file:command('Querent')
+      with_file:sees('Enter reopens many1, many2, many3')
+      with_file:type('<CR>')
+      with_file:until_true('return #require("querent.buffers").tabs() == 4')
+    end,
+  },
+  {
+    'a console keeps what is typed without leaving insert mode, and that of another Neovim',
+    function()
+      local env, home = world.fresh_home()
+      local first = world.editor({ env = env })
+      first:command('Querent console shop notes')
+      first:sees('console notes')
+      local second = world.editor({ env = env })
+      second:command('Querent console shop notes')
+      second:sees('console notes')
+      second:type('iselect 12345;')
+      local path = home .. '/consoles/more/shop/notes.sql'
+      assert(vim.wait(5000, function()
+        return vim.uv.fs_stat(path) ~= nil and vim.fn.readfile(path)[1] == 'select 12345;'
+      end, 20), 'it is not saved while typing')
+      equal(second:lua('return vim.api.nvim_get_mode().mode:sub(1, 1)'), 'i')
+      -- The first one still has an empty buffer.
+      first:type('gX')
+      first:until_true('return #require("querent.buffers").tabs() == 0')
+      equal(vim.fn.readfile(path), { 'select 12345;' })
+    end,
+  },
+  {
+    'consoles are below their connection, where they get another name or are deleted',
+    function()
+      local env, home = world.fresh_home()
+      local editor = world.editor({ env = env, width = 120 })
+      -- A name is no pattern.
+      for _, name in ipairs({ 'abc', 'a*' }) do
+        editor:command('Querent console shop ' .. name)
+        editor:sees('console ' .. name)
+        editor:type('iselect 1;<Esc>')
+      end
+      editor:command('Querent')
+      editor:command('call search("shop PostgreSQL")')
+      editor:type('<CR>')
+      editor:sees('▾ consoles 3')
+      equal(tabs(editor), { 'abc.sql shop', 'a*.sql shop' })
+      editor:command('call search(" abc$")')
+      editor:type('n')
+      editor:sees('New name for the console abc: abc')
+      editor:type('d<CR>')
+      editor:sees('console abcd')
+      equal(tabs(editor), { 'abcd.sql shop', 'a*.sql shop' })
+      equal(vim.uv.fs_stat(home .. '/consoles/more/shop/abc.sql'), nil)
+      editor:command('call search(" abcd$")')
+      editor:type('D')
+      editor:sees('Delete the console abcd of shop')
+      editor:answers('y')
+      editor:sees('▾ consoles 2')
+      equal(vim.uv.fs_stat(home .. '/consoles/more/shop/abcd.sql'), nil)
+      equal(tabs(editor), { 'a*.sql shop' })
+    end,
+  },
+  {
+    'a new name of a connection that differs only in its letters loses nothing',
+    function()
+      world.add_connection('mixed')
+      local env, home = world.fresh_home()
+      local editor = world.editor({ env = env })
+      editor:command('Querent console mixed')
+      editor:sees('console mixed')
+      editor:type('iselect 5;<Esc><CR>')
+      editor:sees('1 row,')
+      editor:command('Querent rename mixed Mixed')
+      editor:until_true('return vim.b.querent == "Mixed"')
+      equal(editor:lua('return #require("querent.memory").records("history/Mixed")'), 1)
+      equal(vim.fn.readfile(home .. '/consoles/Mixed.sql'), { 'select 5;' })
+      editor:until_true('return require("querent.buffers").state[vim.api.nvim_get_current_buf()].problem == nil')
+      equal(tabs(editor), { 'Mixed.sql Mixed' })
     end,
   },
   {
@@ -210,7 +392,7 @@ return {
       end, 20), 'the history has the old name')
       equal(vim.uv.fs_stat(home .. '/consoles/more/early'), nil)
       second:command('Querent')
-      second:sees('Enter reopens 2 files')
+      second:sees('Enter reopens')
       second:type('<CR>')
       second:sees('console more late ×')
       equal(tabs(second), { 'named1.sql late', 'more.sql late' })
@@ -243,6 +425,19 @@ return {
       editor:command('wincmd l')
       editor:type('4G03wgd')
       editor:until_true('return vim.api.nvim_get_current_line():find("▾ pg_class", 1, true) ~= nil')
+      -- "Go to definition" of the menu, and the key of DataGrip while typing.
+      editor:command('Querent')
+      editor:until_true('return vim.b.querent == "shop"')
+      editor:command('call cursor(2, 8)')
+      editor:command('lua vim.lsp.buf.definition()')
+      editor:until_true('return vim.api.nvim_get_current_line():find("▾ orders", 1, true) ~= nil')
+      editor:command('Querent')
+      editor:until_true('return vim.b.querent == "shop"')
+      editor:command('call cursor(3, 6)')
+      editor:type('i')
+      vim.fn.chansend(editor.job, '\27[98;9u')
+      editor:until_true('return vim.api.nvim_get_current_line():find("▾ cheap", 1, true) ~= nil')
+      equal(editor:lua('return vim.api.nvim_buf_get_lines(vim.fn.bufnr("sql"), 2, 3, false)'), { 'join cheap c on true;' })
     end,
   },
 }

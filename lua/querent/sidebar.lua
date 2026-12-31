@@ -4,6 +4,7 @@ local bar = require('querent.bar')
 local client = require('querent.client')
 local config = require('querent.config')
 local connections = require('querent.connections')
+local consoles = require('querent.consoles')
 local events = require('querent.events')
 local keys = require('querent.keys')
 local picker = require('querent.picker')
@@ -269,6 +270,36 @@ local function add_schema(depth, parent, schema)
   end)
 end
 
+--- The consoles of a connection, when there is more than the first one.
+local function add_consoles(name, path)
+  local others = consoles.others(name)
+  if #others == 0 then
+    return
+  end
+  local group = {
+    path = path .. '\0\0consoles',
+    connection = name,
+    kind = 'group',
+    name = 'consoles',
+    opens = true,
+  }
+  if open[group.path] == nil then
+    open[group.path] = true
+  end
+  add(1, group, { { 'consoles' }, { ' ' .. #others + 1, 'QuerentDim' } })
+  if open[group.path] then
+    -- The first one has no name.
+    for index = 0, #others do
+      add(2, {
+        path = group.path .. '\0' .. (others[index] or ''),
+        connection = name,
+        kind = 'console',
+        console = others[index],
+      }, { { others[index] or 'console' } })
+    end
+  end
+end
+
 local function add_connection(connection)
   local node = {
     path = connection.name,
@@ -288,6 +319,7 @@ local function add_connection(connection)
   if not open[node.path] or connection.problem then
     return
   end
+  add_consoles(connection.name, node.path)
   local known = database(connection.name)
   local outline = known.outline
   if known.problem then
@@ -411,6 +443,9 @@ local function build()
   for index, offer in ipairs(has_none and {} or offers) do
     local key = keys.first('sidebar', 'open') or 'Enter'
     note(0, { path = '\0offer' .. index, kind = 'offer', offer = offer }, ('%s reopens %s'):format(key, offer.text), 'QuerentTitle')
+  end
+  if #offers > 0 and not has_none then
+    table.insert(nodes, { path = '\0below', kind = 'hint', text = '' })
   end
   local list = connections.list
   if connections.problem then
@@ -682,6 +717,8 @@ local function toggle()
       load_node(node)
     end
     M.draw()
+  elseif node.kind == 'console' then
+    consoles.open(node.connection, node.console)
   elseif OBJECTS[node.kind] then
     definition()
   end
@@ -928,6 +965,20 @@ local function with_connection(work)
   end
 end
 
+--- Does something with a console if the cursor is on one that has a name.
+local function on_console(work, otherwise)
+  return function()
+    local node = node_under_cursor()
+    if not node or node.kind ~= 'console' then
+      otherwise()
+    elseif node.console then
+      async.go(work, node.connection, node.console)
+    else
+      util.say('the first console belongs to the connection and has its name')
+    end
+  end
+end
+
 --- Where the cursor was before it went to a hint.
 local last_line
 --- Where it was when the window closed.
@@ -943,14 +994,13 @@ local function set_up()
     new_console = function()
       local name = connection_under_cursor()
       if name then
-        require('querent.consoles').add(name)
+        require('querent.consoles').choose(name)
       end
     end,
     history = function()
-      local name = connection_under_cursor()
-      if name then
-        require('querent.history').show(name)
-      end
+      -- On a line that belongs to no connection: of all.
+      local node = node_under_cursor()
+      require('querent.history').show(node and node.connection)
     end,
     use = use,
     rows = rows,
@@ -963,9 +1013,9 @@ local function set_up()
       async.go(add_connection_here)
     end,
     edit = with_connection(connections.edit),
-    rename = with_connection(connections.rename),
+    rename = on_console(consoles.rename_one, with_connection(connections.rename)),
     test = with_connection(connections.test),
-    remove = with_connection(connections.remove),
+    remove = on_console(consoles.remove, with_connection(connections.remove)),
     hide = M.hide,
     help = function()
       keys.help('sidebar')
@@ -1086,7 +1136,7 @@ function M.show()
   window = vim.api.nvim_open_win(buffer, true, { split = 'left', win = -1, width = width })
   vim.w[window].querent = 'sidebar'
   dress(window)
-  offers = #require('querent.buffers').tabs() == 0 and reopen.offers() or {}
+  offers = reopen.offers()
   M.draw()
   go_to_first(window)
   async.go(connections.load)
@@ -1135,8 +1185,12 @@ events.on('connections', function()
   end
 end)
 
+events.on('consoles', function()
+  M.draw()
+end)
+
 events.on('sessions', function()
-  if #offers > 0 and #require('querent.buffers').tabs() > 0 then
+  if #offers > 0 and #reopen.offers() == 0 then
     offers = {}
     M.draw()
   end

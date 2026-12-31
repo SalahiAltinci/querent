@@ -73,6 +73,9 @@ function M.take_confirm()
   return taken
 end
 
+--- Shows a table of a connection. `buffers.lua` puts it here.
+M.on_definition = function() end
+
 --- Called with nothing when the engine is gone, with all its sessions.
 M.when_gone = {}
 --- Called after each start.
@@ -177,6 +180,23 @@ local function start(attempt)
           -- For the list. The plugin's own question whether something is chosen has no context.
           callback = only_latest(callback)
         end
+        if method == 'textDocument/definition' and type(params) == 'table' then
+          -- The engine has no place in a file for it. The table is in the list of connections.
+          local place = { uri = params.textDocument.uri, position = params.position }
+          return rpc.request('querent/tableAt', place, function(err, found)
+            if not err and type(found) == 'table' and found.name then
+              vim.schedule(function()
+                M.on_definition(vim.b[vim.uri_to_bufnr(place.uri)].querent, found)
+              end)
+              callback(nil, {
+                uri = place.uri,
+                range = { start = place.position, ['end'] = place.position },
+              })
+            else
+              callback(err, vim.NIL)
+            end
+          end, ...)
+        end
         if method ~= 'initialize' then
           return rpc.request(method, params, callback, ...)
         end
@@ -206,6 +226,8 @@ local function start(attempt)
     end,
     on_init = function(new, answer)
       problems.watch(vim.lsp.diagnostic.get_namespace(new.id))
+      -- See `textDocument/definition` above.
+      new.server_capabilities.definitionProvider = true
       local its = vim.tbl_get(answer or {}, 'experimental', 'querent', 'requests') or 0
       vim.schedule(function()
         initialized = true
@@ -367,6 +389,10 @@ end
 function M.describe(err)
   local data = type(err.data) == 'table' and err.data or {}
   local lines = { err.message }
+  if err.code == M.NOT_FOUND and err.message:find('^there is no connection named') then
+    local key = require('querent.keys').first('sql', 'connection')
+    lines[1] = err.message .. (key and ('. `%s` chooses another'):format(key) or '')
+  end
   for _, part in ipairs({ { 'Detail', data.detail }, { 'Hint', data.hint } }) do
     if part[2] and part[2] ~= vim.NIL then
       table.insert(lines, part[1] .. ': ' .. part[2])

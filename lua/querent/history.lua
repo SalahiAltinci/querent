@@ -36,6 +36,10 @@ local warned = false
 
 local function write(entry)
   local connection = entry.connection
+  if not is_on(connection) then
+    -- It was turned off meanwhile.
+    return
+  end
   entry.connection = nil
   local problem = memory.append(log(connection), entry, MOST)
   if problem and not warned then
@@ -44,18 +48,35 @@ local function write(entry)
   end
 end
 
+--- Looks at the list of connections before something runs on one that is new here, see
+--- `M.look_for_renamed`. Has to be called with `async.go`.
+function M.prepare(connection)
+  if not memory.rules()[connection] then
+    connections.load()
+  end
+end
+
 --- Notes that a statement begins. Returns what `M.finish` needs, or nothing when nobody writes it
 --- down.
 function M.begin(order, statement)
-  if statement.secret or not is_on(order.connection) then
+  if not is_on(order.connection) then
     return nil
   end
   local text = statement.text
   local now = vim.uv.clock_gettime('realtime')
-  local entry = { at = now.sec + math.floor(now.nsec / 1000000) / 1000, connection = order.connection, sql = text }
-  if #text > LONGEST then
+  local entry = { at = now.sec + math.floor(now.nsec / 1000000) / 1000, connection = order.connection }
+  if statement.secret then
+    -- Only that there was something, so that nobody wonders where it is.
+    entry.withheld = (text:match('^%s*(%a+)') or 'a statement'):sub(1, 20)
+  elseif #text > LONGEST then
     entry.sql = text:sub(1, BEGINNING + vim.str_utf_end(text, BEGINNING))
     entry.length = #text
+  else
+    entry.sql = text
+    if statement.source and statement.values then
+      -- As it was written, to suggest the same values the next time.
+      entry.source, entry.values = statement.source, statement.values
+    end
   end
   running[entry] = true
   return entry
@@ -105,18 +126,39 @@ end
 --- What is in the log of a connection, the newest first, and each statement only once.
 local function entries_of(connection)
   local records = vim.tbl_filter(function(record)
-    return type(record.at) == 'number' and type(record.sql) == 'string'
+    return type(record.at) == 'number' and (type(record.sql) == 'string' or type(record.withheld) == 'string')
   end, memory.records(log(connection)))
   local list, seen = {}, {}
   for index = #records, math.max(1, #records - MOST + 1), -1 do
     local entry = records[index]
-    if not seen[entry.sql] then
-      seen[entry.sql] = true
+    if not entry.sql or not seen[entry.sql] then
+      seen[entry.sql or ''] = entry.sql ~= nil
       entry.connection, entry.order = connection, index
       table.insert(list, entry)
     end
   end
   return list
+end
+
+--- The values that somebody has typed last for each parameter of a connection, by its name, or by
+--- the statement and the place for one without a name. See `parameters.lua`.
+function M.values(connection)
+  local known = {}
+  for _, record in ipairs(is_on(connection) and memory.records(log(connection)) or {}) do
+    for _, value in ipairs(type(record.values) == 'table' and record.values or {}) do
+      if type(value) == 'table' and type(value.key) == 'string' and type(value.typed) == 'string' then
+        known[value.key] = value.typed
+      elseif type(value) == 'table' and type(value.place) == 'number' and type(value.typed) == 'string' then
+        known[tostring(record.source) .. '\0' .. value.place] = value.typed
+      end
+    end
+  end
+  return known
+end
+
+--- What stands in place of a statement that isn't kept.
+local function withheld(entry)
+  return entry.withheld .. ' ... not kept: it could hold a password'
 end
 
 local function padded(text, width, at_right)
@@ -137,7 +179,7 @@ local function items_of(entries)
     local what, group = outcome(entry)
     local item = {
       entry = entry,
-      columns = { util.when(entry.at, now), entry.connection, what },
+      columns = { util.when(entry.at, now, true), entry.connection, what },
       group = group,
     }
     for column, text in ipairs(item.columns) do
@@ -151,7 +193,7 @@ local function items_of(entries)
     if production[name] == nil then
       production[name] = connections.is_production(name)
     end
-    item.text = name .. ' ' .. entry.sql
+    item.text = name .. ' ' .. (entry.sql or entry.withheld)
     -- Only for those on the screen. There can be thousands.
     item.parts = function()
       return {
@@ -159,7 +201,7 @@ local function items_of(entries)
         { (' %s '):format(name), production[name] and 'QuerentProduction' or nil },
         { (' '):rep(widths[2] - util.width(name)) },
         { padded(item.columns[3], widths[3], true) .. '  ', item.group or 'QuerentDim' },
-        { (entry.sql:sub(1, 400):gsub('%s+', ' ')) },
+        entry.sql and { (entry.sql:sub(1, 400):gsub('%s+', ' ')) } or { withheld(entry), 'QuerentDim' },
       }
     end
   end
@@ -201,8 +243,37 @@ local function gap(buffer, row, statements)
   return last + 1, last + 1, semicolon, lines
 end
 
+local places = vim.api.nvim_create_namespace('querent.history')
+
+--- Takes hold of the place where a statement goes, when the list opens: a click or another program can
+--- move the cursor until something is chosen. Returns nothing without a file for it.
+local function bind()
+  local buffers = require('querent.buffers')
+  local window = util.main_window()
+  local buffer = vim.api.nvim_win_get_buf(window)
+  if not buffers.state[buffer] and not vim.list_contains(buffers.FILETYPES, vim.bo[buffer].filetype) then
+    return nil
+  end
+  local row = vim.api.nvim_win_get_cursor(window)[1] - 1
+  return {
+    window = window,
+    buffer = buffer,
+    mark = vim.api.nvim_buf_set_extmark(buffer, places, row, 0, { right_gravity = false }),
+  }
+end
+
+--- The line of a place, from 0, which is forgotten with that.
+local function release(place)
+  if not vim.api.nvim_buf_is_valid(place.buffer) then
+    return nil
+  end
+  local at = vim.api.nvim_buf_get_extmark_by_id(place.buffer, places, place.mark, {})
+  vim.api.nvim_buf_del_extmark(place.buffer, places, place.mark)
+  return at[1]
+end
+
 --- Puts a statement into a buffer, apart from what is there. Has to be called with `async.go`.
-local function put(entry, window, buffer)
+local function put(entry, window, buffer, row)
   local rules = connections.rules(entry.connection)
   local has_lines = rules and rules.kind == 'redis'
   local statements, tick
@@ -224,7 +295,7 @@ local function put(entry, window, buffer)
   end
   vim.api.nvim_win_set_buf(window, buffer)
   vim.api.nvim_set_current_win(window)
-  local first, last, semicolon, lines = gap(buffer, vim.api.nvim_win_get_cursor(window)[1] - 1, statements)
+  local first, last, semicolon, lines = gap(buffer, row, statements)
   local new = vim.split(entry.sql, '\r?\n')
   if not has_lines then
     if not new[#new]:find(';%s*$') then
@@ -244,34 +315,31 @@ local function put(entry, window, buffer)
   vim.api.nvim_win_set_cursor(window, { first + 1 + (new[1] == '' and 1 or 0), 0 })
 end
 
---- The window and the buffer that get a statement: the file here, if it has SQL, or the console of
---- the connection where it ran.
-local function target(entry)
-  local buffers = require('querent.buffers')
-  local window = util.main_window()
-  local buffer = vim.api.nvim_win_get_buf(window)
-  if buffers.state[buffer] or vim.list_contains(buffers.FILETYPES, vim.bo[buffer].filetype) then
-    return window, buffer
-  end
-  buffer = require('querent.consoles').open(entry.connection)
-  window = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_cursor(window, { vim.api.nvim_buf_line_count(buffer), 0 })
-  return window, buffer
+--- Where a statement goes when there was no file with SQL: into the console of its connection.
+local function console_of(entry)
+  local buffer = require('querent.consoles').open(entry.connection)
+  return vim.api.nvim_get_current_win(), buffer, vim.api.nvim_buf_line_count(buffer) - 1
 end
 
 --- Shows the list, of all connections or of one.
 function M.show(connection)
   local wish = memory.history()
   local is_off = not config.options.history or wish.all or connection and wish.off[connection]
+  local place = bind()
   local update = picker.pick({
     title = (connection and 'History of ' .. connection or 'History') .. (is_off and ' (off)' or ''),
     items = {},
     loading = 'loading ...',
     empty = is_off and 'The history is off. `:Querent history on` turns it on.'
       or 'Nothing yet. What runs in a file will be here.',
+    nothing = 'No statement has this in it.',
+    looks_first = true,
     footer = 'Type to search, Enter puts it into the file and runs nothing',
     preview = function(item)
       local entry = item.entry
+      if not entry.sql then
+        return '-- ' .. withheld(entry)
+      end
       return entry.length
           and ('%s\n\n-- Only this beginning was kept. The statement had %s characters.'):format(
             entry.sql,
@@ -280,13 +348,21 @@ function M.show(connection)
         or entry.sql
     end,
   }, function(item)
+    local row = place and release(place)
     if not item then
+      return
+    elseif not item.entry.sql then
+      util.say('this statement isn\'t kept, because it could hold a password')
       return
     elseif item.entry.length then
       util.warn('only the beginning of this statement was kept, because it was so long')
       return
     end
-    async.go(put, item.entry, target(item.entry))
+    if row and vim.api.nvim_win_is_valid(place.window) then
+      async.go(put, item.entry, place.window, place.buffer, row)
+    else
+      async.go(put, item.entry, console_of(item.entry))
+    end
   end)
   async.go(function()
     local all = {}
@@ -353,6 +429,7 @@ function M.change(what, name)
     if sure then
       for _, its in ipairs(all and memory.logs('history') or { name }) do
         memory.delete_log(log(its))
+        require('querent.parameters').forget(its)
       end
       util.say(('the history of %s is empty'):format(of))
     end
@@ -378,9 +455,50 @@ function M.change(what, name)
   end
 end
 
+--- When somebody renames a connection in a shell, the plugin sees one that is gone and one that is
+--- new. If the history of the first was off, it has to stay off. `known` are the names from the last
+--- time, and `names` those of now, both as keys.
+function M.look_for_renamed(known, names)
+  local wish = memory.history()
+  local gone, new = {}, {}
+  for name in pairs(wish.off) do
+    if not names[name] and known[name] then
+      table.insert(gone, name)
+    end
+  end
+  for name in pairs(names) do
+    if not known[name] then
+      table.insert(new, name)
+    end
+  end
+  if #gone == 0 or #new == 0 then
+    return
+  end
+  table.sort(gone)
+  table.sort(new)
+  memory.set_history(function(found)
+    for _, name in ipairs(gone) do
+      found.off[name] = nil
+    end
+    for _, name in ipairs(new) do
+      found.off[name] = true
+    end
+  end)
+  util.say(
+    ('the history of %s is off, because it was off for %s, which is gone and may be the same.\n`:Querent history on %s` turns it on'):format(
+      table.concat(new, ', '),
+      table.concat(gone, ', '),
+      new[1]
+    )
+  )
+end
+
 --- After a connection got another name.
 function M.rename(old, new)
-  memory.rename_log(log(old), log(new))
+  local problem = memory.rename_log(log(old), log(new))
+  if problem then
+    util.warn(('the history of %s could not get its new name: %s'):format(old, problem))
+  end
   if memory.history().off[old] then
     memory.set_history(function(wish)
       wish.off[old], wish.off[new] = nil, true

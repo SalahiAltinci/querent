@@ -121,6 +121,23 @@ local function title(sql)
   return util.shorten(text, 24)
 end
 
+--- With the values that it ran with, because nothing else tells such tabs apart. `instead` is the tab
+--- whose statement runs again.
+local function title_with(statement, instead)
+  if instead and instead.sql == statement.text then
+    return instead.title
+  elseif not statement.values then
+    return title(statement.text)
+  end
+  local values = vim.tbl_map(function(its)
+    return util.one_line(its.typed)
+  end, statement.values)
+  local words = vim.split(title(statement.source), ' ')
+  local first = vim.list_contains({ 'insert', 'delete', 'update' }, words[1]) and words[2] and words[1] .. ' ' .. words[2]
+    or words[1]
+  return util.shorten(first, 18) .. ' … ' .. util.shorten(table.concat(values, ', '), 20)
+end
+
 --- As `util.set_lines`. A buffer counts as changed only while it has changes that aren't saved, so
 --- that Neovim asks about these and nothing else.
 local function set_lines(tab, first, last, lines)
@@ -1050,7 +1067,10 @@ local function add(tab, buffer, instead)
   local place, busy
   local gone = {}
   for index, other in ipairs(session.tabs) do
-    local is_same = other.sql == tab.sql and other.connection == tab.connection and not other.kept
+    -- With other values it is the same too, but then nobody was asked about changes in there.
+    local has_changes = other.unsaved > 0 or other.editing
+    local is_alike = other.written ~= nil and other.written == tab.written and not has_changes
+    local is_same = (other.sql == tab.sql or is_alike) and other.connection == tab.connection and not other.kept
     -- `run.lua` has asked about changes. Whatever came after that isn't lost here either. An error
     -- takes the place of nothing that somebody has typed.
     local may_go = M.may_go(other) and (other.unsaved == 0 or tab.kind == 'rows')
@@ -1394,8 +1414,10 @@ local function new_tab(order, statement, options)
     problems = {},
     overwrites = {},
     vanished = {},
-    title = title(statement.text),
+    title = title_with(statement, options.instead),
     sql = statement.text,
+    -- As it was written, with parameters. The rows for other values take its place.
+    written = statement.source or options.instead and options.instead.written,
     class = statement.class,
     of = options.of,
     lines = 0,

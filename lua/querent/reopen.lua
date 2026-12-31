@@ -4,6 +4,7 @@
 --- Each Neovim writes a list of its own, `open/<start>-<process>.json`, so none can destroy that of
 --- another one. A list is offered once its Neovim has ended, also when it has crashed. Whoever
 --- reopens it takes it over.
+local async = require('querent.async')
 local consoles = require('querent.consoles')
 local events = require('querent.events')
 local memory = require('querent.memory')
@@ -23,6 +24,9 @@ local mine = ('%s/%d-%d.json'):format(folder(), os.time(), PROCESS)
 local KEEP = 30 * 86400
 --- Next to the newest list, only those that aren't much older are offered, and only a few.
 local RECENT, MOST_OFFERS = 3 * 86400, 3
+--- Tabs that were closed so short before the end, in nanoseconds, count as open. Whoever leaves with
+--- `:quit` closes one after the other.
+local JUST_NOW = 120 * 1000000000
 --- How many closed files are kept, and how many of them are shown.
 local MOST_CLOSED, MOST_SHOWN = 300, 30
 
@@ -76,6 +80,8 @@ end
 
 --- What was written last, without the positions.
 local written = ''
+--- The tabs that were closed, the last one at the end.
+local just_closed = {}
 
 local function save(is_ending)
   local files, names = {}, {}
@@ -97,6 +103,25 @@ local function save(is_ending)
     end
   end
   written = table.concat(names, '\n')
+  if is_ending then
+    local now = vim.uv.hrtime()
+    for index = #just_closed, 1, -1 do
+      local its = just_closed[index]
+      local is_open = vim.iter(files):any(function(other)
+        return other.file == its.file
+      end)
+      if now - its.closed < JUST_NOW and not is_open then
+        local place = math.min(its.place, #files + 1)
+        table.insert(files, place, {
+          file = its.file,
+          connection = its.connection,
+          line = its.line,
+          column = its.column,
+        })
+        current = current and current >= place and current + 1 or current
+      end
+    end
+  end
   if #files == 0 then
     vim.uv.fs_unlink(mine)
     return
@@ -184,6 +209,31 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
   end,
 })
 
+-- What a crash has left
+
+--- Swap files whose text was never saved, by the file that they belong to. Each has its `path`, the
+--- `time` of the last change, and `is_running` while its Neovim is still there. The second list has the
+--- paths of those that a crash has left without any text that wasn't saved.
+local function swaps()
+  local found, needless = {}, {}
+  for _, path in ipairs(vim.fn.swapfilelist()) do
+    local info = vim.fn.swapinfo(path)
+    local file = type(info.fname) == 'string' and info.fname:gsub('^~[^/]*', vim.uv.os_homedir()) or ''
+    if not info.error and file ~= '' and (info.dirty == 1 or info.pid ~= 0) then
+      file = util.real(file)
+      local known = found[file]
+      -- One with text counts more than one that is only open somewhere.
+      if not known or known.is_running and info.pid == 0 then
+        local stat = vim.uv.fs_stat(path)
+        found[file] = { path = path, time = stat and stat.mtime.sec or info.mtime, is_running = info.pid ~= 0 }
+      end
+    elseif not info.error and file ~= '' and info.dirty == 0 and info.host == vim.uv.os_gethostname() then
+      needless[util.real(file)] = path
+    end
+  end
+  return found, needless
+end
+
 -- The lists of others
 
 --- Whether the Neovim that has written a list still runs. The number of a process can belong to
@@ -229,43 +279,114 @@ local function lists()
   return all
 end
 
---- What can be reopened: lists with the `files` that are still there, and a `text` that says which
---- day they are from.
+--- The connection of a file as it is now: another Neovim can have changed it, or taken it away.
+local function connection_of(file)
+  return consoles.connection_of(file) or memory.get(file)
+end
+
+--- `orders, report, console +2`
+local function names_of(files)
+  local names = {}
+  for index = 1, math.min(#files, 3) do
+    local file = files[index].file
+    names[index] = consoles.connection_of(file) and consoles.title(file)
+      or (vim.fs.basename(file):gsub('%.sql$', ''))
+  end
+  return table.concat(names, ', ') .. (#files > 3 and (' +%d'):format(#files - 3) or '')
+end
+
+--- Whether all files of a list are in another one.
+local function is_part(files, others)
+  local known = {}
+  for _, its in ipairs(others) do
+    known[its.file] = true
+  end
+  return vim.iter(files):all(function(its)
+    return known[its.file] == true
+  end)
+end
+
+--- How many tabs there are, or nothing when somebody has opened one that wasn't named when Neovim
+--- began.
+local function only_given()
+  local given = {}
+  for _, file in ipairs(vim.fn.argv(-1)) do
+    given[util.real(file)] = true
+  end
+  local tabs = buffers().tabs()
+  for _, buffer in ipairs(tabs) do
+    if not given[buffers().state[buffer].file or ''] then
+      return nil
+    end
+  end
+  return #tabs
+end
+
+--- What can be reopened: lists with the `files` that are still there, and a `text` that names them.
+--- Nothing once the user has opened a file, but for those that Neovim began with.
 function M.offers()
-  local offers, seen = {}, {}
+  local count = only_given()
+  if not count then
+    return {}
+  end
+  local found = {}
   for _, list in ipairs(lists()) do
-    if not list.is_running and #offers < MOST_OFFERS then
-      local files, is_new = {}, false
+    if not list.is_running then
+      local files = {}
       for index, its in ipairs(list.files) do
-        if vim.uv.fs_stat(its.file) then
+        its.connection = connection_of(its.file)
+        if its.connection and vim.uv.fs_stat(its.file) then
           table.insert(files, its)
-          is_new = is_new or not seen[its.file]
           if index == list.current then
             list.shown = #files
           end
         end
       end
-      -- Nobody wants to choose between a list and a part of it.
-      if is_new and (not offers[1] or offers[1].at - list.at < RECENT) then
-        for _, its in ipairs(files) do
-          seen[its.file] = true
-        end
-        list.files = files
-        table.insert(offers, list)
+      list.files = files
+      if #files > count and (not found[1] or found[1].at - list.at < RECENT) then
+        table.insert(found, list)
       end
     end
   end
-  for _, list in ipairs(offers) do
-    local count = #list.files
-    list.text = ('%d %s of %s%s'):format(
-      count,
-      count == 1 and 'file' or 'files',
-      util.day(list.at),
-      #offers > 1 and os.date(', %H:%M', list.at) or ''
-    )
+  local offers = {}
+  for index, list in ipairs(found) do
+    -- A short visit to one file doesn't push away the list that has it too.
+    local is_needless = false
+    for number, other in ipairs(found) do
+      local is_better = #other.files > #list.files or #other.files == #list.files and number < index
+      is_needless = is_needless or is_better and is_part(list.files, other.files)
+    end
+    if not is_needless and #offers < (count > 0 and 1 or MOST_OFFERS) then
+      local day = util.day(list.at)
+      list.text = ('%s · %s'):format(names_of(list.files), day == 'today' and util.when(list.at) or day)
+      table.insert(offers, list)
+    end
   end
   return offers
 end
+
+--- Loads a file into a buffer that isn't on the screen yet. Returns the buffer, or nothing.
+local function load(file)
+  local was_there = vim.fn.bufexists(file) == 1
+  local buffer = vim.fn.bufadd(file)
+  if vim.api.nvim_buf_is_loaded(buffer) then
+    return buffer
+  elseif consoles.connection_of(file) then
+    vim.bo[buffer].swapfile = false
+  end
+  -- What a swap file means was looked at before. Neovim would fill the screen with it.
+  local messages = vim.o.shortmess
+  vim.opt.shortmess:append('A')
+  pcall(vim.fn.bufload, buffer)
+  vim.o.shortmess = messages
+  if vim.api.nvim_buf_is_loaded(buffer) then
+    return buffer
+  elseif not was_there then
+    vim.api.nvim_buf_delete(buffer, {})
+  end
+end
+
+local rescue
 
 --- Opens the files of a list, in their order, and shows the one that was on the screen.
 function M.open(list)
@@ -276,30 +397,40 @@ function M.open(list)
   local window = util.main_window()
   vim.api.nvim_set_current_win(window)
   local before = vim.api.nvim_win_get_buf(window)
-  local skipped, shown = {}, nil
-  -- Neovim would fill the screen for each file that another one has open, or that a crash has left
-  -- behind. Such a file is left out, because it can have text that isn't saved.
-  local messages = vim.o.shortmess
-  vim.opt.shortmess:append('A')
+  local left, needless = swaps()
+  local unsaved, elsewhere, shown = {}, {}, nil
   for index, its in ipairs(list.files) do
-    local buffer = vim.fn.bufadd(its.file)
-    if consoles.connection_of(its.file) then
-      vim.bo[buffer].swapfile = false
-    end
-    pcall(vim.fn.bufload, buffer)
-    -- The name of the second swap file for the same file ends differently.
-    local swap = vim.api.nvim_buf_is_loaded(buffer) and vim.fn.swapname(buffer)
-    if swap and (swap == '' or swap:find('%.swp$')) then
-      vim.bo[buffer].buflisted = true
-      wanted[buffer] = { its.line or 1, its.column or 0 }
-      buffers().restore(buffer, its.connection)
-      shown = (index == list.shown or not shown) and buffer or shown
+    local swap = left[its.file]
+    local buffer = vim.fn.bufloaded(its.file) == 1 and vim.fn.bufadd(its.file) or nil
+    if swap and not buffer then
+      -- Neither is lost: both stay in the list of tabs.
+      its.swap = swap
+      table.insert(swap.is_running and elsewhere or unsaved, its)
+      memory.append('closed', {
+        file = its.file,
+        connection = its.connection,
+        line = its.line,
+        column = its.column,
+        at = list.at,
+      }, MOST_CLOSED)
     else
-      vim.api.nvim_buf_delete(buffer, { force = true })
-      table.insert(skipped, vim.fs.basename(its.file))
+      if needless[its.file] and not buffer then
+        -- Neovim would ask about it each time, for nothing.
+        vim.uv.fs_unlink(needless[its.file])
+      end
+      buffer = buffer or load(its.file)
+      if buffer then
+        vim.bo[buffer].buflisted = true
+        if #vim.fn.win_findbuf(buffer) == 0 then
+          wanted[buffer] = { its.line or 1, its.column or 0 }
+        end
+        if not buffers().state[buffer] then
+          buffers().restore(buffer, its.connection)
+        end
+        shown = (index == list.shown or not shown) and buffer or shown
+      end
     end
   end
-  vim.o.shortmess = messages
   if shown then
     buffers().show(shown, window)
     local is_blank = vim.api.nvim_buf_get_name(before) == ''
@@ -312,13 +443,73 @@ function M.open(list)
   end
   save()
   vim.uv.fs_unlink(list.path)
-  if #skipped > 0 then
-    util.warn(
-      ('%s was left out: another Neovim has it open, or has crashed with it. `:edit` asks what to do'):format(
-        table.concat(skipped, ', ')
-      )
-    )
+  if #elsewhere > 0 then
+    util.say(('%s: open in another Neovim, so not here'):format(names_of(elsewhere)))
   end
+  async.go(function()
+    for _, its in ipairs(unsaved) do
+      rescue(its)
+    end
+  end)
+end
+
+--- Asks what becomes of a file for which a crash has left text that wasn't saved. Has to be called
+--- with `async.go`.
+function rescue(its)
+  local name = vim.fs.basename(its.file)
+  local choice = async.wait(function(done)
+    require('querent.float').ask({
+      title = 'Text that was not saved',
+      lines = {
+        ('%s has text that wasn\'t saved, from %s.'):format(name, util.when(its.swap.time)),
+        'Its Neovim has ended without saving it.',
+      },
+      choices = {
+        { key = 'r', text = 'Restore it, and look at it before you save', value = 'restore' },
+        { key = 't', text = 'Throw it away, and open the file as it was saved', value = 'throw' },
+      },
+      no = 'Later. The file stays in the list of tabs',
+    }, done)
+  end)
+  if not choice then
+    return
+  end
+  local window = util.main_window()
+  vim.api.nvim_set_current_win(window)
+  if choice == 'throw' then
+    vim.uv.fs_unlink(its.swap.path)
+    its.swap = nil
+    M.open_closed(its)
+    return
+  end
+  -- It takes the current buffer, whatever is in there.
+  vim.api.nvim_win_set_buf(window, vim.api.nvim_create_buf(true, false))
+  local ok, problem = pcall(vim.api.nvim_cmd, {
+    cmd = 'recover',
+    args = { vim.fn.fnameescape(its.swap.path) },
+    mods = { silent = true },
+  }, {})
+  local buffer = vim.api.nvim_get_current_buf()
+  if not ok or util.real(vim.api.nvim_buf_get_name(buffer)) ~= its.file then
+    util.warn(('%s could not be restored: %s'):format(name, tostring(problem)))
+    return
+  end
+  vim.bo[buffer].buflisted = true
+  vim.bo[buffer].modified = true
+  if vim.bo[buffer].filetype == '' then
+    vim.bo[buffer].filetype = 'sql'
+  end
+  buffers().restore(buffer, its.connection)
+  go_to(window, { its.line or 1, its.column or 0 })
+  vim.api.nvim_create_autocmd('BufWritePost', {
+    buffer = buffer,
+    once = true,
+    callback = function()
+      -- Only now is it certain that nobody needs it any more.
+      vim.uv.fs_unlink(its.swap.path)
+    end,
+  })
+  util.say(('this is the text of %s. `:w` saves it'):format(util.when(its.swap.time)))
 end
 
 -- Closed files
@@ -326,6 +517,18 @@ end
 --- Notes that the tab of a file was closed.
 function M.closed_now(file, connection, buffer)
   local place = vim.api.nvim_buf_is_valid(buffer) and position(buffer) or last[buffer] or { 1, 0 }
+  local number = 1
+  for index, other in ipairs(buffers().tabs()) do
+    number = other == buffer and index or number
+  end
+  table.insert(just_closed, {
+    file = file,
+    connection = connection,
+    line = place[1],
+    column = place[2],
+    place = number,
+    closed = vim.uv.hrtime(),
+  })
   memory.append('closed', {
     file = file,
     connection = connection,
@@ -366,10 +569,12 @@ function M.closed()
   table.sort(sorted, function(a, b)
     return a.at > b.at
   end)
-  local files = {}
+  local files, left = {}, swaps()
   for _, its in ipairs(sorted) do
-    its.connection = consoles.connection_of(its.file) or memory.get(its.file)
+    its.connection = connection_of(its.file)
     if its.connection and vim.uv.fs_stat(its.file) then
+      local swap = left[its.file]
+      its.swap = swap and not swap.is_running and swap or nil
       table.insert(files, its)
       if #files == MOST_SHOWN then
         break
@@ -379,8 +584,12 @@ function M.closed()
   return files
 end
 
---- Opens a closed file where the cursor was.
+--- Opens a closed file where the cursor was. Asks first if it has text that wasn't saved.
 function M.open_closed(its)
+  if its.swap then
+    async.go(rescue, its)
+    return
+  end
   local window = util.main_window()
   vim.api.nvim_set_current_win(window)
   local ok, problem = pcall(vim.cmd.edit, { its.file, magic = { file = false } })

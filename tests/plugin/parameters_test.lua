@@ -77,6 +77,7 @@ return {
       vim.wait(400)
       editor:type('1<CR>')
       editor:sees('1 row changed')
+      editor:sees('$1 = 1')
       editor:keys('<CR><CR>')
       editor:sees('as last time')
       editor:type('<Esc>')
@@ -112,12 +113,193 @@ return {
         local tab = require('querent.buffers').current_session().current
         return tab.kind == 'error' and tab.line == 1
       ]])
+      -- The one of the run, and not that of the language server, which knows only the file.
       local column = editor:lua([[
         for _, its in ipairs(vim.diagnostic.get(0)) do
-          if its.message:find('nope') then return its.col end
+          if its.message:find('column "nope" does not exist', 1, true) then return its.col end
         end
       ]])
       equal(column, #'where id = :id; select :\'word\', ')
+    end,
+  },
+  {
+    'what is typed right behind the key is the value',
+    function()
+      world.fill()
+      local editor = world.with('shop', 'delete from t where id = :id;\n', { env = world.fresh_home() })
+      editor:type('<CR>')
+      editor:sees('Values for shop')
+      vim.wait(400)
+      editor:type('3<CR>')
+      editor:sees('1 row changed')
+      editor:is_done()
+      -- All at once, as nobody can be faster.
+      editor:keys('<CR>10')
+      editor:sees('where id = 10 ')
+      equal(world.count(), 9)
+      vim.wait(300)
+      editor:type('<CR>')
+      editor:sees(':id = 10')
+      equal(world.count(), 8)
+      equal(editor:result().sql, 'delete from t where id = 10')
+    end,
+  },
+  {
+    'a click goes to a value, and none leaves the window',
+    function()
+      local text = 'select :first, :second;\n'
+      local editor = world.with('shop', text, { env = world.fresh_home(), before = 'vim.o.mouse = "a"' })
+      editor:type('<CR>')
+      editor:sees('Values for shop')
+      vim.wait(400)
+      editor:type('one')
+      editor:click('│ :second', 3)
+      editor:type('two')
+      editor:sees('select \'one\', \'two\'')
+      for _, text in ipairs({ 'Values for shop', 'Text gets its quotes', 'select \'one\'', 'g? keys' }) do
+        editor:click(text)
+        vim.wait(50)
+      end
+      editor:type('2')
+      editor:sees('select \'one\', \'two2\'')
+      editor:click('│ :first', 3)
+      editor:type('1')
+      editor:sees('select \'one1\', \'two2\'')
+      equal(editor:lua('return vim.api.nvim_buf_get_lines(vim.fn.bufnr("sql"), 0, -1, false)'), { 'select :first, :second;' })
+    end,
+  },
+  {
+    'the same statement with other values takes its tab, unless that is kept or has changes',
+    function()
+      local editor = world.with('shop', 'select * from customers where id = :id;\n', { env = world.fresh_home() })
+      local function run(value)
+        editor:type('<CR>')
+        editor:sees('Values for shop')
+        vim.wait(400)
+        editor:type(value .. '<CR>')
+        editor:sees('customers … ' .. value)
+        editor:is_done()
+      end
+      local function count()
+        return editor:lua('return #require("querent.buffers").current_session().tabs')
+      end
+      run('1')
+      run('2')
+      equal(count(), 1)
+      editor:type('<C-w>jgp<C-w>k')
+      run('3')
+      equal(count(), 2)
+      editor:type('<C-w>jgg<Tab>gn')
+      editor:sees('not saved')
+      editor:type('<C-w>k')
+      run('1')
+      equal(count(), 3)
+      equal(editor:lua([[
+        return vim.tbl_map(function(tab) return tab.unsaved end, require('querent.buffers').current_session().tabs)
+      ]]), { 0, 1, 0 })
+    end,
+  },
+  {
+    'the values of yesterday are suggested, but none of a statement that isn\'t kept',
+    function()
+      local env = world.fresh_home()
+      local text = 'select :word, ?;\nselect :password, 1;\n'
+      local first = world.with('shop', text, { env = env })
+      first:type('<CR>')
+      first:sees('Values for shop')
+      vim.wait(400)
+      first:type('blue<CR>7<CR>')
+      first:sees('1 row,')
+      first:is_done()
+      first:type('j<CR>')
+      first:sees('Values for shop')
+      vim.wait(400)
+      first:type('geheim<CR>')
+      first:until_true('return require("querent.buffers").current_session().order == nil')
+      -- Not even in this Neovim.
+      first:type('<CR>')
+      first:sees(':password')
+      first:sees_no('as last time')
+      vim.wait(400)
+      first:type('<Esc>')
+      first:command('qall!')
+      assert(first:has_ended())
+      local second = world.with('shop', text, { env = env })
+      second:type('<CR>')
+      second:sees('blue   as last time')
+      vim.wait(400)
+      second:type('<CR><CR>')
+      second:sees('1 row,')
+      equal(second:result().sql, 'select \'blue\', 7')
+    end,
+  },
+  {
+    'nothing runs when the connection has changed while the window was open',
+    function()
+      world.fill()
+      world.add_connection('changing')
+      local editor = world.with('changing', 'delete from t where id = :id;\n', { env = world.fresh_home() })
+      editor:type('<CR>')
+      editor:sees('Values for changing')
+      vim.wait(400)
+      world.edit_connection('changing', 'production = true')
+      editor:type('1<CR>')
+      editor:sees('has just been changed, so nothing was run')
+      equal(world.count(), 10)
+    end,
+  },
+  {
+    'a backslash is refused where the server would keep two of them',
+    function()
+      world.add_lines('slash', {
+        'kind = "mysql"',
+        'host = "127.0.0.1"',
+        'port = 33069',
+        'database = "querent"',
+        'user = "querent"',
+        'password = "querent"',
+      })
+      local text = 'select :a as a;\nset sql_mode = \'NO_BACKSLASH_ESCAPES\';\n'
+      local editor = world.with('slash', text, { env = world.fresh_home() })
+      local function run(outcome)
+        editor:type('gg<CR>')
+        editor:sees('Values for slash')
+        vim.wait(400)
+        editor:type('C:\\dir<CR>')
+        editor:sees(outcome)
+        editor:is_done()
+      end
+      run('1 row,')
+      equal(editor:result().row, { 'C:\\dir' })
+      editor:type('j<CR>')
+      editor:sees('done,')
+      editor:is_done()
+      run('NO_BACKSLASH_ESCAPES` in its `sql_mode`')
+    end,
+  },
+  {
+    'the window says where one is among many values, and how several go into one',
+    function()
+      local names = {}
+      for number = 1, 12 do
+        names[number] = ':p' .. number
+      end
+      local text = 'select 1 where 1 in (:list);\nselect ' .. table.concat(names, ', ') .. ';\n'
+      local editor = world.with('shop', text, { env = world.fresh_home(), height = 24 })
+      editor:type('<CR>')
+      editor:sees('Several values: =\'SE\', \'TR\' or =1, 2')
+      vim.wait(400)
+      editor:type('1, 2')
+      editor:sees('This is one text.')
+      editor:type('<C-u>=1, 2<C-j>')
+      editor:sees('1 row,')
+      editor:is_done()
+      editor:type('j<CR>')
+      editor:sees('Values for shop, 1 of 12')
+      vim.wait(400)
+      editor:type('<Down><Down>')
+      editor:sees('Values for shop, 3 of 12')
+      editor:type('<Esc>')
     end,
   },
   {
@@ -150,6 +332,7 @@ return {
         editor:keys(key)
         vim.wait(30)
       end
+      editor:sees('What you typed came too early')
       vim.wait(500)
       editor:sees('Values for shop')
       editor:type('7')
@@ -160,9 +343,13 @@ return {
       -- With a list of completion open, all keys at once.
       editor:type('<Esc>Gccselect * from cust')
       editor:until_true('return vim.fn.pumvisible() == 1')
-      editor:keys('<C-j>omers')
+      vim.wait(50)
+      editor:keys('<C-j>')
+      vim.wait(30)
+      editor:keys('omers')
       editor:until_true('return vim.api.nvim_get_current_line() == "select * from customers"')
       editor:sees('relation "cust" does not exist')
+      editor:until_true('return vim.fn.pumvisible() == 0')
     end,
   },
   {
@@ -194,7 +381,53 @@ return {
         editor:sees('1 row,')
         editor:is_done()
         equal(editor:result().row, { '42', 'it\'s a \\' }, name)
+        if name == 'ora' then
+          editor:type('<CR>')
+          editor:sees('Values for ora')
+          vim.wait(400)
+          editor:type('2026-01-15')
+          editor:sees('=date \'2026-01-15\' is a date.')
+          editor:type('<Esc>')
+        end
       end
+    end,
+  },
+  {
+    'pasted line breaks run nothing, and an entry that was chosen stays in the text',
+    function()
+      world.fill()
+      local editor = world.with('shop', '\n', { env = world.fresh_home(), setup = { ask_without_where = false } })
+      -- Without bracketed paste, a terminal sends the letters and line feeds as they are.
+      editor:type('i')
+      vim.fn.chansend(editor.job, 'delete from t where id > 2\n  and id < 4;\n')
+      editor:until_true('return vim.api.nvim_buf_line_count(0) == 3')
+      vim.wait(300)
+      equal(world.count(), 10)
+      equal(editor:lua('return vim.trim(vim.fn.getline(2))'), 'and id < 4;')
+      editor:type('<Esc>:%d<CR>iselect * from c')
+      editor:until_true('return vim.fn.pumvisible() == 1')
+      editor:type('<C-n>')
+      editor:until_true('return vim.api.nvim_get_current_line() ~= "select * from c"')
+      local line = editor:lua('return vim.api.nvim_get_current_line()')
+      editor:keys('<C-j>')
+      editor:until_true('return require("querent.buffers").current_session().current ~= nil')
+      editor:is_done()
+      equal(editor:result().sql, line)
+      equal(editor:lua('return vim.api.nvim_get_current_line()'), line)
+    end,
+  },
+  {
+    'after a question while typing, typing goes on',
+    function()
+      local editor = world.with('live', '\n', { env = world.fresh_home() })
+      editor:type('idelete from orders where id = 0')
+      editor:keys('<C-j>')
+      editor:sees('This statement may change')
+      editor:answers('<CR>')
+      editor:sees_no('This statement may change')
+      editor:type('0')
+      editor:until_true('return vim.api.nvim_get_current_line() == "delete from orders where id = 00"')
+      equal(editor:lua('return vim.api.nvim_get_mode().mode:sub(1, 1)'), 'i')
     end,
   },
   {

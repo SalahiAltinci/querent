@@ -307,28 +307,60 @@ function M.logs(folder)
   return names
 end
 
-function M.delete_log(name)
-  local target = log_path(name)
-  vim.uv.fs_unlink(older(target))
-  vim.uv.fs_unlink(target)
+--- Does something under the lock, or without it when nobody gives it back.
+local function insist(target, work)
+  if not locked(target, work) then
+    work()
+  end
 end
 
---- Gives a log another name. What is there already under that name stays.
+--- Under the lock, so that no other Neovim gives the file its older name in between.
+function M.delete_log(name)
+  local target = log_path(name)
+  insist(target, function()
+    vim.uv.fs_unlink(target)
+    vim.uv.fs_unlink(older(target))
+  end)
+end
+
+--- Whether two paths are one file, as `Shop` and `shop` are on most disks of a Mac.
+function M.is_same_file(one, other)
+  local first, second = vim.uv.fs_stat(one), vim.uv.fs_stat(other)
+  return first ~= nil and second ~= nil and first.ino == second.ino and first.dev == second.dev
+end
+
+--- Gives a log another name. What is there already under that name stays. Returns what went wrong, and
+--- then the old one is still there.
 function M.rename_log(old, new)
   local from, to = log_path(old), log_path(new)
-  for _, pair in ipairs({ { older(from), older(to) }, { from, to } }) do
-    if vim.uv.fs_stat(pair[2]) then
-      local text = M.read(pair[1])
-      local file = text and vim.uv.fs_open(pair[2], 'a', PRIVATE)
-      if file then
-        vim.uv.fs_write(file, '\n' .. text)
-        vim.uv.fs_close(file)
-        vim.uv.fs_unlink(pair[1])
+  local problem
+  insist(from, function()
+    for _, pair in ipairs({ { older(from), older(to) }, { from, to } }) do
+      local source, target = pair[1], pair[2]
+      if not vim.uv.fs_stat(target) or M.is_same_file(source, target) then
+        vim.uv.fs_rename(source, target)
+      else
+        local text = M.read(source)
+        local file, why = nil, nil
+        if text then
+          file, why = vim.uv.fs_open(target, 'a', PRIVATE)
+        end
+        if file then
+          local written
+          written, why = vim.uv.fs_write(file, '\n' .. text)
+          vim.uv.fs_close(file)
+          if written == #text + 1 then
+            vim.uv.fs_unlink(source)
+          else
+            problem = why or 'the disk is full'
+          end
+        elseif text then
+          problem = why
+        end
       end
-    else
-      vim.uv.fs_rename(pair[1], pair[2])
     end
-  end
+  end)
+  return problem
 end
 
 return M

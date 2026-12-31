@@ -41,6 +41,9 @@ function M.load()
       rules[connection.name] = connection.rules or known[connection.name]
     end
     if not M.locked then
+      if next(known) then
+        require('querent.history').look_for_renamed(known, rules)
+      end
       memory.set_rules(rules)
     end
   else

@@ -11,9 +11,12 @@ local M = {}
 
 local marks = vim.api.nvim_create_namespace('querent.parameters')
 
---- What was typed last, by connection and parameter. Only here and never in a file, because it can
---- be anything.
+--- What was typed last, by connection and parameter. The history has it too, unless it is off or the
+--- statement isn't kept, and this begins with that.
 local last = {}
+
+--- How long Enter does nothing, in nanoseconds. Whoever presses it twice hasn't read anything yet.
+local QUIET = 300 * 1000000
 
 local HELP = 'Text gets its quotes by itself. 42, null and true stay as they are, =now() is an expression.'
 
@@ -21,7 +24,8 @@ local HELP = 'Text gets its quotes by itself. 42, null and true stay as they are
 --- name in several statements is one field, but every `?` and `$1` is another one.
 local function fields_of(statements, connection)
   local fields, by_name, uses = {}, {}, {}
-  local known = last[connection] or {}
+  last[connection] = last[connection] or require('querent.history').values(connection)
+  local known = last[connection]
   for number, statement in ipairs(statements) do
     uses[number] = {}
     local questions = 0
@@ -41,9 +45,11 @@ local function fields_of(statements, connection)
         if not parameter.shared and #statements > 1 then
           label = ('%s in statement %d'):format(label, number)
         end
-        field = { label = label, key = key, statement = number, typed = '', suggestion = known[key] }
+        field = { label = label, key = key, statement = number, typed = '', suggestion = known[key], list = parameter.list }
         table.insert(fields, field)
         field.number = #fields
+        -- Without a name it is known by its place, in the history too.
+        field.place = not parameter.shared and index or nil
         by_name[key] = parameter.shared and field or nil
       end
       table.insert(uses[number], field)
@@ -72,6 +78,20 @@ local function place(text, character)
   return line, #before:match('[^\n]*$')
 end
 
+--- What helps with this very value, or nothing.
+local function hint_for(field, connection)
+  local value = value_of(field) or ''
+  local rules = connections.rules(connection)
+  if field.list and not value:find('^%s*=') then
+    return value:find(',') and 'This is one text. =\'SE\', \'TR\' are two values, and =1, 2 two numbers.'
+      or 'Several values: =\'SE\', \'TR\' or =1, 2'
+  elseif rules and rules.kind == 'oracle' and value:find('^%s*%d%d%d%d%-%d%d%-%d%d') then
+    local day, time = value:match('^%s*(%d+%-%d+%-%d+)'), value:match('%d%d:%d%d:?%d*%.?%d*')
+    return time and ('For Oracle this is a text. =timestamp \'%s %s\' is a time.'):format(day, #time == 5 and time .. ':00' or time)
+      or ('For Oracle this is a text. =date \'%s\' is a date.'):format(day)
+  end
+end
+
 --- Opens the window. Calls `done` with the answer of the engine, or with nothing.
 local function open(connection, statements, fields, uses, done)
   local production = connections.is_production(connection)
@@ -93,9 +113,11 @@ local function open(connection, statements, fields, uses, done)
   -- The fields scroll when there are many, and so does the statement.
   local count = math.min(#fields, math.max(1, math.floor((room - #help) / 2)))
   local below = math.max(1, math.min(longest + 1, room - count - #help - 2, 16))
+  local title = (production and 'PRODUCTION: ' or '') .. 'Values for ' .. connection
+  local at_once = require('querent.keys').first('sql', 'run_typing') or 'Ctrl-Enter'
   local config = float.place(width, count + #help + 2 + below, {
-    title = (production and 'PRODUCTION: ' or '') .. 'Values for ' .. connection,
-    footer = #fields > 1 and 'Enter goes to the next one and then runs it, Esc leaves'
+    title = title,
+    footer = #fields > 1 and ('Enter goes on and then runs it, %s runs it now, Esc leaves'):format(at_once)
       or 'Enter runs it, Esc leaves',
   })
   width = config.width
@@ -132,6 +154,9 @@ local function open(connection, statements, fields, uses, done)
   picker.no_completion(input)
 
   local current, first = fields[1], 1
+  local opened = vim.uv.hrtime()
+  --- Keys were lost that came before anybody can have read this.
+  local has_dropped = false
   --- What is wrong with a value, by field.
   local problems = {}
   local finished, sending = false, false
@@ -154,10 +179,19 @@ local function open(connection, statements, fields, uses, done)
       lines[index - first + 1] = text
     end
     local problem = problems[current]
+    local special = problem
+      or has_dropped and 'What you typed came too early and isn\'t taken, neither here nor in the file.'
+      or hint_for(current, connection)
     for index = 1, #help do
-      local text = problem and (index == 1 and util.shorten(problem, width - 2) or '') or help[index]
+      local text = special and (index == 1 and util.shorten(special, width - 2) or '') or help[index]
       lines[count + 1 + index] = ' ' .. text
-      highlights[count + 1 + index] = { { 1, 1 + #text, problem and 'QuerentError' or 'QuerentDim' } }
+      local group = problem and 'QuerentError' or special and 'QuerentWarning' or 'QuerentDim'
+      highlights[count + 1 + index] = { { 1, 1 + #text, group } }
+    end
+    if #fields > count then
+      -- Not all fit, and nobody would know.
+      local text = (' %s, %d of %d '):format(title, current.number, #fields)
+      vim.api.nvim_win_set_config(windows[1], { title = text, title_pos = 'left' })
     end
     lines[count + 1] = ''
     lines[count + #help + 2] = ('─'):rep(width)
@@ -220,7 +254,7 @@ local function open(connection, statements, fields, uses, done)
   local function read()
     local text = table.concat(vim.api.nvim_buf_get_lines(input, 0, -1, false), '\n')
     if text ~= current.typed then
-      current.typed = text
+      current.typed, has_dropped = text, false
       return true
     end
   end
@@ -239,10 +273,15 @@ local function open(connection, statements, fields, uses, done)
     if vim.api.nvim_win_is_valid(before) then
       vim.api.nvim_set_current_win(before)
     end
-    -- Insert mode ends only after this.
-    vim.schedule(function()
-      done(answer)
-    end)
+    -- Insert mode ends only after this, and takes a message away that is there by then.
+    local function go_on()
+      if not was_typing and vim.startswith(vim.api.nvim_get_mode().mode, 'i') then
+        vim.defer_fn(go_on, 5)
+      else
+        done(answer)
+      end
+    end
+    vim.schedule(go_on)
   end
 
   local function write_input(text)
@@ -324,16 +363,35 @@ local function open(connection, statements, fields, uses, done)
       end
     end
   end
-  map({ '<Tab>', '<Down>', '<C-n>' }, step(1))
-  map({ '<S-Tab>', '<Up>', '<C-p>' }, step(-1))
-  map({ '<CR>' }, function()
+  --- For keys that go on. What somebody types is taken from the start, but not these.
+  local function when_seen(work)
+    return function()
+      if vim.uv.hrtime() - opened > QUIET then
+        work()
+      end
+    end
+  end
+  map({ '<Tab>', '<Down>', '<C-n>' }, when_seen(step(1)))
+  map({ '<S-Tab>', '<Up>', '<C-p>' }, when_seen(step(-1)))
+  map({ '<CR>' }, when_seen(function()
     if current.number < #fields then
       step(1)()
     else
       run()
     end
+  end))
+  map({ '<C-CR>', '<D-CR>', '<C-j>' }, when_seen(run))
+  map({ '<LeftMouse>', '<2-LeftMouse>' }, function()
+    local mouse = vim.fn.getmousepos()
+    local field = mouse.winid == windows[1] and mouse.line <= count and fields[first + mouse.line - 1]
+    if field and field ~= current then
+      go_to(field)
+    elseif mouse.winid == windows[3] then
+      vim.api.nvim_win_set_cursor(windows[3], { vim.fn.line('.'), math.max(0, mouse.column - 1) })
+    end
   end)
-  map({ '<C-CR>', '<C-j>' }, run)
+  -- A click anywhere else would leave the window, and what is typed next would go into the file.
+  map({ '<LeftRelease>', '<2-LeftRelease>', '<LeftDrag>', '<RightMouse>', '<MiddleMouse>' }, function() end)
   for _, key in ipairs({ '<Right>', '<End>' }) do
     map({ key }, function()
       read()
@@ -368,23 +426,42 @@ local function open(connection, statements, fields, uses, done)
   draw()
   draw_preview()
   vim.cmd.startinsert()
-  -- Whoever types on, or presses Enter twice, hasn't read anything yet, and a value that comes that
-  -- way would run.
-  util.swallow()
+  if was_typing then
+    -- Whoever was typing SQL and types on means the file.
+    util.swallow(function()
+      if not finished and not has_dropped then
+        has_dropped = true
+        draw()
+      end
+    end)
+  end
+end
+
+--- `:id = 43, :status = open`
+local function as_text(values)
+  local parts = {}
+  for _, its in ipairs(values) do
+    table.insert(parts, ('%s = %s'):format(its.label, util.shorten(util.one_line(its.typed), 20)))
+  end
+  return util.shorten(table.concat(parts, ', '), 60)
 end
 
 --- Asks for the values of all parameters in some statements of an order. Returns the finished
 --- statements, or nothing and why not. Has to be called with `async.go`.
 ---
 --- A finished statement has its `text` and all that the engine says about it, the `range` of the
---- original in the file, that one as `source`, and the `places` of the values.
-function M.fill(order, statements)
+--- original in the file, that one as `source`, and the `places` of the values. `values` has what was
+--- typed, and `with` the same as a text for the screen.
+---
+--- `on_open` is called when the window is there.
+function M.fill(order, statements, on_open)
   local fields, uses = fields_of(statements, order.connection)
   if #fields == 0 then
     return statements
   end
   local answer = async.wait(function(done)
     open(order.connection, statements, fields, uses, done)
+    on_open()
   end)
   if not answer then
     return nil, 'nothing was run'
@@ -395,7 +472,18 @@ function M.fill(order, statements)
   for number, filled in ipairs(answer.statements) do
     local statement = filled.statement
     statement.range = statements[number].range
-    statement.source, statement.places = statements[number].text, filled.places
+    statement.needsEscapes = filled.needsEscapes
+    if #uses[number] > 0 then
+      statement.source, statement.places = statements[number].text, filled.places
+    end
+    if #uses[number] > 0 and not statement.secret then
+      statement.values = {}
+      for index, field in ipairs(uses[number]) do
+        statement.values[index] =
+          { label = (field.label:gsub(' in statement.*', '')), key = not field.place and field.key or nil, place = field.place, typed = value_of(field) }
+      end
+      statement.with = as_text(statement.values)
+    end
     finished[number] = statement
     for _, field in ipairs(uses[number]) do
       secret[field] = secret[field] or statement.secret
@@ -407,6 +495,11 @@ function M.fill(order, statements)
     known[field.key] = not secret[field] and value_of(field) or nil
   end
   return finished
+end
+
+--- Forgets the values of a connection, with its history.
+function M.forget(connection)
+  last[connection] = {}
 end
 
 --- Where a position in a finished statement was in the original. Both count characters from 0. A

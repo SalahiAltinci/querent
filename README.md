@@ -133,7 +133,17 @@ vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
 
 Then run `:Querent build` once, which takes some minutes. With a copy of the repository instead, `vim.opt.runtimepath:prepend('/path/to/querent')` does the same.
 
-`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
+`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything, also what is different from DataGrip.
+
+- `gh` lists what has run before and puts it back into the file.
+- `:id`, `?` and `$1` in a statement ask for their values before it runs.
+- `Ctrl-J` runs the statement while you type.
+- `gd` on a table shows it in the list of connections.
+- The next day, `:Querent` and `Enter` bring your files back.
+
+A key for the list is a line in your `init.lua`: `vim.keymap.set('n', '<Space>q', '<Cmd>Querent<CR>')`.
+
+A connection that is marked as production has a red bar, and asks before each statement that may change something.
 
 ## Let an AI agent look into a database
 

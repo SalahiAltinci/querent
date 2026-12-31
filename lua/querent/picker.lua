@@ -52,6 +52,9 @@ end
 ---   highlight group, or a function that returns them
 --- - `selected`: the number of the item to begin with, or its `text`
 ---
+--- - `nothing`: what to say when nothing has what is typed
+--- - `create`: gets what is typed and returns another item for the end of the list, or nothing
+--- - `looks_first`: a click only chooses, and the second one takes
 --- - `footer`: what the keys do, instead of the usual text
 --- - `preview`: gets an item and returns the text to show in full below the list, SQL
 ---
@@ -70,7 +73,8 @@ function M.pick(options, done)
   end
   -- What is shown in full needs room, and nobody knows how much before it is chosen.
   width = math.min(options.preview and 120 or width, vim.o.columns - 6)
-  local height = math.max(1, math.min(options.loading and 15 or #items, 15, vim.o.lines - 9))
+  local most = options.loading and 15 or #items + (options.create and 1 or 0)
+  local height = math.max(1, math.min(most, 15, vim.o.lines - 9))
   --- Of the part below the list, with the line above it.
   local below = 0
   if options.preview then
@@ -134,9 +138,15 @@ function M.pick(options, done)
   end
   M.no_completion(input)
 
-  local shown, selected = items, 1
   --- What was typed when `shown` was last found.
   local typed = ''
+  --- The items that have what is typed.
+  local function find()
+    local found = matching(items, typed)
+    local new = options.create and options.create(typed)
+    return new and vim.list_extend(vim.list_extend({}, found), { new }) or found
+  end
+  local shown, selected = find(), 1
 
   local function choose(text)
     for index, item in ipairs(shown) do
@@ -158,7 +168,7 @@ function M.pick(options, done)
     local now = vim.api.nvim_buf_get_lines(input, 0, 1, false)[1] or ''
     if now ~= typed then
       typed = now
-      shown = matching(items, typed)
+      shown = find()
       selected = 1
       return true
     end
@@ -197,7 +207,7 @@ function M.pick(options, done)
       lines[index] = text
     end
     if #lines == 0 then
-      lines = { ' ' .. (#items == 0 and (options.loading or options.empty) or 'Nothing has this name.') }
+      lines = { ' ' .. (#items == 0 and (options.loading or options.empty) or options.nothing or 'Nothing has this name.') }
       highlights = { { { 0, #lines[1], 'QuerentDim' } } }
     end
     vim.api.nvim_buf_clear_namespace(list, marks, 0, -1)
@@ -276,13 +286,22 @@ function M.pick(options, done)
   map({ '<Esc>', '<C-c>' }, function()
     finish(nil)
   end)
-  vim.keymap.set('i', '<LeftMouse>', function()
+  local clicked
+  map({ '<LeftMouse>', '<2-LeftMouse>' }, function()
     read()
     local mouse = vim.fn.getmousepos()
-    if mouse.winid == windows[2] and shown[mouse.line] then
-      finish(shown[mouse.line])
+    local item = mouse.winid == windows[2] and shown[mouse.line]
+    if not item then
+      return
+    elseif options.looks_first and clicked ~= item then
+      clicked, selected = item, mouse.line
+      draw()
+    else
+      finish(item)
     end
-  end, { buffer = input })
+  end)
+  -- The rest of a click, which would otherwise reach the window behind.
+  map({ '<LeftRelease>', '<2-LeftRelease>', '<LeftDrag>', '<RightMouse>', '<MiddleMouse>' }, function() end)
   vim.api.nvim_create_autocmd({ 'TextChangedI', 'TextChanged' }, {
     buffer = input,
     callback = function()
@@ -310,7 +329,7 @@ function M.pick(options, done)
     read()
     local chosen = shown[selected] and shown[selected].text
     items = new
-    shown = matching(items, typed)
+    shown = find()
     if not (chosen and choose(chosen)) then
       selected = 1
       if not chosen and typed == '' and type(options.selected) == 'string' then
