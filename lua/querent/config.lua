@@ -1,0 +1,94 @@
+--- What the user can change. Everything works without it.
+local M = {}
+
+--- A key is a text, a list of texts, or false for none.
+M.options = {
+  --- The `querent` program. Without it: the one on the PATH, then the one that
+  --- `cargo build --release` has built in the plugin's own folder.
+  program = nil,
+  --- How many rows of a statement the engine keeps.
+  max_rows = 5000,
+  --- Show the most important keys in Querent's windows.
+  hints = true,
+  --- Offer completion while typing. It is off by itself next to a completion plugin.
+  completion = true,
+  --- Ask before an `update` or `delete` without a `where` changes every row. On a production
+  --- database every change asks, whatever this says.
+  ask_without_where = true,
+  --- `:quit` in a file closes its tab when there are others, instead of leaving Neovim.
+  quit_closes_tab = true,
+  keys = {
+    --- In SQL buffers with a connection. A mapping of the user always wins there.
+    sql = {
+      run = '<CR>',
+      run_file = 'g<CR>',
+      cancel = '<C-c>',
+      connection = 'gs',
+      next = 'L',
+      previous = 'H',
+      tabs = 'gb',
+      close = 'gX',
+      help = 'g?',
+    },
+    results = {
+      open = { '<CR>', '<2-LeftRelease>' },
+      copy = 'Y',
+      copy_cell = 'yc',
+      copy_row = 'yy',
+      copy_selection = 'y',
+      next_cell = '<Tab>',
+      previous_cell = '<S-Tab>',
+      next = 'L',
+      previous = 'H',
+      tabs = 'gb',
+      keep = 'p',
+      close = { 'x', 'gX' },
+      more = 'M',
+      messages = 'm',
+      cancel = '<C-c>',
+      hide = 'q',
+      help = 'g?',
+    },
+    sidebar = {
+      open = '<CR>',
+      expand = { '<Right>', 'l' },
+      collapse = { '<Left>', 'h' },
+      console = 'c',
+      use = 'u',
+      rows = 'r',
+      definition = 'd',
+      search = '/',
+      refresh = 'R',
+      add = 'a',
+      edit = 'e',
+      rename = 'n',
+      test = 't',
+      remove = 'D',
+      hide = 'q',
+      help = 'g?',
+    },
+  },
+}
+
+--- Refuses names that don't exist. A typo would otherwise change nothing and say nothing.
+local function check(given, known, path)
+  for name, value in pairs(given) do
+    local here = path .. name
+    if known[name] == nil and here ~= 'program' then
+      error(('querent: there is no option `%s`. `:help querent-options` lists them'):format(here), 0)
+    end
+    if type(known[name]) == 'table' and not vim.islist(known[name]) then
+      if type(value) ~= 'table' then
+        error(('querent: the option `%s` has to be a table'):format(here), 0)
+      end
+      check(value, known[name], here .. '.')
+    end
+  end
+end
+
+function M.set(given)
+  check(given, M.options, '')
+  M.options = vim.tbl_deep_extend('force', M.options, given)
+end
+
+return M

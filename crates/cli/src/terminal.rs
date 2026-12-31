@@ -93,6 +93,18 @@ pub fn is_asking_for_secret() -> bool {
     }
 }
 
+/// How many columns the terminal has.
+pub fn columns() -> usize {
+    width().unwrap_or(80)
+}
+
+/// Without a line break at the end, for a text that moves the cursor itself.
+pub fn write_as_is(text: &str) {
+    let mut error = io::stderr().lock();
+    let _ = error.write_all(text.as_bytes());
+    let _ = error.flush();
+}
+
 /// A text of somebody else in quotes, so that it can't pose as a part of the sentence.
 pub fn quoted(text: &str) -> String {
     let text = text.replace('\\', "\\\\").replace('"', "\\\"");

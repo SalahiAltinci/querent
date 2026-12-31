@@ -3,13 +3,13 @@
 Safe access to databases for Neovim, AI agents and the shell.
 
 > [!WARNING]
-> This is early work. So far it keeps connections in encrypted files, runs statements on PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis from the shell, and lets AI agents read there. The Neovim plugin is still missing.
+> This is early work. So far it works with PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis: in Neovim, from the shell, and for AI agents that read. Editing rows in Neovim is still missing.
 
 Querent is a Neovim plugin and a background program, the engine. The engine holds the connections and the passwords. Neovim, Claude Code and your shell all go through it, so you unlock your passwords once, and the rules for AI agents are kept in a place that the agent doesn't control. The name means "one who asks".
 
 ## What it will do
 
-- **In Neovim:** a tree of tables and other objects, running the statement under the cursor, results in a split, and editing rows as text. Completion and error marks come from a built-in language server.
+- **In Neovim:** a list of all connections with their tables and other objects, running the statement under the cursor, results in tabs, and editing rows as text. Completion and error marks come from a built-in language server.
 - **For AI agents:** tools over MCP that can only read. Agents see how the tables are built, and they see rows only if you allow it for that connection.
 - **Passwords:** one encrypted file for each connection, which your SSH key opens. To use a connection on a server, add the key of that server to it.
 - **Databases:** PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis. None of them needs a client library. Oracle was only tested with version 26ai.
@@ -25,7 +25,7 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 3. PostgreSQL. Done.
 4. SQL language server. Done.
 5. Read-only tools for agents. Done.
-6. Neovim plugin
+6. Neovim plugin. Connections, running and results are done, editing rows and approving the writes of agents are not.
 7. Oracle. Done.
 8. MySQL, SQLite and Redis. Done.
 9. SSH tunnels, and use from servers. Done.
@@ -123,6 +123,18 @@ rustup target add x86_64-unknown-linux-musl       # or aarch64-unknown-linux-mus
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
+## Use it in Neovim
+
+You need Neovim 0.12 or later and Rust. In your `init.lua`:
+
+```lua
+vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
+```
+
+Then run `:Querent build` once, which takes some minutes. With a copy of the repository instead, `vim.opt.runtimepath:prepend('/path/to/querent')` does the same.
+
+`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
+
 ## Let an AI agent look into a database
 
 `querent mcp` is an MCP server. For Claude Code:
@@ -164,7 +176,7 @@ This protects you even then:
 
 ## Development
 
-`scripts/test-db.sh up` starts PostgreSQL, MySQL, Oracle and an SSH server in Docker for the tests, which downloads about 1.6 GB the first time, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
+`scripts/test-db.sh up` starts PostgreSQL, MySQL, Oracle and an SSH server in Docker for the tests, which downloads about 1.6 GB the first time, and `scripts/check.sh` runs everything that has to pass, which also needs Neovim. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
 
 ## License
 

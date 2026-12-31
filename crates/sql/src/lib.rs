@@ -17,7 +17,10 @@ pub mod redis;
 mod resolve;
 mod split;
 mod token;
+mod transaction;
+mod unlimited;
 mod words;
+mod write;
 
 pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
@@ -28,3 +31,6 @@ pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
 pub use querent_core::StatementClass;
 pub use split::{Piece, piece_at, split};
+pub use transaction::{ending, may_commit, transaction_step};
+pub use unlimited::changes_every_row;
+pub use write::{Insert, select_all, single_table};

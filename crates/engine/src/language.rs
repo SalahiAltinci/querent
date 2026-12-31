@@ -17,12 +17,12 @@ use querent_protocol::{
     Method, RpcError, code,
     methods::{
         Attach, AttachParams, Empty, Position, Range, StatementAt, StatementAtParams,
-        StatementAtResult,
+        StatementAtResult, StatementsParams,
     },
 };
 use querent_sql::{
-    Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind, check,
-    classify, complete, hover, touched,
+    Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind,
+    changes_every_row, check, classify, complete, hover, may_commit, touched, transaction_step,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{
@@ -228,6 +228,11 @@ impl Language {
         };
         let inner = Arc::new(inner);
         (Self { inner }, offered)
+    }
+
+    /// How this client counts the characters of a line.
+    pub fn encoding(&self) -> Encoding {
+        self.inner.encoding
     }
 
     /// Called in the order in which the messages arrive, and nothing else from this client is
@@ -699,16 +704,22 @@ impl Inner {
             items,
             replace,
             incomplete,
+            chosen,
         } = match Dialect::of(known.kind.unwrap_or(WITHOUT_CONNECTION)) {
             Some(dialect) => complete(&snapshot.text, snapshot.offset, dialect, index),
             None => querent_sql::redis::complete(&snapshot.text, snapshot.offset),
         };
         let range = self.range(&snapshot, replace);
-        let items: Vec<Value> = items
+        let mut items: Vec<Value> = items
             .iter()
             .enumerate()
             .map(|(order, item)| self.item(order, item, range))
             .collect();
+        if let Some(first) = items.first_mut().filter(|_| chosen) {
+            first["preselect"] = json!(true);
+        }
+        // Where no word has begun, the first letter can change what fits and what is chosen.
+        let incomplete = incomplete || !chosen && range.start == range.end;
         // The catalog may be there when the next letter comes.
         let waiting = snapshot.connection.is_some()
             && index.is_none()
@@ -1124,7 +1135,62 @@ fn statement_at(
         },
         text: text.to_owned(),
         class: classify(text, kind),
+        every_row: changes_every_row(text, kind),
+        may_commit: may_commit(text, kind),
+        step: transaction_step(text, kind),
     })
+}
+
+/// The statements of a text that a client has sent, or a part of it.
+pub fn statements(
+    params: StatementsParams,
+    encoding: Encoding,
+    kind: DatabaseKind,
+) -> Vec<StatementAtResult> {
+    let whole = Document::new(params.text, Dialect::of(kind));
+    if let Some(at) = params.position {
+        return statement_at(&whole, at, encoding, kind)
+            .into_iter()
+            .collect();
+    }
+    let (start, document) = match params.range {
+        None => (Position::default(), whole),
+        Some(range) => {
+            let start = offset(&whole, range.start, encoding);
+            let end = offset(&whole, range.end, encoding).max(start);
+            let part = whole.text()[start..end].to_owned();
+            let start = position(whole.position(start, encoding));
+            (start, Document::new(part, Dialect::of(kind)))
+        }
+    };
+    let place = |at| {
+        let Position { line, character } = position(document.position(at, encoding));
+        Position {
+            line: start.line + line,
+            // Only the first line of the part can begin in the middle of one.
+            character: if line == 0 {
+                start.character + character
+            } else {
+                character
+            },
+        }
+    };
+    let pieces = document.pieces().iter().map(|numbered| &numbered.piece);
+    let statements = pieces.filter(|piece| !piece.is_empty()).map(|piece| {
+        let text = &document.text()[piece.body.clone()];
+        StatementAtResult {
+            range: Range {
+                start: place(piece.body.start),
+                end: place(piece.body.end),
+            },
+            text: text.to_owned(),
+            class: classify(text, kind),
+            every_row: changes_every_row(text, kind),
+            may_commit: may_commit(text, kind),
+            step: transaction_step(text, kind),
+        }
+    });
+    statements.collect()
 }
 
 fn offset(document: &Document, at: Position, encoding: Encoding) -> usize {

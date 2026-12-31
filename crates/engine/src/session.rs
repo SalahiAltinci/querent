@@ -2,6 +2,7 @@
 //! one after the other in the order they came.
 
 use std::{
+    borrow::Cow,
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -16,9 +17,9 @@ use querent_core::{
 };
 use querent_protocol::{
     RpcError, code,
-    methods::{ConnectionRules, RunParams, RunResult},
+    methods::{ConnectionRules, RunParams, RunResult, TableName},
 };
-use querent_sql::StatementClass;
+use querent_sql::{Dialect, StatementClass, single_table};
 use serde_json::json;
 use tokio::{
     sync::{OwnedSemaphorePermit, mpsc, oneshot},
@@ -66,7 +67,7 @@ pub type Check = BoxFuture<'static, Result<(), RpcError>>;
 
 enum Job {
     Run {
-        params: RunParams,
+        params: Box<RunParams>,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
@@ -130,7 +131,7 @@ impl Session {
         let (answer, receiver) = oneshot::channel();
         let lost = lost(&self.connection);
         let sent = self.jobs.send(Job::Run {
-            params,
+            params: Box::new(params),
             limits,
             cancel,
             room,
@@ -227,7 +228,7 @@ impl Worker {
                 let _ = answer.send((Err(error), None));
                 continue;
             }
-            let executed = self.execute(&mut *database, &params.sql, limits, &cancel, &room);
+            let executed = self.execute(&mut *database, &params, limits, &cancel, &room);
             let result;
             (result, usable) = AssertUnwindSafe(executed)
                 .catch_unwind()
@@ -291,26 +292,31 @@ impl Worker {
     async fn execute(
         &self,
         database: &mut dyn Database,
-        sql: &str,
+        params: &RunParams,
         limits: Limits,
         cancel: &CancellationToken,
         room: &Room,
     ) -> (RunAnswer, bool) {
         let started = Instant::now();
         let mut collector = Collector::default();
-        let ended = run(database, sql, limits, cancel, &mut collector).await;
+        let ended = run(database, &params.sql, limits, cancel, &mut collector).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let rows = collector.rows.len();
         let usable = !matches!(ended, Ended::GivenUp) && !database.is_lost();
-        let transaction = database.transaction();
+        // Without a connection there is none, whatever the driver has seen last.
+        let transaction = if usable {
+            database.transaction()
+        } else {
+            TransactionState::Idle
+        };
         let error = match ended {
             Ended::Normally(Ok(summary)) => {
                 info!(session = self.session, elapsed_ms, rows, "statement done");
-                let columns = collector.columns.take();
+                let columns = collector.columns.clone();
                 let notices_size = collector.notices_size;
                 let notices = collector.take_notices();
                 let truncated = summary.truncated || collector.full;
-                let stored = Arc::new(collector.into_result());
+                let stored = Arc::new(collector.into_result(&params.sql, params.show_cell));
                 let result = columns.is_some().then(|| {
                     let id = self.engine.next_id();
                     lock(&self.results).add(id, Arc::clone(&stored));
@@ -320,10 +326,17 @@ impl Worker {
                 // The next statement has to wait too. Otherwise a client that doesn't read
                 // could pile up any number of answers.
                 let taken = room.take(page.size + notices_size).await;
+                let table = Dialect::of(self.rules.kind)
+                    .and_then(|dialect| single_table(columns.as_deref()?, &params.sql, dialect))
+                    .map(|source| TableName {
+                        schema: source.schema.clone(),
+                        name: source.relation.clone(),
+                    });
                 let result = RunResult {
                     result,
+                    table,
                     columns,
-                    rows: page.rows.to_vec(),
+                    rows: page.rows.into_iter().map(Cow::into_owned).collect(),
                     row_count: stored.len(),
                     truncated,
                     affected: summary.affected,

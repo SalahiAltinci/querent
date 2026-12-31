@@ -126,6 +126,7 @@ pub fn complete(text: &str, cursor: usize) -> Completions {
         .collect();
     names.sort_unstable();
     names.dedup();
+    let chosen = !typed.is_empty() && !names.is_empty();
     let items = names
         .into_iter()
         .map(|name| {
@@ -148,7 +149,43 @@ pub fn complete(text: &str, cursor: usize) -> Completions {
         items,
         replace,
         incomplete: false,
+        chosen,
     }
+}
+
+/// The command that reads the value of a key, or a part of a large one. `kind` is the answer to
+/// `type`. `None` for a type of a module that isn't known here.
+pub fn read_key(key: &str, kind: &str) -> Option<String> {
+    // What isn't plain text is shown in quotes with escapes, which the command takes too.
+    let is_quoted =
+        key.len() > 1 && key.starts_with('"') && key.ends_with('"') && key.contains('\\');
+    let is_plain = !key.is_empty()
+        && !key.contains(|c: char| c.is_whitespace() || c.is_control() || "\"'\\".contains(c));
+    let key = if is_quoted || is_plain {
+        key.to_owned()
+    } else {
+        let mut quoted = String::from("\"");
+        for c in key.chars() {
+            match c {
+                '"' | '\\' => quoted.extend(['\\', c]),
+                '\n' => quoted.push_str("\\n"),
+                '\r' => quoted.push_str("\\r"),
+                '\t' => quoted.push_str("\\t"),
+                _ => quoted.push(c),
+            }
+        }
+        quoted + "\""
+    };
+    Some(match kind {
+        "string" => format!("get {key}"),
+        "hash" => format!("hgetall {key}"),
+        "list" => format!("lrange {key} 0 4999"),
+        "set" => format!("smembers {key}"),
+        "zset" => format!("zrange {key} 0 4999 withscores"),
+        "stream" => format!("xrange {key} - + count 5000"),
+        "ReJSON-RL" => format!("json.get {key}"),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -175,6 +212,19 @@ mod tests {
             ("", Unknown),
         ] {
             assert_eq!(classify(statement), class, "{statement:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_is_read_with_the_command_for_its_type() {
+        let read = |key, kind| read_key(key, kind).unwrap();
+        assert_eq!(read("user:1", "hash"), "hgetall user:1");
+        assert_eq!(read("a b\"\n", "string"), r#"get "a b\"\n""#);
+        assert_eq!(read(r#""\x00\xff""#, "set"), r#"smembers "\x00\xff""#);
+        assert_eq!(read("", "list"), r#"lrange "" 0 4999"#);
+        assert_eq!(read_key("a", "TSDB-TYPE"), None);
+        for kind in ["string", "hash", "list", "set", "zset", "stream"] {
+            assert_eq!(classify(&read("a", kind)), Read, "{kind}");
         }
     }
 

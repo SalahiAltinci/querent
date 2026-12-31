@@ -1,0 +1,151 @@
+--- Turns rows into aligned lines. Knows nothing of windows and of the engine.
+local util = require('querent.util')
+
+local M = {}
+
+M.SEPARATOR = ' │ '
+M.NULL = '<null>'
+
+local function visible(text)
+  if text:find('[\r\n\t]') then
+    return (text:gsub('\r?\n', '↵'):gsub('[\r\t]', ' '))
+  end
+  return text
+end
+
+--- What a cell looks like in at most `limit` columns of the screen: the text, its width, and the
+--- highlight group if it is not an ordinary value. A cell is a text, `vim.NIL`, or a table for a
+--- value that the engine has cut.
+function M.cell(value, limit)
+  if value == vim.NIL or value == nil then
+    return M.NULL, #M.NULL, 'QuerentNull'
+  end
+  local is_cut = type(value) == 'table'
+  local text = visible(is_cut and value.cut or value)
+  local width = util.width(text)
+  if width <= limit and not is_cut then
+    return text, width
+  end
+  if width < limit then
+    text = text .. '…'
+  else
+    -- Longer than what fits, so that the dots come at the end of it.
+    text = util.shorten(text .. ' ', limit)
+  end
+  return text, util.width(text), 'cut'
+end
+
+local function pad(text, width, wanted, right)
+  local space = (' '):rep(wanted - width)
+  return right and space .. text or text .. space
+end
+
+--- - `columns`: as they come from the engine
+--- - `room`: how many columns the window has
+function M.new(columns, room)
+  local grid = { columns = columns, widths = {}, names = {} }
+  -- One column can have the whole window, such as a query plan. Several share it, but each gets
+  -- enough to be of use.
+  grid.limit = math.max(40, math.floor(room / math.max(1, #columns)) - 3)
+  for index, column in ipairs(columns) do
+    grid.names[index] = util.shorten(visible(column.name), grid.limit)
+    grid.widths[index] = util.width(grid.names[index])
+  end
+  return grid
+end
+
+--- Makes the columns as wide as these rows need. Returns whether something has changed.
+function M.fit(grid, rows)
+  local widths, limit = grid.widths, grid.limit
+  local changed = false
+  for _, row in ipairs(rows) do
+    for index = 1, #widths do
+      if widths[index] < limit then
+        local _, width = M.cell(row[index], limit)
+        if width > widths[index] then
+          widths[index] = width
+          changed = true
+        end
+      end
+    end
+  end
+  return changed
+end
+
+--- The names of the columns as one line.
+function M.header(grid)
+  local cells = {}
+  for index, name in ipairs(grid.names) do
+    local right = grid.columns[index].kind == 'number'
+    cells[index] = pad(name, util.width(name), grid.widths[index], right)
+  end
+  return ' ' .. table.concat(cells, M.SEPARATOR) .. ' '
+end
+
+--- One row as a line, and the parts of it that look different: first byte, last one, group.
+function M.line(grid, row)
+  local cells, marks = {}, nil
+  local at = 1
+  for index, column in ipairs(grid.columns) do
+    local text, width, group = M.cell(row[index], grid.limit)
+    local wanted = math.max(grid.widths[index], width)
+    local right = column.kind == 'number'
+    if group then
+      local start = at + (right and wanted - width or 0)
+      marks = marks or {}
+      if group == 'cut' then
+        table.insert(marks, { start + #text - #'…', start + #text, 'QuerentDim' })
+      else
+        table.insert(marks, { start, start + #text, group })
+      end
+    end
+    cells[index] = pad(text, width, wanted, right)
+    at = at + #cells[index] + #M.SEPARATOR
+  end
+  return ' ' .. table.concat(cells, M.SEPARATOR) .. ' ', marks
+end
+
+--- The number of the column at a column of the screen, and where it begins there. Both count
+--- from 1.
+function M.column_at(grid, screen)
+  local start = 2
+  for index, width in ipairs(grid.widths) do
+    if screen < start + width + 2 or index == #grid.widths then
+      return index, start
+    end
+    start = start + width + 3
+  end
+  return 1, 2
+end
+
+function M.start_of(grid, wanted)
+  local start = 2
+  for index = 1, wanted - 1 do
+    start = start + grid.widths[index] + 3
+  end
+  return start
+end
+
+--- The part of a line that a window shows that is scrolled to the right by `from` columns.
+function M.slice(line, from, width)
+  if from == 0 then
+    return line
+  end
+  local parts, at = {}, 0
+  for _, char in ipairs(vim.fn.split(line, '\\zs')) do
+    local size = util.width(char)
+    if at >= from then
+      table.insert(parts, char)
+    elseif at + size > from then
+      -- Half of a wide character.
+      table.insert(parts, (' '):rep(at + size - from))
+    end
+    at = at + size
+    if at >= from + width then
+      break
+    end
+  end
+  return table.concat(parts)
+end
+
+return M

@@ -14,7 +14,7 @@ use querent_core::{
     Error, ErrorKind, Profile, Purpose, Secret, Session,
     catalog::{Catalog, ObjectPath},
 };
-use querent_protocol::RpcError;
+use querent_protocol::{RpcError, methods::ProfileVersion};
 use tokio::{
     sync::{Mutex as AsyncMutex, broadcast},
     time::{Instant, sleep, timeout},
@@ -47,8 +47,7 @@ pub enum Change {
 
 /// Tells whether a profile has been edited, because then it can mean another database or have
 /// the right password at last. A hash with a random key, so that no password is kept.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Version(u64);
+pub type Version = ProfileVersion;
 
 pub struct Catalogs {
     /// What agents see can differ, because they may sign in as another user.
@@ -194,13 +193,22 @@ impl Catalogs {
         self.entry(connection, purpose).cached().failure = None;
     }
 
+    /// Somebody has just signed in at an SSH server. Any connection may lead through it, and one
+    /// more attempt for the others does no harm.
+    pub fn forget_failures(&self) {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in entries.values() {
+            entry.cached().failure = None;
+        }
+    }
+
     pub fn version(&self, profile: &Profile) -> Version {
         let login = profile.agent_login.as_ref();
         let agent = login.and_then(|login| login.password.as_ref());
         let passwords = [profile.password.as_ref(), agent].map(|secret| secret.map(Secret::expose));
         // The passwords and the values of the options are missing in what is printed.
         let printed = format!("{profile:?}");
-        Version(self.key.hash_one((printed, passwords, &profile.options)))
+        ProfileVersion(self.key.hash_one((printed, passwords, &profile.options)))
     }
 
     fn entry(&self, connection: &str, purpose: Purpose) -> Arc<Entry> {

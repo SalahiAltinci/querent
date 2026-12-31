@@ -21,5 +21,5 @@ pub use profile::{
     StoreError, TlsMode, is_valid_name,
 };
 pub use secret::{Secret, serialize_exposed};
-pub use statement::StatementClass;
+pub use statement::{StatementClass, TransactionEnd, TransactionStep};
 pub use value::{Cell, Column, ColumnSource, Row, ValueKind};

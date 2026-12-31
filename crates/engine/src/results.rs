@@ -1,7 +1,7 @@
 //! The rows that the engine keeps, so that a client can scroll through a result without
 //! running its statement again.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, sync::Arc};
 
 use querent_core::{Cell, Column, Notice, Output, Row};
 use serde::Serialize;
@@ -80,17 +80,26 @@ impl Collector {
         notices
     }
 
-    pub fn into_result(self) -> StoredResult {
+    /// `show_cell` as in `RunParams`.
+    pub fn into_result(self, statement: &str, show_cell: Option<usize>) -> StoredResult {
         StoredResult {
+            statement: statement.to_owned(),
+            columns: self.columns.unwrap_or_default(),
             rows: self.rows,
             size: self.size,
+            show_cell,
         }
     }
 }
 
+#[derive(Default)]
 pub struct StoredResult {
+    pub statement: String,
+    pub columns: Vec<Column>,
     rows: Vec<Row>,
     size: usize,
+    /// How many characters of a cell the client wants to see.
+    show_cell: Option<usize>,
 }
 
 impl StoredResult {
@@ -102,26 +111,52 @@ impl StoredResult {
     pub fn page(&self, offset: usize, limit: usize) -> Page<'_> {
         let rest = self.rows.get(offset..).unwrap_or_default();
         let mut size = 0;
-        let mut count = 0;
+        let mut rows = Vec::new();
         for row in rest.iter().take(limit) {
-            let larger = size + memory(row);
-            if count > 0 && larger > MAX_PAGE {
+            let row = self.shown(row);
+            let larger = size + memory(&row);
+            if !rows.is_empty() && larger > MAX_PAGE {
                 break;
             }
             size = larger;
-            count += 1;
+            rows.push(row);
         }
-        Page {
-            rows: &rest[..count],
-            size,
+        Page { rows, size }
+    }
+
+    pub fn rows(&self, offset: usize, limit: usize) -> &[Row] {
+        let rest = self.rows.get(offset..).unwrap_or_default();
+        &rest[..limit.min(rest.len())]
+    }
+
+    fn shown<'a>(&self, row: &'a Row) -> Cow<'a, Row> {
+        let Some(limit) = self.show_cell else {
+            return Cow::Borrowed(row);
+        };
+        // A text can't have more characters than bytes.
+        let is_long = |cell: &Cell| cell.as_str().is_some_and(|text| text.len() > limit);
+        if !row.iter().any(is_long) {
+            return Cow::Borrowed(row);
         }
+        let short = |cell: &Cell| match cell {
+            Cell::Null => Cell::Null,
+            Cell::Text(text) => Cell::text(text, limit),
+            Cell::Cut { start, length } => match Cell::text(start, limit) {
+                Cell::Text(start) | Cell::Cut { start, .. } => Cell::Cut {
+                    start,
+                    length: *length,
+                },
+                Cell::Null => Cell::Null,
+            },
+        };
+        Cow::Owned(row.iter().map(short).collect())
     }
 }
 
 /// Rows for one answer. Serializes like `RowsResult`.
 #[derive(Serialize)]
 pub struct Page<'a> {
-    pub rows: &'a [Row],
+    pub rows: Vec<Cow<'a, Row>>,
     /// Roughly, in bytes.
     #[serde(skip)]
     pub size: usize,
@@ -208,7 +243,10 @@ mod tests {
 
     #[test]
     fn a_page_has_few_large_rows_but_always_one() {
-        let result = |rows| StoredResult { rows, size: 0 };
+        let result = |rows| StoredResult {
+            rows,
+            ..StoredResult::default()
+        };
         assert_eq!(result(rows(10, 3 << 20)).page(0, 10).rows.len(), 2);
         assert_eq!(result(rows(2, 9 << 20)).page(1, 10).rows.len(), 1);
         assert_eq!(result(rows(10, 1)).page(8, 10).rows.len(), 2);
@@ -217,11 +255,42 @@ mod tests {
     }
 
     #[test]
+    fn a_page_shows_the_beginning_of_long_values_and_their_real_length() {
+        let cut = Cell::Cut {
+            start: "äöüß".to_owned(),
+            length: 900,
+        };
+        let row = vec![Cell::Null, Cell::text("äöü", 9), Cell::text("ab", 9), cut];
+        let mut result = StoredResult {
+            rows: vec![row.clone()],
+            show_cell: Some(2),
+            ..StoredResult::default()
+        };
+        let short = |start: &str, length| Cell::Cut {
+            start: start.to_owned(),
+            length,
+        };
+        let expected = vec![
+            Cell::Null,
+            short("äö", 3),
+            Cell::text("ab", 9),
+            short("äö", 900),
+        ];
+        assert_eq!(*result.page(0, 1).rows[0], expected);
+        assert_eq!(result.rows(0, 1)[0], row);
+        result.show_cell = None;
+        assert_eq!(*result.page(0, 1).rows[0], row);
+    }
+
+    #[test]
     fn the_oldest_results_make_room() {
         let mut results = Results::default();
         let add = |results: &mut Results, id, size| {
-            let rows = Vec::new();
-            results.add(id, Arc::new(StoredResult { rows, size }));
+            let result = StoredResult {
+                size,
+                ..StoredResult::default()
+            };
+            results.add(id, Arc::new(result));
         };
         for id in 0..25 {
             add(&mut results, id, 1);

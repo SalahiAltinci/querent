@@ -1,5 +1,6 @@
 #!/bin/sh
-# Everything that must pass before a commit. The live tests need scripts/test-db.sh up.
+# Everything that must pass before a commit. The live tests need scripts/test-db.sh up, and those of
+# the plugin need Neovim.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -7,4 +8,6 @@ cd "$(dirname "$0")/.."
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- --deny warnings
 cargo test --workspace --locked --quiet -- --include-ignored
+# Uses the program that the tests have just built.
+nvim --clean --headless -l tests/plugin/run.lua
 echo "All checks passed."

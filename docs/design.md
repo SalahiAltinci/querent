@@ -33,7 +33,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
-| `nvim` | | The Neovim plugin. |
+| `lua`, `plugin`, `doc` | | The Neovim plugin, see below. Its tests are in `tests/plugin`. |
 
 `core` depends on no other crate here. `vault`, `sql` and `tls` depend only on `core`, drivers on `core` and `tls`. `mcp` depends on `core` and `protocol`, never on `engine`.
 
@@ -182,30 +182,41 @@ Why everybody behind a relay is an agent, for good: the engine sees `ssh` at the
 
 JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
 
-A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle", and `sshAuthSock` is the socket of its ssh-agent, see "SSH tunnels"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle", and `sshAuthSock` is the socket of its ssh-agent, see "SSH tunnels"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "...", "requests": 1}`. `requests` grows with every new request or field, so a client can tell an engine that is too old from its version alone; raise it with each change of this table; a test in `crates/protocol` reminds of it. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
 
 Requests, all with camelCase fields:
 
 | Method | Parameters | Result |
 |---|---|---|
-| `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
+| `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `requests` as above, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
 | `querent/unlock` | `passphrase` | |
-| `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
-| `querent/open` | `connection` | `session` |
+| `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, `via` for the SSH server on the way (not for agents), or the `problem` with its file |
+| `querent/open` | `connection` | `session`, and the `version` of the connection file: a text that changes when somebody edits it |
 | `querent/testAgentLogin` | `connection` | `exists`: whether agents have a login of their own. If so, it has worked. Only for the user. |
 | `querent/sshLogin` | `connection` | `server`, and `command` with `login`, `program`, `arguments`, `environment` and `folder`: what to run in a terminal to sign in at the SSH server. `command` is null when the tunnel is open already. Only for the user, on the machine of the engine. |
 | `querent/sshLoginDone` | `login` | The command has ended well, and the engine takes over. Only for the user. |
 | `querent/close` | `session` | |
-| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `confirmed?` | see below |
+| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?`, `connection?`, `version?` | see below |
+| `querent/endTransaction` | `session`, `how` (`commit` or `rollback`) | As `querent/run`. The engine sends the statement that the database has for it: Redis knows `exec` and `discard`. |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
+| `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
+| `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. `insert` needs a `table`, see below. At most 16 MB, more is an error. |
 | `querent/release` | `result` | |
 | `querent/catalog` | `connection`, `refresh?` | the catalog |
+| `querent/outline` | `connection`, `refresh?`, `schema?` | The catalog with only the names of tables and views, for a tree. Without `schema`, the database's own schemas come empty. |
+| `querent/relation` | `connection`, `schema`, `name` | `relation` as in the catalog, and `select`: a statement that reads all of it |
 | `querent/definition` | `connection`, `object` | `sql` |
+| `querent/readKey` | `key`, `type` | `text`: the Redis command that reads this key |
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/statementAt` | `uri`, `position` | `range`, `text` and `class` (`read`, `write`, `schema`, `transaction` or `unknown`) of the statement at a position in a buffer, or null |
+| `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where` or there is a `truncate`, with `mayCommit` when it could commit the open transaction or a part of it, and with `step` (`begin`, `commit` or `rollback`) when it does that to the transaction; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
 | `querent/shutdown` | | |
 
-`querent/run` returns `result`, `columns`, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
+`querent/run` returns `result`, `columns`, `table` when each row is a row of one table or a part of it, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
+
+PostgreSQL tells for a column which table it is from, but not which use of it: in `emp a join emp b`, `a.id` and `b.name` look like one row. So `table` is only there when all columns are from one table, none of them twice, and the statement names that table once. Whatever changes rows or follows a key has to look at it.
+
+With `connection` and `version`, `querent/run` runs the statement only if the session belongs to this connection, was opened with this version of its file, and the file still has it. Otherwise the error is `-32006` and nothing has run. An editor sends both with every statement, see "Neovim plugin".
 
 A message has at most 64 MB. A client may have 1,000 requests without an answer, or 128 MB of them, and gets `-32600` for more. The engine prepares at most about 64 MB of answers that a client hasn't read, and waits with the others, also with the next statement of the session. It goes on reading all the while, so that `$/cancelRequest` works. A client that lets even the refusals pile up loses its connection.
 
@@ -215,9 +226,9 @@ Requests of one client run side by side, so completion works while a statement r
 
 While the SSH key is locked, requests that need a connection file fail with `-32002`. `querent unlock` asks for the passphrase in the terminal and sends `querent/unlock`, the only message that ever carries a secret. Other terminal commands do the same and then try again. The plugin opens `querent unlock` in a small terminal window, because a passphrase typed into Neovim itself could end up in the log of its language server client. Agents can't unlock; their tools say that the user has to.
 
-Error codes, next to the standard ones: `-32001` database error, with the `core` error as data. For `querent/run`, the data also has `transaction`, and `notices` if there were any. `-32002` locked. `-32003` refused by a rule. `-32004` needs confirmation. `-32005` no such connection, session or result, also for a session that has lost its connection. `-32800` cancelled.
+Error codes, next to the standard ones: `-32001` database error, with the `core` error as data. For `querent/run`, the data also has `transaction`, and `notices` if there were any. `-32002` locked. `-32003` refused by a rule. `-32004` needs confirmation. `-32005` no such connection, session or result, also for a session that has lost its connection. `-32006` the session isn't the one that the client means, see above. `-32800` cancelled.
 
-A cell is `null`, a string, or `{"cut": "first part", "length": 123456}` when it was longer than the cell limit (`maxCell`, default 10,000 characters). `length` counts characters too.
+A cell is `null`, a string, or `{"cut": "first part", "length": 123456}` when it was longer than the cell limit (`maxCell`, default 10,000 characters). `length` counts characters too. With `showCell`, all answers with rows are cut at that length, but the engine keeps the values up to `maxCell` for `querent/cell` and `querent/export`. So an editor can keep whole values without reading megabytes for a table on its screen.
 
 ## Drivers
 
@@ -490,7 +501,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 
 **What an agent can do**
 
-- Agents can only read. Approving writes comes with the Neovim plugin.
+- Agents can only read. Approving writes comes with task 6b.
 - On a production database they may only run what `querent-sql` classifies as `Read`. Everything else gets `-32003`, and `confirmed` changes nothing. Their transactions are rolled back anyway, but a rollback doesn't undo everything, see "PostgreSQL".
 - They may send only the requests that these tools need. Everything else is refused, and notifications of the language server are ignored.
 - Right before every statement and with every `querent/rows` the engine reads the profile again. If it has changed in any way, the session of the agent ends. So the user can take away a permission at once.
@@ -586,9 +597,77 @@ The tool `explain` and `querent explain <connection> <statement>` ask each datab
 - On a production database `querent explain` asks before a plan that could call a function, as the engine does for every statement that may write, and says `--yes` without a terminal. The engine takes every plan of Oracle for a write; `querent explain` doesn't ask for one of a query in a read-only session.
 - `--analyze` runs the statement, and what it changes stays. It asks first when the statement may write or the database is a production one, or takes `--yes`. An agent can't use it. MySQL only measures queries and changes of several tables; it says so for others, which it then doesn't run.
 
+## Neovim plugin
+
+The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because that is where every plugin manager looks. Installing is one line, and nothing has to be set up. It has no dependencies and supports Neovim from 0.12, but is only tested with 0.13.
+
+**The program.** The option `program`, then `querent` on the `PATH`, then `target/release/querent` in the folder of the plugin, which `:Querent build` makes. If there is none, the message says so.
+
+**Windows**
+
+- The list of connections is at the left, results are below the SQL, one window each per tab page. Everything else is a floating window that goes away. Querent never touches `tabline`, `statusline` of the user's windows, or any split that it hasn't made.
+- `:Querent` is the only command, with subcommands. Keys exist only in Querent's own windows, where they win, and in SQL buffers with a connection, where a mapping of the user wins, also a global one. Other files have neither keys nor a bar.
+- Colors come from the color scheme. `colors.lua` measures the contrast on each background and makes a color lighter or darker that couldn't be read. The exception is the red of a production database: many schemes have a pale color for errors, and nobody should overlook this one.
+- Passphrases, passwords and everything about connection files go through `querent` in a small terminal window, never through functions of Neovim.
+
+**SQL buffers**
+
+- The bar of the window (`winbar`) shows the connection first and always whole, then what the session is doing, then all SQL buffers with a connection as tabs, in the order in which they got one. When they don't fit, the current one stays and its neighbors come next. A tab with an open transaction has a `Tx`, also when it is one of those that don't fit.
+- An SQL file without a connection has a bar that says so and the one key that chooses one, unless the user has turned the hints off or has a bar of their own.
+- Each buffer has a session of its own, so `begin`, temporary tables and `set` last. First rows from the list of connections use another session, because the one of the buffer can have a transaction open.
+- `stdpath('state')/querent/files.json` remembers the connection of each file by its path. The file itself never changes.
+- A console is an ordinary file, `stdpath('data')/querent/consoles/<connection>.sql`, that saves itself. Only the user can read it, because a statement can hold a password. It stays when the connection is deleted.
+- A lost session is opened again without a word only for a statement that certainly reads, outside of a transaction. The result says so.
+- `:Querent commit` and `rollback` go through `querent/endTransaction`, because not every database knows these words.
+- What the plugin says about data is certain, or it says that nobody knows. A wrong "nobody knows" costs a look, a wrong "undone" makes somebody do everything twice, and a wrong "kept" loses data. `session.lua` decides it in one place:
+  - An open or failed transaction that has ended without a `commit` or `rollback` of the user is lost: with the connection, with the engine, or by an error after which the session is idle, such as a deadlock in MySQL, `insert or rollback` in SQLite, or a statement that the engine cancels because it ends. The bar says so, and the next write asks first.
+  - It counts as undone only if nothing was on its way, and nothing had run in it, that could commit. The engine says that with `mayCommit` for each statement, by a list of what certainly can't: what only reads, `insert`, `update`, `delete`, `merge` and `rollback`. MySQL commits before `create table`, `truncate`, `lock tables` and a second `begin`, and a procedure can do anything. The list is the same for all databases but Redis, where everything else waits for `exec`.
+  - If such a statement was answered and the transaction is still open, its `commit` and `rollback` are only called that, because "kept" or "undone" may not be true for all of it. `rollback to a` is one of them too.
+  - A write whose connection or engine ends before the answer has neither failed nor worked.
+  - Redis answers `exec` with null when a watched key has changed, and with one answer per command, of which some can be errors. The driver makes an error of the first and a warning of the second. After a warning of any database, a `commit` isn't said to have kept everything, and Neovim stays open to show it.
+
+**What runs is what the screen says**
+
+Between a key and its effect there is always a wait: for the engine, the network, or an answer of the user. Meanwhile a file can change, get another connection, or lose its session. So everything that runs is an order, which `session.lua` describes:
+
+- It takes the text of the buffer and its session at the moment of the key, before anything can wait. The engine finds the statements in this text (`querent/statements`), never in the copy that the language server has.
+- A session belongs to one connection for good. A buffer that gets another connection gets another session, and the old one is closed. After each wait the order asks whether its session is closed or somebody has cancelled. Then it ends and says how much of it hasn't run.
+- With each statement goes the name and the version of the connection, and the engine refuses it when the session isn't the one that is meant. When somebody has edited the connection, a new session takes the place of the old one before the next statement. With an open transaction the user decides first.
+- More rows of a result come only from the same version of the same connection.
+- The list for choosing a connection opens in the same moment as the key, also when its content isn't there yet, because what somebody types on would otherwise go into the file. Enter looks at what is typed, not at what was drawn last.
+
+**Questions.** `run.lua` asks before statements that may write on a production database, and on every connection before an `update` or `delete` without a `where`. The engine refuses the former without `confirmed`. Enter, Esc, `n`, `q` and closing the window mean no. A key counts only when none came in the 300 ms before it, so typing on answers nothing.
+
+`client.lua` wraps the connection of Neovim's language server client, and everything goes through this wrapper: the plugin, `vim.lsp.get_clients()`, and its `rpc`. It takes `confirmed` out of each `querent/run` that doesn't come from `run.lua`, which gets the only function that can mark one when it is loaded. So no Lua function that a remote expression could call agrees to anything. The mark holds the session, the connection, its version and the text, is compared with what is sent, and is gone once used: whoever keeps the table of parameters and changes the text in it gets a refusal. What remains for a program that controls the user's Neovim: it can press keys, replace functions of the modules, such as the one that asks, take functions apart with `debug`, load the modules a second time, or start `querent` itself. See "Where this ends".
+
+**Secrets.** Whatever is typed into a terminal window would be recorded with a macro, and Neovim writes registers into its shada file. So a recording ends before such a window opens and its register gets back what it had before, none can begin inside, and a macro that runs can't open one. Esc and the arrows go to the program, also when the user has mapped them in terminals; Esc closes the window only after the program has ended. While the key is locked nobody can read which connections are production databases, so `stdpath('state')/querent/connections.json` remembers their rules from the last time.
+
+**SSH servers.** An error of the kind `tunnel` whose hint names `querent connection login` makes the plugin offer that command in a terminal window. Then it tries again. Several requests can fail for the same reason at the same time: a request that was sent before the last answer of the user takes that answer and tries again, without a question of its own. The same goes for unlocking the key. After a login the engine forgets the failures that it remembers, because any connection may lead through that server. Errors about the way to a database mark nothing in the SQL.
+
+`:quit` in a file closes its tab when there are others. Nothing can keep Neovim from closing the window, so `leave.lua` opens another one in the same place just before.
+
+**Leaving** Neovim, closing a tab and changing the connection ask what becomes of an open transaction. Nothing can stop Neovim from leaving but a buffer with changes, so `leave.lua` makes one for a moment in `ExitPre`. `:qa!` leaves at once. `:bdelete` can't be stopped either, so the session outlives the buffer until the file is opened again; for one without a name the question comes at once.
+
+**Results**
+
+- Each run is a tab with a buffer of its own. The same text on the same connection takes the place of its last tab. A tab keeps its connection, the version of it, its statement, the source of each column and the `table` of the engine: whatever sorts, filters, follows or changes values has to begin with these. A session holds the last 10 and up to 9 that the user keeps, one less than the engine does. A run without rows gives its tab to the next. A closed tab is released in the engine.
+- A buffer has a line for each row from the start, so scrolling and jumping work as everywhere, but only the lines around the visible ones have text. Results of up to 5,000 rows are read completely in the background, so that `/` finds everything; in larger ones it finds only what has been on the screen. Rows come in chunks of 200, and at most 100 chunks stay.
+- The names of the columns are the second line of the buffer. When it scrolls away, a small window shows it in the same place.
+- The words of a database have a margin, as on the command line, so that nobody takes them for Querent's.
+- Values are cut at 300 characters in the table and at 40 columns on the screen. The engine has them in full for `querent/cell` and `querent/export`.
+
+**Messages.** A message that doesn't fit into the last line would make Neovim wait for Enter. Such a message gets a small window above that line, which leaves with a key after three seconds, or when something new begins. When a plugin has replaced `vim.notify`, all messages go there.
+
+**Keys of Redis.** A `scan` answers with two columns, `key` and `type`. Enter on a key asks `querent/readKey` for the command that reads this type, and runs it in the session of the file, where one sees and can change it.
+
+**Completion** is Neovim's own, with two differences: it also asks after a space, and the first entry is chosen from the start where only something that exists can stand. The engine decides that and says it with `preselect` on the first entry. It chooses none where no word has begun, except for the condition behind `on`, and none where somebody can write a name of their own: behind a table, behind an expression in `select`, and after `as`. There Enter ends the line, however many letters are typed, and Tab takes the first entry. Because one letter can decide it, the engine calls such a list incomplete and Neovim asks again with the next letter. The list moves to the left where it would be cut. Neovim shows whichever answer comes last, so `client.lua` lets only the answer to the last question through, and only while the text still fits. When there is no list because the engine is still reading the catalog, it asks again. Next to nvim-cmp, blink.cmp, mini.completion or coq_nvim it stays off.
+
+**Modules.** `client.lua` is the only one that talks to the engine, `buffers.lua` knows which buffer has which connection, `run.lua` runs, `results.lua` shows. What waits for an answer is written as a coroutine, see `async.lua`, and nothing blocks. Modules tell each other about changes with `events.lua`.
+
 ## Testing
 
 - The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker. An engine that runs with `QUERENT_DEMO=1` has the connection `demo`. With `QUERENT_DEMO=test` it also has `test-postgres`, and later one for each of the other test databases.
+- The tests of the plugin run in Neovim itself. Its files run side by side, each with an engine and a database of its own. Each test starts another Neovim in a terminal, presses keys and reads the screen, with the program that trusts its callers and a clipboard of its own.
 - An SSH server runs in Docker at 127.0.0.1:22229. Behind it, `localhost:5432` is the PostgreSQL below. Its user `querent` gets in with any key, `typed` with the password `querent`, and `closed` may not forward ports. Tests give `ssh` only files of their own, and one of them checks with `ssh -G` that nothing of the user's is left.
 - Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, MariaDB 33079, Redis 63799, Oracle 15219. The user, password and database are all `querent`. `scripts/check.sh` doesn't need MariaDB; the tests of `querent-mysql` run against it with `QUERENT_TEST_MYSQL_PORT=33079`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.
 - `scripts/test-oracle.sh` runs all tests of `querent-oracle` in the virtual machine, also those that `scripts/check.sh` leaves out. It starts a server that listens for urgent bytes, which the usual one doesn't.

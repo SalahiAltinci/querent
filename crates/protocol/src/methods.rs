@@ -3,9 +3,9 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
-    TransactionState,
-    catalog::{Catalog, ObjectPath},
+    Access, AgentAccess, Cell, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
+    TransactionEnd, TransactionState, TransactionStep,
+    catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -38,13 +38,29 @@ methods! {
     Open = "querent/open", OpenParams => OpenResult;
     Close = "querent/close", CloseParams => Empty;
     Run = "querent/run", RunParams => RunResult;
+    /// Ends the open transaction with whatever statement the database has for that. Choosing it is
+    /// the user's agreement, so it needs no other.
+    EndTransaction = "querent/endTransaction", EndTransactionParams => RunResult;
     Rows = "querent/rows", RowsParams => RowsResult;
+    /// One whole value, for a client that asked for short ones with `show_cell`.
+    GetCell = "querent/cell", CellParams => CellResult;
+    /// Rows as a text that other programs understand.
+    Export = "querent/export", ExportParams => ExportResult;
     Release = "querent/release", ReleaseParams => Empty;
     GetCatalog = "querent/catalog", CatalogParams => Catalog;
+    /// The catalog with only the names of its objects, for a tree that shows them. What each
+    /// relation has inside comes with `querent/relation`.
+    Outline = "querent/outline", OutlineParams => Catalog;
+    GetRelation = "querent/relation", RelationParams => RelationResult;
     Definition = "querent/definition", DefinitionParams => DefinitionResult;
+    /// The Redis command that reads the value of a key.
+    ReadKey = "querent/readKey", ReadKeyParams => ReadKeyResult;
     Attach = "querent/attach", AttachParams => Empty;
     /// `None` when there is no statement at the position.
     StatementAt = "querent/statementAt", StatementAtParams => Option<StatementAtResult>;
+    /// The statements of a text, or the one at a position, and the connection as it is now. What
+    /// comes back goes into `querent/run`, so that nothing else can run than what the user saw.
+    Statements = "querent/statements", StatementsParams => StatementsResult;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
@@ -106,6 +122,9 @@ pub struct StatusResult {
     /// Why the client that asks counts as an agent, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// [`REQUESTS`](crate::REQUESTS) of the engine. 0 for one that is too old to say it.
+    #[serde(default)]
+    pub requests: u32,
     /// What a person should know about this engine, for example that it lives in a sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -135,6 +154,10 @@ pub struct ConnectionInfo {
     /// Agents sign in as somebody else than the user.
     #[serde(default)]
     pub agent_login: bool,
+    /// The SSH server on the way to the database, as the connection names it. Agents don't learn
+    /// it, as they don't learn the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     /// Why the file can't be read, unless the key is just locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -160,6 +183,29 @@ pub struct OpenParams {
 #[serde(rename_all = "camelCase")]
 pub struct OpenResult {
     pub session: u64,
+    /// Changes when somebody edits the connection. See [`RunParams::version`].
+    #[serde(default)]
+    pub version: ProfileVersion,
+}
+
+/// Which state of a connection file something belongs to. Only good for comparing, and only until
+/// the engine ends. A hash that says nothing about what is in the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct ProfileVersion(pub u64);
+
+/// As a text, because a number of this size loses its last digits in Lua and JavaScript.
+impl From<ProfileVersion> for String {
+    fn from(version: ProfileVersion) -> Self {
+        format!("{:016x}", version.0)
+    }
+}
+
+/// Anything else than a version of the engine is one that no connection has.
+impl From<String> for ProfileVersion {
+    fn from(text: String) -> Self {
+        Self(u64::from_str_radix(&text, 16).unwrap_or_default())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,9 +262,21 @@ pub struct RunParams {
     /// How many characters of a cell the engine keeps at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cell: Option<usize>,
+    /// How many characters of a cell go into an answer, here and in `querent/rows`. The rest
+    /// stays in the engine, for `querent/cell` and `querent/export`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_cell: Option<usize>,
     /// The user has agreed to this statement on a production database.
     #[serde(default)]
     pub confirmed: bool,
+    /// The connection that the user believes to use. If the session has another one, nothing runs
+    /// and the error is `code::OUTDATED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// The version of that connection. Nothing runs if the session has another one, or if the file
+    /// has changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<ProfileVersion>,
 }
 
 impl RunParams {
@@ -228,7 +286,10 @@ impl RunParams {
             sql: sql.into(),
             max_rows: None,
             max_cell: None,
+            show_cell: None,
             confirmed: false,
+            connection: None,
+            version: None,
         }
     }
 }
@@ -244,6 +305,10 @@ pub struct RunResult {
     /// The first rows, at most 200, and fewer when they are large, even none. Get the others
     /// with `querent/rows`.
     pub rows: Vec<Row>,
+    /// The table of which each row is one row, or a part of it. `None` if there are other columns
+    /// too, or if the statement uses the table more than once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableName>,
     /// How many rows the engine keeps.
     pub row_count: usize,
     /// The statement had more rows than the engine keeps.
@@ -252,6 +317,34 @@ pub struct RunResult {
     pub elapsed_ms: u64,
     pub notices: Vec<Notice>,
     pub transaction: TransactionState,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndTransactionParams {
+    pub session: u64,
+    pub how: TransactionEnd,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadKeyParams {
+    pub key: String,
+    /// As `scan` shows it: `string`, `hash` and so on.
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadKeyResult {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableName {
+    pub schema: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -271,6 +364,57 @@ pub struct RowsResult {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CellParams {
+    pub result: u64,
+    /// Both count from 0.
+    pub row: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CellResult {
+    /// Still cut when it was longer than `max_cell` of the statement.
+    pub value: Cell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportFormat {
+    /// NULL is nothing at all, and an empty text is `""`.
+    Csv,
+    /// An array with an object for each row.
+    Json,
+    /// One `insert` for each row.
+    Insert,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportParams {
+    pub result: u64,
+    pub format: ExportFormat,
+    #[serde(default)]
+    pub offset: usize,
+    /// Missing means up to the last row that the engine keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Leaves out the line with the names of the columns in CSV.
+    #[serde(default)]
+    pub without_header: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub text: String,
+    pub rows: usize,
+    /// How many values in the text lack their end, because they were longer than `max_cell`.
+    pub cut: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReleaseParams {
     pub result: u64,
 }
@@ -282,6 +426,35 @@ pub struct CatalogParams {
     /// Ask the database again instead of using what the engine remembers.
     #[serde(default)]
     pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineParams {
+    pub connection: String,
+    /// Ask the database again instead of using what the engine remembers.
+    #[serde(default)]
+    pub refresh: bool,
+    /// Only this schema. Without it, the schemas that belong to the database itself come without
+    /// their objects, which can be thousands that nobody looks at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationParams {
+    pub connection: String,
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationResult {
+    pub relation: Relation,
+    /// A statement that reads all of it.
+    pub select: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,7 +479,7 @@ pub struct AttachParams {
 
 /// As in the Language Server Protocol: both count from 0, and the units of `character` depend on
 /// the position encoding agreed on in `initialize`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub line: u32,
     pub character: u32,
@@ -325,6 +498,29 @@ pub struct StatementAtParams {
     pub position: Position,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementsParams {
+    pub connection: String,
+    pub text: String,
+    /// Only the statement at this position, found as in `querent/statementAt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Position>,
+    /// Only the text in here, as if there was nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<Range>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementsResult {
+    /// In their order. Empty when there is none.
+    pub statements: Vec<StatementAtResult>,
+    /// As the connection file is at this moment.
+    pub rules: ConnectionRules,
+    pub version: ProfileVersion,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatementAtResult {
@@ -332,6 +528,16 @@ pub struct StatementAtResult {
     /// What to send to `querent/run`: without the semicolon and the comments around it.
     pub text: String,
     pub class: StatementClass,
+    /// It has a `truncate`, or an `update` or `delete` without a `where`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_row: bool,
+    /// It could commit the open transaction or a part of it. When nobody hears how it has ended,
+    /// nobody knows whether the changes before it are kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_commit: bool,
+    /// What it does to the transaction as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<TransactionStep>,
 }
 
 #[cfg(test)]
@@ -348,5 +554,28 @@ mod tests {
             serde_json::to_string(&params).unwrap(),
             r#"{"passphrase":"hunter2"}"#
         );
+    }
+
+    /// The types that these are made of live in `core`, and a change there isn't noticed.
+    #[test]
+    fn a_change_of_the_requests_raises_their_number() {
+        let source = include_str!("methods.rs");
+        let (requests, _) = source.split_once("#[cfg(test)]").unwrap();
+        let lines = requests.lines().map(str::trim);
+        let lines = lines.filter(|line| !line.is_empty() && !line.starts_with("//"));
+        let hash = lines
+            .flat_map(str::bytes)
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        assert_eq!(
+            (crate::REQUESTS, format!("{hash:016x}").as_str()),
+            (2, "92eef87dcb9c9674"),
+            "the requests or their fields have changed. If `main` had the ones from before, raise \
+             REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
+             pair on the left into this test"
+        );
+        let plugin = include_str!("../../../lua/querent/client.lua");
+        assert!(plugin.contains(&format!("M.REQUESTS = {}\n", crate::REQUESTS)));
     }
 }
