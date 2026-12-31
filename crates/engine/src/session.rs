@@ -389,7 +389,9 @@ async fn run(
     let mut running = database.run(sql, limits, sender);
     let ended = loop {
         tokio::select! {
-            result = &mut running => break Ended::Normally(result),
+            result = &mut running => {
+                break Ended::Normally(result.map_err(Error::while_connected));
+            }
             Some(output) = receiver.recv() => {
                 collector.add(output);
                 if collector.full {
@@ -457,9 +459,10 @@ mod tests {
 
     use super::*;
 
-    /// Reacts only to the request to cancel with this number.
+    /// Reacts only to the request to cancel with this number, with an error of this kind.
     struct Stubborn {
         reacts_to: usize,
+        kind: ErrorKind,
         requests: Arc<Requests>,
     }
 
@@ -485,7 +488,7 @@ mod tests {
             while self.requests.0.load(Ordering::SeqCst) < self.reacts_to {
                 sleep(Duration::from_millis(10)).await;
             }
-            Err(Error::new(ErrorKind::Cancelled, "cancelled"))
+            Err(Error::new(self.kind, "stopped"))
         }
 
         fn canceler(&self) -> Arc<dyn Cancel> {
@@ -511,10 +514,11 @@ mod tests {
         async fn close(self: Box<Self>) {}
     }
 
-    async fn cancel_at_once(reacts_to: usize) -> (Ended, usize) {
+    async fn cancel_at_once(reacts_to: usize, kind: ErrorKind) -> (Ended, usize) {
         let requests = Arc::<Requests>::default();
         let mut database = Stubborn {
             reacts_to,
+            kind,
             requests: Arc::clone(&requests),
         };
         let cancel = CancellationToken::new();
@@ -527,9 +531,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_to_cancel_that_comes_too_early_is_repeated() {
-        let (ended, requests) = cancel_at_once(3).await;
+        let (ended, requests) = cancel_at_once(3, ErrorKind::Cancelled).await;
         assert!(matches!(ended, Ended::Normally(Err(_))));
         assert_eq!(requests, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_cannot_fail_as_if_there_were_no_connection() {
+        for (from_driver, expected) in [
+            (ErrorKind::Unreachable, ErrorKind::Statement),
+            (ErrorKind::Authentication, ErrorKind::Statement),
+            (ErrorKind::Tls, ErrorKind::Statement),
+            (ErrorKind::NoDatabase, ErrorKind::Statement),
+            (ErrorKind::Lost, ErrorKind::Lost),
+        ] {
+            let (ended, _) = cancel_at_once(1, from_driver).await;
+            let Ended::Normally(Err(error)) = ended else {
+                panic!("{from_driver:?} got lost");
+            };
+            assert_eq!(error.kind, expected);
+        }
     }
 
     #[test]
@@ -561,7 +582,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_statement_that_cannot_be_cancelled_is_given_up() {
         let started = Instant::now();
-        let (ended, _) = cancel_at_once(usize::MAX).await;
+        let (ended, _) = cancel_at_once(usize::MAX, ErrorKind::Cancelled).await;
         assert!(matches!(ended, Ended::GivenUp));
         assert!(started.elapsed() < CANCEL_PATIENCE * 2);
     }
