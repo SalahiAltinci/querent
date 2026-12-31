@@ -43,7 +43,32 @@ pub fn profile() -> Profile {
 }
 
 pub async fn connect(profile: &Profile, purpose: Purpose) -> Box<dyn Session> {
-    OracleDriver.connect(profile, purpose).await.unwrap()
+    try_to_connect(profile, purpose).await.unwrap()
+}
+
+/// The server is small, and the tests of several worktrees can use up its sessions for a moment.
+async fn try_to_connect(profile: &Profile, purpose: Purpose) -> Result<Box<dyn Session>, Error> {
+    const FULL: [&str; 7] = [
+        "ORA-00018",
+        "ORA-00020",
+        "ORA-12516",
+        "ORA-12518",
+        "ORA-12519",
+        "ORA-12520",
+        "ORA-12528",
+    ];
+    let mut attempts = 0;
+    loop {
+        match OracleDriver.connect(profile, purpose).await {
+            Err(error)
+                if attempts < 100 && FULL.contains(&error.code.as_deref().unwrap_or_default()) =>
+            {
+                attempts += 1;
+                sleep(Duration::from_millis(300)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Signs in as the administrator.
@@ -143,7 +168,7 @@ pub async fn with_agent(test: impl AsyncFnOnce(&mut dyn Session)) {
 
 /// Why there is no connection.
 pub async fn refusal(profile: &Profile, purpose: Purpose) -> Error {
-    match OracleDriver.connect(profile, purpose).await {
+    match try_to_connect(profile, purpose).await {
         Ok(_) => panic!("the connection was accepted"),
         Err(error) => {
             let said = format!("{error:?} {profile:?}");

@@ -4,7 +4,15 @@
 
 mod common;
 
-use std::{path::PathBuf, process::Command, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use common::{
     admin, agent_as, as_user, connect, fail, port, profile, refusal, run, value, with_user,
@@ -429,4 +437,71 @@ async fn a_session_that_somebody_ends_is_lost() {
         assert!(session.is_lost());
     })
     .await;
+}
+
+/// Claims that the server listens for urgent bytes. To clients that then send one, it doesn't
+/// answer any more, as the port forwarding of Docker, or hangs up. Counts these clients.
+async fn swallower(hangs_up: Arc<AtomicBool>) -> (u16, Arc<AtomicUsize>) {
+    /// Where the first half of the options is in the packet that lets the client in.
+    const OPTIONS: usize = 10;
+    /// The last byte of the flags of the newest versions.
+    const FLAGS: usize = 44;
+    const URGENT: u8 = 0x04;
+    const TEST_IT: u8 = 0x01;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own_port = listener.local_addr().unwrap().port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (hangs_up, counter) = (Arc::clone(&hangs_up), Arc::clone(&counter));
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(("127.0.0.1", port())).await.unwrap();
+                let mut packet = vec![0; 4096];
+                let size = client.read(&mut packet).await.unwrap();
+                server.write_all(&packet[..size]).await.unwrap();
+                // After the head of the packet come two versions and the options.
+                if packet[12] & URGENT != 0 {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let size = server.read(&mut packet).await.unwrap();
+                    packet[OPTIONS] |= URGENT;
+                    packet[FLAGS] |= TEST_IT;
+                    client.write_all(&packet[..size]).await.unwrap();
+                    if !hangs_up.load(Ordering::SeqCst) {
+                        while let Ok(1..) = client.read(&mut packet).await {}
+                    }
+                    return;
+                }
+                let _ = copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (own_port, count)
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn where_urgent_bytes_are_swallowed_the_connection_does_without_them() {
+    let hangs_up = Arc::new(AtomicBool::new(true));
+    let (port, count) = swallower(Arc::clone(&hangs_up)).await;
+    let profile = Profile {
+        port: Some(port),
+        ..profile()
+    };
+    // Any other failure says nothing about them, so the next attempt tries them again.
+    for tries in 1..3 {
+        let error = refusal(&profile, Purpose::User).await;
+        assert_eq!(error.kind, ErrorKind::Unreachable);
+        assert_eq!(count.load(Ordering::SeqCst), tries);
+    }
+    hangs_up.store(false, Ordering::SeqCst);
+    for quickly in [false, true] {
+        let started = Instant::now();
+        let mut session = connect(&profile, Purpose::User).await;
+        assert_eq!(started.elapsed() < Duration::from_secs(1), quickly);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        let (_, ran) = run(&mut *session, "select 1 from dual").await;
+        assert!(ran.notices[0].message.contains("can't be cancelled"));
+        session.close().await;
+    }
 }

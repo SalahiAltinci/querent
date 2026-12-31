@@ -5,9 +5,11 @@
 //! the first byte or none at all, so nobody can ask for it.
 
 use std::{
-    collections::BTreeSet,
-    net::SocketAddr,
-    os::fd::AsFd,
+    collections::BTreeMap,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
     sync::{Mutex, PoisonError},
     time::Duration,
 };
@@ -17,8 +19,8 @@ use querent_core::{DatabaseKind, Error, ErrorKind, Notice, Profile, Purpose, Tls
 use querent_tls as tls;
 use rustls::pki_types::ServerName;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::{TcpSocket, TcpStream, lookup_host},
+    io::AsyncWriteExt,
+    net::{TcpSocket, TcpStream, UnixStream, lookup_host},
     time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -39,9 +41,50 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long an urgent byte may take before it counts as swallowed.
 const URGENT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Where urgent bytes don't arrive. Port forwarding, for example by Docker, can stop at one
-/// forever.
-static NO_URGENT: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
+/// How long to believe that.
+const URGENT_MEMORY: Duration = Duration::from_secs(600);
+/// Where urgent bytes don't arrive, and since when this is known. Port forwarding, for example by
+/// Docker, can stop at one forever.
+static NO_URGENT: Mutex<BTreeMap<SocketAddr, Instant>> = Mutex::new(BTreeMap::new());
+
+/// Whether to use urgent bytes for a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrgentBytes {
+    Try,
+    /// They are swallowed on the way, as an earlier connection has found out, or this one just
+    /// now.
+    Swallowed {
+        just_now: bool,
+    },
+    /// There can't be any.
+    None,
+}
+
+/// Where to connect to. The name for certificates and messages is something else.
+#[derive(Debug, Clone)]
+enum Address {
+    Tcp(SocketAddr),
+    Tunnel(Tunnel),
+}
+
+/// The server, as it is reached through a tunnel that somebody else has made. It ends before the
+/// server does, so whoever runs the machine at its end can read along.
+#[derive(Debug, Clone)]
+struct Tunnel {
+    socket: PathBuf,
+    /// Of the profile. The machine at the end of the tunnel looks them up.
+    host: String,
+    port: u16,
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(address) => address.fmt(f),
+            Self::Tunnel(tunnel) => write!(f, "{}:{} through SSH", tunnel.host, tunnel.port),
+        }
+    }
+}
 
 /// Nobody needs to hear more than this before the login.
 const MOST_NOTICES: usize = 100;
@@ -122,20 +165,27 @@ async fn connect_slowly(profile: &Profile, purpose: Purpose) -> Result<Connected
         TlsMode::Disable => None,
         mode => Some(prepare_tls(host, mode, profile).await?),
     };
-    let addresses = addresses(host, port).await?;
+    let addresses = match &profile.tunnel_socket {
+        Some(socket) => vec![Address::Tunnel(Tunnel {
+            socket: socket.clone(),
+            host: host.to_owned(),
+            port,
+        })],
+        None => addresses(host, port).await?,
+    };
     let mut failure = None;
     for (index, address) in addresses.iter().enumerate() {
         // An address that doesn't answer must not use up the time of the others.
         let left = CONNECT_TIMEOUT.saturating_sub(started.elapsed());
         let share = left / u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
-        let attempt = sign_in(
-            *address,
-            tls.as_ref(),
-            profile.tls,
-            (host, port),
-            &target,
-            &login,
-        );
+        let way = Way {
+            address,
+            tls: tls.as_ref(),
+            mode: profile.tls,
+            named: (host, port),
+            target: &target,
+        };
+        let attempt = sign_in(way, &login, urgent_bytes(address));
         let result = timeout_at(Instant::now() + share, attempt)
             .await
             .unwrap_or_else(|_| Err(too_slow(share)));
@@ -162,7 +212,7 @@ fn too_slow(time: Duration) -> Error {
     )
 }
 
-fn no_answer(address: SocketAddr, reason: &str) -> Error {
+fn no_answer(address: &Address, reason: &str) -> Error {
     Error::new(
         ErrorKind::Unreachable,
         format!("no connection to {address}: {reason}"),
@@ -170,10 +220,11 @@ fn no_answer(address: SocketAddr, reason: &str) -> Error {
 }
 
 fn login(profile: &Profile, purpose: Purpose) -> Result<Login<'_>, Error> {
-    if profile.ssh.is_some() {
+    // To connect directly would send the password somewhere else.
+    if profile.ssh.is_some() && profile.tunnel_socket.is_none() {
         return Err(Error::new(
-            ErrorKind::Unsupported,
-            "SSH tunnels don't work yet",
+            ErrorKind::Internal,
+            "the connection needs an SSH tunnel, and nobody has made one",
         ));
     }
     let (user, password) = match (&profile.agent_login, purpose) {
@@ -225,14 +276,14 @@ fn writable(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-async fn addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
+async fn addresses(host: &str, port: u16) -> Result<Vec<Address>, Error> {
     let found = lookup_host((host, port)).await.map_err(|error| {
         Error::new(
             ErrorKind::Unreachable,
             format!("the host {host} was not found: {error}"),
         )
     })?;
-    Ok(found.collect())
+    Ok(found.map(Address::Tcp).collect())
 }
 
 async fn prepare_tls(host: &str, mode: TlsMode, profile: &Profile) -> Result<Tls, Error> {
@@ -252,22 +303,44 @@ fn server_name(host: &str) -> Result<ServerName<'static>, Error> {
         .map_err(|_| wrong_profile(format!("`{host}` is not a host name")))
 }
 
-async fn sign_in(
-    address: SocketAddr,
-    tls: Option<&Tls>,
+fn urgent_bytes(address: &Address) -> UrgentBytes {
+    let Address::Tcp(address) = address else {
+        return UrgentBytes::None;
+    };
+    let mut known = NO_URGENT.lock().unwrap_or_else(PoisonError::into_inner);
+    known.retain(|_, since| since.elapsed() < URGENT_MEMORY);
+    if known.contains_key(address) {
+        UrgentBytes::Swallowed { just_now: false }
+    } else {
+        UrgentBytes::Try
+    }
+}
+
+/// How to get to the database.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    address: &'a Address,
+    tls: Option<&'a Tls>,
     mode: TlsMode,
-    named: (&str, u16),
-    target: &Target<'_>,
+    named: (&'a str, u16),
+    target: &'a Target<'a>,
+}
+
+async fn sign_in(
+    way: Way<'_>,
     login: &Login<'_>,
+    urgent_bytes: UrgentBytes,
 ) -> Result<Connected, Error> {
-    let encrypt = if mode == TlsMode::Prefer { None } else { tls };
-    let urgent = !NO_URGENT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&address);
-    let door = match knock(address, encrypt, named, target, urgent).await {
+    let Way { address, mode, .. } = way;
+    let urgent = urgent_bytes == UrgentBytes::Try;
+    let encrypt = if mode == TlsMode::Prefer {
+        None
+    } else {
+        way.tls
+    };
+    let door = match knock(way, encrypt, urgent).await {
         Err(Closed::ByTls(sure)) if mode == TlsMode::Prefer => {
-            match knock(address, tls, named, target, urgent).await {
+            match knock(way, way.tls, urgent).await {
                 // TLS was only a guess, and a wrong one.
                 Err(_) if !sure => Err(Closed::ByTls(false)),
                 result => result,
@@ -289,21 +362,8 @@ async fn sign_in(
         Closed::ByTls(false) => no_answer(address, "it was closed without an answer"),
     })?;
     let mut notices = Vec::new();
-    if !accepted.encrypted && mode == TlsMode::Prefer && !address.ip().to_canonical().is_loopback()
-    {
-        let mut unencrypted = notice(
-            "WARNING",
-            format!(
-                "this connection is not encrypted: port {} has no TLS",
-                named.1
-            ),
-        );
-        unencrypted.hint = Some(
-            "Listeners have another port for TLS, often 2484. With `tls = \"require\"`, the \
-             connection fails instead."
-                .to_owned(),
-        );
-        notices.push(unencrypted);
+    if !accepted.encrypted && mode == TlsMode::Prefer {
+        notices.extend(unencrypted(address, way.named.1));
     }
     let zone = local_zone();
     let framing = Framing {
@@ -311,28 +371,46 @@ async fn sign_in(
         largest: accepted.packet_size,
     };
     let mut wire = Wire::new(accepted.stream, accepted.input, framing);
-    let checks = accepted.urgent.is_some();
-    let greeted = async {
-        if let Some(urgent) = accepted.urgent {
+    let database_zone = if let Some(urgent) = accepted.urgent {
+        let greeted = async {
             wire.use_urgent(urgent).await?;
-        }
-        greet(&mut wire, accepted.marks_end).await
-    };
-    let database_zone = if checks {
+            greet(&mut wire, accepted.marks_end).await
+        };
         match timeout(URGENT_TIMEOUT, greeted).await {
-            Ok(Ok(zone)) => zone,
+            Ok(result) => result.map_err(refused)?,
             // Nothing secret was sent yet, so it can just begin again.
-            _ => {
-                NO_URGENT
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(address);
-                return Box::pin(sign_in(address, tls, mode, named, target, login)).await;
+            Err(_) => {
+                let swallowed = UrgentBytes::Swallowed { just_now: true };
+                return Box::pin(sign_in(way, login, swallowed)).await;
             }
         }
     } else {
-        greeted.await.map_err(refused)?
+        let started = Instant::now();
+        let zone = greet(&mut wire, accepted.marks_end).await;
+        let zone = zone.map_err(refused)?;
+        // If this was slow too, the byte may have had nothing to do with it.
+        if urgent_bytes == (UrgentBytes::Swallowed { just_now: true })
+            && started.elapsed() < URGENT_TIMEOUT / 2
+            && let Address::Tcp(address) = address
+        {
+            let mut known = NO_URGENT.lock().unwrap_or_else(PoisonError::into_inner);
+            known.insert(*address, Instant::now());
+        }
+        zone
     };
+    if matches!(urgent_bytes, UrgentBytes::Swallowed { .. }) && !accepted.encrypted {
+        let mut unreachable = notice(
+            "WARNING",
+            "a statement that only waits, for example for a lock, can't be cancelled on this \
+             connection",
+        );
+        unreachable.detail = Some(
+            "The server needs an urgent byte of TCP for that, and something on the way, such as \
+             the port forwarding of Docker, doesn't let it through."
+                .to_owned(),
+        );
+        notices.push(unreachable);
+    }
     let version = enter(&mut wire, login, &zone, &mut notices)
         .await
         .map_err(refused)?;
@@ -342,6 +420,33 @@ async fn sign_in(
         version,
         database_zone,
     })
+}
+
+/// What the user has to know about a connection that anybody on the way can read.
+fn unencrypted(address: &Address, port: u16) -> Option<Notice> {
+    let (is_near, what) = match address {
+        Address::Tcp(address) => (
+            is_loopback(address.ip()),
+            "this connection is not encrypted",
+        ),
+        // Seen from the end of the tunnel.
+        Address::Tunnel(Tunnel { host, .. }) => (
+            host == "localhost" || host.parse().is_ok_and(is_loopback),
+            "the way from the SSH server to the database is not encrypted",
+        ),
+    };
+    (!is_near).then(|| Notice {
+        hint: Some(
+            "Listeners have another port for TLS, often 2484. With `tls = \"require\"`, the \
+             connection fails instead."
+                .to_owned(),
+        ),
+        ..notice("WARNING", format!("{what}: port {port} has no TLS"))
+    })
+}
+
+fn is_loopback(address: IpAddr) -> bool {
+    address.to_canonical().is_loopback()
 }
 
 /// A connection that breaks before anybody is in was never lost.
@@ -369,36 +474,33 @@ impl From<Error> for Closed {
 }
 
 enum Socket {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    /// With another descriptor of the same connection, for urgent bytes.
+    Plain(Box<dyn Stream>, Option<OwnedFd>),
+    Tls(Box<TlsStream<Box<dyn Stream>>>),
 }
 
 impl Socket {
-    fn both(&mut self) -> &mut (dyn SomeStream + '_) {
+    fn both(&mut self) -> &mut dyn Stream {
         match self {
-            Self::Plain(stream) => stream,
+            Self::Plain(stream, _) => stream,
             Self::Tls(stream) => stream,
         }
     }
 
     fn boxed(self) -> Box<dyn Stream> {
         match self {
-            Self::Plain(stream) => Box::new(stream),
+            Self::Plain(stream, _) => stream,
             Self::Tls(stream) => stream,
         }
     }
 
-    fn into_tcp(self) -> TcpStream {
+    fn without_tls(self) -> Box<dyn Stream> {
         match self {
-            Self::Plain(stream) => stream,
+            Self::Plain(stream, _) => stream,
             Self::Tls(stream) => stream.into_inner().0,
         }
     }
 }
-
-trait SomeStream: AsyncRead + AsyncWrite + Unpin + Send {}
-
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> SomeStream for T {}
 
 /// What the listener has let through.
 struct Accepted {
@@ -411,43 +513,48 @@ struct Accepted {
 }
 
 /// Asks the listener for the database, and goes where it sends us.
-async fn knock(
-    address: SocketAddr,
-    tls: Option<&Tls>,
-    named: (&str, u16),
-    target: &Target<'_>,
-    urgent: bool,
-) -> Result<Accepted, Closed> {
-    let mut address = address;
-    let mut data = connect_data(tls.is_some(), named, target)?;
+async fn knock(way: Way<'_>, tls: Option<&Tls>, urgent: bool) -> Result<Accepted, Closed> {
+    let mut address = way.address.clone();
+    let mut data = connect_data(tls.is_some(), way.named, way.target)?;
     let mut tls = tls.cloned();
     let mut flags = 0;
     for _ in 0..=MOST_REDIRECTS {
-        match ask(address, tls.as_ref(), &data, flags, target, urgent).await? {
+        let text = match ask(&address, tls.as_ref(), &data, flags, way.target, urgent).await? {
             Reply::Accepted(accepted) => return Ok(accepted),
-            Reply::Redirect(text) => {
-                let (to, new_data) = text.split_once('\0').unwrap_or((&text, &data));
-                let (host, port) = redirected(to).ok_or_else(|| {
-                    no_answer(address, "it sends us somewhere else, but doesn't say where")
-                })?;
-                let found = addresses(&host, port).await?;
-                address = *found.first().ok_or_else(|| {
-                    Error::new(ErrorKind::Unreachable, format!("{host} has no address"))
-                })?;
-                if let Some(tls) = &mut tls {
-                    // The name comes from a listener whose certificate was fine.
-                    tls.host = host;
-                }
-                data = new_data.to_owned();
-                flags = FLAG_REDIRECTED;
-            }
+            Reply::Redirect(text) => text,
+        };
+        let (to, new_data) = text.split_once('\0').unwrap_or((&text, &data));
+        let (host, port) = redirected(to).ok_or_else(|| {
+            no_answer(
+                &address,
+                "it sends us somewhere else, but doesn't say where",
+            )
+        })?;
+        if matches!(address, Address::Tunnel(_)) {
+            let reason = format!(
+                "the listener sends us on to {}:{port}, and the SSH tunnel only leads to the \
+                 listener",
+                host.escape_debug()
+            );
+            // Neither the tunnel nor the server is out of reach, so this isn't that kind.
+            return Err(Error::new(ErrorKind::Unsupported, reason)
+                .hint("Set `host` and `port` of the connection to these, as the SSH server knows them.")
+                .into());
         }
+        let found = addresses(&host, port).await?;
+        address = found
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::new(ErrorKind::Unreachable, format!("{host} has no address")))?;
+        if let Some(tls) = &mut tls {
+            // The name comes from a listener whose certificate was fine.
+            tls.host = host;
+        }
+        data = new_data.to_owned();
+        flags = FLAG_REDIRECTED;
     }
-    Err(no_answer(
-        address,
-        "it was sent from one address to the next too often",
-    )
-    .into())
+    let reason = "it was sent from one address to the next too often";
+    Err(no_answer(&address, reason).into())
 }
 
 fn connect_data(tls: bool, named: (&str, u16), target: &Target<'_>) -> Result<String, Error> {
@@ -482,19 +589,19 @@ enum Reply {
 }
 
 async fn ask(
-    address: SocketAddr,
+    address: &Address,
     tls: Option<&Tls>,
     data: &str,
     flags: u8,
     target: &Target<'_>,
     urgent: bool,
 ) -> Result<Reply, Closed> {
-    let stream = tcp(address)
+    let (stream, descriptor) = open(address)
         .await
         .map_err(|error| no_answer(address, &error.to_string()))?;
     let mut socket = match tls {
-        Some(tls) => Socket::Tls(encrypt(stream, tls).await?),
-        None => Socket::Plain(stream),
+        Some(tls) => Socket::Tls(encrypt(address, stream, tls).await?),
+        None => Socket::Plain(stream, descriptor),
     };
     let framing = Framing {
         wide: false,
@@ -532,7 +639,7 @@ async fn ask(
                     && packet.flags & FLAG_NEW_TLS != 0
                 {
                     // Another process of the server takes over, and it begins with TLS anew.
-                    let stream = encrypt(socket.into_tcp(), tls).await?;
+                    let stream = encrypt(address, socket.without_tls(), tls).await?;
                     socket = Socket::Tls(stream);
                     input.clear();
                 }
@@ -557,7 +664,7 @@ async fn ask(
     Err(no_answer(address, "it asks for the same again and again").into())
 }
 
-fn not_oracle(address: SocketAddr) -> Error {
+fn not_oracle(address: &Address) -> Error {
     Error::new(
         ErrorKind::Unreachable,
         format!("what answers at {address} is not an Oracle listener"),
@@ -572,6 +679,18 @@ async fn next(
     read_packet(&mut socket.both(), input, framing).await
 }
 
+async fn open(address: &Address) -> std::io::Result<(Box<dyn Stream>, Option<OwnedFd>)> {
+    Ok(match address {
+        Address::Tcp(address) => {
+            let stream = tcp(*address).await?;
+            // Without a second descriptor, markers have to do.
+            let descriptor = stream.as_fd().try_clone_to_owned().ok();
+            (Box::new(stream), descriptor)
+        }
+        Address::Tunnel(tunnel) => (Box::new(UnixStream::connect(&tunnel.socket).await?), None),
+    })
+}
+
 async fn tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
     let socket = match address {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
@@ -584,10 +703,21 @@ async fn tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
     Ok(stream)
 }
 
-async fn encrypt(stream: TcpStream, tls: &Tls) -> Result<Box<TlsStream<TcpStream>>, Error> {
+async fn encrypt(
+    address: &Address,
+    stream: Box<dyn Stream>,
+    tls: &Tls,
+) -> Result<Box<TlsStream<Box<dyn Stream>>>, Error> {
     let name = server_name(&tls.host)?;
     let result = tls.connector.connect(name, stream).await;
     result.map(Box::new).map_err(|error| {
+        // A tunnel ends without a word of TLS when nothing listens behind it.
+        let is_about_tls = error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<rustls::Error>());
+        if matches!(address, Address::Tunnel(_)) && !is_about_tls {
+            return no_answer(address, &error.to_string());
+        }
         let failure = tls::handshake_error(&error, &tls.host);
         if failure.hint.is_some() {
             return failure;
@@ -677,17 +807,16 @@ fn accept(
         reader.skip(5).map_err(unreadable)?;
         answers = reader.u32().map_err(unreadable)?;
     }
-    let urgent = match &socket {
-        // An older server doesn't check whether such a byte arrives, and one that doesn't would
-        // block the connection just when somebody wants to cancel.
-        Socket::Plain(stream) if options & URGENT != 0 && answers & FLAG_CHECK_URGENT != 0 => {
-            // Without a second descriptor, markers have to do.
-            stream.as_fd().try_clone_to_owned().ok().map(Urgent)
-        }
-        _ => None,
+    // An older server doesn't check whether such a byte arrives, and one that doesn't would
+    // block the connection just when somebody wants to cancel.
+    let listens = options & URGENT != 0 && answers & FLAG_CHECK_URGENT != 0;
+    let mut socket = socket;
+    let descriptor = match &mut socket {
+        Socket::Plain(_, descriptor) => descriptor.take(),
+        Socket::Tls(_) => None,
     };
     Ok(Accepted {
-        urgent,
+        urgent: descriptor.filter(|_| listens).map(Urgent),
         stream: socket.boxed(),
         input,
         encrypted,
@@ -697,7 +826,7 @@ fn accept(
 }
 
 /// Explains why the listener doesn't let us through.
-fn refusal(body: &[u8], address: SocketAddr, target: &Target<'_>) -> Error {
+fn refusal(body: &[u8], address: &Address, target: &Target<'_>) -> Error {
     let text = String::from_utf8_lossy(body.get(4..).unwrap_or_default());
     let number: u32 = text
         .split_once("(ERR=")
@@ -864,5 +993,112 @@ mod tests {
         assert!(writable("sales.example.com").is_ok());
         assert!(writable("C##X_$1").is_err());
         assert!(writable("fe80::1").is_ok());
+    }
+
+    fn tunnel(host: &str) -> Address {
+        Address::Tunnel(Tunnel {
+            socket: "/run".into(),
+            host: host.to_owned(),
+            port: 1521,
+        })
+    }
+
+    #[test]
+    fn a_tunnel_is_an_open_network_and_has_no_urgent_bytes() {
+        let warning = unencrypted(&tunnel("db.example.com"), 1521).unwrap();
+        assert!(warning.message.contains("from the SSH server"));
+        for near in ["localhost", "127.0.0.1", "::1"] {
+            assert_eq!(unencrypted(&tunnel(near), 1521), None);
+        }
+        let tcp = |address: &str| Address::Tcp(address.parse().unwrap());
+        assert_eq!(unencrypted(&tcp("127.0.0.1:1521"), 1521), None);
+        assert!(unencrypted(&tcp("192.0.2.1:1521"), 1521).is_some());
+        assert!(urgent_bytes(&tunnel("localhost")) == UrgentBytes::None);
+    }
+
+    #[test]
+    fn that_urgent_bytes_are_swallowed_is_forgotten_after_a_while() {
+        let place: SocketAddr = "192.0.2.7:1521".parse().unwrap();
+        let since = |time: Option<Instant>| {
+            NO_URGENT.lock().unwrap().insert(place, time.unwrap());
+            urgent_bytes(&Address::Tcp(place)) == UrgentBytes::Try
+        };
+        assert!(!since(Some(Instant::now())));
+        assert!(since(Instant::now().checked_sub(URGENT_MEMORY)));
+    }
+
+    /// Answers each connection at a socket, as if it was the end of a tunnel.
+    fn tunneled(folder: &tempfile::TempDir, reads: bool, answer: Vec<u8>) -> Profile {
+        let socket = folder.path().join("t");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if reads {
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0; 4096]).await;
+                }
+                let _ = stream.write_all(&answer).await;
+            }
+        });
+        let mut profile = Profile::new(DatabaseKind::Oracle);
+        profile.host = Some("db.example.com".to_owned());
+        profile.user = Some("a".to_owned());
+        profile.database = Some("b".to_owned());
+        profile.tunnel_socket = Some(socket);
+        profile
+    }
+
+    async fn failure(profile: &Profile) -> Error {
+        connect(profile, Purpose::User).await.err().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_leads_nowhere_is_no_problem_of_tls() {
+        for reads in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut profile = tunneled(&folder, reads, Vec::new());
+            for mode in [
+                TlsMode::Prefer,
+                TlsMode::Disable,
+                TlsMode::Require,
+                TlsMode::VerifyFull,
+            ] {
+                profile.tls = mode;
+                let error = failure(&profile).await;
+                assert_eq!(error.kind, ErrorKind::Unreachable, "{mode:?}: {error}");
+                assert_eq!(error.code, None);
+                assert!(error.message.contains("through SSH"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_behind_a_tunnel_can_not_send_us_elsewhere() {
+        let to = b"(ADDRESS=(PROTOCOL=tcp)(HOST=db2.example.com)(PORT=1522))";
+        let body = [&[0, to.len() as u8][..], to].concat();
+        let mut answer = Vec::new();
+        let framing = Framing {
+            wide: false,
+            largest: 1000,
+        };
+        write_packets(&mut answer, framing, REDIRECT, 0, &body);
+        let folder = tempfile::tempdir().unwrap();
+        let profile = tunneled(&folder, true, answer);
+        let error = failure(&profile).await;
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.message.contains("db2.example.com:1522"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn without_its_tunnel_nothing_is_sent() {
+        let mut profile = Profile::new(DatabaseKind::Oracle);
+        profile.host = Some("127.0.0.1".to_owned());
+        profile.user = Some("a".to_owned());
+        profile.database = Some("b".to_owned());
+        profile.ssh = Some(querent_core::SshTunnel {
+            host: "jump".to_owned(),
+            port: None,
+            user: None,
+        });
+        assert_eq!(failure(&profile).await.kind, ErrorKind::Internal);
     }
 }
