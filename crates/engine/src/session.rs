@@ -65,6 +65,10 @@ pub type RunAnswer = (Result<RunResult, RpcError>, Option<Taken>);
 /// Whether the client may still do this. Comes last of all, when it is the turn of the statement.
 pub type Check = BoxFuture<'static, Result<(), RpcError>>;
 
+/// Something that has the connection for itself until it is over. It tells whether the connection
+/// can be used after it.
+pub type Work = Box<dyn for<'a> FnOnce(&'a mut dyn Database) -> BoxFuture<'a, bool> + Send>;
+
 enum Job {
     Run {
         params: Box<RunParams>,
@@ -74,6 +78,7 @@ enum Job {
         check: Check,
         answer: oneshot::Sender<RunAnswer>,
     },
+    Work(Work),
     Close(oneshot::Sender<()>),
 }
 
@@ -146,6 +151,12 @@ impl Session {
         }
     }
 
+    /// Puts work in the queue, which has its own way to tell how it went. After the end of the
+    /// session it is dropped.
+    pub fn work(&self, work: Work) {
+        let _ = self.jobs.send(Job::Work(work));
+    }
+
     /// Ends the session after the statements that are already in the queue.
     pub fn close(self: Arc<Self>) -> impl Future<Output = ()> {
         let (answer, receiver) = oneshot::channel();
@@ -189,7 +200,7 @@ impl Drop for Counted<'_> {
 }
 
 /// How a statement ended, apart from its rows.
-enum Ended {
+pub enum Ended {
     Normally(Result<querent_core::Summary, Error>),
     /// It ignored all requests to stop.
     GivenUp,
@@ -207,6 +218,15 @@ impl Worker {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
+                }
+                Job::Work(work) => {
+                    let done = AssertUnwindSafe(work(&mut *database)).catch_unwind().await;
+                    usable = done.unwrap_or(false);
+                    if !usable {
+                        info!(session = self.session, "session lost its connection");
+                        break;
+                    }
+                    continue;
                 }
                 Job::Run {
                     params,
@@ -370,7 +390,7 @@ impl Worker {
 /// Adds to the error what the client would have learned from a result. A cancelled statement
 /// gets no `code::CANCELLED`: Neovim drops such an answer silently, and then nobody would know
 /// that the statement is over and its transaction has failed.
-fn failure(mut error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
+pub fn failure(mut error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
     // A statement can put any amount of data into its error, but the answer has to arrive.
     let more = [&mut error.detail, &mut error.hint].into_iter().flatten();
     for text in more.chain([&mut error.message]) {
@@ -389,7 +409,7 @@ fn failure(mut error: Error, transaction: TransactionState, notices: &[Notice]) 
     error
 }
 
-async fn run(
+pub async fn run(
     database: &mut dyn Database,
     sql: &str,
     limits: Limits,
@@ -428,7 +448,7 @@ async fn run(
 
 /// Once `cancel` fires, asks the database to stop until `done` fires. A single request can come
 /// before the statement has even reached the database, where it has no effect.
-fn stop_when_cancelled(
+pub fn stop_when_cancelled(
     canceler: Arc<dyn Cancel>,
     cancel: CancellationToken,
     done: CancellationToken,

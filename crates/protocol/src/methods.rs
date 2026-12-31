@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
+    Access, AgentAccess, Cell, Column, DatabaseKind, Error, Notice, Row, Secret, StatementClass,
     TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
@@ -72,6 +72,16 @@ methods! {
     SshLogin = "querent/sshLogin", OpenParams => SshLoginResult;
     /// Tells that the command of `querent/sshLogin` has worked. The engine takes over from there.
     SshLoginDone = "querent/sshLoginDone", SshLoginDoneParams => Empty;
+    /// Runs a statement that only reads, for a file: nothing is kept in the engine, so there can be
+    /// any number of rows. The session gets settings for that, and should have no other use.
+    Read = "querent/read", ReadParams => ReadResult;
+    /// The next rows of a statement of `querent/read`. The database waits until somebody asks.
+    More = "querent/more", MoreParams => MoreResult;
+    /// Begins to write rows of a file into a table, in a transaction of its own.
+    Import = "querent/import", ImportParams => ImportResult;
+    ImportRows = "querent/importRows", ImportRowsParams => ImportRowsResult;
+    /// Keeps the rows. Without this request, none of them is kept, however the import ends.
+    ImportEnd = "querent/importEnd", ImportEndParams => ImportEndResult;
 }
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
@@ -540,6 +550,139 @@ pub struct StatementAtResult {
     pub step: Option<TransactionStep>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadParams {
+    /// Without an open transaction.
+    pub session: u64,
+    /// One statement that certainly changes nothing. Any other is refused.
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadResult {
+    pub reading: u64,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoreParams {
+    pub reading: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoreResult {
+    /// With all of their values.
+    pub rows: Vec<Row>,
+    /// These were the last rows, and the statement has ended well.
+    pub done: bool,
+    /// What the database has said since the last answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportParams {
+    /// Without an open transaction.
+    pub session: u64,
+    /// As in [`RunParams`], but nobody can leave them out.
+    pub connection: String,
+    pub version: ProfileVersion,
+    /// An empty schema leaves it to the database where the table is.
+    pub table: TableName,
+    /// In the order of the values in each row.
+    pub columns: Vec<ImportColumn>,
+    /// A statement that makes the table first. When the import doesn't end well, the table is
+    /// gone again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<String>,
+    /// The user has agreed. Only a production database insists on it.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportColumn {
+    pub name: String,
+    /// As the catalog spells it.
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub import: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRowsParams {
+    pub import: u64,
+    /// In the forms that `querent_sql::fit` writes.
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRowsResult {
+    /// All rows until now.
+    pub rows: u64,
+    /// Why the import has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ImportFailure>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportEndParams {
+    pub import: u64,
+    /// How many rows were sent. With another number in the table, nothing is kept.
+    pub rows: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportEndResult {
+    pub rows: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ImportFailure>,
+    /// What the database has said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailure {
+    pub error: Error,
+    /// The row that is the reason, among all rows of the import and counted from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    pub left: ImportLeft,
+}
+
+/// What an import that has failed leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportLeft {
+    Nothing,
+    /// The table that it has made, without rows.
+    EmptyTable,
+    /// The database says that it couldn't undo everything, such as what a trigger has written into
+    /// a table without transactions.
+    Something,
+    /// The connection ended while the rows were being kept. Nobody knows whether they are.
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,7 +713,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (2, "92eef87dcb9c9674"),
+            (3, "7471d8b8fd51a03d"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

@@ -4,7 +4,7 @@
 pub mod caller;
 mod catalogs;
 mod client;
-mod export;
+pub mod export;
 mod host;
 mod language;
 mod log;
@@ -17,6 +17,7 @@ mod session;
 mod signins;
 mod startup;
 mod temporary;
+mod transfer;
 mod tunnel;
 
 use std::{

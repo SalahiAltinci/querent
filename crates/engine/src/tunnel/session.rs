@@ -4,7 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use querent_core::{
-    Cancel, Error, ErrorKind, Limits, Output, Session, Summary, TransactionState,
+    Cancel, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Output, Session, Summary,
+    TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -76,6 +77,24 @@ impl Session for Tunneled {
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
         let result = self.session.definition(object).await;
         self.lease.explain(result).await
+    }
+
+    async fn for_files(&mut self) -> Result<(), Error> {
+        let result = self.session.for_files().await;
+        self.lease.explain(result).await
+    }
+
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+        let LoadError { error, row, column } = match self.session.load(target, rows).await {
+            Ok(taken) => return Ok(taken),
+            Err(failure) => failure,
+        };
+        let explained = self.lease.explain(Err(*error)).await;
+        explained.map_err(|error| LoadError {
+            error: Box::new(error),
+            row,
+            column,
+        })
     }
 
     async fn close(self: Box<Self>) {
