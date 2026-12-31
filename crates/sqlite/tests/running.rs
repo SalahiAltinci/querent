@@ -511,3 +511,16 @@ async fn the_row_limit_also_ends_a_statement_whose_next_row_never_comes() {
     let outcome = run_with(&mut *session, exact, limits).await.unwrap();
     assert_eq!((outcome.rows.len(), outcome.summary.truncated), (10, false));
 }
+
+#[tokio::test]
+async fn a_profile_with_a_tunnel_is_refused() {
+    let file = File::new("create table t(a)");
+    let mut profile = file.profile();
+    profile.ssh = Some(querent_core::SshTunnel {
+        host: "jump".to_owned(),
+        port: None,
+        user: None,
+    });
+    let error = connect(&profile, Purpose::User).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Profile, "{error:?}");
+}

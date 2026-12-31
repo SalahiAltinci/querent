@@ -80,6 +80,12 @@ impl Files {
 
 pub fn files(profile: &Profile) -> Result<Files, Error> {
     let bad = |message: String| Error::new(ErrorKind::Profile, message);
+    // The profile means a file behind the tunnel, not one of this computer.
+    if profile.ssh.is_some() {
+        return Err(bad(
+            "SQLite reads a file of this computer, so it can't go through `ssh`".into(),
+        ));
+    }
     let main = profile
         .database
         .as_deref()

@@ -243,6 +243,7 @@ What an agent can still do:
 
 ### Redis
 
+- A profile with `ssh` is refused until the tunnel is joined: connecting to `host` directly would go around it. SQLite refuses it too, because it would open a file of this computer instead of one behind the tunnel.
 - "Cancelled" means that nothing happened. Once the answer of a command that may write has begun, the command has run: the session keeps its rows, up to the row limit, and says so in a notice. Without an answer, the error says that it may have run.
 - The session signs in as the user that the profile names, also without a password, which works where the server needs none. It never signs in as `default` in that user's place.
 - The driver speaks the protocol itself (version 3, or 2 with servers before 6). So it keeps only the beginning of a long string and handles one element of a long list at a time, whatever the size of an answer.

@@ -48,6 +48,13 @@ pub fn target(profile: &Profile, purpose: Purpose) -> Result<Target, Error> {
         .host
         .clone()
         .ok_or_else(|| bad("this connection has no `host`".to_owned()))?;
+    // Connecting to `host` directly would go around the tunnel that the profile asks for, to
+    // whatever answers there from this computer.
+    if profile.ssh.is_some() {
+        return Err(bad(
+            "this connection goes through `ssh`, which the Redis driver can't do yet".to_owned(),
+        ));
+    }
     let port = profile.port.unwrap_or(6379);
     let database = match profile.database.as_deref() {
         None | Some("") => 0,
@@ -312,4 +319,28 @@ fn protocol_refused(message: &str) -> Error {
     error.kind = ErrorKind::Unreachable;
     error.message = message.to_owned();
     error
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
+
+    use querent_core::{DatabaseKind, SshTunnel};
+
+    use super::*;
+
+    #[test]
+    fn a_profile_with_a_tunnel_never_leads_to_a_direct_connection() {
+        let mut profile = Profile::new(DatabaseKind::Redis);
+        profile.host = Some("localhost".to_owned());
+        profile.ssh = Some(SshTunnel {
+            host: "jump".to_owned(),
+            port: None,
+            user: None,
+        });
+        for purpose in [Purpose::User, Purpose::Agent] {
+            let error = target(&profile, purpose).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::Profile);
+        }
+    }
 }
