@@ -27,6 +27,8 @@ pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
+#[doc(hidden)]
+pub use format::verbatim;
 pub use format::{Edit, Formatted, KeywordCase, Left, Style, Why, apply, format};
 pub use hover::{Hover, hover};
 pub use index::Index;

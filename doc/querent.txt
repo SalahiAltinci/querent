@@ -432,6 +432,10 @@ option `keyword_case`. Comments stay. A statement with a mistake, a procedure
 or function, PL/SQL, commands of `psql` or SQL*Plus and what follows
 `delimiter` stay as they are, and a line at the bottom says why.
 
+What you have broken onto lines stays broken: a query that has a line break
+before a clause, behind `select` or `set`, before `when`, `and` or `or`, or
+in a list, gets a line for each clause.
+
 A file without a connection is read as PostgreSQL, and a statement that
 another database would read differently stays: give the file its connection
 with `gs`. While a statement of the file runs, or a question about it is open,

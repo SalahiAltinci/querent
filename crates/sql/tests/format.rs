@@ -10,7 +10,7 @@ use std::{
 
 use proptest::prelude::*;
 use querent_core::DatabaseKind;
-use querent_sql::{Dialect, KeywordCase, Style, apply, format, split};
+use querent_sql::{Dialect, KeywordCase, Style, apply, format, split, verbatim};
 
 const DATABASES: [DatabaseKind; 4] = [
     DatabaseKind::Postgres,
@@ -19,8 +19,24 @@ const DATABASES: [DatabaseKind; 4] = [
     DatabaseKind::Sqlite,
 ];
 
-/// Without any look at tokens: only blanks may differ, and with `keywords` the case of letters.
-fn assert_only_blanks(old: &str, new: &str, case: bool) {
+/// Only blanks may differ, and with `keywords` the case of letters. Strings, quoted names and
+/// comments stay as they are, byte for byte, as the database of the text reads them, or as all of
+/// them do when it isn't known.
+fn assert_only_blanks(old: &str, new: &str, case: bool, dialect: Option<Dialect>) {
+    // What stands in the data of `copy` isn't read as SQL.
+    if !old.to_ascii_lowercase().contains("copy") {
+        let readings = [
+            Dialect::Postgres,
+            Dialect::Oracle,
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        ];
+        for ((reading, one), two) in readings.iter().zip(verbatim(old)).zip(verbatim(new)) {
+            if one.is_some() && dialect.is_none_or(|dialect| dialect == *reading) {
+                assert_eq!(one, two, "of\n{old}\nto\n{new}");
+            }
+        }
+    }
     let bare = |text: &str| -> String {
         let bare = text.chars().filter(|char| !char.is_whitespace());
         match case {
@@ -39,7 +55,7 @@ fn check(text: &str, dialect: Dialect, style: &Style, known: bool) -> String {
     }
     let new = apply(text, &done.edits);
     let case = style.keywords != KeywordCase::Keep;
-    assert_only_blanks(text, &new, case);
+    assert_only_blanks(text, &new, case, known.then_some(dialect));
     let statements = |text: &str| {
         let pieces = split(text, Some(dialect));
         pieces.iter().filter(|piece| !piece.is_empty()).count()
@@ -154,7 +170,8 @@ fn one_statement_of_a_range_changes_alone() {
         &Style::default(),
     );
     let new = apply(text, &done.edits);
-    assert_eq!(new, "select  1;\nselect a from t;\nselect  3;\n");
+    // The line that was broken stays broken.
+    assert_eq!(new, "select  1;\nselect a\nfrom t;\nselect  3;\n");
     // A range that ends at the start of a line doesn't have that line.
     let done = format(
         text,
@@ -210,11 +227,11 @@ fn parentheses_and_cases_up_to_the_limit_dont_use_up_the_stack() {
 }
 
 /// How long the fastest of a few runs takes.
-fn time(text: &str) -> Duration {
+fn time(text: &str, known: bool) -> Duration {
     (0..3)
         .map(|_| {
             let begin = Instant::now();
-            format(text, Dialect::Postgres, true, None, &Style::default());
+            format(text, Dialect::Postgres, known, None, &Style::default());
             begin.elapsed()
         })
         .min()
@@ -236,14 +253,24 @@ fn a_text_that_is_eight_times_as_long_takes_about_eight_times_as_long() {
         ("select 1,\n", "-- c\n", "2"),
         ("select 1, ", "/**/ ", "2"),
         ("select 1 ", "with ", ""),
+        // Another setting of the server reads these in its own way, which the check follows.
+        (
+            "",
+            "select 1 where a like 'x' escape '\\'; select  'b';\n",
+            "",
+        ),
+        ("", "select  'it\\'s';\n", ""),
+        ("", "select  \"a\\\" x, '; y';\n", ""),
     ] {
         let text = |count: usize| format!("{begin}{}{end};", part.repeat(count));
-        let short = time(&text(1000));
-        let long = time(&text(8000));
-        assert!(
-            long < short * 30 + Duration::from_millis(100),
-            "{part:?}: {short:?} and {long:?}"
-        );
+        for known in [true, false] {
+            let short = time(&text(500), known);
+            let long = time(&text(4000), known);
+            assert!(
+                long < short * 30 + Duration::from_millis(100),
+                "{part:?}, known {known}: {short:?} and {long:?}"
+            );
+        }
     }
 }
 
@@ -398,8 +425,9 @@ fn a_statement_of_more_than_a_megabyte_is_data_and_stays() {
 fn five_megabytes_of_statements_take_less_than_a_second() {
     let (file, _) = file(DatabaseKind::Postgres);
     let text = file.repeat(5_000_000 / file.len() + 1);
-    let took = time(&text);
+    let took = time(&text, true);
     println!("{} bytes: {took:?}", text.len());
+    println!("without a database: {:?}", time(&text, false));
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
@@ -452,5 +480,216 @@ fn a_statement_that_moves_to_its_own_line_is_measured_there() {
         "; /* x */ select aaaa, bbbb from t",
     ] {
         check(text, Dialect::Postgres, &narrow, true);
+    }
+}
+
+/// Cases in which a look at single statements, cut by one reading, had let strings, comments or
+/// data change.
+#[test]
+fn what_another_reading_sees_as_text_stays() {
+    let unknown = [
+        "# off: truncate x;  delete   from t;",
+        "insert into t values ('it\\'s'), ('x;  y');",
+        "select [a;  b], `c;   d` from t;",
+        "select q'[it's;   x]' from dual;",
+        "create procedure p() is\nbegin\n    delete   from u;\nend;\n/\n",
+        "delimiter //\ncreate trigger t before insert on x for each row\nbegin\n    delete   from u;\nend //\ndelimiter ;\n",
+        "select 'O\\'Neil' as a, 'a\\\\b\\'cd' as b,'x\\\\y' as c;",
+        "select 'C:\\' as a, ';  x' as b;",
+    ];
+    for text in unknown {
+        for dialect in DATABASES.into_iter().filter_map(Dialect::of) {
+            assert_eq!(check(text, dialect, &Style::default(), false), text);
+        }
+    }
+    // The same with a server whose settings read them in another way.
+    for (dialect, text) in [
+        (
+            Dialect::Postgres,
+            "select 'O\\'Neil' as a, 'a\\\\b\\'cd' as b,'x\\\\y' as c;",
+        ),
+        (Dialect::Mysql, "select 'C:\\' as a, ';  x' as b;"),
+    ] {
+        let new = check(text, dialect, &Style::default(), true);
+        assert!(!new.contains('\n'), "{new}");
+    }
+}
+
+#[test]
+fn the_data_of_copy_stays_byte_for_byte() {
+    let psql = "\\copy t from stdin\nselect 1;  select   a from b;\n\n\n\n\n2\n\\.\n";
+    let new = check(
+        &format!("{psql}select   3;\n"),
+        Dialect::Postgres,
+        &Style::default(),
+        true,
+    );
+    assert_eq!(new, format!("{psql}select 3;\n"));
+    // Without an end, everything behind it can be data.
+    let endless = "copy t from stdin;\n1;  x\n\n\n\n\n\nselect   2;\n";
+    for known in [true, false] {
+        let new = check(endless, Dialect::Postgres, &Style::default(), known);
+        assert_eq!(new, endless);
+    }
+}
+
+#[test]
+fn in_mysql_and_sqlite_the_names_of_columns_stay() {
+    for (text, wanted) in [
+        (
+            "select  \"a+b\" from (select a+b from t);",
+            "select \"a+b\" from (select a+b from t);",
+        ),
+        (
+            "create view v as select  a+1, count( * ) n, b+c as d from t;",
+            "create view v as select a+1, count(*) n, b + c as d from t;",
+        ),
+        (
+            "with x as (select count(*)   from t) select  a+b from x;",
+            "with x as (select count(*) from t) select a + b from x;",
+        ),
+    ] {
+        for dialect in [Dialect::Mysql, Dialect::Sqlite] {
+            assert_eq!(check(text, dialect, &Style::default(), true), wanted);
+        }
+    }
+    // PostgreSQL names them otherwise.
+    let text = "select a from (select a+b from t) x;";
+    let new = check(text, Dialect::Postgres, &Style::default(), true);
+    assert_eq!(new, "select a from (select a + b from t) x;");
+}
+
+#[test]
+fn mysql_strings_with_escaped_quotes_are_formatted() {
+    let text =
+        "select  * from t where a='it\\'s' and b='that\\'s';\nvalues ('O\\'Neil','O\\'Hara');";
+    let new = check(text, Dialect::Mysql, &Style::default(), true);
+    assert_eq!(
+        new,
+        "select * from t where a = 'it\\'s' and b = 'that\\'s';\nvalues ('O\\'Neil', 'O\\'Hara');"
+    );
+}
+
+#[test]
+fn what_stays_is_said_with_its_reason() {
+    let text = "select  1;\ngrant select on t to u;\nselect (1;\n";
+    let done = format(text, Dialect::Postgres, true, None, &Style::default());
+    let why: Vec<String> = done.left.iter().map(|left| left.why.to_string()).collect();
+    assert_eq!(
+        why,
+        ["no layout for `grant`", "There is no `)` for this `(`"]
+    );
+    assert_eq!(done.unclear(), 1);
+}
+
+#[test]
+fn templates_and_patterns_and_substitutions_stay() {
+    for text in [
+        "select * from t where x is %s and y = %(name)s and z like %d",
+        "select  '&x' from t where a = &b",
+        "select  * from t match_recognize (order by a pattern (x y) define x as a > 1)",
+    ] {
+        let dialect = if text.contains('%') {
+            Dialect::Postgres
+        } else {
+            Dialect::Oracle
+        };
+        let new = check(text, dialect, &Style::default(), true);
+        assert_eq!(new, text);
+    }
+}
+
+#[test]
+fn no_line_of_oracle_begins_with_a_slash() {
+    let text = format!(
+        "select {} from dual",
+        ["a_long_column_name"; 12].join(" / ")
+    );
+    let new = check(&text, Dialect::Oracle, &Style::default(), true);
+    for line in new.lines() {
+        assert!(!line.trim_start().starts_with('/'), "{new}");
+    }
+}
+
+#[test]
+fn a_file_with_windows_line_ends_keeps_them_as_they_are() {
+    let text = "select 1; -- a\r\n\r\nselect 2; -- b\r\n-- c\r\nselect 3;\r\n-- d\r\n";
+    for kind in DATABASES {
+        let dialect = Dialect::of(kind).unwrap();
+        for known in [true, false] {
+            assert_eq!(check(text, dialect, &Style::default(), known), text);
+        }
+        // More of them than a line needs become one.
+        let new = check(
+            "select 1; -- a\r\r\r\nselect 2;\r\n",
+            dialect,
+            &Style::default(),
+            true,
+        );
+        assert_eq!(new, "select 1; -- a\r\nselect 2;\r\n", "{dialect:?}");
+    }
+}
+
+#[test]
+fn what_one_database_reads_as_one_text_stays_without_a_database() {
+    // One string of PostgreSQL over two lines that Oracle reads as two statements.
+    let text = "\\$a$select 1 from dual;\ndelete from o?$a$";
+    assert_eq!(check(text, Dialect::Oracle, &Style::default(), false), text);
+}
+
+#[test]
+fn a_break_that_the_layout_does_not_write_opens_nothing() {
+    for text in [
+        "explain values\n\n@#",
+        "explain values\n(1)",
+        "select * from (values\n(1)) v",
+        "explain values (1),\n(2)",
+    ] {
+        // `check` formats twice and compares.
+        check(text, Dialect::Postgres, &Style::default(), true);
+    }
+}
+
+#[test]
+fn keywords_that_are_phrases_change_their_case_together() {
+    let upper = Style {
+        keywords: KeywordCase::Upper,
+        width: 300,
+        ..Style::default()
+    };
+    for (dialect, text, wanted) in [
+        (
+            Dialect::Postgres,
+            "insert into t values (1) on conflict do nothing",
+            "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+        ),
+        (
+            Dialect::Mysql,
+            "insert into t values (1) on duplicate key update a = 1",
+            "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 1",
+        ),
+        (
+            Dialect::Postgres,
+            "select at at time zone 'utc' from t group by grouping sets ((a))",
+            "SELECT at AT TIME ZONE 'utc' FROM t GROUP BY GROUPING SETS ((a))",
+        ),
+        (
+            Dialect::Postgres,
+            "create table t (id int generated always as identity, b int references u initially deferred)",
+            "CREATE TABLE t (\n    id int GENERATED ALWAYS AS IDENTITY,\n    b int REFERENCES u INITIALLY DEFERRED\n)",
+        ),
+        (
+            Dialect::Mysql,
+            "select a from t limit 5 offset 10",
+            "SELECT a FROM t LIMIT 5 OFFSET 10",
+        ),
+        (Dialect::Postgres, "begin", "BEGIN"),
+        (
+            Dialect::Mysql,
+            "drop table if exists a, b",
+            "DROP TABLE IF EXISTS a, b",
+        ),
+    ] {
+        assert_eq!(check(text, dialect, &upper, true), wanted);
     }
 }

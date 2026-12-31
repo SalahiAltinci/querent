@@ -167,6 +167,12 @@ pub(crate) fn is_command(text: &str, tokens: &[Token], dialect: Dialect) -> bool
     }
 }
 
+/// Whether these tokens, without comments, certainly aren't a statement that runs. They can come
+/// from another way of reading the text than the usual one.
+pub(crate) fn has_mistake(text: &str, tokens: Vec<Token>, dialect: Dialect) -> bool {
+    unbalanced(&tokens).is_some() || parse(text, tokens, dialect).problem.is_some()
+}
+
 fn unclosed(token: &Token, text: &str) -> Mark {
     let what = match token.kind {
         Kind::BlockComment | Kind::Executable => "This comment",

@@ -213,6 +213,13 @@ const STATE: [&str; 3] = [
     "select order_id, product_id, quantity from order_lines order by 1, 2",
 ];
 
+/// Queries that ask for a column by the text of its expression, as MySQL and SQLite name it.
+const BY_NAME: &str = "\
+select   `id+1` from (select id+1 from orders) x order by 1;
+with x as (select count(*)   from orders) select `count(*)` from x;
+select   `id*2`, `price +  1` from (select id*2, price +  1 from products) x order by 1;
+";
+
 /// Queries with everything that the formatter lays out, for all databases.
 const EVERYWHERE: &str = "\
 select o.id,o.note,c.name,c.email,o.shipped from orders o join customers c on c.id=o.customer_id where o.id>0 and (c.name='Ada' or c.name='Alan') order by o.id;
@@ -306,7 +313,7 @@ select percentile_cont(0.5) within group (order by price) from products;
 #[tokio::test]
 #[ignore = "runs with the other comparisons on databases"]
 async fn sqlite_gives_the_same_results_for_formatted_statements() {
-    let pairs = pairs(DatabaseKind::Sqlite, EVERYWHERE);
+    let pairs = pairs(DatabaseKind::Sqlite, &format!("{EVERYWHERE}{BY_NAME}"));
     let (setup, _) = common::statements(DatabaseKind::Sqlite);
     let file = std::env::temp_dir().join(format!("{}.db", name()));
     let mut profile = Profile::new(DatabaseKind::Sqlite);
@@ -419,7 +426,7 @@ select 1 # a comment
 + 2 -- and another
 , 5--1, 'a' 'b', \"c\" from customers where id = 1;
 ";
-    let everywhere = EVERYWHERE.to_owned() + MORE;
+    let everywhere = EVERYWHERE.to_owned() + MORE + BY_NAME;
     let pairs = pairs(DatabaseKind::Mysql, &everywhere);
     let database = name();
     let output = inside("mysql", CLIENT, format!("create database {database};"));

@@ -493,24 +493,33 @@ The engine is a language server for editors: buffers with incremental changes, c
 
 `querent-sql` formats, the language server offers it (`textDocument/formatting` and `rangeFormatting`) and `querent format` does the same for a file, without engine or database.
 
-**It changes only blanks, line breaks and, on request, the case of keywords.** The text is cut into statements and each into tokens. After formatting, the old and the new tokens are compared, comments included, by every setting that lets a database read them differently (`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` in MySQL, `standard_conforming_strings` in PostgreSQL). Where blanks matter without showing in the tokens, they are compared too: between the characters of an operator, and in MySQL before a `(`, where `count (*)` can call another function. At the end the whole text has to split into the same statements, with nothing but blanks changed between them; data of `copy` stays byte for byte. What fails either test stays as it was. Without knowing the database, a statement changes only if all four read it the same before and after.
+**It changes only blanks, line breaks and, on request, the case of keywords.** The check for this is in `format/safety.rs` and looks at the **whole** old and new text, never only at statements that somebody has cut, because another setting of a server cuts elsewhere.
 
-`querent format` says how many statements should have been formatted and weren't: those with a mistake, those that weren't understood, and those that are too long.
+- Old and new text are cut into tokens by every setting that can apply: all settings of the known database (`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` in MySQL, `standard_conforming_strings` in PostgreSQL), or all databases when it isn't known. The tokens have to be the same, strings and block comments byte for byte; only blanks at the end of a `--` comment don't count. Where blanks matter without showing in tokens, they are compared too: between the characters of an operator, and in MySQL before a `(`, where `count (*)` can call another function. And the text has to split into the same statements.
+- An unusual setting that leaves a quote open or a `\` outside of quotes where the usual one reads well can't read the text as a whole, as `escape '\'` shows of backslash escapes. Such a server only gets the text statement by statement, so each is compared by itself. A reading is taken as far as it goes on, unless that is certainly no SQL.
+- The data of `copy ... from stdin` and `\copy` is no SQL: it is left out of the comparison and no edit may touch it. Behind a `copy` whose data has no `\.`, nothing is touched.
+- Where the check finds a difference, the statements whose edits are there are taken back, and it looks again.
+- Without a known database, only statements that all four databases cut out in the same way are touched. So a text that one of them reads differently from some place on, for example with `E'a\'b'` or `escape '\'`, stays as it is from there; the message says to choose a connection.
+- Nothing is changed in the gap next to a statement that stays.
 
-**What stays as it is:** a statement in which the check for marks finds a mistake, `create function`, `procedure`, `trigger` and `type`, PL/SQL, commands of `psql` and SQL*Plus, everything between `delimiter` and `delimiter ;`, statements with `{`, `\` or, in Oracle, `&`, `match_recognize`, statements of more than 1 MB or nested more than 40 deep, and the kinds that have no rule, such as `drop`, `grant` and `set`. Redis has nothing to format. A document of more than 16 MB is refused by the language server.
+**What stays as it is:** a statement in which the check for marks finds a mistake, `create function`, `procedure`, `trigger` and `type`, PL/SQL, commands of `psql` and SQL*Plus, everything between `delimiter` and `delimiter ;`, statements with `{`, `\` or, in Oracle, `&`, `match_recognize`, statements of more than 1 MB or nested more than 40 deep, and the kinds that have no layout, such as `drop`, `grant` and `set`. Redis has nothing to format. A document of more than 16 MB is refused by the language server.
 
 **The style** has no options besides the width, the indentation and the case of keywords:
 
-- Whatever fits in the line stays there, also a whole statement. The width is `textwidth` of the editor, else 100.
+- **What somebody has broken stays broken.** A query stays open when a line ends before one of its clauses, behind `select` or `set`, before the first `when`, before or behind `and` and `or`, or behind a comma of a list. This needs no option, and formatting again finds the same breaks.
+- Else, whatever fits in the line stays there, also a whole statement. The width is `textwidth` of the editor, else 100.
 - A statement that doesn't fit has each clause on a line of its own. A list that doesn't fit its line has one item on each, below its clause. A condition breaks before `or` and `and`, with `and` a step further in where both are there, so that what binds more is shown so. Long lists of values fill their lines, long calculations break before their operators.
 - Always on lines of their own: the items of `create table`, the rows of an `insert` with several, several common table expressions, the clauses of a query with two joins or a `union`, the branches of `merge`, and a `case` with three `when` or more.
+- Parentheses that open take a query with more than `select`, `from` and `where`, and a window with three parts, along.
+- Keys and values of `json_object`, `jsonb_build_object`, `decode` and the like stay on a line together. A long constraint breaks before `references`, and then before `on delete`.
+- Operators have a blank on both sides, a sign sticks to its value. `%s` and `%(name)s` stay as written, and so does, in MySQL and SQLite, the text of an expression without an alias in a subquery, a common table expression or a view, because it is the name of the column there.
 - Commas stand at the end of a line. Comments keep their place among the tokens, so a comma that follows a `--` comment begins the next line.
 - Columns aren't aligned: one long name would move every line.
 - Between statements at most two empty lines stay, and each statement begins a line.
-- Keywords keep their case unless `keyword_case` (`--keywords`) says `upper` or `lower`. Names, functions and types keep theirs, and so does a word that stands where a name does, as `key` in `where key = 1`. In MySQL, where names can depend on their case, only reserved words change, and without a known database only words that MySQL reserves too.
+- Keywords keep their case unless `keyword_case` (`--keywords`) says `upper` or `lower`, also those of kinds without a layout and those that are keywords only together, as `on conflict` or `at time zone`. Names, functions and types keep theirs, and so does a word that stands where a name does, as `key` in `where key = 1`. In MySQL, where names can depend on their case, only reserved words change, and without a known database only words that MySQL reserves too.
 - Lines end as in Windows only when every line of the text does.
 
-MySQL and SQLite name the column of an expression without an alias after its text, so `a+1` becomes `a + 1` there too.
+MySQL and SQLite name the column of an expression without an alias after its text, so in an outermost `select` the header `a+1` becomes `a + 1`.
 
 **In the editor** there are two ways, both in `lua/querent/format.lua`.
 

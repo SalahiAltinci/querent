@@ -44,7 +44,8 @@ fn what_comes_from_stdin_goes_to_stdout() {
             b"select  a,b from t\nwhere x=1;\n",
         );
         assert!(output.status.success());
-        assert_eq!(text(&output.stdout), "select a, b from t where x = 1;\n");
+        // The line that was broken stays broken.
+        assert_eq!(text(&output.stdout), "select a, b\nfrom t\nwhere x = 1;\n");
         assert_eq!(text(&output.stderr), "");
     }
     let output = format(

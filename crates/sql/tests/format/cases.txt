@@ -1,12 +1,14 @@
 # What the formatter does, before and after. `tests/format.rs` reads this.
 # Each case begins with `=== database [upper|lower] [width=N] | what it shows`.
 # The text before `---` is what somebody has written, the text behind it what comes out.
-=== postgres | a short statement stays on one line
+=== postgres | lines that somebody has broken stay broken
 select *
 from orders
 where id = 1;
 ---
-select * from orders where id = 1;
+select *
+from orders
+where id = 1;
 === postgres | blanks are put right
 select   a ,b,count( * )as n from t where a=1 and b<>'x  y';
 ---
@@ -451,7 +453,8 @@ delete from t where id = 1;
     select a
     from t;
 ---
-select a from t;
+select a
+from t;
 === postgres upper | keywords in upper case
 select id, name as name from orders where note is null and id in (select max(id) from t) order by name desc;
 ---
@@ -570,7 +573,11 @@ select c.name, o.total from customers c cross join lateral (select total from or
 select c.name, o.total
 from customers c
 cross join lateral (
-    select total from orders where customer_id = c.id order by placed_at desc limit 1
+    select total
+    from orders
+    where customer_id = c.id
+    order by placed_at desc
+    limit 1
 ) o;
 === postgres | values as a table
 select * from (values (1, 'one'), (2, 'two')) as t (number, name) where number > 1;
@@ -583,3 +590,175 @@ with moved as (delete from orders where shipped returning *)
 insert into archive.orders
 select *
 from moved;
+=== postgres | A: a query broken before a clause stays open
+select a.id, b.name
+from a
+join b on b.id = a.b_id
+where a.x = 1;
+---
+select a.id, b.name
+from a
+join b on b.id = a.b_id
+where a.x = 1;
+=== postgres | A: also with one clause on its own line
+select a.id, b.name from a join b on b.id = a.b_id
+where a.x = 1;
+---
+select a.id, b.name
+from a
+join b on b.id = a.b_id
+where a.x = 1;
+=== postgres | A: behind select
+select
+  a, b from t;
+---
+select
+    a,
+    b
+from t;
+=== postgres | A: behind set
+update t set
+  a = 1 where id = 2;
+---
+update t
+set
+    a = 1
+where id = 2;
+=== postgres | A: before and
+select a from t where x = 1
+and y = 2;
+---
+select a
+from t
+where x = 1
+    and y = 2;
+=== postgres | A: behind and counts too
+select a from t where x = 1 or
+y = 2;
+---
+select a
+from t
+where x = 1
+    or y = 2;
+=== postgres | A: before when
+select case
+when a then 1 else 2 end as b from t;
+---
+select
+    case
+        when a then 1
+        else 2
+    end as b
+from t;
+=== postgres | A: a list broken after a comma
+select o.id,
+       o.note,
+       o.total
+from orders o;
+---
+select
+    o.id,
+    o.note,
+    o.total
+from orders o;
+=== postgres | B: keys stay with their values
+select json_build_object('id', o.id, 'customer', json_build_object('name', c.name, 'email', c.email), 'lines', (select jsonb_agg(l) from order_lines l where l.order_id = o.id)) from orders o join customers c on c.id = o.customer_id;
+---
+select json_build_object(
+    'id', o.id,
+    'customer', json_build_object('name', c.name, 'email', c.email),
+    'lines', (select jsonb_agg(l) from order_lines l where l.order_id = o.id)
+)
+from orders o
+join customers c on c.id = o.customer_id;
+=== oracle | B: decode
+select decode(order_status, 'N', 'new and not yet looked at', 'P', 'paid', 'S', 'shipped to the customer', 'unknown') from orders;
+---
+select decode(
+    order_status,
+    'N', 'new and not yet looked at',
+    'P', 'paid',
+    'S', 'shipped to the customer',
+    'unknown'
+)
+from orders;
+=== postgres | C: a long constraint breaks before references
+alter table public.orders add constraint orders_customer_id_fkey foreign key (customer_id) references public.customers (id) on delete cascade;
+---
+alter table public.orders
+    add constraint orders_customer_id_fkey foreign key (customer_id)
+        references public.customers (id) on delete cascade;
+=== postgres | C: and before on delete if that is still too long
+create table t (customer_identifier_of_the_order bigint not null references public.customers_of_all_times (identifier) on delete set null);
+---
+create table t (
+    customer_identifier_of_the_order bigint not null
+        references public.customers_of_all_times (identifier) on delete set null
+);
+=== postgres | D: operators have a blank on both sides or none
+select a <@b, a #-'{a}', 5 !~'x', h !~~'y', 5&3 | 4, |/ 25, @ -5, a=-1 from t;
+---
+select a <@ b, a #- '{a}', 5 !~ 'x', h !~~ 'y', 5 & 3 | 4, |/ 25, @ -5, a = -1 from t;
+=== postgres | E: blanks before the semicolon go
+select 1  ;
+---
+select 1;
+=== postgres | E: a blank before the parenthesis
+create table p partition of m for values from ('2024-01-01') to('2025-01-01');
+select a from t group by grouping sets((a), ());
+---
+create table p partition of m for values from ('2024-01-01') to ('2025-01-01');
+select a from t group by grouping sets ((a), ());
+=== postgres | E: a blank behind a keyword before a string
+select case when a like'x%' then 'y' else'z' end from t where b in'ab';
+---
+select case when a like 'x%' then 'y' else 'z' end from t where b in 'ab';
+=== oracle | E: insert has its own line above a union
+insert into archive (a, b) select 1, 2 from dual union all select 3, 4 from dual union all select column_number_one, column_number_two from another_table;
+---
+insert into archive (a, b)
+select 1, 2 from dual
+union all
+select 3, 4 from dual
+union all
+select column_number_one, column_number_two from another_table;
+=== postgres | E: a query with more than where opens with its parentheses
+select x.id from (select customer_id as id, count(*) from orders group by customer_id order by count(*) desc limit 10) x;
+---
+select x.id
+from (
+    select customer_id as id, count(*)
+    from orders
+    group by customer_id
+    order by count(*) desc
+    limit 10
+) x;
+=== postgres | E: a window with three parts too
+select sum(amount) over (partition by account_id order by booked_at rows between 1 preceding and current row) from entries;
+---
+select sum(amount) over (
+    partition by account_id
+    order by booked_at
+    rows between 1 preceding and current row
+)
+from entries;
+=== postgres | E: casts are values
+select * from t where state = any (array['draft'::text, 'waiting'::text, 'approved'::text, 'sent'::text, 'paid'::text, 'archived'::text]);
+---
+select *
+from t
+where state = any (array[
+    'draft'::text, 'waiting'::text, 'approved'::text, 'sent'::text, 'paid'::text, 'archived'::text
+]);
+=== postgres | E: a comment behind a trailing and
+select a from t where x = 1 and -- only the open ones
+y = 2;
+---
+select a
+from t
+where x = 1 and -- only the open ones
+    y = 2;
+=== postgres | templates stay as written
+select * from t where x is %s and y = %(name)s;
+---
+select * from t where x is %s and y = %(name)s;

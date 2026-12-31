@@ -90,7 +90,7 @@ return {
       editor:keys('u')
       wait_for(editor, BEFORE)
       editor:keys('gggqG')
-      wait_for(editor, with(FORMATTED, { '', 'select count(*) from orders;' }))
+      wait_for(editor, with(FORMATTED, { '', 'select count(*)', 'from orders;' }))
       editor:keys('u')
       wait_for(editor, BEFORE)
     end,
@@ -101,7 +101,7 @@ return {
       local editor = open()
       -- The second line of the second statement.
       editor:keys('5GVgq')
-      wait_for(editor, with(vim.list_slice(BEFORE, 1, 3), { 'select count(*) from orders;' }))
+      wait_for(editor, with(vim.list_slice(BEFORE, 1, 3), { 'select count(*)', 'from orders;' }))
       editor:keys('u')
       wait_for(editor, BEFORE)
     end,
@@ -119,7 +119,7 @@ return {
         )
         equal(editor:lua([[return vim.fn.expand('<cword>')]]), word)
         editor:lua('vim.lsp.buf.format()')
-        wait_for(editor, with(FORMATTED, { '', 'select count(*) from orders;' }))
+        wait_for(editor, with(FORMATTED, { '', 'select count(*)', 'from orders;' }))
         equal(editor:lua([[return vim.fn.expand('<cword>')]]), word, 'the word under the cursor')
         editor:keys('u')
         wait_for(editor, BEFORE)
@@ -158,7 +158,7 @@ return {
       editor:keys('u')
       wait_for(editor, BEFORE)
       editor:keys('5GVg=')
-      wait_for(editor, with(vim.list_slice(BEFORE, 1, 3), { 'select count(*) from orders;' }))
+      wait_for(editor, with(vim.list_slice(BEFORE, 1, 3), { 'select count(*)', 'from orders;' }))
       equal(editor:lua('return vim.fn.mode()'), 'n', 'the selection is left')
       editor:keys('u')
       wait_for(editor, BEFORE)
@@ -170,12 +170,12 @@ return {
       local editor = open()
       place(editor, 2, 'customer_id')
       editor:command('Querent format')
-      wait_for(editor, with(FORMATTED, { '', 'select count(*) from orders;' }))
+      wait_for(editor, with(FORMATTED, { '', 'select count(*)', 'from orders;' }))
       equal(word(editor), 'customer_id', 'the word under the cursor')
       editor:keys('u')
       wait_for(editor, BEFORE)
       editor:command('4,5Querent format')
-      wait_for(editor, with(vim.list_slice(BEFORE, 1, 3), { 'select count(*) from orders;' }))
+      wait_for(editor, with(vim.list_slice(BEFORE, 1, 3), { 'select count(*)', 'from orders;' }))
     end,
   },
   {

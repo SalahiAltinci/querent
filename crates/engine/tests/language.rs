@@ -871,7 +871,7 @@ async fn formatting_follows_the_database_of_the_buffer() {
     let answer = format(&mut editor, None, json!({})).await;
     assert_eq!(
         edited(text, &answer),
-        "select 1 # from t where a and b;\nselect 3;\n"
+        "select 1 # from t\nwhere a\n  and b;\nselect 3;\n"
     );
 
     // Redis has no SQL.
@@ -899,4 +899,17 @@ async fn very_many_changes_come_as_one() {
         "select a, b from t;\n".repeat(1500)
     );
     assert_eq!(edited(&text, &answer), wanted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_of_more_than_16_megabytes_is_not_formatted() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::with(&engine, json!({})).await;
+    editor
+        .open(&"select  1;\n".repeat((16 << 20) / 11 + 1))
+        .await;
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(answer["error"]["code"], code::INVALID_PARAMS, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("too large"), "{message}");
 }

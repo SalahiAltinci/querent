@@ -7,7 +7,9 @@
 //! statements is compared too. A statement that fails either test, or that isn't understood,
 //! stays as it is.
 
-use std::{borrow::Cow, ops::Range};
+mod safety;
+
+use std::{borrow::Cow, collections::HashSet, ops::Range};
 
 use crate::{
     Dialect,
@@ -15,6 +17,8 @@ use crate::{
     split::{Piece, split},
     token::{Kind, Lexer, Token},
 };
+pub use safety::verbatim;
+use safety::{DIALECTS, LONGEST_OPERATOR, copy_data, differences, is_operator, same_by_usual};
 
 /// What the user can choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,10 +113,33 @@ const LONGEST_STATEMENT: usize = 1 << 20;
 /// Deeper nesting is written by programs, and would use up the stack.
 const MAX_NEST: usize = 40;
 
+/// An edit and the statement that it belongs to, so that it can be taken back with it.
+struct Change {
+    edit: Edit,
+    statement: usize,
+    /// In front of the statement, and not inside of it.
+    gap: bool,
+}
+
+/// What has become of the statement before the one that is being looked at.
+#[derive(Clone, Copy)]
+enum Before {
+    /// Its new layout ends here.
+    Formatted(usize),
+    /// It stays as it is, so nothing next to it changes.
+    Left(usize),
+    /// It isn't a part of the range.
+    Unselected,
+}
+
+/// More statements than this don't have to be taken back one by one: then something is wrong
+/// with the whole text.
+const MOST_TAKEN_BACK: usize = 8;
+
 /// Formats the statements that have a line in `range`, or all.
 ///
-/// Without `known` the dialect is a guess, and a statement changes only if every database reads
-/// the same tokens before and after.
+/// Without `known` the dialect is a guess: then only what all databases cut into statements in
+/// the same way is touched, and nothing that any of them would read differently afterwards.
 pub fn format(
     text: &str,
     dialect: Dialect,
@@ -122,127 +149,248 @@ pub fn format(
 ) -> Formatted {
     let pieces = split(text, Some(dialect));
     let lines = range.map(|range| whole_lines(text, &range));
-    let selected = |piece: &Piece| match &lines {
-        Some(lines) => piece.body.start <= lines.end && piece.body.end > lines.start,
-        None => true,
-    };
     let newline = line_end(text);
     let style = Style {
         width: style.width.clamp(20, 1000),
         tab_size: style.tab_size.clamp(1, 16),
         ..*style
     };
-    let mut result = Formatted::default();
+    let case = style.keywords != KeywordCase::Keep;
+    // The statements, and for each whether it stands behind a `delimiter` of MySQL.
+    let mut statements = Vec::new();
+    let mut delimited = Vec::new();
     let mut delimiter = false;
-    // What each statement is turned into, or nothing.
-    let mut expected = Vec::new();
-    // Where the statement before ends, when it was selected.
-    let mut before: Option<usize> = None;
-    // Of `copy ... from stdin`, whose data follows the statement.
-    let mut data_follows = false;
-    let mut first = true;
     for piece in &pieces {
-        if piece.is_empty() {
-            if let Some(new) = delimiter_line(text, piece, dialect) {
-                delimiter = new;
-                before = None;
-            }
+        if !piece.is_empty() {
+            statements.push(piece);
+            delimited.push(delimiter);
+        } else if let Some(new) = delimiter_line(text, piece, dialect) {
+            delimiter = new;
+        }
+    }
+    let data = copy_data(text, &statements, dialect);
+    let agreed = (!known).then(|| cut_by_all(text));
+    let mut result = Formatted::default();
+    let mut changes = Vec::new();
+    let mut before: Option<Before> = None;
+    for (number, piece) in statements.iter().enumerate() {
+        let body = piece.body.clone();
+        // Nothing behind a `copy` whose data has no end.
+        if data.endless.is_some_and(|start| body.start > start) {
+            break;
+        }
+        if data.holds(body.start) {
             continue;
         }
-        let at_start = std::mem::take(&mut first);
-        if !selected(piece) {
-            expected.push(None);
-            before = None;
-            data_follows = starts_copy(&text[piece.body.clone()]);
+        if lines
+            .as_ref()
+            .is_some_and(|lines| body.start > lines.end || body.end <= lines.start)
+        {
+            before = Some(Before::Unselected);
             continue;
         }
-        let gap_start = before.unwrap_or(if at_start { 0 } else { piece.start });
-        let gap = gap_start..piece.body.start;
+        let mut gap_start = match before {
+            Some(Before::Formatted(end) | Before::Left(end)) => end,
+            _ if number == 0 => 0,
+            _ => piece.start,
+        };
+        // Data isn't a gap: only what stands behind it is.
+        let block = data
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| block.end > gap_start && block.start < body.start);
+        let behind_data = block.is_some();
+        if let Some(block) = block {
+            gap_start = block.end.min(body.start);
+        }
+        let gap = gap_start..body.start;
+        let left_before = matches!(before, Some(Before::Left(_)));
+        let between = !behind_data && (number == 0 || matches!(before, Some(Before::Formatted(_))));
         // Whether the statement begins a line, or will after the edits of the gap. Only what
         // stands in the gap is looked at: a line can be the whole file. This has to agree with
         // `gap_edits`, or the next run would measure the width from another column.
         let gap_text = &text[gap.clone()];
         let after_line = gap_text.trim_end_matches([' ', '\t', '\r']);
         // `;` puts it on a line of its own.
-        let moves = (before.is_some() || at_start)
-            && !data_follows
-            && !delimiter
+        let moves = between
+            && !delimited[number]
             && after_line.ends_with(';')
             && !gap_text.contains('\n')
             && !gap_text.contains("/*");
-        let indented =
-            moves || after_line.ends_with('\n') || after_line.is_empty() && gap_start == 0;
+        let begins_line =
+            after_line.ends_with('\n') || after_line.is_empty() && (gap_start == 0 || behind_data);
+        let indented = !left_before && (moves || begins_line);
+        // Next to a statement that stays, the blanks in front stay too, and the further lines
+        // are indented in the same way.
+        let base = match left_before && begins_line {
+            true => &gap_text[after_line.len()..],
+            false => "",
+        };
         let column = match gap_text.rfind('\n') {
             _ if indented => 0,
+            _ if !base.is_empty() => columns(base, style.tab_size),
             Some(at) => gap_text[at + 1..].chars().count(),
             None => gap_text.trim_start().chars().count(),
         };
-        let formatted = if delimiter {
-            Err((0, Why::NoLayout("what follows `delimiter`".to_owned())))
-        } else if piece.body.len() > LONGEST_STATEMENT {
-            Err((0, Why::TooLong))
-        } else {
-            let semicolon = text[piece.body.end..].starts_with(';');
-            let width = style.width - usize::from(semicolon);
-            let style = Style { width, ..style };
-            statement(
-                &text[piece.body.clone()],
-                dialect,
-                known,
-                column,
-                &style,
-                newline,
-            )
+        let part = &text[body.clone()];
+        let semicolon = text[body.end..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with(';');
+        let narrowed = Style {
+            width: style.width - usize::from(semicolon),
+            ..style
         };
-        // Data of `copy` is in the gap, and every line of it counts.
-        if !std::mem::replace(&mut data_follows, starts_copy(&text[piece.body.clone()]))
-            && !delimiter
-        {
-            gap_edits(
-                text,
-                gap,
-                dialect,
-                GapStyle {
-                    between: before.is_some() || at_start,
-                    at_start: gap_start == 0,
-                    indented: formatted.is_ok() && indented,
-                    newline,
+        let place = Place {
+            column,
+            base,
+            newline,
+        };
+        let cut_alike = agreed
+            .as_ref()
+            .is_none_or(|agreed| agreed.contains(&(body.start, body.end)));
+        let outcome = if delimited[number] {
+            Outcome::no_layout("what follows `delimiter`")
+        } else if part.len() > LONGEST_STATEMENT {
+            Outcome::stays(0, Why::TooLong)
+        } else {
+            let outcome = statement(part, dialect, known, &narrowed, &place);
+            match outcome.left {
+                Some((_, Why::NoLayout(_))) if !cut_alike => Outcome {
+                    new: None,
+                    ..outcome
                 },
-                &mut result.edits,
-            );
-        }
-        match &formatted {
-            Ok(new) => {
-                token_edits(text, piece.body.clone(), new, dialect, &mut result.edits);
+                _ if !cut_alike => Outcome::stays(0, Why::Unsure),
+                _ => outcome,
             }
-            Err((at, why)) => {
-                let body = &text[piece.body.clone()];
-                result.left.push(Left {
-                    at: piece.body.start + at,
-                    long: body.len() > style.width || body.contains('\n'),
-                    why: why.clone(),
+        };
+        let stays = outcome.left.is_some();
+        if let Some((at, why)) = outcome.left {
+            result.left.push(Left {
+                at: body.start + at,
+                long: part.len() > style.width || part.contains('\n'),
+                why,
+            });
+        }
+        if let Some(new) = &outcome.new {
+            let edits = token_edits(text, body.clone(), new, dialect);
+            changes.extend(edits.into_iter().map(|edit| Change {
+                edit,
+                statement: number,
+                gap: false,
+            }));
+        }
+        if !stays {
+            // Blanks in front of the `;`.
+            let rest = &text[body.end..];
+            let blanks = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            if blanks > 0 && semicolon {
+                changes.push(Change {
+                    edit: Edit {
+                        range: body.end..body.end + blanks,
+                        text: String::new(),
+                    },
+                    statement: number,
+                    gap: false,
                 });
             }
         }
-        expected.push(formatted.ok());
-        before = Some(piece.body.end);
+        if !stays && !left_before && !delimited[number] {
+            let style = GapStyle {
+                between,
+                at_start: gap_start == 0,
+                indented,
+                newline,
+            };
+            let edits = gap_edits(text, gap, dialect, &style);
+            changes.extend(edits.into_iter().map(|edit| Change {
+                edit,
+                statement: number,
+                gap: true,
+            }));
+        }
+        before = Some(match stays {
+            true => Before::Left(body.end),
+            false => Before::Formatted(body.end),
+        });
     }
-    result.edits.sort_by_key(|edit| edit.range.start);
-    merge_adjacent(&mut result.edits);
-    let new = apply(text, &result.edits);
-    if !result.edits.is_empty() && !same_statements(text, &pieces, &new, dialect, &expected) {
-        // Each statement was compared before, so this should never happen.
-        let statements = pieces.iter().filter(|piece| !piece.is_empty());
-        result.left = statements
-            .map(|piece| Left {
-                at: piece.body.start,
-                long: true,
-                why: Why::Unsure,
+    changes.sort_by_key(|change| (change.edit.range.start, change.edit.range.end));
+    let bodies: Vec<Range<usize>> = statements.iter().map(|piece| piece.body.clone()).collect();
+    for round in 0.. {
+        let edits: Vec<Edit> = changes.iter().map(|change| change.edit.clone()).collect();
+        if edits.is_empty() {
+            break;
+        }
+        let places = differences(text, &edits, &bodies, &data, dialect, known, case);
+        if places.is_empty() {
+            result.edits = edits;
+            break;
+        }
+        // Take back the statements whose edits are there or come next, and what stands around
+        // them.
+        let culprits: HashSet<usize> = places
+            .iter()
+            .filter_map(|&at| {
+                let next = changes.partition_point(|change| change.edit.range.end < at);
+                changes
+                    .get(next)
+                    .or(changes.last())
+                    .map(|change| change.statement)
             })
             .collect();
-        result.edits.clear();
+        let taken = |change: &Change| {
+            round >= MOST_TAKEN_BACK
+                || culprits.contains(&change.statement)
+                || change.gap
+                    && change
+                        .statement
+                        .checked_sub(1)
+                        .is_some_and(|before| culprits.contains(&before))
+        };
+        let mut gone: Vec<usize> = changes
+            .iter()
+            .filter(|change| !change.gap && taken(change))
+            .map(|change| change.statement)
+            .chain(culprits.iter().copied())
+            .collect();
+        gone.sort_unstable();
+        gone.dedup();
+        for number in gone {
+            result.left.push(Left {
+                at: statements[number].body.start,
+                long: true,
+                why: Why::Unsure,
+            });
+        }
+        changes.retain(|change| !taken(change));
     }
+    result.left.sort_by_key(|left| left.at);
+    merge_adjacent(&mut result.edits);
     result
+}
+
+/// How many columns blanks take.
+fn columns(blanks: &str, tab_size: usize) -> usize {
+    blanks
+        .chars()
+        .map(|char| if char == '\t' { tab_size } else { 1 })
+        .sum()
+}
+
+/// Where the statements are that every database cuts out in the same way.
+fn cut_by_all(text: &str) -> HashSet<(usize, usize)> {
+    let cut = |dialect| -> HashSet<(usize, usize)> {
+        let pieces = split(text, Some(dialect));
+        let pieces = pieces.into_iter().filter(|piece| !piece.is_empty());
+        pieces
+            .map(|piece| (piece.body.start, piece.body.end))
+            .collect()
+    };
+    DIALECTS
+        .into_iter()
+        .map(cut)
+        .reduce(|all, one| all.intersection(&one).copied().collect())
+        .unwrap_or_default()
 }
 
 /// The text with the edits of [`format`].
@@ -302,11 +450,6 @@ fn whole_lines(text: &str, range: &Range<usize>) -> Range<usize> {
     start..end
 }
 
-fn starts_copy(body: &str) -> bool {
-    body.get(..4)
-        .is_some_and(|word| word.eq_ignore_ascii_case("copy"))
-}
-
 /// What a `delimiter` line of MySQL says: whether statements end differently from now on.
 fn delimiter_line(text: &str, piece: &Piece, dialect: Dialect) -> Option<bool> {
     if dialect != Dialect::Mysql {
@@ -331,13 +474,8 @@ struct GapStyle<'a> {
 
 /// What stands between two statements: at most two empty lines, and no blanks at the ends of
 /// lines. Nothing happens when there is anything but comments and delimiters.
-fn gap_edits(
-    text: &str,
-    gap: Range<usize>,
-    dialect: Dialect,
-    style: GapStyle,
-    edits: &mut Vec<Edit>,
-) {
+fn gap_edits(text: &str, gap: Range<usize>, dialect: Dialect, style: &GapStyle) -> Vec<Edit> {
+    let mut edits = Vec::new();
     let part = &text[gap.clone()];
     let mut lexer = Lexer::new(part, 0, dialect);
     let mut tokens = Vec::new();
@@ -345,7 +483,7 @@ fn gap_edits(
         let harmless =
             token.is_comment() || token.is(b';') || (dialect == Dialect::Oracle && token.is(b'/'));
         if !harmless || !token.closed {
-            return;
+            return edits;
         }
         tokens.push(token);
     }
@@ -354,6 +492,11 @@ fn gap_edits(
     for token in &tokens {
         spaces.push(at..token.start);
         at = token.end;
+        // In some databases the `\r` of Windows is part of a `--` comment. It belongs to the line
+        // break behind it, or each run would write one more.
+        if token.kind == Kind::LineComment {
+            at = token.start + part[token.start..token.end].trim_end_matches('\r').len();
+        }
     }
     let last = at..part.len();
     let mut newline_seen = false;
@@ -404,6 +547,7 @@ fn gap_edits(
     {
         edits.push(Edit { range, text: new });
     }
+    edits
 }
 
 /// Blanks with line breaks in them, without blanks at the ends of lines and with at most two
@@ -418,7 +562,8 @@ fn blanks(old: &str, newline: &str) -> Option<String> {
 }
 
 /// The changes within one statement, each between two of its tokens or of one keyword.
-fn token_edits(text: &str, body: Range<usize>, new: &str, dialect: Dialect, edits: &mut Vec<Edit>) {
+fn token_edits(text: &str, body: Range<usize>, new: &str, dialect: Dialect) -> Vec<Edit> {
+    let mut edits = Vec::new();
     let old = &text[body.clone()];
     let before = tokens(old, dialect);
     let after = tokens(new, dialect);
@@ -441,225 +586,12 @@ fn token_edits(text: &str, body: Range<usize>, new: &str, dialect: Dialect, edit
         }
         (old_at, new_at) = (one.end, two.end);
     }
+    edits
 }
 
 fn tokens(text: &str, dialect: Dialect) -> Vec<Token> {
     let mut lexer = Lexer::new(text, 0, dialect);
     std::iter::from_fn(|| lexer.next()).collect()
-}
-
-// Checking the result
-
-/// The settings of a server that change how text is cut into tokens.
-fn readings(dialect: Dialect) -> &'static [(Dialect, bool, bool)] {
-    // Dialect, backslash escapes, `"` around names.
-    match dialect {
-        Dialect::Mysql => &[
-            (Dialect::Mysql, true, false),
-            (Dialect::Mysql, false, false),
-            (Dialect::Mysql, true, true),
-            (Dialect::Mysql, false, true),
-        ],
-        Dialect::Postgres => &[
-            (Dialect::Postgres, false, true),
-            (Dialect::Postgres, true, true),
-        ],
-        Dialect::Oracle => &[(Dialect::Oracle, false, true)],
-        Dialect::Sqlite => &[(Dialect::Sqlite, false, true)],
-    }
-}
-
-fn read_tokens(text: &str, reading: (Dialect, bool, bool)) -> Vec<Token> {
-    let mut lexer = Lexer::new(text, 0, reading.0);
-    lexer.backslash = reading.1;
-    lexer.quoted_names = reading.2;
-    std::iter::from_fn(|| lexer.next()).collect()
-}
-
-/// Whether two statements mean the same to a database that reads them in this way.
-fn same_tokens(old: &str, new: &str, dialect: Dialect, known: bool, case: bool) -> bool {
-    let all: &[Dialect] = if known {
-        std::slice::from_ref(match dialect {
-            Dialect::Postgres => &Dialect::Postgres,
-            Dialect::Oracle => &Dialect::Oracle,
-            Dialect::Mysql => &Dialect::Mysql,
-            Dialect::Sqlite => &Dialect::Sqlite,
-        })
-    } else {
-        &[
-            Dialect::Postgres,
-            Dialect::Oracle,
-            Dialect::Mysql,
-            Dialect::Sqlite,
-        ]
-    };
-    // Without these, the settings of a server can't make a difference.
-    let backslash = old.contains('\\') || new.contains('\\');
-    let quote = old.contains('"') || new.contains('"');
-    all.iter()
-        .flat_map(|&dialect| {
-            let all = readings(dialect);
-            let first = all[0];
-            all.iter()
-                .enumerate()
-                .filter(move |&(at, &(_, escapes, names))| {
-                    at == 0 || escapes != first.1 && backslash || names != first.2 && quote
-                })
-        })
-        .all(|(_, &reading)| {
-            let before = read_tokens(old, reading);
-            // A way of reading in which the old text is broken is no way to read it.
-            if before.iter().any(|token| !token.closed) {
-                return true;
-            }
-            compare(
-                old,
-                &before,
-                new,
-                &read_tokens(new, reading),
-                reading.0,
-                case,
-            )
-        })
-}
-
-fn compare(
-    old: &str,
-    before: &[Token],
-    new: &str,
-    after: &[Token],
-    dialect: Dialect,
-    case: bool,
-) -> bool {
-    if before.len() != after.len() {
-        return false;
-    }
-    before
-        .iter()
-        .zip(after)
-        .enumerate()
-        .all(|(at, (one, two))| {
-            let (a, b) = (&old[one.start..one.end], &new[two.start..two.end]);
-            // In MySQL the case of a name can count, so only reserved words may change.
-            let word = case
-                && one.kind == Kind::Word
-                && (dialect != Dialect::Mysql || dialect.is_reserved(&a.to_ascii_lowercase()));
-            let equal = one.kind == two.kind
-                && one.closed == two.closed
-                && (a == b || word && a.eq_ignore_ascii_case(b));
-            if !equal {
-                return false;
-            }
-            let Some(last) = at.checked_sub(1) else {
-                return true;
-            };
-            let glued = before[last].end == one.start;
-            if glued == (after[last].end == two.start) {
-                return true;
-            }
-            !gap_matters(old, before, at, dialect)
-        })
-}
-
-/// Whether it makes a difference if there are blanks between the token at `at` and the one before,
-/// which the tokens alone don't show.
-fn gap_matters(text: &str, tokens: &[Token], at: usize, dialect: Dialect) -> bool {
-    let (one, two) = (&tokens[at - 1], &tokens[at]);
-    match (one.kind, two.kind) {
-        // Two operators in one, such as `<=`, which the lexer gives as two.
-        (Kind::Symbol(a), Kind::Symbol(b)) if is_operator(a) && is_operator(b) => {
-            !(one.end == two.start && splits(text, tokens, at))
-        }
-        (_, Kind::Symbol(b'(')) if dialect == Dialect::Mysql => {
-            // `count (*)` can call another function than `count(*)`.
-            let word = text[one.start..one.end].to_ascii_lowercase();
-            let named = at >= 2 && {
-                let part = |token: &Token| text[token.start..token.end].to_ascii_lowercase();
-                match part(&tokens[at - 2]).as_str() {
-                    "into" | "table" | "exists" | "references" | "view" | ")" | "as" | "." => true,
-                    "on" => part(&tokens[0]) == "create",
-                    "by" => matches!(word.as_str(), "range" | "list" | "hash"),
-                    _ => false,
-                }
-            };
-            matches!(one.kind, Kind::Word | Kind::Quoted) && !named && !takes_a_space(&word)
-        }
-        _ => false,
-    }
-}
-
-fn is_operator(symbol: u8) -> bool {
-    b"!#%&*+-/<=>?@^|~:".contains(&symbol)
-}
-
-/// No operator is longer, and looking no further keeps long runs of them cheap.
-const LONGEST_OPERATOR: usize = 8;
-
-/// Whether `=-1` can be written as `= -1`: an operator of PostgreSQL ends in `+` or `-` only when it
-/// has one of a few other characters, and no other database knows `=-`.
-fn splits(text: &str, tokens: &[Token], at: usize) -> bool {
-    let symbol = |at: usize| text.as_bytes()[tokens[at].start];
-    let sign = |at: usize| matches!(symbol(at), b'+' | b'-');
-    if !sign(at) {
-        return false;
-    }
-    let mut start = at;
-    while start > 0
-        && at - start < LONGEST_OPERATOR
-        && tokens[start - 1].end == tokens[start].start
-        && matches!(tokens[start - 1].kind, Kind::Symbol(s) if is_operator(s))
-    {
-        start -= 1;
-    }
-    let mut end = at + 1;
-    while end < tokens.len()
-        && end - at < LONGEST_OPERATOR
-        && tokens[end - 1].end == tokens[end].start
-        && matches!(tokens[end].kind, Kind::Symbol(s) if is_operator(s))
-    {
-        end += 1;
-    }
-    // Only before the signs at the end.
-    (at..end).all(sign) && !(start..end).any(|at| b"~!@#^&|`?%".contains(&symbol(at))) && start < at
-}
-
-/// Whether the new text splits into the same number of statements, each of them exactly the one
-/// that was compared with the old one, and nothing but blanks changed between them.
-fn same_statements(
-    old: &str,
-    pieces: &[Piece],
-    new: &str,
-    dialect: Dialect,
-    expected: &[Option<String>],
-) -> bool {
-    let after = split(new, Some(dialect));
-    let after = after.iter().filter(|piece| !piece.is_empty());
-    let before = pieces.iter().filter(|piece| !piece.is_empty());
-    let same = |one: &str, two: &str| {
-        // Also for what can't be read, such as the data of `copy`, which never changes.
-        one == two
-            || compare(
-                one,
-                &tokens(one, dialect),
-                two,
-                &tokens(two, dialect),
-                dialect,
-                false,
-            )
-    };
-    let mut ends = (0, 0);
-    before.clone().count() == after.clone().count()
-        && expected.len() == after.clone().count()
-        && before
-            .zip(after)
-            .zip(expected)
-            .all(|((one, two), expected)| {
-                let gap = same(&old[ends.0..one.body.start], &new[ends.1..two.body.start]);
-                ends = (one.body.end, two.body.end);
-                let expected = expected.as_deref().unwrap_or(&old[one.body.clone()]);
-                gap && &new[two.body.clone()] == expected
-            })
-        && same(&old[ends.0..], &new[ends.1..])
 }
 
 // One statement
@@ -672,6 +604,8 @@ struct Atom<'a> {
     word: Cow<'a, str>,
     /// No blanks between it and the token before.
     glued: bool,
+    /// A line ends between the token before and it.
+    new_line: bool,
     /// An empty line stands before it and its comments.
     blank: bool,
     /// In the lines above.
@@ -711,6 +645,13 @@ impl Node {
             Self::Paren { open, .. } | Self::Case { open, .. } => open,
         }
     }
+
+    fn last(&self) -> usize {
+        match *self {
+            Self::Atom(at) => at,
+            Self::Paren { close, .. } | Self::Case { close, .. } => close,
+        }
+    }
 }
 
 fn atoms(text: &str, dialect: Dialect) -> Option<Vec<Atom<'_>>> {
@@ -718,6 +659,7 @@ fn atoms(text: &str, dialect: Dialect) -> Option<Vec<Atom<'_>>> {
     let mut leading = Vec::new();
     let mut end = 0;
     let mut behind_comment = false;
+    let mut new_line = false;
     let mut tokens = tokens(text, dialect).into_iter().peekable();
     while let Some(token) = tokens.next() {
         if !token.closed {
@@ -727,6 +669,7 @@ fn atoms(text: &str, dialect: Dialect) -> Option<Vec<Atom<'_>>> {
         let gap = &text[end..token.start];
         end = token.end;
         let newlines = gap.matches('\n').count();
+        new_line |= newlines > 0;
         let after_comment = std::mem::replace(&mut behind_comment, token.is_comment());
         if token.is_comment() {
             let ends_line = token.kind == Kind::LineComment
@@ -763,6 +706,7 @@ fn atoms(text: &str, dialect: Dialect) -> Option<Vec<Atom<'_>>> {
                 _ => Cow::Borrowed(""),
             },
             glued: gap.is_empty() && !after_comment,
+            new_line: std::mem::take(&mut new_line),
             blank,
             leading: std::mem::take(&mut leading),
             trailing: Vec::new(),
@@ -827,32 +771,53 @@ fn tree(atoms: &[Atom]) -> Option<Vec<Node>> {
     open.is_empty().then_some(nodes)
 }
 
-/// The new text of one statement, or why there is none, with the place of the reason.
-fn statement(
-    body: &str,
-    dialect: Dialect,
-    known: bool,
+/// What becomes of one statement.
+struct Outcome {
+    /// Its new text.
+    new: Option<String>,
+    /// Why it isn't laid out, with the place of the reason in it. There can be both: a kind
+    /// without a layout whose keywords have changed their case.
+    left: Option<(usize, Why)>,
+}
+
+impl Outcome {
+    fn stays(at: usize, why: Why) -> Self {
+        Self {
+            new: None,
+            left: Some((at, why)),
+        }
+    }
+
+    fn no_layout(what: &str) -> Self {
+        Self::stays(0, Why::NoLayout(what.to_owned()))
+    }
+}
+
+/// Where a statement stands.
+struct Place<'a> {
+    /// Of its first character.
     column: usize,
-    style: &Style,
-    newline: &str,
-) -> Result<String, (usize, Why)> {
+    /// What its further lines begin with.
+    base: &'a str,
+    newline: &'a str,
+}
+
+fn statement(body: &str, dialect: Dialect, known: bool, style: &Style, place: &Place) -> Outcome {
     let all = tokens(body, dialect);
-    let marks = check(body, dialect, None);
-    if let Some(mark) = marks.into_iter().next() {
-        return Err((mark.at.start, Why::Mistake(mark.message)));
+    if let Some(mark) = check(body, dialect, None).into_iter().next() {
+        return Outcome::stays(mark.at.start, Why::Mistake(mark.message));
     }
     if all.iter().any(|token| !token.closed) {
         let what = "A quote or comment has no end".to_owned();
-        return Err((0, Why::Mistake(what)));
+        return Outcome::stays(0, Why::Mistake(what));
     }
-    let no_layout = |what: &str| Err((0, Why::NoLayout(what.to_owned())));
     for token in &all {
         match token.kind {
-            Kind::Symbol(b'{' | b'}') => return no_layout("templates"),
-            Kind::Symbol(b'\\') => return no_layout("commands of psql"),
-            Kind::Symbol(b';') => return no_layout("procedural code"),
+            Kind::Symbol(b'{' | b'}') => return Outcome::no_layout("templates"),
+            Kind::Symbol(b'\\') => return Outcome::no_layout("commands of psql"),
+            Kind::Symbol(b';') => return Outcome::no_layout("procedural code"),
             Kind::Symbol(b'&') if dialect == Dialect::Oracle => {
-                return no_layout("a statement with `&`");
+                return Outcome::no_layout("a statement with `&`");
             }
             _ => {}
         }
@@ -863,28 +828,45 @@ fn statement(
         body[token.start..token.end].eq_ignore_ascii_case("match_recognize")
     });
     if pattern {
-        return no_layout("`match_recognize`");
+        return Outcome::no_layout("`match_recognize`");
     }
     if is_command(body, &code, dialect) {
-        return no_layout("commands of the client");
+        return Outcome::no_layout("commands of the client");
     }
-    let unsure = || (0, Why::Unsure);
-    let atoms = atoms(body, dialect).ok_or_else(unsure)?;
-    let nodes = tree(&atoms).ok_or_else(unsure)?;
+    let unsure = || Outcome::stays(0, Why::Unsure);
+    let Some(atoms) = atoms(body, dialect) else {
+        return unsure();
+    };
+    let Some(nodes) = tree(&atoms) else {
+        return unsure();
+    };
     let layout = Layout {
+        source: body,
         atoms: &atoms,
         dialect,
         known,
         case: style.keywords,
     };
-    let Some(doc) = layout.statement(&nodes) else {
-        return no_layout(&kind_of(&atoms));
-    };
-    let new = print(&doc, style, column, newline);
     let case = style.keywords != KeywordCase::Keep;
-    match same_tokens(body, &new, dialect, known, case) {
-        true => Ok(new),
-        false => Err(unsure()),
+    let means_the_same = |new: &str| same_by_usual(body, new, dialect, case);
+    let Some(doc) = layout.statement(&nodes) else {
+        let what = Why::NoLayout(kind_of(&atoms));
+        // The words that are keywords where they stand still get their case.
+        let new = case
+            .then(|| layout.recased())
+            .filter(|new| means_the_same(new));
+        return Outcome {
+            new,
+            left: Some((0, what)),
+        };
+    };
+    let new = print(&doc, style, place);
+    match means_the_same(&new) {
+        true => Outcome {
+            new: Some(new),
+            left: None,
+        },
+        false => unsure(),
     }
 }
 
@@ -940,6 +922,8 @@ fn takes_a_space(word: &str) -> bool {
             | "into"
             | "is"
             | "join"
+            | "limit"
+            | "offset"
             | "keep"
             | "key"
             | "lateral"
@@ -957,8 +941,10 @@ fn takes_a_space(word: &str) -> bool {
             | "returning"
             | "select"
             | "set"
+            | "sets"
             | "some"
             | "then"
+            | "to"
             | "union"
             | "unique"
             | "unpivot"
@@ -985,7 +971,77 @@ const KEYWORDS: &str = " add all alter analyze and any apply array as asc betwee
     straight_join table temp temporary then ties to trailing true truncate unbounded union unique \
     unknown unpivot update using values verbose view when where window with within ";
 
+/// Words that are keywords where they stand together, whatever each of them is on its own. `0`
+/// stands for a number or a parameter.
+const PHRASES: [&[&str]; 14] = [
+    &["on", "conflict"],
+    &["on", "duplicate", "key", "update"],
+    &["do", "update", "set"],
+    &["do", "nothing"],
+    &["at", "time", "zone"],
+    &["generated", "always", "as", "identity"],
+    &["generated", "by", "default", "as", "identity"],
+    &["generated", "always", "as"],
+    &["grouping", "sets"],
+    &["initially", "deferred"],
+    &["initially", "immediate"],
+    &["group", "by"],
+    &["order", "by"],
+    &["offset", "0"],
+];
+
+/// The same, at the beginning of a statement only.
+const BEGINNINGS: [&[&str]; 19] = [
+    &["begin"],
+    &["commit"],
+    &["rollback"],
+    &["start", "transaction"],
+    &["savepoint"],
+    &["grant"],
+    &["revoke"],
+    &["truncate"],
+    &["truncate", "table"],
+    &["drop", "table"],
+    &["drop", "view"],
+    &["drop", "materialized", "view"],
+    &["drop", "index"],
+    &["drop", "schema"],
+    &["drop", "sequence"],
+    &["drop", "function"],
+    &["drop", "procedure"],
+    &["drop", "trigger"],
+    &["drop", "type"],
+];
+
+/// Whether `word(0)` is a part of such words. `word(n)` is the one `n` places on, in lower case,
+/// or nothing outside of the statement.
+fn phrase_word(word: &dyn Fn(isize) -> Option<String>) -> bool {
+    let Some(here) = word(0) else {
+        return false;
+    };
+    let found = |phrases: &[&[&str]], beginning: bool| {
+        phrases.iter().any(|phrase| {
+            (0..phrase.len()).any(|at| {
+                let first = -(at as isize);
+                phrase[at] == here
+                    && here != "0"
+                    && (0..phrase.len())
+                        .all(|i| word(first + i as isize).as_deref() == Some(phrase[i]))
+                    && (!beginning || word(first - 1).is_none())
+            })
+        })
+    };
+    found(&PHRASES, false) || found(&BEGINNINGS, true)
+}
+
+/// Keywords that a string can follow directly, as in `like'a%'`. Behind other words the two can
+/// be one value, as in `date'2024-01-01'`.
+const BEFORE_STRINGS: &str = " all and any between by case else escape from ilike in like not \
+    on or return select similar then to values when where ";
+
 struct Layout<'a> {
+    /// The statement.
+    source: &'a str,
     atoms: &'a [Atom<'a>],
     dialect: Dialect,
     /// Whether the dialect is the one of the database, and not a guess.
@@ -1037,8 +1093,10 @@ impl<'a> Layout<'a> {
         }
         let before = at.checked_sub(1).map(|at| &self.atoms[at]);
         let after = self.atoms.get(at + 1);
-        let named = before.is_some_and(|before| before.token.is(b'.') || before.word == "as")
+        let dotted = before.is_some_and(|before| before.token.is(b'.'))
             || after.is_some_and(|after| after.token.is(b'.'));
+        let phrase = !dotted && self.is_phrase(at);
+        let named = dotted || before.is_some_and(|before| before.word == "as");
         let strict = Dialect::Mysql.is_reserved(&atom.word);
         let keyword = match self.dialect {
             Dialect::Mysql => strict,
@@ -1049,13 +1107,38 @@ impl<'a> Layout<'a> {
                     && (self.known || strict)
             }
         };
-        if named || !keyword || !self.dialect.is_reserved(&atom.word) && self.stands_as_name(at) {
+        let name = !self.dialect.is_reserved(&atom.word) && self.stands_as_name(at);
+        if !phrase && (named || !keyword || name) {
             return Cow::Borrowed(text);
         }
         Cow::Owned(match self.case {
             KeywordCase::Upper => text.to_ascii_uppercase(),
             _ => text.to_ascii_lowercase(),
         })
+    }
+
+    fn is_phrase(&self, at: usize) -> bool {
+        phrase_word(&|offset| {
+            let atom = self.atoms.get(at.checked_add_signed(offset)?)?;
+            Some(match atom.token.kind {
+                Kind::Number | Kind::Param => "0".to_owned(),
+                _ => atom.word.clone().into_owned(),
+            })
+        })
+    }
+
+    /// The statement as it is, with keywords in the case that is asked for. For the kinds without
+    /// a layout.
+    fn recased(&self) -> String {
+        let mut new = String::with_capacity(self.source.len());
+        let mut at = 0;
+        for (number, atom) in self.atoms.iter().enumerate() {
+            new.push_str(&self.source[at..atom.token.start]);
+            new.push_str(&self.text(number));
+            at = atom.token.end;
+        }
+        new.push_str(&self.source[at..]);
+        new
     }
 
     /// Whether a word that can also be a name stands where one does, as in `where key = 1`.
@@ -1161,20 +1244,56 @@ impl<'a> Layout<'a> {
             (Kind::Symbol(x), Kind::Symbol(y)) if is_operator(x) && is_operator(y) => {
                 !atom.glued || self.is_split(at)
             }
-            (Kind::Symbol(b':' | b'$' | b'&'), _) | (_, Kind::Symbol(b':' | b'$' | b'&')) => kept,
+            (Kind::Symbol(b':' | b'$'), _) | (_, Kind::Symbol(b':' | b'$')) => kept,
+            (Kind::Symbol(b'&'), _) | (_, Kind::Symbol(b'&'))
+                if self.dialect == Dialect::Oracle =>
+            {
+                kept
+            }
+            // `%s` and `%(name)s` belong to a program that fills them in.
+            (Kind::Symbol(b'%'), Kind::Word | Kind::Symbol(b'('))
+                if !before.glued || self.is_sign(at - 1) =>
+            {
+                kept
+            }
+            (Kind::Symbol(b')'), Kind::Word)
+                if atom.glued
+                    && at >= 4
+                    && self.atoms[at - 3].token.is(b'(')
+                    && self.atoms[at - 4].token.is(b'%') =>
+            {
+                false
+            }
             (Kind::Symbol(b'@'), _) | (_, Kind::Symbol(b'@'))
                 if self.dialect == Dialect::Oracle =>
             {
                 kept
             }
-            (Kind::Symbol(b'%' | b'?' | b'@'), _) if self.is_sign(at - 1) => kept,
-            (Kind::Symbol(b'-' | b'+' | b'~' | b'!'), _) if self.is_sign(at - 1) => false,
+            // Only a sign in front of a value sticks to it, not the end of an operator: `<@ b`.
+            (Kind::Symbol(b'%' | b'?' | b'@'), _)
+                if self.is_sign(at - 1) && !self.is_tail(at - 1) =>
+            {
+                kept
+            }
+            (Kind::Symbol(b'-' | b'+' | b'~' | b'!'), _)
+                if self.is_sign(at - 1) && !self.is_tail(at - 1) =>
+            {
+                false
+            }
             (_, Kind::Symbol(b'(')) => self.space_before_paren(at),
             (Kind::Word | Kind::Quoted | Kind::Param, Kind::Symbol(b'['))
             | (Kind::Symbol(b')' | b']'), Kind::Symbol(b'[')) => kept,
-            (Kind::Word, Kind::String) => kept,
+            (Kind::Word, Kind::String) => {
+                kept || BEFORE_STRINGS.contains(&format!(" {} ", before.word))
+            }
             _ => true,
         }
+    }
+
+    /// Whether the symbol at `at` is a later part of an operator.
+    fn is_tail(&self, at: usize) -> bool {
+        let operator = |token: &Token| matches!(token.kind, Kind::Symbol(s) if is_operator(s));
+        at > 0 && self.atoms[at].glued && operator(&self.atoms[at - 1].token) && !self.is_split(at)
     }
 
     /// Whether the atom at `at` is the first of the two colons of a cast.
@@ -1266,7 +1385,8 @@ impl<'a> Layout<'a> {
                 let merge = before.word == "insert" && self.dialect != Dialect::Mysql;
                 if target || merge || takes_a_space(&before.word) {
                     true
-                } else if self.dialect == Dialect::Mysql {
+                } else if self.dialect == Dialect::Mysql || !self.known {
+                    // It can matter to MySQL.
                     kept
                 } else {
                     false
@@ -1330,6 +1450,12 @@ impl<'a> Layout<'a> {
             return Doc::Text(self.text(at));
         }
         let mut docs = vec![Doc::Text(self.text(at))];
+        Self::behind(atom, &mut docs);
+        Doc::Concat(docs)
+    }
+
+    /// The comments behind an atom, in its line.
+    fn behind(atom: &'a Atom<'a>, docs: &mut Vec<Doc<'a>>) {
         for comment in &atom.trailing {
             docs.push(Doc::Space);
             docs.push(Doc::Text(Cow::Borrowed(comment.text)));
@@ -1341,7 +1467,6 @@ impl<'a> Layout<'a> {
                 Doc::Space
             });
         }
-        Doc::Concat(docs)
     }
 
     fn atom(&self, at: usize) -> Doc<'a> {
@@ -1461,6 +1586,7 @@ impl<'a> Layout<'a> {
             return self.ands(nodes, hang);
         }
         let mut docs = Vec::new();
+        let mut broken = false;
         for (before, part) in ors {
             // Where `and` binds more, its lines stand further in than those of `or`.
             let binds = self.chain(part, "and").len() > 1;
@@ -1470,7 +1596,9 @@ impl<'a> Layout<'a> {
                     false => self.ands(part, hang),
                 }),
                 Some(at) => {
-                    let tail = vec![Doc::Line, self.atom(at), Doc::Space, self.ands(part, true)];
+                    broken |= self.broken_at(at);
+                    let mut tail = self.joined_by(at);
+                    tail.push(self.ands(part, true));
                     docs.push(match hang {
                         true => indent(Doc::Concat(tail)),
                         false => Doc::Concat(tail),
@@ -1478,7 +1606,21 @@ impl<'a> Layout<'a> {
                 }
             }
         }
-        group(docs)
+        group_if(broken, docs)
+    }
+
+    /// Whether somebody has ended a line before or behind the `and` or `or` at `at`.
+    fn broken_at(&self, at: usize) -> bool {
+        self.atoms[at].new_line || self.atoms.get(at + 1).is_some_and(|next| next.new_line)
+    }
+
+    /// `and` or `or` between two parts of a condition: at the start of a line, unless a comment
+    /// behind it would leave it there alone.
+    fn joined_by(&self, at: usize) -> Vec<Doc<'a>> {
+        match self.atoms[at].trailing.iter().any(|comment| comment.to_end) {
+            true => vec![Doc::Space, self.atom(at), Doc::Line],
+            false => vec![Doc::Line, self.atom(at), Doc::Space],
+        }
     }
 
     fn ands(&self, nodes: &[Node], hang: bool) -> Doc<'a> {
@@ -1488,13 +1630,13 @@ impl<'a> Layout<'a> {
         }
         let mut docs = Vec::new();
         let mut tail = Vec::new();
+        let mut broken = false;
         for (before, part) in parts {
             match before {
                 None => docs.push(self.sequence(part)),
                 Some(at) => {
-                    tail.push(Doc::Line);
-                    tail.push(self.atom(at));
-                    tail.push(Doc::Space);
+                    broken |= self.broken_at(at);
+                    tail.extend(self.joined_by(at));
                     tail.push(self.sequence(part));
                 }
             }
@@ -1503,7 +1645,7 @@ impl<'a> Layout<'a> {
             true => indent(Doc::Concat(tail)),
             false => Doc::Concat(tail),
         });
-        group(docs)
+        group_if(broken, docs)
     }
 
     fn is_condition(&self, nodes: &[Node]) -> bool {
@@ -1528,8 +1670,63 @@ impl<'a> Layout<'a> {
         items
     }
 
+    /// Whether a line ends before the node, in the text as somebody has written it.
+    fn new_line(&self, node: Option<&Node>) -> bool {
+        node.is_some_and(|node| self.atoms[node.first()].new_line)
+    }
+
+    /// Whether the database names the column of this item after its text: then not even a blank
+    /// may change, because a query or a view outside can ask for the column.
+    fn needs_blanks(&self, nodes: &[Node]) -> bool {
+        let named = !self.known || matches!(self.dialect, Dialect::Mysql | Dialect::Sqlite);
+        let word = |node: &Node| {
+            matches!(node, &Node::Atom(at)
+                if matches!(self.atoms[at].token.kind, Kind::Word | Kind::Quoted | Kind::String))
+        };
+        // `t.a` and `t.*` are named after the column.
+        let path = nodes
+            .iter()
+            .enumerate()
+            .all(|(index, node)| match index % 2 {
+                0 => word(node) || self.symbol(Some(node), b'*'),
+                _ => self.symbol(Some(node), b'.'),
+            });
+        let alias = match nodes {
+            [.., before, last] if word(last) => {
+                self.word(Some(before)) == "as"
+                    || matches!(before, Node::Paren { .. } | Node::Case { .. })
+                        && !self.dialect.is_reserved(self.word(Some(last)))
+            }
+            _ => false,
+        };
+        named && nodes.len() > 1 && !path && !alias
+    }
+
+    /// An expression with its blanks as they are.
+    fn verbatim(&self, nodes: &[Node]) -> Doc<'a> {
+        let source: &'a str = self.source;
+        let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
+            return Doc::Nil;
+        };
+        let first = first.first();
+        let last = last.last();
+        let atom: &'a Atom<'a> = &self.atoms[last];
+        let text = &source[self.atoms[first].token.start..atom.token.end];
+        let mut docs = vec![self.above(first), Doc::Text(Cow::Borrowed(text))];
+        Self::behind(atom, &mut docs);
+        Doc::Concat(docs)
+    }
+
     fn item(&self, nodes: &[Node], comma: Option<usize>) -> Doc<'a> {
-        let doc = self.expression(nodes, true);
+        self.named_item(nodes, comma, false)
+    }
+
+    /// An item of a list, `named` when its text is the name of a column.
+    fn named_item(&self, nodes: &[Node], comma: Option<usize>, named: bool) -> Doc<'a> {
+        let doc = match named && self.needs_blanks(nodes) {
+            true => self.verbatim(nodes),
+            false => self.expression(nodes, true),
+        };
         match comma {
             Some(at) => Doc::Concat(vec![group(vec![doc]), self.atom(at)]),
             None => group(vec![doc]),
@@ -1537,14 +1734,14 @@ impl<'a> Layout<'a> {
     }
 
     /// The items, each on a line of its own when they don't fit.
-    fn list(&self, nodes: &[Node]) -> Vec<Doc<'a>> {
+    fn list(&self, nodes: &[Node], named: bool) -> Vec<Doc<'a>> {
         let mut docs = Vec::new();
         let mut before = None;
         for (index, (item, comma)) in self.items(nodes).into_iter().enumerate() {
             if index > 0 {
                 docs.push(self.between(before));
             }
-            docs.push(self.item(item, comma));
+            docs.push(self.named_item(item, comma, named));
             before = comma;
         }
         docs
@@ -1556,7 +1753,11 @@ impl<'a> Layout<'a> {
             matches!(atom.token.kind, Kind::Number | Kind::String | Kind::Param)
                 || matches!(&*atom.word, "null" | "true" | "false" | "default")
         };
-        match nodes {
+        // `'x'::text` is a value like `'x'`.
+        let end = (1..nodes.len())
+            .find(|&at| self.symbol(nodes.get(at), b':') && self.symbol(nodes.get(at + 1), b':'))
+            .unwrap_or(nodes.len());
+        match &nodes[..end] {
             [Node::Atom(at)] => literal(*at),
             [Node::Atom(sign), Node::Atom(at)] => self.atoms[*sign].token.is(b'-') && literal(*at),
             _ => false,
@@ -1586,14 +1787,19 @@ impl<'a> Layout<'a> {
     }
 
     fn paren(&self, open: usize, close: usize, inner: &[Node]) -> Doc<'a> {
-        let around = |content: Doc<'a>| {
+        // A line that somebody has ended behind the opening one.
+        let broken = self.new_line(inner.first());
+        let around = |content: Doc<'a>, broken: bool| {
             // Comments above the closing one belong inside.
-            group(vec![
-                self.atom(open),
-                indent(Doc::Concat(vec![Doc::Soft, content, self.above(close)])),
-                Doc::Soft,
-                self.bare(close),
-            ])
+            group_if(
+                broken,
+                vec![
+                    self.atom(open),
+                    indent(Doc::Concat(vec![Doc::Soft, content, self.above(close)])),
+                    Doc::Soft,
+                    self.bare(close),
+                ],
+            )
         };
         let tight = |content: Doc<'a>| {
             Doc::Concat(vec![
@@ -1607,33 +1813,105 @@ impl<'a> Layout<'a> {
             return tight(Doc::Nil);
         }
         let round = self.atoms[open].token.is(b'(');
+        // To SQLite `[a b]` is a name.
+        if !round && !self.known {
+            let source: &'a str = self.source;
+            let atom: &'a Atom<'a> = &self.atoms[close];
+            let text = &source[self.atoms[open].token.start..atom.token.end];
+            let mut docs = vec![self.above(open), Doc::Text(Cow::Borrowed(text))];
+            Self::behind(atom, &mut docs);
+            return Doc::Concat(docs);
+        }
         if round && self.is_query(inner) {
-            return around(self.query(inner));
+            return around(self.query(inner, true), broken);
         }
         if round && self.is_window(open, inner) {
-            return around(self.window(inner));
+            return around(self.window(inner), broken);
         }
         let items = self.items(inner);
         if let [(item, None)] = items[..] {
             let long = self.is_condition(item)
                 || item.iter().any(|node| matches!(node, Node::Case { .. }));
             return match long {
-                true => around(self.expression(item, false)),
+                true => around(self.expression(item, false), false),
                 false => tight(self.sequence(item)),
             };
         }
         if items.iter().all(|(item, _)| self.is_literal(item)) {
             let items = items.into_iter();
             let items = items.map(|(item, comma)| self.item(item, comma)).collect();
-            return around(Doc::Fill(items));
+            return around(Doc::Fill(items), false);
         }
-        around(Doc::Concat(self.list(inner)))
+        if let Some((front, back)) = self.pairs(open, &items).filter(|_| round) {
+            return around(Doc::Concat(self.paired(&items, front, back)), false);
+        }
+        around(Doc::Concat(self.list(inner, false)), false)
+    }
+
+    /// Arguments that are keys and values, as in `json_object` and `decode`: how many stand
+    /// before the pairs, and how many behind them.
+    fn pairs(&self, open: usize, items: &[(&[Node], Option<usize>)]) -> Option<(usize, usize)> {
+        let name = open.checked_sub(1).map(|at| &self.atoms[at])?;
+        if name.token.kind != Kind::Word {
+            return None;
+        }
+        // `decode(value, 1, 'a', 2, 'b', 'else')`
+        let decode = name.word == "decode";
+        let front = usize::from(decode);
+        let rest = items.len().checked_sub(front)?;
+        let back = usize::from(decode && rest % 2 == 1);
+        let middle = rest - back;
+        let key = |item: &[Node]| match item {
+            [Node::Atom(at)] => self.atoms[*at].token.kind == Kind::String,
+            _ => false,
+        };
+        let keys = items.iter().skip(front).take(middle).step_by(2);
+        let are_keys = keys
+            .into_iter()
+            .all(|(item, _)| key(item) || decode && self.is_literal(item));
+        (middle >= 4 && middle % 2 == 0 && are_keys).then_some((front, back))
+    }
+
+    /// Each key with its value on a line.
+    fn paired(
+        &self,
+        items: &[(&[Node], Option<usize>)],
+        front: usize,
+        back: usize,
+    ) -> Vec<Doc<'a>> {
+        let mut docs = Vec::new();
+        let mut at = 0;
+        let mut comma_before = None;
+        while at < items.len() {
+            if at > 0 {
+                docs.push(self.between(comma_before));
+            }
+            let (first, comma) = items[at];
+            let pair = at >= front && at + back < items.len();
+            if pair && let Some(&(second, last)) = items.get(at + 1) {
+                docs.push(group(vec![
+                    self.item(first, comma),
+                    indent(Doc::Concat(vec![
+                        self.between(comma),
+                        self.item(second, last),
+                    ])),
+                ]));
+                comma_before = last;
+                at += 2;
+            } else {
+                docs.push(self.item(first, comma));
+                comma_before = comma;
+                at += 1;
+            }
+        }
+        docs
     }
 
     /// `partition by`, `order by` and the frame, a line each when they don't fit.
     fn window(&self, nodes: &[Node]) -> Doc<'a> {
         let mut docs = Vec::new();
         let mut start = 0;
+        let mut broken = false;
         let begins = |index: usize| {
             let word = self.word(nodes.get(index));
             let next = self.word(nodes.get(index + 1));
@@ -1650,6 +1928,7 @@ impl<'a> Layout<'a> {
             }
             if start > 0 {
                 docs.push(Doc::Line);
+                broken |= self.new_line(nodes.get(start));
             }
             let part = &nodes[start..index];
             let words = match self.word(part.first()) {
@@ -1663,27 +1942,36 @@ impl<'a> Layout<'a> {
             } else if self.word(head.first()) == "where" {
                 self.condition(head, rest)
             } else {
-                self.headed(head, rest)
+                self.headed(head, rest, false)
             });
             start = index;
         }
-        group(docs)
+        // Three parts and more get their lines together with the parentheses around them.
+        match broken {
+            false if docs.len() >= 5 => Doc::Concat(docs),
+            _ => group_if(broken, docs),
+        }
     }
 
-    /// The words of a clause and its list: on one line, or each item below.
-    fn headed(&self, words: &[Node], rest: &[Node]) -> Doc<'a> {
+    /// The words of a clause and its list: on one line, or each item below. A list that somebody
+    /// has broken stays broken. `named` when the items name the columns of a query.
+    fn headed(&self, words: &[Node], rest: &[Node], named: bool) -> Doc<'a> {
         let head = self.sequence(words);
-        if self.items(rest).len() == 1 {
-            let item = self.item(rest, None);
-            if matches!(rest.first(), Some(Node::Case { .. })) {
-                return group(vec![head, indent(Doc::Concat(vec![Doc::Line, item]))]);
+        let items = self.items(rest);
+        let mut broken = items.iter().any(|(item, _)| self.new_line(item.first()));
+        if items.len() == 1 {
+            let item = self.named_item(rest, None, named);
+            broken &= matches!(self.word(words.first()), "select" | "set");
+            if broken || matches!(rest.first(), Some(Node::Case { .. })) {
+                let below = indent(Doc::Concat(vec![Doc::Line, item]));
+                return group_if(broken, vec![head, below]);
             }
             let gap = self.gap(rest[0].first());
             return Doc::Concat(vec![head, gap, item]);
         }
         let mut docs = vec![Doc::Line];
-        docs.extend(self.list(rest));
-        group(vec![head, indent(Doc::Concat(docs))])
+        docs.extend(self.list(rest, named));
+        group_if(broken, vec![head, indent(Doc::Concat(docs))])
     }
 
     fn condition(&self, words: &[Node], rest: &[Node]) -> Doc<'a> {
@@ -1742,30 +2030,32 @@ impl<'a> Layout<'a> {
         ])));
         head.push(Doc::Line);
         head.push(self.bare(close));
-        match whens >= 3 {
-            true => Doc::Group(Box::new(Doc::Concat(head)), true),
-            false => group(head),
-        }
+        let broken = branches
+            .iter()
+            .any(|&index| self.new_line(inner.get(index)));
+        group_if(whens >= 3 || broken, head)
     }
 
     // Queries
 
     fn statement(&self, nodes: &[Node]) -> Option<Doc<'a>> {
         match self.word(nodes.first()) {
-            "select" | "values" | "insert" | "update" | "delete" => Some(self.query(nodes)),
+            "select" | "values" | "insert" | "update" | "delete" => Some(self.query(nodes, false)),
             "replace" if matches!(self.dialect, Dialect::Mysql | Dialect::Sqlite) => {
-                Some(self.query(nodes))
+                Some(self.query(nodes, false))
             }
             "with" => {
                 let merge = nodes.iter().any(|node| self.word(Some(node)) == "merge");
-                (!merge).then(|| self.query(nodes))
+                (!merge).then(|| self.query(nodes, false))
             }
             "merge" => Some(self.merge(nodes)),
             "create" => self.create(nodes),
             "alter" => self.alter(nodes),
             "explain" => self.explain(nodes),
             _ => match nodes.first() {
-                Some(Node::Paren { inner, .. }) if self.is_query(inner) => Some(self.query(nodes)),
+                Some(Node::Paren { inner, .. }) if self.is_query(inner) => {
+                    Some(self.query(nodes, false))
+                }
                 _ => None,
             },
         }
@@ -1798,7 +2088,7 @@ impl<'a> Layout<'a> {
         let mut docs = Vec::new();
         for (index, (item, comma)) in self.items(actions).into_iter().enumerate() {
             docs.push(if index == 0 { Doc::Line } else { Doc::Hard });
-            docs.push(self.item(item, comma));
+            docs.push(self.definition(item, comma));
         }
         Some(group(vec![head, indent(Doc::Concat(docs))]))
     }
@@ -1847,13 +2137,13 @@ impl<'a> Layout<'a> {
         let mut docs = vec![
             self.sequence(&nodes[..=as_at]),
             Doc::Line,
-            self.query(&query[..end]),
+            self.query(&query[..end], true),
         ];
         if end < query.len() {
             docs.push(Doc::Line);
             docs.push(self.sequence(&query[end..]));
         }
-        Some(group(docs))
+        Some(group_if(self.new_line(query.first()), docs))
     }
 
     fn create_index(&self, nodes: &[Node]) -> Doc<'a> {
@@ -1876,6 +2166,42 @@ impl<'a> Layout<'a> {
         group(vec![indent(Doc::Concat(docs))])
     }
 
+    /// A column or a constraint of a table, or what `alter table` does. A long one breaks before
+    /// `references`, and then before `on delete`.
+    fn definition(&self, nodes: &[Node], comma: Option<usize>) -> Doc<'a> {
+        let references = (1..nodes.len()).find(|&at| self.word(nodes.get(at)) == "references");
+        let doc = match references {
+            None => group(vec![self.sequence(nodes)]),
+            Some(references) => {
+                let on = (references..nodes.len()).find(|&at| {
+                    self.word(nodes.get(at)) == "on"
+                        && matches!(self.word(nodes.get(at + 1)), "delete" | "update")
+                });
+                let tail = match on {
+                    Some(on) => group_if(
+                        self.new_line(nodes.get(on)),
+                        vec![
+                            self.sequence(&nodes[references..on]),
+                            indent(Doc::Concat(vec![Doc::Line, self.sequence(&nodes[on..])])),
+                        ],
+                    ),
+                    None => self.sequence(&nodes[references..]),
+                };
+                group_if(
+                    self.new_line(nodes.get(references)),
+                    vec![
+                        self.sequence(&nodes[..references]),
+                        indent(Doc::Concat(vec![Doc::Line, tail])),
+                    ],
+                )
+            }
+        };
+        match comma {
+            Some(comma) => Doc::Concat(vec![doc, self.atom(comma)]),
+            None => doc,
+        }
+    }
+
     fn create_table(&self, nodes: &[Node]) -> Doc<'a> {
         let definitions = nodes
             .iter()
@@ -1887,11 +2213,15 @@ impl<'a> Layout<'a> {
         if let Some(query) = query
             && definitions.is_none_or(|definitions| definitions >= query - 1)
         {
-            return group(vec![
-                self.sequence(&nodes[..query]),
-                Doc::Line,
-                self.query(&nodes[query..]),
-            ]);
+            let broken = self.new_line(nodes.get(query));
+            return group_if(
+                broken,
+                vec![
+                    self.sequence(&nodes[..query]),
+                    Doc::Line,
+                    self.query(&nodes[query..], true),
+                ],
+            );
         }
         let Some(at) = definitions else {
             return self.sequence(nodes);
@@ -1907,12 +2237,7 @@ impl<'a> Layout<'a> {
                 body.push(self.between(before));
             }
             before = comma;
-            body.push(match comma {
-                Some(comma) => {
-                    Doc::Concat(vec![group(vec![self.sequence(item)]), self.atom(comma)])
-                }
-                None => group(vec![self.sequence(item)]),
-            });
+            body.push(self.definition(item, comma));
         }
         body.push(self.above(*close));
         let list = vec![
@@ -1921,15 +2246,8 @@ impl<'a> Layout<'a> {
             Doc::Soft,
             self.bare(*close),
         ];
-        let list = Doc::Group(Box::new(Doc::Concat(list)), items > 1);
-        let mut docs = vec![
-            self.sequence(&nodes[..at]),
-            self.gap(*open),
-            match items > 1 {
-                true => list,
-                false => group(vec![list]),
-            },
-        ];
+        let list = group_if(items > 1, list);
+        let mut docs = vec![self.sequence(&nodes[..at]), self.gap(*open), list];
         if let Some(next) = nodes.get(at + 1) {
             docs.push(self.gap(next.first()));
             docs.push(self.sequence(&nodes[at + 1..]));
@@ -1976,14 +2294,15 @@ impl<'a> Layout<'a> {
                 Some(then) if then + 1 < branch.len() => {
                     docs.push(self.ands(&branch[..=then], true));
                     let action = &branch[then + 1..];
-                    docs.push(indent(Doc::Concat(vec![Doc::Hard, self.query(action)])));
+                    let action = self.query(action, false);
+                    docs.push(indent(Doc::Concat(vec![Doc::Hard, action])));
                 }
                 _ => docs.push(self.sequence(branch)),
             }
         }
         if returning < nodes.len() {
             docs.push(Doc::Hard);
-            docs.push(self.query(&nodes[returning..]));
+            docs.push(self.query(&nodes[returning..], false));
         }
         Doc::Group(Box::new(Doc::Concat(docs)), true)
     }
@@ -2226,7 +2545,8 @@ impl<'a> Layout<'a> {
         })
     }
 
-    fn query(&self, nodes: &[Node]) -> Doc<'a> {
+    /// `inner` for a query that another one reads from: in parentheses or behind `as`.
+    fn query(&self, nodes: &[Node], inner: bool) -> Doc<'a> {
         let parts = self.parts(nodes);
         let writes = matches!(self.word(nodes.first()), "insert" | "replace");
         // With `union` and the like, each query is a block of its own, which can take one line.
@@ -2243,7 +2563,17 @@ impl<'a> Layout<'a> {
         let mut docs: Vec<Doc<'a>> = Vec::new();
         let mut block: Vec<Doc<'a>> = Vec::new();
         let mut joins = 0;
-        let mut force = false;
+        // What somebody has broken stays broken.
+        let mut force = parts
+            .iter()
+            .skip(1)
+            .any(|part| self.new_line(nodes.get(part.start)));
+        // More than `select`, `from` and `where` opens with the parentheses around it.
+        let complex = inner
+            && parts.iter().any(|part| {
+                let first = self.word(nodes.get(part.start));
+                !matches!(first, "" | "select" | "from" | "where")
+            });
         for (number, part) in parts.iter().enumerate() {
             let end = parts.get(number + 1).map_or(nodes.len(), |next| next.start);
             let part_nodes = &nodes[part.start..end];
@@ -2255,12 +2585,19 @@ impl<'a> Layout<'a> {
             }
             force |= set;
             joins += usize::from(part.clause == Clause::Join);
-            let alone = set_operator.is_none() || set || tail.is_some_and(|tail| number >= tail);
+            // `insert into t` has a line of its own above the sides of a `union`.
+            let alone = set_operator.is_none()
+                || set
+                || writes && number == 0
+                || tail.is_some_and(|tail| number >= tail);
             let gap = rest.first().map_or(Doc::Nil, |node| self.gap(node.first()));
             let doc = match part.clause {
                 _ if rest.is_empty() => self.sequence(head),
                 _ if head.is_empty() => self.sequence(rest),
-                Clause::List => self.headed(head, rest),
+                Clause::List => {
+                    let named = inner && self.word(head.first()) == "select";
+                    self.headed(head, rest, named)
+                }
                 Clause::Condition => self.condition(head, rest),
                 Clause::With => {
                     let items = self.items(rest);
@@ -2286,6 +2623,10 @@ impl<'a> Layout<'a> {
                 }
                 Clause::Values => {
                     let rows = self.items(rest);
+                    // No break is written in front of the first row. So it only counts where
+                    // another clause shows it, or the next run would find nothing broken.
+                    force |=
+                        parts.len() > 1 && rows.iter().any(|(row, _)| self.new_line(row.first()));
                     if rows.len() > 1 {
                         force |= writes;
                         let mut body = Vec::new();
@@ -2316,8 +2657,8 @@ impl<'a> Layout<'a> {
         force |= set_operator.is_none() && joins >= 2;
         close_block(&mut docs, &mut block, joins >= 2);
         match force {
-            true => Doc::Group(Box::new(Doc::Concat(docs)), true),
-            false => group(docs),
+            false if complex => Doc::Concat(docs),
+            _ => group_if(force, docs),
         }
     }
 
@@ -2335,12 +2676,15 @@ impl<'a> Layout<'a> {
             tail.push(self.gap(next.first()));
             tail.push(self.expression(&rest[at + 1..], false));
         }
-        group(vec![
-            head,
-            gap,
-            self.sequence(&rest[..at]),
-            indent(Doc::Concat(tail)),
-        ])
+        group_if(
+            self.new_line(rest.get(at)),
+            vec![
+                head,
+                gap,
+                self.sequence(&rest[..at]),
+                indent(Doc::Concat(tail)),
+            ],
+        )
     }
 }
 
@@ -2417,6 +2761,12 @@ fn begins_above(doc: &Doc) -> bool {
     }
 }
 
+/// A group that is broken when `broken`, and else when it doesn't fit.
+fn group_if(broken: bool, docs: Vec<Doc>) -> Doc {
+    let broken = broken || forced_any(&docs, true);
+    Doc::Group(Box::new(Doc::Concat(docs)), broken)
+}
+
 fn group(docs: Vec<Doc>) -> Doc {
     let broken = forced_any(&docs, true);
     Doc::Group(Box::new(Doc::Concat(docs)), broken)
@@ -2480,6 +2830,7 @@ struct Printer<'s> {
     out: String,
     style: &'s Style,
     newline: &'s str,
+    base: &'s str,
     column: usize,
     /// Nothing stands on the line yet.
     empty: bool,
@@ -2496,6 +2847,7 @@ impl Printer<'_> {
         if !self.empty {
             self.out.push_str(self.newline);
         }
+        self.out.push_str(self.base);
         for _ in 0..level {
             if self.style.spaces {
                 self.out
@@ -2504,7 +2856,7 @@ impl Printer<'_> {
                 self.out.push('\t');
             }
         }
-        self.column = level * self.style.tab_size;
+        self.column = columns(self.base, self.style.tab_size) + level * self.style.tab_size;
         self.empty = true;
         self.space = false;
         self.end_line = false;
@@ -2552,6 +2904,8 @@ impl Printer<'_> {
         rest: &[(usize, Mode, Job<'d, 'a>)],
         mut left: isize,
         stack: &mut Vec<(Mode, Job<'d, 'a>)>,
+        // All of `job` on the line, also the groups that are marked as broken.
+        whole: bool,
     ) -> bool {
         // Kept from one look to the next, so that it isn't made anew each time.
         stack.clear();
@@ -2616,7 +2970,11 @@ impl Printer<'_> {
                 }
                 Doc::Indent(doc) => stack.push((mode, Job::One(doc))),
                 Doc::Group(doc, broken) => {
-                    let mode = if *broken { Mode::Broken } else { mode };
+                    let mode = if *broken && !(whole && mode == Mode::Flat) {
+                        Mode::Broken
+                    } else {
+                        mode
+                    };
                     stack.push((mode, Job::One(doc)));
                 }
             }
@@ -2624,13 +2982,15 @@ impl Printer<'_> {
     }
 }
 
-fn print(doc: &Doc, style: &Style, column: usize, newline: &str) -> String {
+fn print(doc: &Doc, style: &Style, place: &Place) -> String {
+    let column = place.column;
     let mut printer = Printer {
         out: String::new(),
         style,
-        newline,
+        newline: place.newline,
+        base: place.base,
         column,
-        empty: column == 0,
+        empty: column == columns(place.base, style.tab_size),
         space: false,
         end_line: false,
     };
@@ -2655,7 +3015,7 @@ fn print(doc: &Doc, style: &Style, column: usize, newline: &str) -> String {
                 // The blank before it, or a new line.
                 let left = width - printer.column as isize - 1;
                 if printer.end_line
-                    || (!printer.empty && !printer.fits(first, &[], left, &mut ahead))
+                    || (!printer.empty && !printer.fits(first, &[], left, &mut ahead, true))
                 {
                     printer.line(level);
                 } else {
@@ -2696,7 +3056,7 @@ fn print(doc: &Doc, style: &Style, column: usize, newline: &str) -> String {
                     false => printer.column,
                 };
                 let left = width - column as isize - isize::from(printer.space);
-                let mode = if !broken && printer.fits(doc, &stack, left, &mut ahead) {
+                let mode = if !broken && printer.fits(doc, &stack, left, &mut ahead, false) {
                     Mode::Flat
                 } else {
                     Mode::Broken
