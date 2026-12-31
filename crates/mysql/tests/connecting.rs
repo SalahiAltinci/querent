@@ -346,3 +346,36 @@ async fn a_server_that_asks_for_the_password_itself_does_not_get_it() {
     };
     timeout(Duration::from_secs(10), work).await.unwrap();
 }
+
+/// Agents don't try again after `authentication`, which would count against a locked account.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_locked_account_and_one_with_too_many_connections_are_told_apart() {
+    let user = unique_name();
+    let mut admin = admin().await;
+    let create = format!("create user '{user}'@'%' identified by 'only-a-test'");
+    run(&mut *admin, &create).await;
+    let profile = Profile {
+        user: Some(user.clone()),
+        password: Some(Secret::new("only-a-test".to_owned())),
+        database: None,
+        ..profile()
+    };
+
+    let limit = format!("alter user '{user}'@'%' with max_user_connections 1");
+    run(&mut *admin, &limit).await;
+    let first = connect(&profile, Purpose::User).await;
+    let error = refusal(&profile, Purpose::User).await;
+    assert_eq!(error.kind, ErrorKind::Unreachable, "{error:?}");
+    first.close().await;
+
+    run(
+        &mut *admin,
+        &format!("alter user '{user}'@'%' account lock"),
+    )
+    .await;
+    let error = refusal(&profile, Purpose::User).await;
+    assert_eq!(error.kind, ErrorKind::Authentication, "{error:?}");
+
+    run(&mut *admin, &format!("drop user '{user}'@'%'")).await;
+}

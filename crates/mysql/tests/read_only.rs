@@ -446,3 +446,44 @@ async fn a_read_only_connection_changes_no_settings_of_the_server() {
     })
     .await;
 }
+
+/// A function chooses the number and the text of its errors, and agents read some kinds as
+/// words of Querent.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_function_cannot_choose_what_kind_of_error_the_driver_reports() {
+    in_database(async |s, database| {
+        let codes = [
+            1044, 1045, 1049, 1053, 1064, 1251, 1290, 1317, 1698, 1792, 1820, 1836, 1862, 1927,
+            1969, 2013, 3024, 3118, 3955, 4151, 25006, 42703, 42883,
+        ];
+        for code in codes {
+            run(
+                s,
+                &format!(
+                    "create function f{code}() returns int deterministic begin signal sqlstate \
+                     '42000' set mysql_errno = {code}, message_text = \"near 'x' at line 1\"; return 1; end"
+                ),
+            )
+            .await;
+        }
+        let mut read_only = connect(&read_only(database), Purpose::User).await;
+        for code in codes {
+            for session in [&mut *s, &mut *read_only] {
+                let error = fail(session, &format!("select f{code}()")).await;
+                // The server makes a transaction read-only in the same words.
+                let kind = if matches!(code, 1290 | 1792 | 1836) {
+                    ErrorKind::ReadOnly
+                } else {
+                    ErrorKind::Statement
+                };
+                assert_eq!(error.kind, kind, "{code}: {error:?}");
+                assert_eq!(error.message, "near 'x' at line 1");
+                let shown = !matches!(code, 25006 | 42703 | 42883);
+                assert_eq!(error.code, shown.then(|| code.to_string()));
+                assert!(!session.is_lost());
+            }
+        }
+    })
+    .await;
+}

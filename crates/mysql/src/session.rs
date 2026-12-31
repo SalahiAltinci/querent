@@ -32,7 +32,7 @@ use crate::{
     catalog,
     connect::Canceler,
     definition,
-    error::{INTERRUPTED, TOO_LONG, not_run},
+    error::{INTERRUPTED, TOO_LONG, cancelled, not_run},
     grants,
     statement::{self, Ran},
     wire::{IN_READ_ONLY_TRANSACTION, IN_TRANSACTION, INIT_DB, PING, RESET_CONNECTION, Wire},
@@ -294,7 +294,7 @@ impl MysqlSession {
             Ok(ran) => ran,
             Err(error) => {
                 self.refresh_status().await;
-                return Err(error);
+                return Err(self.by_us(error));
             }
         };
         if ran.stopped {
@@ -308,6 +308,14 @@ impl MysqlSession {
             );
         }
         Ok(ran.summary)
+    }
+
+    fn by_us(&self, error: Error) -> Error {
+        if self.canceler.asked.load(Ordering::SeqCst) {
+            cancelled(error)
+        } else {
+            error
+        }
     }
 
     async fn tell(&mut self, ran: &Ran, output: &mpsc::Sender<Output>) {
@@ -511,22 +519,24 @@ impl Session for MysqlSession {
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
         let result = catalog::load(&mut self.wire, self.mode == Mode::Agent).await;
         if result.is_err() {
             self.refresh_status().await;
         }
         self.busy = false;
-        result
+        result.map_err(|error| self.by_us(error))
     }
 
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
         self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
         let result = definition::load(&mut self.wire, object).await;
         if result.is_err() {
             self.refresh_status().await;
         }
         self.busy = false;
-        result
+        result.map_err(|error| self.by_us(error))
     }
 
     async fn close(mut self: Box<Self>) {

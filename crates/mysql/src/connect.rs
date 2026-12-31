@@ -272,11 +272,7 @@ struct Greeting {
 fn greeting(wire: &mut Wire, packet: &[u8]) -> Result<Greeting, Error> {
     if packet.first() == Some(&0xff) {
         // Such as "too many connections", or a host that isn't allowed.
-        let mut error = server_error(packet);
-        if error.kind == ErrorKind::Statement {
-            error.kind = ErrorKind::Unreachable;
-        }
-        return Err(error);
+        return Err(server_error(packet));
     }
     let parsed = (|| {
         let mut reader = Reader::new(packet);

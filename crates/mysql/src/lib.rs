@@ -33,8 +33,12 @@ impl Driver for MysqlDriver {
         profile: &Profile,
         purpose: Purpose,
     ) -> Result<Box<dyn Session>, Error> {
-        let (wire, canceler) = connect::connect(profile, purpose).await?;
-        let session = MysqlSession::new(wire, canceler, purpose, profile.access).await?;
+        let session = async {
+            let (wire, canceler) = connect::connect(profile, purpose).await?;
+            MysqlSession::new(wire, canceler, purpose, profile.access).await
+        }
+        .await
+        .map_err(error::while_connecting)?;
         Ok(Box::new(session))
     }
 }
