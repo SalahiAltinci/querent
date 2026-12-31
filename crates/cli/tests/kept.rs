@@ -6,12 +6,12 @@ mod common;
 
 use std::fs;
 
-use querent_core::{DatabaseKind, Driver, Limits, Output, Purpose, demo::test_database};
-use querent_mysql::MysqlDriver;
-use querent_sql::{Dialect, split};
-use tokio::sync::mpsc;
+use querent_core::DatabaseKind;
 
-use common::home::{Home, add_server, bad, good, sql, text, unique};
+use common::{
+    home::{Home, add_server, bad, good, sql, text, unique},
+    script::run_all,
+};
 
 const SQLITE: &str = "lite";
 /// Both kinds of server that the driver of MySQL is for.
@@ -298,31 +298,6 @@ fn mysql_finds_the_table_with_the_same_capitals_and_exports_all_columns() {
     }
 }
 
-/// Runs a file in one session, as the program `mysql` does. Returns the last value.
-#[tokio::main(flavor = "current_thread")]
-async fn run_all(port: u16, script: &str) -> String {
-    let profile = test_database(DatabaseKind::Mysql, port);
-    let mut session = MysqlDriver.connect(&profile, Purpose::User).await.unwrap();
-    let mut last = String::new();
-    for piece in split(script, Some(Dialect::Mysql)) {
-        let statement = &script[piece.body.clone()];
-        if statement.is_empty() {
-            continue;
-        }
-        let (sender, mut output) = mpsc::channel(100);
-        session
-            .run(statement, Limits::default(), sender)
-            .await
-            .unwrap();
-        while let Some(output) = output.recv().await {
-            if let Output::Rows(rows) = output {
-                last = rows[0][0].as_str().unwrap().to_owned();
-            }
-        }
-    }
-    last
-}
-
 /// The values lean on no setting of the server, and the file leaves none of its own behind.
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
@@ -349,7 +324,7 @@ fn a_file_with_statements_for_mysql_works_in_every_mode() {
             "set sql_mode = 'NO_BACKSLASH_ESCAPES';\n{}select concat('it is ', @@sql_mode);",
             file.replace(&table, &copy)
         );
-        let mode = run_all(port, &script);
+        let mode = run_all(DatabaseKind::Mysql, port, &script);
         let same = sql(
             &home,
             name,
@@ -361,70 +336,55 @@ fn a_file_with_statements_for_mysql_works_in_every_mode() {
     }
 }
 
+/// Exports what a function returns that writes into a table, and returns what is said.
+fn export_what_writes(home: &Home, name: &str, creator: &str, body: &str, call: &str) -> String {
+    let table = unique("writes");
+    let filled = |text: &str| {
+        let function = format!("{table}_f");
+        text.replace("{t}", &table).replace("{f}", &function)
+    };
+    sql(home, name, &format!("create table {table} (id int)"));
+    sql(home, creator, &filled(&format!("create function {body}")));
+    let output = home.run(&["export", name, &filled(call)]);
+    let count = sql(home, name, &format!("select count(*) from {table}"));
+    sql(home, creator, &filled("drop function {f}"));
+    sql(home, name, &format!("drop table {table}"));
+    assert_eq!(count, "0", "{name}");
+    bad(&output)
+}
+
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
-fn a_function_cannot_write_in_an_export() {
+fn a_function_cannot_write_in_an_export_from_mysql_and_mariadb() {
     let home = home("");
     for (name, port) in MYSQL {
         add_server(&home, name, "mysql", port);
         // Only this user may make functions that write.
         good(&home.add(
-            &format!("{name}-root"),
+            "root",
             &format!(
                 "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\n\
                  database = \"querent\"\nuser = \"root\"\npassword = \"querent\"\n"
             ),
         ));
+        let body = "{f}() returns int deterministic modifies sql data \
+                    begin insert into {t} values (1); return 1; end";
+        let said = export_what_writes(&home, name, "root", body, "select {f}()");
+        assert!(said.contains("READ ONLY transaction"), "{name}: {said}");
+        good(&home.run(&["connection", "remove", "root", "--yes"]));
     }
+}
+
+/// It would even keep what it writes when the transaction ends.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_function_cannot_write_in_an_export_from_oracle() {
+    let home = home("");
     add_server(&home, "ora", "oracle", 15219);
-    for (name, body, call, reason) in [
-        (
-            "my",
-            "returns int deterministic modifies sql data begin insert into {t} values (1); \
-             return 1; end",
-            "select {f}()",
-            "READ ONLY transaction",
-        ),
-        (
-            "maria",
-            "returns int deterministic modifies sql data begin insert into {t} values (1); \
-             return 1; end",
-            "select {f}()",
-            "READ ONLY transaction",
-        ),
-        // It would even keep what it writes when the transaction ends.
-        (
-            "ora",
-            "return number is pragma autonomous_transaction; begin insert into {t} values (1); \
-             commit; return 1; end;",
-            "select {f} from dual",
-            "read operations only",
-        ),
-    ] {
-        let table = unique("writes");
-        let filled = |text: &str| {
-            text.replace("{t}", &table)
-                .replace("{f}", &format!("{table}_f"))
-        };
-        sql(&home, name, &format!("create table {table} (id int)"));
-        let create = filled(&format!(
-            "create function {{f}}{} {body}",
-            if name == "ora" { "" } else { "()" }
-        ));
-        let creator = if name == "ora" {
-            name.to_owned()
-        } else {
-            format!("{name}-root")
-        };
-        sql(&home, &creator, &create);
-        let output = home.run(&["export", name, &filled(call)]);
-        let count = sql(&home, name, &format!("select count(*) from {table}"));
-        sql(&home, &creator, &filled("drop function {f}"));
-        sql(&home, name, &format!("drop table {table}"));
-        let said = bad(&output);
-        assert!(said.contains(reason), "{name}: {said}");
-        assert_eq!(count, "0", "{name}");
-    }
+    let body = "{f} return number is pragma autonomous_transaction; \
+                begin insert into {t} values (1); commit; return 1; end;";
+    let said = export_what_writes(&home, "ora", "ora", body, "select {f} from dual");
+    assert!(said.contains("read operations only"), "{said}");
 }
 
 #[test]

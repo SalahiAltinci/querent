@@ -3,6 +3,7 @@
 
 pub mod home;
 pub mod screen;
+pub mod script;
 
 use std::{
     fs::File,

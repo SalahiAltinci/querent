@@ -10,9 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use querent_core::DatabaseKind;
+
 use common::{
     CTRL_C, Terminal,
     home::{Home, add_server, bad, good, sql, text, unique},
+    script::run_all,
 };
 
 /// A file of its own.
@@ -224,16 +227,29 @@ fn an_agent_cannot_import() {
 }
 
 /// Exports a table, imports the file into an empty one of the same kind, and exports that.
-fn there_and_back(home: &Home, connection: &str, table: &str, copy: &str, empty: &str) {
+fn there_and_back(
+    home: &Home,
+    (connection, kind, port): (&str, DatabaseKind, u16),
+    table: &str,
+    copy: &str,
+    empty: &str,
+) {
     // Whoever compares the tables afterwards looks at the way through CSV. In JSONL, line breaks
     // inside of a JSON value become blanks.
+    let read = |name: &str| fs::read_to_string(home.path(name)).unwrap();
+    sql(home, connection, empty);
+    good(&home.run(&["export", connection, table, "--table", copy, "-o", "a.sql"]));
+    run_all(kind, port, &read("a.sql"));
+    for (name, table) in [("a.csv", table), ("b.csv", copy)] {
+        good(&home.run(&["export", connection, table, "-o", name]));
+    }
+    assert_eq!(read("a.csv"), read("b.csv"), "insert");
     for format in ["jsonl", "json", "tsv", "csv"] {
         sql(home, connection, empty);
         let (first, second) = (format!("a.{format}"), format!("b.{format}"));
         good(&home.run(&["export", connection, table, "-o", &first, "--force"]));
         good(&home.run(&["import", connection, copy, &first, "--yes"]));
         good(&home.run(&["export", connection, copy, "-o", &second, "--force"]));
-        let read = |name: &str| fs::read_to_string(home.path(name)).unwrap();
         assert_eq!(read(&first), read(&second), "{format}");
     }
 }
@@ -295,7 +311,13 @@ fn every_type_of_postgresql_survives_the_way_into_a_file_and_back() {
         "pg",
         &format!("create table {copy} (like {table} including identity)"),
     );
-    there_and_back(&home, "pg", &table, &copy, &format!("truncate {copy}"));
+    there_and_back(
+        &home,
+        ("pg", DatabaseKind::Postgres, 54329),
+        &table,
+        &copy,
+        &format!("truncate {copy}"),
+    );
     let different = sql(
         &home,
         "pg",
@@ -386,7 +408,7 @@ fn every_type_survives(port: u16) {
     sql(&home, "my", &format!("create table {copy} like {table}"));
     there_and_back(
         &home,
-        "my",
+        ("my", DatabaseKind::Mysql, port),
         &table,
         &copy,
         &format!("truncate table {copy}"),
@@ -454,7 +476,7 @@ fn every_type_of_oracle_survives_the_way_into_a_file_and_back() {
     );
     there_and_back(
         &home,
-        "ora",
+        ("ora", DatabaseKind::Oracle, 15219),
         &table,
         &copy,
         &format!("truncate table {copy}"),
@@ -466,14 +488,23 @@ fn every_type_of_oracle_survives_the_way_into_a_file_and_back() {
 
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
-fn rows_go_from_one_kind_of_database_to_all_others() {
-    let home = home();
-    let servers = [
+fn rows_go_through_all_kinds_of_databases_to_mysql_and_mariadb() {
+    rows_go_through(&[
         ("pg", "postgres", 54329),
         ("my", "mysql", 33069),
-        ("ora", "oracle", 15219),
-    ];
-    for (name, kind, port) in servers {
+        ("maria", "mysql", 33079),
+    ]);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn rows_go_through_all_kinds_of_databases_to_oracle_and_back() {
+    rows_go_through(&[("ora", "oracle", 15219), ("pg", "postgres", 54329)]);
+}
+
+fn rows_go_through(servers: &[(&str, &str, u16)]) {
+    let home = home();
+    for &(name, kind, port) in servers {
         add_server(&home, name, kind, port);
     }
     let table = unique("cross");
@@ -483,13 +514,13 @@ fn rows_go_from_one_kind_of_database_to_all_others() {
     good(&home.run(&["import", SQLITE, &table, "first.csv", "--create", "--yes"]));
     let mut from = SQLITE;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        for to in ["pg", "my", "ora"] {
+        for &(to, _, _) in servers {
             let next = format!("{from}.jsonl");
             good(&home.run(&["export", from, &table, "-o", &next]));
             good(&home.run(&["import", to, &table, &next, "--create", "--yes"]));
             from = to;
         }
-        text(&home.run(&["export", "ora", &table]).stdout)
+        text(&home.run(&["export", from, &table]).stdout)
     }));
     for (name, _, _) in servers {
         home.run(&["run", name, &format!("drop table {table}"), "--yes"]);
@@ -497,76 +528,92 @@ fn rows_go_from_one_kind_of_database_to_all_others() {
     let last = result.unwrap().to_lowercase();
     // SQLite and MySQL have 1 and 0 for true and false.
     assert!(last.contains("1,\"ü, 李\",1.5,"), "{last}");
-    assert!(last.contains(",2024-01-31 12:30:00.500"), "{last}");
-    assert!(last.contains("\n2,x,-20,"), "{last}");
+    // Some of them show zeros at the end.
+    assert!(last.contains(",2024-01-31 12:30:00.5"), "{last}");
+    assert!(last.contains("\n2,x,-20"), "{last}");
 }
 
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
-fn a_mistake_that_only_the_database_finds_is_told_with_its_line_on_every_server() {
+fn a_mistake_that_only_postgresql_finds_is_told_with_its_line() {
+    a_mistake_is_told("pg", "postgres", 54329, "");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_mistake_that_only_mysql_finds_is_told_with_its_line() {
+    a_mistake_is_told("my", "mysql", 33069, "");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_mistake_that_only_mariadb_finds_is_told_with_its_line() {
+    a_mistake_is_told("maria", "mysql", 33079, "");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_mistake_that_only_oracle_finds_is_told_with_its_line() {
+    a_mistake_is_told("ora", "oracle", 15219, " purge");
+}
+
+fn a_mistake_is_told(name: &str, kind: &str, port: u16, end: &str) {
     let home = home();
-    for (name, kind, port, end) in [
-        ("pg", "postgres", 54329, ""),
-        ("my", "mysql", 33069, ""),
-        ("maria", "mysql", 33079, ""),
-        ("ora", "oracle", 15219, " purge"),
-    ] {
-        add_server(&home, name, kind, port);
-        let table = unique("refused");
-        sql(
-            &home,
-            name,
-            &format!("create table {table}_p (id integer primary key)"),
-        );
-        sql(&home, name, &format!("insert into {table}_p values (1)"));
-        sql(
-            &home,
-            name,
-            &format!(
-                "create table {table} (id integer primary key, parent integer, \
+    add_server(&home, name, kind, port);
+    let table = unique("refused");
+    sql(
+        &home,
+        name,
+        &format!("create table {table}_p (id integer primary key)"),
+    );
+    sql(&home, name, &format!("insert into {table}_p values (1)"));
+    sql(
+        &home,
+        name,
+        &format!(
+            "create table {table} (id integer primary key, parent integer, \
                  foreign key (parent) references {table}_p (id), check (id <> 6001))"
-            ),
-        );
-        let write = |bad: u32, row: &str| {
-            let mut file = "id,parent\n".to_owned();
-            for id in 1..=7_000 {
-                file += &if id == bad {
-                    format!("{row}\n")
-                } else {
-                    format!("{id},1\n")
-                };
-            }
-            fs::write(home.path("x.csv"), file).unwrap();
-        };
-        let mut said = Vec::new();
-        // A key that comes twice, a constraint, and a parent that isn't there.
-        for (bad_row, row) in [(5_500, "17,1"), (6_001, "6001,1"), (3_000, "3000,2")] {
-            // Without the row that the constraint is about, unless it is that one.
-            write(bad_row, row);
-            let path = home.path("x.csv");
-            if bad_row != 6_001 {
-                let text = fs::read_to_string(&path).unwrap();
-                fs::write(&path, text.replace("\n6001,1\n", "\n8001,1\n")).unwrap();
-            }
-            let output = home.run(&["import", name, &table, "x.csv", "--yes"]);
-            said.push((bad_row, output));
+        ),
+    );
+    let write = |bad: u32, row: &str| {
+        let mut file = "id,parent\n".to_owned();
+        for id in 1..=7_000 {
+            file += &if id == bad {
+                format!("{row}\n")
+            } else {
+                format!("{id},1\n")
+            };
         }
-        let count = sql(&home, name, &format!("select count(*) from {table}"));
-        for table in [table.clone(), format!("{table}_p")] {
-            sql(&home, name, &format!("drop table {table}{end}"));
+        fs::write(home.path("x.csv"), file).unwrap();
+    };
+    let mut said = Vec::new();
+    // A key that comes twice, a constraint, and a parent that isn't there.
+    for (bad_row, row) in [(5_500, "17,1"), (6_001, "6001,1"), (3_000, "3000,2")] {
+        // Without the row that the constraint is about, unless it is that one.
+        write(bad_row, row);
+        let path = home.path("x.csv");
+        if bad_row != 6_001 {
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, text.replace("\n6001,1\n", "\n8001,1\n")).unwrap();
         }
-        for (bad_row, output) in said {
-            let said = bad(&output);
-            let line = format!("line {} ", bad_row + 1);
-            let other = format!("line {}, ", bad_row + 1);
-            assert!(
-                said.contains(&line) || said.contains(&other),
-                "{name} {line}: {said}"
-            );
-            assert!(said.contains("Nothing was imported."), "{name}: {said}");
-        }
-        assert_eq!(count, "0", "{name}");
+        let output = home.run(&["import", name, &table, "x.csv", "--yes"]);
+        said.push((bad_row, output));
     }
+    let count = sql(&home, name, &format!("select count(*) from {table}"));
+    for table in [table.clone(), format!("{table}_p")] {
+        sql(&home, name, &format!("drop table {table}{end}"));
+    }
+    for (bad_row, output) in said {
+        let said = bad(&output);
+        let line = format!("line {} ", bad_row + 1);
+        let other = format!("line {}, ", bad_row + 1);
+        assert!(
+            said.contains(&line) || said.contains(&other),
+            "{name} {line}: {said}"
+        );
+        assert!(said.contains("Nothing was imported."), "{name}: {said}");
+    }
+    assert_eq!(count, "0", "{name}");
 }
 
 /// A long import that is at work.
