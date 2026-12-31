@@ -34,13 +34,20 @@ pub fn status() -> Result<(), Failure> {
         // The engine and this program can come to different results, and either is enough.
         let own = caller::sign().map(ToString::to_string);
         if let Some(reason) = own.or(status.agent) {
-            out!("caller    an AI agent: {}", terminal::printable(&reason))?;
+            labelled("caller    ", &format!("an AI agent: {reason}"))?;
         }
         for note in status.notes {
-            out!("note      {}", terminal::printable(&note))?;
+            labelled("note      ", &note)?;
         }
         Ok(())
     })?
+}
+
+/// A line of `status` with a text of the engine, which can be another machine's: it is broken
+/// under its label, never at the edge of the screen.
+fn labelled(label: &str, text: &str) -> std::io::Result<()> {
+    let line = format!("{label}{}", terminal::printable(text));
+    terminal::out_hanging(&line, label.len())
 }
 
 pub fn stop() -> Result<(), Failure> {

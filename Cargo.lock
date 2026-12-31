@@ -1666,6 +1666,7 @@ dependencies = [
  "async-trait",
  "clap",
  "libc",
+ "proptest",
  "querent-core",
  "querent-engine",
  "querent-mcp",
@@ -1674,13 +1675,17 @@ dependencies = [
  "querent-postgres",
  "querent-protocol",
  "querent-redis",
+ "querent-sql",
  "querent-sqlite",
  "querent-vault",
+ "roxmltree",
  "rpassword",
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-segmentation",
  "unicode-width",
+ "zeroize",
 ]
 
 [[package]]
@@ -1994,6 +1999,15 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 3.0.12",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -2873,6 +2887,12 @@ name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"

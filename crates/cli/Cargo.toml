@@ -25,15 +25,20 @@ querent-mysql.workspace = true
 querent-oracle.workspace = true
 querent-postgres.workspace = true
 querent-redis.workspace = true
+querent-sql.workspace = true
 querent-sqlite.workspace = true
 querent-protocol.workspace = true
 querent-vault.workspace = true
+roxmltree.workspace = true
 rpassword.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

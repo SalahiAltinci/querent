@@ -59,7 +59,21 @@ cargo run -- connection test shop
 cargo run -- run shop "select version()"
 ```
 
-`add` asks for the kind of the database, the host, the user, the password and what AI agents may see. For SQLite it only needs the path of the file, and Redis takes one command where the others take a statement, as in `run cache "get greeting"`. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
+`add` asks for the kind of the database, the host, the user, the password and what AI agents may see. Instead of the host you can paste a whole address, such as `postgres://me@db:5432/shop` or the `jdbc:` address that DataGrip shows, and it only asks for the rest. Up goes back a question, Esc leaves. At the end it offers to test the connection. For SQLite it only needs the path of the file, and Redis takes one command where the others take a statement, as in `run cache "get greeting"`. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
+
+```sh
+cargo run -- explain shop "select * from orders where customer_id = 1"
+```
+
+shows how the database would run a statement, without running it. `--analyze` runs it and shows what it took.
+
+## Come over from DataGrip
+
+```sh
+cargo run -- connection import datagrip path/to/project
+```
+
+takes over the data sources of a DataGrip or IntelliJ project, or of DataGrip's own settings folder. Without a path it says where these folders usually are. It shows what it found, lets you choose, and asks for each password: they are in your Keychain or a KeePass file, which Querent never opens. SSH servers are often only in DataGrip's settings folder, so name that one too.
 
 ## Reach a database through SSH
 

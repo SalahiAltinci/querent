@@ -4,7 +4,11 @@
 //! can't do it for them, and they ask for the passphrase of the SSH key again each time. Only
 //! `list` and `test` ask the engine, because they are about what it can use.
 
+mod address;
 mod changes;
+mod console;
+mod datagrip;
+mod import;
 mod login;
 mod questions;
 mod shown;
@@ -15,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use querent_core::{Profile, ProfileStore, SshTunnel, StoreError, paths};
+use querent_core::{AgentAccess, Profile, ProfileStore, SshTunnel, StoreError, paths};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
@@ -25,13 +29,17 @@ use querent_protocol::{
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
 
+use self::console::{Console, say};
+use self::questions::Stop;
 use crate::{
     Failure, caller,
     client::{self, block_on},
     hidden::Hidden,
     memory,
     run::describe,
-    terminal::{self, note, out, printable, printable_lines, quoted},
+    terminal::{
+        self, note, note_wrapped, out, out_wrapped, printable, printable_lines, quoted, set_apart,
+    },
 };
 
 #[derive(clap::Args)]
@@ -50,6 +58,11 @@ enum Command {
         /// Read the connection as TOML from stdin instead, for scripts
         #[arg(long)]
         stdin: bool,
+    },
+    /// Take over the connections of another program
+    Import {
+        #[command(subcommand)]
+        from: From,
     },
     /// Change a connection, starting from its present values
     Edit {
@@ -100,11 +113,30 @@ enum Command {
     Login { name: String },
 }
 
+#[derive(clap::Subcommand)]
+enum From {
+    /// Take over the data sources of DataGrip or IntelliJ, asking for their passwords. Without a
+    /// path it says where to find them
+    Datagrip {
+        /// The folder of a project, or of the settings of DataGrip itself, or both
+        paths: Vec<PathBuf>,
+    },
+}
+
+/// An error as text, with everything that a database has said about it.
+fn message(error: Failure) -> String {
+    match client::cause(error).downcast::<ClientError>() {
+        Ok(error) => describe(*error, "").to_string(),
+        Err(error) => error.to_string(),
+    }
+}
+
 pub fn run(args: Args) -> Result<(), Failure> {
     // These work on the files, where no rule holds back an agent. The others ask the engine.
     let own_work = match args.command {
         Command::List | Command::Test { .. } | Command::Login { .. } => None,
         Command::Add { .. } => Some("add"),
+        Command::Import { .. } => Some("import"),
         Command::Edit { .. } => Some("edit"),
         Command::Show { .. } => Some("show"),
         Command::Rename { .. } => Some("rename"),
@@ -120,6 +152,9 @@ pub fn run(args: Args) -> Result<(), Failure> {
     match args.command {
         Command::List => list(),
         Command::Add { name, stdin } => add(&vault, &name, stdin),
+        Command::Import {
+            from: From::Datagrip { paths },
+        } => import::datagrip(&vault, &paths),
         Command::Edit { name, stdin, yes } if stdin => replace(&vault, &name, yes),
         Command::Edit { name, .. } => edit(&vault, &name),
         Command::Show { name } => show(&vault, &name),
@@ -158,6 +193,7 @@ fn list() -> Result<(), Failure> {
         note!("There are no connections. `querent connection add <name>` adds one.");
         return Ok(());
     }
+    // Behind `QUERENT_SOCKET` anybody can answer, so the names are texts from outside too.
     let header = ["NAME", "KIND", "ACCESS", "AGENTS SEE", "PRODUCTION"];
     let mut rows = vec![header.map(ToOwned::to_owned)];
     let mut problems = Vec::new();
@@ -169,7 +205,7 @@ fn list() -> Result<(), Failure> {
     } in answer.connections
     {
         let mut row = [
-            name,
+            printable(&name),
             String::new(),
             String::new(),
             String::new(),
@@ -197,7 +233,7 @@ fn list() -> Result<(), Failure> {
         out!("{}", cells.join("  ").trim_end())?;
     }
     for problem in problems {
-        note!("{}", printable_lines(&problem));
+        note_wrapped(&set_apart(&problem));
     }
     if answer.locked && !is_agent {
         note!("The SSH key is locked. After `querent unlock` this shows more than names.");
@@ -214,24 +250,150 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
         let content = read_stdin(name)?;
         (content.profile, content.readers)
     } else if terminal::can_ask() {
-        (questions::ask(None)?, Vec::new())
+        let mut console = Console::new()?;
+        (questions::ask(&mut console, None)?, Vec::new())
     } else {
         return Err("run this in a terminal, or use --stdin to read the connection as TOML".into());
     };
     questions::check(&profile)?;
-    let readers = vault.create(name, &profile, readers)?;
-    out!("Added `{name}`.")?;
-    if readers.len() > 1 {
-        out!("{}", list_readers(name, &readers, &own.public))?;
+    let file = vault.create_file(name, &profile, readers)?;
+    tell(&format!("Added `{name}`."))?;
+    if file.readers.len() > 1 {
+        tell(&list_readers(name, &file.readers, &own.public))?;
     }
     if !own.has_passphrase {
-        let key = paths::ssh_key()?;
-        note!(
-            "\nThe SSH key has no passphrase, so every program that you run can open this file. \
-             This adds one:\n  ssh-keygen -p -f {}",
-            for_shell(&key)
-        );
+        note_missing_passphrase()?;
     }
+    if from_stdin {
+        return Ok(());
+    }
+    offer_test(vault, name, file, None)
+}
+
+fn note_missing_passphrase() -> Result<(), Failure> {
+    let key = paths::ssh_key()?;
+    say(&format!(
+        "\nThe SSH key has no passphrase, so every program that you run can open the \
+         connection files. This adds one:\n  ssh-keygen -p -f {}",
+        for_shell(&key)
+    ));
+    Ok(())
+}
+
+/// Prints to stdout, broken between words when that is a terminal.
+fn tell(text: &str) -> io::Result<()> {
+    out_wrapped(text)
+}
+
+/// Offers to try a new or changed connection, and to change the answers when it doesn't work.
+/// `before` is what the file of a changed connection held until now, encrypted.
+fn offer_test(
+    vault: &Vault,
+    name: &str,
+    mut file: ConnectionFile,
+    before: Option<&[u8]>,
+) -> Result<(), Failure> {
+    let kept = format!(
+        "`{name}` has the new values. `querent connection edit {name}` changes it, `querent \
+         connection test {name}` tries it again."
+    );
+    loop {
+        let mut console = Console::new()?;
+        if console.confirm("Test it now?", true)? != Some(Some(true)) {
+            return Ok(());
+        }
+        // The test asks for the passphrase itself, and Ctrl-C has to end a long wait.
+        drop(console);
+        say(&format!(
+            "Connecting to `{name}`. Ctrl-C stops waiting, and `{name}` stays saved."
+        ));
+        let Err(error) = test(name.to_owned()) else {
+            return Ok(());
+        };
+        let is_untried = error.is::<client::KeyClosed>();
+        // The engine doesn't say the name in its advice.
+        let why = message(error).replace("<name>", name);
+        say(&format!("It didn't work:\n{}", printable_lines(&why)));
+        // Nothing says that the answers are wrong when the database was never tried, or when
+        // the SSH server only wants to be signed in.
+        let is_right = is_untried || why.contains("querent connection login");
+        let mut console = Console::new()?;
+        // Until a change is written, or the person is done with it.
+        loop {
+            if let Some(before) = before {
+                let choices = [("back", 0), ("keep", 1), ("change", 2)];
+                let question = "Put the old values back, keep the new ones, or change them?";
+                let choice =
+                    match questions::choose(&mut console, question, &choices, u8::from(is_right)) {
+                        Ok(choice) => choice,
+                        // Esc leaves without changing anything, and so does the end of the input.
+                        Err(stop @ (Stop::Leave | Stop::Failed(_))) => {
+                            vault.put_back(name, &mut file, before)?;
+                            tell(&format!("`{name}` is as it was before."))?;
+                            return match stop {
+                                Stop::Failed(error) => Err(error),
+                                _ => Ok(()),
+                            };
+                        }
+                        Err(Stop::Back) => continue,
+                    };
+                match choice {
+                    0 => match vault.put_back(name, &mut file, before) {
+                        Ok(()) => {
+                            tell(&format!("`{name}` is as it was before."))?;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            say(&error.to_string());
+                            continue;
+                        }
+                    },
+                    1 => {
+                        tell(&kept)?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            } else if console.confirm("Change the answers?", !is_right)? != Some(Some(true)) {
+                tell(&format!(
+                    "Kept `{name}` as it is. `querent connection edit {name}` changes it, \
+                     `querent connection test {name}` tries it again."
+                ))?;
+                return Ok(());
+            }
+            match change(&mut console, vault, name, &mut file) {
+                Ok(()) => break,
+                // Back to the choices, where the old values still are one of them.
+                Err(error) if before.is_some() => say(&error.to_string()),
+                Err(error) => {
+                    say(&format!("{error}. `{name}` stays as it is."));
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Asks for the values once more and writes what has changed. The file, and `file` with it, stay
+/// as they are when this fails.
+fn change(
+    console: &mut Console,
+    vault: &Vault,
+    name: &str,
+    file: &mut ConnectionFile,
+) -> Result<(), Failure> {
+    let profile = questions::ask(console, Some(&file.profile))?;
+    questions::check(&profile)?;
+    if profile == file.profile {
+        return Ok(());
+    }
+    let old = std::mem::replace(&mut file.profile, profile);
+    if let Err(error) = vault.save(name, file) {
+        file.profile = old;
+        return Err(error.into());
+    }
+    // It is written, so nothing from here on may say that the change has failed.
+    let _ = print_changes(name, &old, &file.profile);
     Ok(())
 }
 
@@ -245,9 +407,10 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
     questions::check_unasked(&file.profile).map_err(|error| {
         format!("{error}. `querent connection edit {name} --stdin` can correct it")
     })?;
+    let mut console = Console::new()?;
     if let Some(origin) = doubts(vault, name, &file)? {
-        note!("{origin}");
-        if !terminal::confirm("Is all of this right?")? {
+        say(&origin);
+        if console.confirm("Is all of this right?", false)? != Some(Some(true)) {
             return Err(format!(
                 "nothing was changed. `querent connection unshare {name} --key <fingerprint>` \
                  takes the connection away from a key, and `querent connection edit {name} \
@@ -256,15 +419,18 @@ fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {
             .into());
         }
     }
-    let profile = questions::ask(Some(&file.profile))?;
+    let profile = questions::ask(&mut console, Some(&file.profile))?;
+    drop(console);
     questions::check(&profile)?;
     let old = std::mem::replace(&mut file.profile, profile);
     if old == file.profile {
-        out!("Nothing has changed.")?;
+        tell("Nothing has changed.")?;
         return Ok(());
     }
-    vault.update(name, &file)?;
-    print_changes(name, &old, &file.profile)
+    let before = vault.sealed(name)?;
+    vault.save(name, &mut file)?;
+    print_changes(name, &old, &file.profile)?;
+    offer_test(vault, name, file, Some(&before))
 }
 
 /// `edit --stdin`
@@ -281,7 +447,17 @@ fn replace(vault: &Vault, name: &str, yes: bool) -> Result<(), Failure> {
                 .into(),
         );
     }
-    let kept = changes::keep_secrets(&file.profile, &mut content.profile);
+    let mut kept = changes::keep_secrets(&file.profile, &mut content.profile);
+    // A password that the text doesn't name must not follow to a server that nobody will be
+    // asked about.
+    let was_kept = kept.iter().position(|what| what == changes::AGENT_PASSWORD);
+    if let Some(at) = was_kept
+        && questions::drops_agent_login(&content.profile, Some(&file.profile))
+    {
+        kept.remove(at);
+        content.profile.agent_login = None;
+        tell(questions::BLIND_AGENT_LOGIN)?;
+    }
     questions::check(&content.profile)?;
     if !yes && let Some(origin) = doubts(vault, name, &file)? {
         note!("{origin}");
@@ -337,10 +513,12 @@ fn doubts(vault: &Vault, name: &str, file: &ConnectionFile) -> Result<Option<Str
 fn print_changes(name: &str, old: &Profile, new: &Profile) -> Result<(), Failure> {
     let changed = changes::changed(old, new).join(", ");
     let what = if changed.is_empty() { "" } else { ": " };
-    out!("Changed `{name}`{what}{changed}. Open sessions go on as before.")?;
+    tell(&format!(
+        "Changed `{name}`{what}{changed}. Open sessions go on as before."
+    ))?;
     let passwords = changes::passwords(old, new);
     if !passwords.is_empty() {
-        out!("{passwords}")?;
+        tell(&passwords)?;
     }
     Ok(())
 }
@@ -401,10 +579,10 @@ fn rename(vault: &Vault, old: &str, new: &str) -> Result<(), Failure> {
 /// Tells that something is left when a link was deleted.
 fn print_target(target: Option<PathBuf>) {
     if let Some(target) = target {
-        note!(
-            "It was a link. The file that it pointed to is still there: {}",
-            printable(&target.display().to_string())
-        );
+        note_wrapped(&format!(
+            "It was a link. The file that it pointed to is still there:\n{}",
+            set_apart(&target.display().to_string())
+        ));
     }
 }
 
@@ -432,25 +610,27 @@ fn share(vault: &Vault, name: &str, key: &str, yes: bool) -> Result<(), Failure>
     let mut file = read_for_writing(vault, name)?;
     let own = vault.own_key()?.public;
     if file.readers.contains(&key) {
-        out!("This key opens `{name}` already.")?;
-        return Ok(out!("{}", list_readers(name, &file.readers, &own))?);
+        tell(&format!("This key opens `{name}` already."))?;
+        return Ok(tell(&list_readers(name, &file.readers, &own))?);
     }
+    // With its comment, which whoever made the key has written, on an indented line of its own.
     let added = describe_key(&key, &own);
-    note!("`{name}` is:\n{}", shown::summary(&file.profile));
+    say(&format!("`{name}` is:\n{}", shown::summary(&file.profile)));
     if !yes {
-        note!("{}", list_readers(name, &file.readers, &own));
+        say(&list_readers(name, &file.readers, &own));
         if !terminal::can_ask() {
             return Err("this hands out the passwords in it. Say --yes to do it".into());
         }
-        let question = format!("Let {added} read it too, with its passwords?");
-        if !terminal::confirm(&question)? {
+        say(&format!("The new key:\n  {added}"));
+        let question = "Let this key read it too, with its passwords?";
+        if !terminal::confirm(question)? {
             return Err("nothing was changed".into());
         }
     }
     file.readers.push(key);
     vault.update(name, &file)?;
-    out!("Shared `{name}` with {added}.")?;
-    Ok(out!("{}", list_readers(name, &file.readers, &own))?)
+    tell(&format!("Shared `{name}` with:\n  {added}"))?;
+    Ok(tell(&list_readers(name, &file.readers, &own))?)
 }
 
 fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
@@ -477,8 +657,11 @@ fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
     };
     let removed = file.readers.remove(at);
     vault.update(name, &file)?;
-    out!("Took `{name}` away from {}.", describe_key(&removed, &own))?;
-    out!("{}", list_readers(name, &file.readers, &own))?;
+    tell(&format!(
+        "Took `{name}` away from:\n  {}",
+        describe_key(&removed, &own)
+    ))?;
+    tell(&list_readers(name, &file.readers, &own))?;
     note!(
         "\nOld copies of the file still open with that key, for example in a backup or a Git \
          history.\nChange the password in the database, then tell Querent with `querent \
@@ -498,8 +681,16 @@ fn test(name: String) -> Result<(), Failure> {
         let session = opened.session;
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
-        out!("Connected to `{name}` in {elapsed} ms.")?;
-        if caller::sign().is_none() {
+        tell(&format!("Connected to `{name}` in {elapsed} ms."))?;
+        // A login that agents can't use stays where it is: nothing sends its password.
+        let found = client.request::<Connections>(Empty {})?.await?.connections;
+        let is_blind = found.iter().any(|found| {
+            found.name == name
+                && found
+                    .rules
+                    .is_some_and(|rules| rules.agents == AgentAccess::None)
+        });
+        if caller::sign().is_none() && !is_blind {
             test_agent_login(&client, name).await?;
         }
         Ok(())
@@ -526,7 +717,10 @@ fn login(name: String) -> Result<(), Failure> {
         let SshLoginResult { server, command } =
             client::request::<SshLogin>(&client, params).await?;
         let Some(command) = command else {
-            out!("The connection to the SSH server `{server}` is open already.")?;
+            let server = printable(&server);
+            tell(&format!(
+                "The connection to the SSH server `{server}` is open already."
+            ))?;
             return Ok(());
         };
         // A program that the user's configuration names may need the real display.
@@ -540,6 +734,7 @@ fn login(name: String) -> Result<(), Failure> {
             .envs(environment)
             .current_dir(&command.folder);
         if !login::run(&mut program, &command.folder.join("log"))?.success() {
+            let server = printable(&server);
             return Err(format!("there is no connection to the SSH server `{server}`").into());
         }
         let done = SshLoginDoneParams {
@@ -553,10 +748,11 @@ fn login(name: String) -> Result<(), Failure> {
             }
             return Err(error.into());
         }
-        out!(
-            "Connected to the SSH server `{server}`. The connection stays open while a database is \
-             in use, and 30 minutes longer."
-        )?;
+        let server = printable(&server);
+        tell(&format!(
+            "Connected to the SSH server `{server}`. The connection stays open while a database \
+             is in use, and 30 minutes longer."
+        ))?;
         Ok(())
     })?
 }
@@ -567,7 +763,7 @@ async fn test_agent_login(client: &Client, name: String) -> Result<(), Failure> 
     match client.request::<TestAgentLogin>(params)?.await {
         Ok(tested) => {
             if tested.exists {
-                out!("The login for AI agents works too.")?;
+                tell("The login for AI agents works too.")?;
             }
             Ok(())
         }
@@ -620,7 +816,7 @@ fn unlock(vault: &Vault) -> Result<(), Failure> {
         attempts -= 1;
         match vault.unlock(&terminal.ask(client::ASK_PASSPHRASE)?) {
             Err(error @ StoreError::WrongPassphrase) if attempts > 0 => {
-                terminal.say(&format!("{error}, try again"))?;
+                terminal.say(&printable(&format!("{error}, try again")))?;
             }
             result => return Ok(result?),
         }

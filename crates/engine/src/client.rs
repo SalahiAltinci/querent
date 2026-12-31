@@ -15,7 +15,7 @@ use std::{
 
 use futures_util::FutureExt;
 use querent_core::{
-    DatabaseKind, Error, ErrorKind, Limits, Purpose,
+    AgentAccess, DatabaseKind, Error, ErrorKind, Limits, Purpose,
     catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
 };
 use querent_protocol::{
@@ -1007,7 +1007,8 @@ impl Client {
     async fn test_agent_login(&self, connection: String) -> Result<TestAgentLoginResult, RpcError> {
         let engine = &self.engine;
         let profile = engine.profile(Role::User, &connection, Need::Rows).await?;
-        if profile.agent_login.is_none() {
+        // Without access for agents nobody uses their login, so its password goes nowhere either.
+        if profile.agent_login.is_none() || profile.agents == AgentAccess::None {
             return Ok(TestAgentLoginResult { exists: false });
         }
         let mut database = engine.try_login(&profile, Purpose::Agent).await?;

@@ -1,6 +1,9 @@
 //! A terminal for tests, with the program in it and the test as the person.
 #![allow(dead_code, reason = "not every test uses all of it")]
 
+pub mod home;
+pub mod screen;
+
 use std::{
     fs::File,
     io::{Read, Write},
@@ -10,7 +13,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock, PoisonError},
 };
 
 /// The program that takes its caller for a person, also when an agent runs the tests. Builds it,
@@ -34,6 +37,28 @@ pub fn person() -> &'static str {
 
 pub const CTRL_C: &[u8] = b"\x03";
 
+/// The text with each line break, and the indent of the row after it, as one blank, and for each
+/// of its bytes where that byte ends in the original.
+fn joined(text: &str) -> (String, Vec<usize>) {
+    let mut joined = String::new();
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if let Some(after) = rest.strip_prefix("\r\n") {
+            let indent = after.len() - after.trim_start_matches(' ').len();
+            at += 2 + indent;
+            joined.push(' ');
+            ends.push(at);
+        } else if let Some(c) = rest.chars().next() {
+            at += c.len_utf8();
+            joined.push(c);
+            ends.extend(std::iter::repeat_n(at, c.len_utf8()));
+        }
+    }
+    (joined, ends)
+}
+
 /// A program with a terminal of its own, seen from the side of the person.
 pub struct Terminal {
     keyboard_and_screen: File,
@@ -44,31 +69,41 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn start(mut command: Command) -> Self {
+    pub fn start(command: Command) -> Self {
+        Self::sized(command, 0)
+    }
+
+    /// A terminal that tells its width. With 0 it tells none, and nothing is wrapped.
+    pub fn sized(mut command: Command, columns: u16) -> Self {
         let (mut ours, mut theirs) = (-1, -1);
         let nothing = std::ptr::null_mut();
-        // SAFETY: the two numbers are valid for writing, and the other arguments may be null.
-        let opened = unsafe {
-            libc::openpty(
-                &mut ours,
-                &mut theirs,
-                nothing,
-                nothing.cast(),
-                nothing.cast(),
-            )
-        };
+        // SAFETY: all zeros is a valid `winsize`.
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        size.ws_col = columns;
+        size.ws_row = if columns == 0 { 0 } else { 50 };
+        // One at a time until the program runs: `openpty` of macOS can fail when two threads call
+        // it, and a program that another test starts meanwhile would keep this terminal open.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the two numbers are valid for writing, the size for reading, and the other
+        // arguments may be null.
+        let opened =
+            unsafe { libc::openpty(&mut ours, &mut theirs, nothing, nothing.cast(), &mut size) };
         assert_eq!(opened, 0);
         // SAFETY: `openpty` has just created both, and nobody else owns them.
         let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-        // The program must not get this end, or it would keep its own terminal open.
-        // SAFETY: only sets a flag of a descriptor that is open.
-        unsafe {
-            libc::fcntl(
-                std::os::fd::AsRawFd::as_raw_fd(&ours),
-                libc::F_SETFD,
-                libc::FD_CLOEXEC,
-            )
-        };
+        // The program must not get these, or it would keep its own terminal open. Its standard
+        // streams are copies of the second one.
+        for end in [&ours, &theirs] {
+            // SAFETY: only sets a flag of a descriptor that is open.
+            unsafe {
+                libc::fcntl(
+                    std::os::fd::AsRawFd::as_raw_fd(end),
+                    libc::F_SETFD,
+                    libc::FD_CLOEXEC,
+                )
+            };
+        }
         command
             .stdin(theirs.try_clone().unwrap())
             .stdout(theirs.try_clone().unwrap())
@@ -150,14 +185,40 @@ impl Terminal {
 
     /// Waits for a new question and answers it.
     pub fn answer(&mut self, question: &str, answer: &str) {
-        let end = loop {
-            if let Some(at) = self.seen[self.answered..].find(question) {
-                break self.answered + at + question.len();
+        self.expect(question);
+        self.press(format!("{answer}\n").as_bytes());
+    }
+
+    /// Waits for a new question, which a key is then pressed at. In a narrow terminal the words
+    /// of a question are on several lines, so the line breaks count as blanks.
+    pub fn expect(&mut self, question: &str) {
+        let question = &joined(question).0;
+        loop {
+            let (rest, ends) = joined(&self.seen[self.answered..]);
+            if let Some(at) = rest.find(question.as_str()) {
+                self.answered += ends[at + question.len() - 1];
+                return;
             }
             assert!(self.read(), "no `{question}` in `{}`", self.seen);
+        }
+    }
+
+    /// Makes the window wider or narrower, as a person does.
+    pub fn resize(&mut self, columns: u16) {
+        // SAFETY: all zeros is a valid `winsize`, and the call only reads it.
+        let done = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            size.ws_col = columns;
+            size.ws_row = 50;
+            let file = std::os::fd::AsRawFd::as_raw_fd(&self.keyboard_and_screen);
+            libc::ioctl(file, libc::TIOCSWINSZ as _, &size)
         };
-        self.answered = end;
-        self.press(format!("{answer}\n").as_bytes());
+        assert_eq!(done, 0);
+    }
+
+    /// Everything that has been on the terminal so far.
+    pub fn seen(&self) -> &str {
+        &self.seen
     }
 
     pub fn end(mut self) -> (ExitStatus, String) {

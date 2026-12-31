@@ -9,8 +9,9 @@ use querent_core::{AgentAccess, Cell, DatabaseKind, catalog::Catalog};
 use querent_protocol::{
     Client, ClientKind, Connector, Method,
     methods::{
-        CatalogParams, Connections, ConnectionsResult, Definition, DefinitionParams, Empty,
-        GetCatalog, Open, OpenParams, Rows, RowsParams, Run, RunParams, RunResult,
+        CatalogParams, ConnectionRules, Connections, ConnectionsResult, Definition,
+        DefinitionParams, Empty, GetCatalog, Open, OpenParams, Rows, RowsParams, Run, RunParams,
+        RunResult,
     },
 };
 use rmcp::{
@@ -26,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     objects::{self, Details},
     output::{Answer, MAX_DATA, json, json_line, notices, shorten, table},
-    problem,
+    plan, problem,
 };
 
 const INSTRUCTIONS: &str = "Querent gives you read-only access to the databases of the user. Start \
@@ -96,7 +97,8 @@ struct DescribeObject {
 struct Query {
     /// Name of the connection, from list_connections.
     connection: String,
-    /// One SQL statement in the dialect of the database, without parameters such as `$1`.
+    /// One statement in the dialect of the database, without parameters such as `$1` or `?`.
+    /// For Redis it is one command, such as `hgetall user:1`.
     sql: String,
     /// How many rows to return, 100 by default and 1000 at most.
     #[serde(default)]
@@ -111,7 +113,9 @@ struct Query {
 struct Explain {
     /// Name of the connection, from list_connections.
     connection: String,
-    /// The statement to explain, without the word `explain`.
+    /// The statement to explain, without the word `explain`. Except for PostgreSQL it has to
+    /// begin with select, with, insert, update, delete, replace, merge or `(`, without a comment
+    /// in front.
     sql: String,
 }
 
@@ -138,6 +142,7 @@ impl Tools {
 
     /// Lists the tables, views, functions and types of a database with their columns, types,
     /// keys and estimated rows. `a -> b.c` means that column a points to column c of table b.
+    /// For Redis it lists groups of keys by what stands before the first colon, from a sample.
     /// This is usually all you need to write a query. In a large database you first get the
     /// schemas with their number of objects; use `search` or `schema` then.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
@@ -155,7 +160,7 @@ impl Tools {
         .await
     }
 
-    /// Shows one table, view, function, type or sequence completely: its SQL definition with
+    /// Shows one table, view, function, type or sequence completely: its definition with
     /// defaults, constraints, indexes and triggers, and which tables point to it. Use it when
     /// the list of columns from list_objects isn't enough.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
@@ -171,11 +176,12 @@ impl Tools {
         .await
     }
 
-    /// Runs one SQL statement that reads, and returns its rows as JSON arrays below the names of
-    /// the columns. It runs in a read-only transaction that is rolled back, for at most 30
-    /// seconds, so nothing is kept between calls: no transaction, setting or temporary table.
-    /// Let the database count, sum and filter instead of reading many rows. Look up unfamiliar
-    /// column names with list_objects first.
+    /// Runs one statement that reads, for Redis one command, and returns its rows as JSON arrays
+    /// below the names of the columns. It has at most 30 seconds, and nothing that it does is kept
+    /// between calls: no transaction, setting or temporary table. SQL databases run it in a
+    /// read-only transaction that is rolled back, Redis only runs commands that it flags as
+    /// reading. Let the database count, sum and filter instead of reading many rows. Look up
+    /// unfamiliar names with list_objects first.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn query(
         &self,
@@ -189,8 +195,10 @@ impl Tools {
         .await
     }
 
-    /// Shows how the database would run a statement, with estimated costs and the indexes it
-    /// would use, without running it. Only for PostgreSQL so far.
+    /// Shows how the database would run a statement, with the indexes it would use and its
+    /// estimates, without running it. For PostgreSQL, MySQL, MariaDB, SQLite and Oracle; Redis
+    /// has no plans. While planning, PostgreSQL, MySQL and MariaDB may compute parts of a
+    /// statement, such as subqueries, so it takes rows as query does.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn explain(
         &self,
@@ -521,15 +529,15 @@ async fn query(client: &Client, params: Query) -> Result<Answer> {
     ));
     if table.rows < result.row_count {
         answer.say(format!(
-            "There are more: an answer holds about {MAX_DATA} characters. Select fewer or shorter \
-             columns, let the database aggregate, or go on with `offset {}` and a fixed `order \
-             by`.",
+            "There are more: an answer holds about {MAX_DATA} characters. Ask for fewer or \
+             shorter values, let the database count or sum, or go on where this ends, in SQL with \
+             `offset {}` and a fixed `order by`.",
             table.rows
         ));
     } else if result.truncated {
         answer.say(format!(
             "There are more: this is the limit of `max_rows`, which can be up to {MAX_ROWS}. To \
-             know how many, use count(*)."
+             know how many, count them, with count(*) in SQL or a command such as `llen` in Redis."
         ));
     }
     if table.has_cut_values {
@@ -539,7 +547,8 @@ async fn query(client: &Client, params: Query) -> Result<Answer> {
             if table.cell < max_cell {
                 "Select fewer columns to see more of them."
             } else {
-                "`max_cell` changes that, up to 10000. For more, use substr()."
+                "`max_cell` changes that, up to 10000. For more, ask for a part of the value, with \
+                 substr() in SQL or `getrange` in Redis."
             }
         ));
     }
@@ -548,35 +557,82 @@ async fn query(client: &Client, params: Query) -> Result<Answer> {
 }
 
 async fn explain(client: &Client, params: Explain) -> Result<Answer> {
-    let known = ask::<Connections>(client, Empty {}).await?.connections;
-    let known = known.iter().find(|found| found.name == params.connection);
-    if let Some(rules) = known.and_then(|found| found.rules)
-        && rules.kind != DatabaseKind::Postgres
-    {
-        return Err(Answer::new(format!(
-            "explain only works with PostgreSQL so far, and this is a {} database.",
-            rules.kind
-        )));
+    // The statement depends on the database. Its kind is known once the key is open.
+    let mut rules = rules(client, &params.connection).await?;
+    let mut session = None;
+    if rules.is_none() {
+        let connection = params.connection.clone();
+        session = Some(
+            ask::<Open>(client, OpenParams { connection })
+                .await?
+                .session,
+        );
+        rules = self::rules(client, &params.connection).await?;
     }
-    // With the parentheses, PostgreSQL doesn't accept `analyze` in the statement, which would
-    // run it.
-    const START: &str = "explain (costs on) ";
-    let sql = format!("{START}{}", params.sql);
-    let limits = |session| RunParams {
+    let Some(rules) = rules else {
+        return Err(Answer::new(
+            "Querent can't tell what kind of database this is. Calling explain again may help.",
+        ));
+    };
+    match rules.kind {
+        DatabaseKind::Redis => return Ok(Answer::new(plan::REDIS)),
+        // The engine would refuse it too, and say less.
+        DatabaseKind::Oracle if rules.production => {
+            return Err(Answer::new(
+                "Oracle writes a plan into a table, so agents can't see plans on a production \
+                 database of Oracle. query works there for what certainly reads.",
+            ));
+        }
+        _ => {}
+    }
+    let sql = plan::statement(rules.kind, &params.sql)
+        .map_err(|problem| Answer::new(format!("Nothing was run: {problem}.")))?;
+    let session = match session {
+        Some(session) => session,
+        None => {
+            let connection = params.connection;
+            ask::<Open>(client, OpenParams { connection })
+                .await?
+                .session
+        }
+    };
+    let run = RunParams {
         max_rows: Some(MAX_ROWS),
         ..RunParams::new(session, sql.clone())
     };
-    let result = run(client, params.connection, limits, &sql).await?;
-    let lines = result.rows.iter().flatten().filter_map(Cell::as_str);
-    let plan = lines.collect::<Vec<_>>().join("\n");
-    let (plan, missing) = shorten(&plan, MAX_DATA);
+    let mut result = ask_about::<Run>(client, run, Some(&sql)).await?;
+    result.notices = plan::remarks(result.notices);
+    let mut missing = result.truncated;
+    let plan = match plan::lines(rules.kind, &result.rows) {
+        Some(lines) => {
+            let (part, rest) = shorten(&lines, MAX_DATA);
+            missing |= rest > 0;
+            part.to_owned()
+        }
+        // The plan of MySQL and MariaDB is a table.
+        None => {
+            let columns = result.columns.unwrap_or_default();
+            let Some(table) = table(&columns, &result.rows, MAX_CELL) else {
+                return Err(Answer::new("The plan is too large for one answer."));
+            };
+            missing |= table.rows < result.rows.len();
+            table.lines
+        }
+    };
     let mut answer =
         Answer::new("The plan. The statement did not run, so all numbers are guesses:");
-    if missing > 0 {
+    if missing {
         answer.say("It is too long, so its end is missing.");
     }
-    answer.data = Some(plan.to_owned() + &notices(&result.notices));
+    answer.data = Some(plan + &notices(&result.notices));
     Ok(answer)
+}
+
+/// What the engine says about a connection that this agent may see.
+async fn rules(client: &Client, connection: &str) -> Result<Option<ConnectionRules>> {
+    let known = ask::<Connections>(client, Empty {}).await?.connections;
+    let known = known.into_iter().find(|found| found.name == connection);
+    Ok(known.and_then(|found| found.rules))
 }
 
 #[cfg(test)]

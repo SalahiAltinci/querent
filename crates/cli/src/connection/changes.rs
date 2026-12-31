@@ -5,6 +5,8 @@ use querent_core::{Login, Profile, Secret};
 use super::shown::has_server;
 use crate::terminal::quoted;
 
+pub const AGENT_PASSWORD: &str = "the password for AI agents";
+
 /// Fills in the secrets that a text for `edit --stdin` doesn't mention: `show` can't print them,
 /// so whoever changes its output doesn't have them. An empty text removes one. Returns what was
 /// kept.
@@ -20,7 +22,7 @@ pub fn keep_secrets(old: &Profile, new: &mut Profile) -> Vec<String> {
         && old.user == new.user
         && keep(&old.password, &mut new.password)
     {
-        kept.push("the password for AI agents".to_owned());
+        kept.push(AGENT_PASSWORD.to_owned());
     }
     if is_same_kind {
         for (name, value) in &old.options {

@@ -14,7 +14,7 @@ use crate::{
     Failure, caller,
     client::{self, block_on},
     interrupt::Caught,
-    terminal::{self, note, printable, printable_lines},
+    terminal::{self, note, note_wrapped, printable, set_apart},
 };
 
 /// Longer cells are shortened in a table, to keep it readable.
@@ -95,7 +95,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
 
 /// Runs the statement. The first Ctrl-C cancels it in the database, so that the answer tells
 /// what became of it. The next one doesn't wait for that.
-async fn execute(client: &Client, params: RunParams) -> Result<RunResult, ClientError> {
+pub(crate) async fn execute(client: &Client, params: RunParams) -> Result<RunResult, ClientError> {
     // Without a handler Ctrl-C ends this program, and then the engine cancels the statement.
     let caught = Caught::new().ok();
     let mut answer = client.request::<Run>(params)?;
@@ -158,7 +158,7 @@ fn count(rows: u64) -> String {
     }
 }
 
-fn print_notices(notices: &[Notice]) {
+pub(crate) fn print_notices(notices: &[Notice]) {
     if notices.is_empty() {
         return;
     }
@@ -166,7 +166,7 @@ fn print_notices(notices: &[Notice]) {
     for notice in notices {
         let mut text = format!("{}: {}", notice.severity, notice.message);
         add_details(&mut text, &notice.detail, &notice.hint);
-        note!("{}", printable_lines(&set_apart(&text)));
+        note_wrapped(&set_apart(&text));
     }
 }
 
@@ -176,13 +176,6 @@ fn add_details(text: &mut String, detail: &Option<String>, hint: &Option<String>
             *text += &format!("\n{name}: {more}");
         }
     }
-}
-
-/// Puts a margin in front of each line. What a database says can come from anybody, and must not
-/// look like a line of Querent's own, for example one that asks to run something with `--yes`.
-fn set_apart(text: &str) -> String {
-    let lines: Vec<String> = text.split('\n').map(|line| margin("") + line).collect();
-    lines.join("\n")
 }
 
 fn margin(number: &str) -> String {
@@ -244,7 +237,11 @@ fn error_text(error: &Error, sql: &str) -> String {
     text
 }
 
-fn write_table(output: &mut impl Write, columns: &[Column], rows: &[Row]) -> io::Result<()> {
+pub(crate) fn write_table(
+    output: &mut impl Write,
+    columns: &[Column],
+    rows: &[Row],
+) -> io::Result<()> {
     let names: Vec<String> = columns
         .iter()
         .map(|column| printable(&column.name))
@@ -306,7 +303,11 @@ fn table_cell(cell: &Cell) -> String {
     short + "…"
 }
 
-fn write_tabs(output: &mut impl Write, columns: &[Column], rows: &[Row]) -> io::Result<()> {
+pub(crate) fn write_tabs(
+    output: &mut impl Write,
+    columns: &[Column],
+    rows: &[Row],
+) -> io::Result<()> {
     let names: Vec<String> = columns
         .iter()
         .map(|column| tab_text(&column.name))
