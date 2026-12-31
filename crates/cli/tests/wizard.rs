@@ -8,7 +8,7 @@ use std::fs;
 
 use common::{
     CTRL_C, Terminal,
-    home::{Home, bad, good},
+    home::{Home, PASSPHRASE, bad, good},
     screen::{reflowed, screen},
 };
 
@@ -1097,4 +1097,87 @@ fn an_address_is_refused_where_one_value_is_asked_for() {
     let text = screen(&seen, 100).text;
     assert!(!text.contains("Hunter"), "{text}");
     assert!(!text.contains("app@db"), "{text}");
+}
+
+/// Whatever goes wrong while the answers are changed after a failed test, the old values can
+/// still be put back.
+#[test]
+fn an_error_while_changing_the_answers_keeps_the_old_values_at_hand() {
+    let home = Home::new("");
+    good(&home.add(
+        "shop",
+        "kind = \"postgres\"\nhost = \"127.0.0.1\"\nport = 1\ndatabase = \"x\"\nuser = \"app\"\n\
+         password = \"the-old-one\"",
+    ));
+    let original = fs::read(home.path("config/connections/shop.age")).unwrap();
+    let mut terminal = Terminal::sized(home.command(&["connection", "edit", "shop"]), 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("SSH server", ""),
+            ("Host", ""),
+            ("Port", "2"),
+            ("Name of the database", ""),
+            ("User", ""),
+            ("Password", "a-wrong-one"),
+            ("TLS (", ""),
+        ],
+    );
+    answer(&mut terminal, &REST);
+    answer(
+        &mut terminal,
+        &[
+            ("Test it now?", ""),
+            ("[back]", "change"),
+            ("Database (", ""),
+            ("SSH server", "jump.example.com"),
+            ("SSH port", ""),
+            ("SSH user", ""),
+            ("Host", "/tmp"),
+            ("Port", ""),
+            ("Name of the database", ""),
+            ("User", ""),
+            ("Password", ""),
+            ("TLS (", ""),
+        ],
+    );
+    answer(&mut terminal, &REST);
+    // Refused as a whole, and back at the choices.
+    terminal.expect("a Unix socket can't be reached through SSH");
+    answer(&mut terminal, &[("[back]", "")]);
+    let text = finish(terminal, 100);
+    assert!(text.contains("`shop` is as it was before."), "{text}");
+    assert_eq!(
+        fs::read(home.path("config/connections/shop.age")).unwrap(),
+        original
+    );
+}
+
+/// With a wrong passphrase nothing was tested, so nothing speaks for the old values.
+#[test]
+fn a_test_that_never_reached_the_database_offers_to_keep_the_new_values() {
+    let home = Home::new(PASSPHRASE);
+    let [old, new] = ["old.db", "new.db"].map(|name| home.path(name).display().to_string());
+    good(&home.add("shop", &format!("kind = \"sqlite\"\ndatabase = \"{old}\"")));
+    let mut terminal = Terminal::sized(home.command(&["connection", "edit", "shop"]), 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Passphrase", PASSPHRASE),
+            ("Database (", ""),
+            ("File", &new),
+            ("Your own", ""),
+            ("AI agents", ""),
+            ("Production", ""),
+            ("Test it now?", ""),
+            ("Passphrase", "wrong"),
+            ("Passphrase", "wrong"),
+            ("Passphrase", "wrong"),
+        ],
+    );
+    // Enter takes what is offered.
+    answer(&mut terminal, &[("[keep]", "")]);
+    let text = finish(terminal, 100);
+    assert!(text.contains("has the new values"), "{text}");
 }

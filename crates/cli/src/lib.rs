@@ -62,7 +62,7 @@ pub fn main(trust_clients: bool) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Wherever it comes from, what a database says must not look like Querent's words.
-            let error = match error.downcast::<ClientError>() {
+            let error = match client::cause(error).downcast::<ClientError>() {
                 Ok(error) => run::describe(*error, ""),
                 Err(other) => other,
             };

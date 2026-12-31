@@ -125,7 +125,7 @@ enum From {
 
 /// An error as text, with everything that a database has said about it.
 fn message(error: Failure) -> String {
-    match error.downcast::<ClientError>() {
+    match client::cause(error).downcast::<ClientError>() {
         Ok(error) => describe(*error, "").to_string(),
         Err(error) => error.to_string(),
     }
@@ -310,30 +310,49 @@ fn offer_test(
         let Err(error) = test(name.to_owned()) else {
             return Ok(());
         };
+        let is_untried = error.is::<client::KeyClosed>();
         // The engine doesn't say the name in its advice.
         let why = message(error).replace("<name>", name);
         say(&format!("It didn't work:\n{}", printable_lines(&why)));
-        // With an SSH server that only wants to be signed in, the answers are fine.
-        let is_right = why.contains("querent connection login");
+        // Nothing says that the answers are wrong when the database was never tried, or when
+        // the SSH server only wants to be signed in.
+        let is_right = is_untried || why.contains("querent connection login");
         let mut console = Console::new()?;
-        let profile = loop {
+        // Until a change is written, or the person is done with it.
+        loop {
             if let Some(before) = before {
                 let choices = [("back", 0), ("keep", 1), ("change", 2)];
                 let question = "Put the old values back, keep the new ones, or change them?";
-                match questions::choose(&mut console, question, &choices, u8::from(is_right)) {
-                    // Esc leaves without changing anything.
-                    Ok(0) | Err(Stop::Leave) => {
-                        vault.put_back(name, &mut file, before)?;
-                        tell(&format!("`{name}` is as it was before."))?;
-                        return Ok(());
-                    }
-                    Ok(1) => {
+                let choice =
+                    match questions::choose(&mut console, question, &choices, u8::from(is_right)) {
+                        Ok(choice) => choice,
+                        // Esc leaves without changing anything, and so does the end of the input.
+                        Err(stop @ (Stop::Leave | Stop::Failed(_))) => {
+                            vault.put_back(name, &mut file, before)?;
+                            tell(&format!("`{name}` is as it was before."))?;
+                            return match stop {
+                                Stop::Failed(error) => Err(error),
+                                _ => Ok(()),
+                            };
+                        }
+                        Err(Stop::Back) => continue,
+                    };
+                match choice {
+                    0 => match vault.put_back(name, &mut file, before) {
+                        Ok(()) => {
+                            tell(&format!("`{name}` is as it was before."))?;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            say(&error.to_string());
+                            continue;
+                        }
+                    },
+                    1 => {
                         tell(&kept)?;
                         return Ok(());
                     }
-                    Ok(_) => {}
-                    Err(Stop::Back) => continue,
-                    Err(Stop::Failed(error)) => return Err(error),
+                    _ => {}
                 }
             } else if console.confirm("Change the answers?", !is_right)? != Some(Some(true)) {
                 tell(&format!(
@@ -342,8 +361,8 @@ fn offer_test(
                 ))?;
                 return Ok(());
             }
-            match questions::ask(&mut console, Some(&file.profile)) {
-                Ok(profile) => break profile,
+            match change(&mut console, vault, name, &mut file) {
+                Ok(()) => break,
                 // Back to the choices, where the old values still are one of them.
                 Err(error) if before.is_some() => say(&error.to_string()),
                 Err(error) => {
@@ -351,15 +370,31 @@ fn offer_test(
                     return Ok(());
                 }
             }
-        };
-        drop(console);
-        questions::check(&profile)?;
-        let old = std::mem::replace(&mut file.profile, profile);
-        if old != file.profile {
-            vault.save(name, &mut file)?;
-            print_changes(name, &old, &file.profile)?;
         }
     }
+}
+
+/// Asks for the values once more and writes what has changed. The file, and `file` with it, stay
+/// as they are when this fails.
+fn change(
+    console: &mut Console,
+    vault: &Vault,
+    name: &str,
+    file: &mut ConnectionFile,
+) -> Result<(), Failure> {
+    let profile = questions::ask(console, Some(&file.profile))?;
+    questions::check(&profile)?;
+    if profile == file.profile {
+        return Ok(());
+    }
+    let old = std::mem::replace(&mut file.profile, profile);
+    if let Err(error) = vault.save(name, file) {
+        file.profile = old;
+        return Err(error.into());
+    }
+    // It is written, so nothing from here on may say that the change has failed.
+    let _ = print_changes(name, &old, &file.profile);
+    Ok(())
 }
 
 fn edit(vault: &Vault, name: &str) -> Result<(), Failure> {

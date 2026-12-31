@@ -1,6 +1,9 @@
 //! What the commands share that talk to the engine.
 
-use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use querent_core::paths;
 use querent_protocol::{
@@ -48,6 +51,26 @@ where
     Ok(timed_request::<M>(client, params).await?.0)
 }
 
+/// The key stayed closed, so the request has not been tried with any connection.
+#[derive(Debug)]
+pub struct KeyClosed(Failure);
+
+impl fmt::Display for KeyClosed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for KeyClosed {}
+
+/// The error itself, without the note that the key stayed closed.
+pub fn cause(error: Failure) -> Failure {
+    match error.downcast::<KeyClosed>() {
+        Ok(closed) => closed.0,
+        Err(error) => error,
+    }
+}
+
 /// Also tells how long the engine took, without the person who typed the passphrase.
 pub async fn timed_request<M: Method>(
     client: &Client,
@@ -63,7 +86,7 @@ where
         && caller::sign().is_none()
         && (terminal::can_ask_secret() || is_elsewhere()?)
     {
-        unlock(client).await?;
+        unlock(client).await.map_err(KeyClosed)?;
         started = Instant::now();
         result = client.request::<M>(params)?.await;
     }
