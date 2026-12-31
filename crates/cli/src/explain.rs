@@ -8,7 +8,9 @@ use querent_core::DatabaseKind;
 use querent_mcp::plan;
 use querent_protocol::{
     Client, ClientError, code,
-    methods::{ConnectionRules, Connections, Empty, Open, OpenParams, Run, RunParams, RunResult},
+    methods::{
+        ConnectionRules, Connections, Empty, Open, OpenParams, Run, RunParams, RunResult, Status,
+    },
 };
 
 use crate::{
@@ -18,8 +20,12 @@ use crate::{
     terminal::{self, note, out, printable_lines},
 };
 
-/// What MySQL says of a change of one table that it was asked to measure, and didn't run.
-const NOT_RUN: &str = "<not executable by iterator executor>";
+/// All that MySQL answers about a change of one table that it was asked to measure, and didn't
+/// run.
+const NOT_RUN: &str = "-> <not executable by iterator executor>";
+
+/// Before version 23 Oracle has no sessions that can't write: these are its errors then.
+const NO_READ_ONLY_SESSIONS: [&str; 2] = ["ORA-02248", "ORA-02096"];
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -112,10 +118,22 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
         max_cell: Some(usize::MAX),
         ..RunParams::new(session, statement.to_owned())
     };
-    // MySQL computes some of a statement while it plans it, also functions that write.
-    let is_guarded = kind == DatabaseKind::Mysql && !args.analyze;
-    if is_guarded {
-        send(&client, params("start transaction read only", false)).await?;
+    // A plan runs nothing, but a database computes some of a statement while it plans it, also
+    // functions that write, and a view can hide them. So a plan for a person is made where
+    // nothing can be written. What agents do is made that way by their driver, which refuses
+    // these statements of them.
+    let is_agent =
+        caller::sign().is_some() || client.request::<Status>(Empty {})?.await?.agent.is_some();
+    let guard = (!args.analyze && !is_agent).then(|| guard(kind)).flatten();
+    if let Some(guard) = &guard {
+        for statement in guard.before {
+            // It only restricts, so there is nothing to ask about on production.
+            match send(&client, params(statement, true)).await {
+                Ok(_) => {}
+                Err(error) if is_too_old(&error) => break,
+                Err(error) => return Err(describe(error, statement)),
+            }
+        }
     }
     let mut request = params(&statement, args.analyze || args.yes);
     let mut result = execute(&client, request.clone()).await;
@@ -135,9 +153,9 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
         request.confirmed = true;
         result = execute(&client, request.clone()).await;
     }
-    if is_guarded {
+    if let Some(after) = guard.and_then(|guard| guard.after) {
         // The session ends with the program in any case, and with it the transaction.
-        let _ = send(&client, params("rollback", false)).await;
+        let _ = send(&client, params(after, false)).await;
     }
     let result = result.map_err(|error| {
         if let ClientError::Rpc(error) = &error {
@@ -147,12 +165,14 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
     })?;
     print(kind, &result)?;
     if args.analyze {
-        let text = result
+        // The words can also be a part of the statement, so only the whole answer counts.
+        let mut cells = result
             .rows
             .iter()
             .flatten()
             .filter_map(|cell| cell.as_str());
-        if text.clone().any(|line| line.contains(NOT_RUN)) {
+        let first = cells.next().map(str::trim);
+        if kind == DatabaseKind::Mysql && first == Some(NOT_RUN) && cells.next().is_none() {
             note!(
                 "MySQL can only measure queries and changes of several tables. The statement did \
                  not run."
@@ -164,10 +184,41 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn send(client: &Client, params: RunParams) -> Result<RunResult, Failure> {
-    let sql = params.sql.clone();
-    let answer = client.request::<Run>(params)?.await;
-    answer.map_err(|error| describe(error, &sql))
+async fn send(client: &Client, params: RunParams) -> Result<RunResult, ClientError> {
+    client.request::<Run>(params)?.await
+}
+
+/// What a database needs so that planning can't write, run on the session of the plan.
+struct Guard {
+    before: &'static [&'static str],
+    /// Ends a transaction, and with it whatever was written all the same.
+    after: Option<&'static str>,
+}
+
+fn guard(kind: DatabaseKind) -> Option<Guard> {
+    let (before, after): (&[&str], _) = match kind {
+        // After a query, nothing can make the transaction read-write again.
+        DatabaseKind::Postgres => (
+            &["begin transaction read only", "select 1"],
+            Some("rollback"),
+        ),
+        DatabaseKind::Mysql => (&["start transaction read only"], Some("rollback")),
+        // Not a read-only transaction: the plan is written into a temporary table, which only a
+        // read-only session allows.
+        DatabaseKind::Oracle => (&["alter session set read_only = true"], None),
+        // SQLite computes nothing of a statement while it plans, and Redis has no plans.
+        DatabaseKind::Sqlite | DatabaseKind::Redis | DatabaseKind::Demo => return None,
+    };
+    Some(Guard { before, after })
+}
+
+/// Whether the database can't be made read-only because of its age.
+fn is_too_old(error: &ClientError) -> bool {
+    let ClientError::Rpc(error) = error else {
+        return false;
+    };
+    let code = error.database_error().and_then(|error| error.code);
+    code.is_some_and(|code| NO_READ_ONLY_SESSIONS.contains(&code.as_str()))
 }
 
 /// What the engine says about a connection, which it can once the key is open.
@@ -179,11 +230,9 @@ async fn rules(client: &Client, name: &str) -> Result<Option<ConnectionRules>, F
 
 /// MariaDB measures with `analyze`, MySQL with `explain analyze`.
 async fn is_maria(client: &Client, session: u64) -> Result<bool, Failure> {
-    let version = send(
-        client,
-        RunParams::new(session, "select version()".to_owned()),
-    )
-    .await?;
+    let sql = "select version()";
+    let version = send(client, RunParams::new(session, sql.to_owned())).await;
+    let version = version.map_err(|error| describe(error, sql))?;
     let mut cells = version
         .rows
         .iter()

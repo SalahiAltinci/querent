@@ -54,6 +54,14 @@ impl Home {
         output
     }
 
+    /// `querent explain` as an agent runs it in a shell.
+    fn explain_as_agent(&self, connection: &str, sql: &str) -> Output {
+        self.command(env!("CARGO_BIN_EXE_querent"), &["explain", connection, sql])
+            .env("AI_AGENT", "1")
+            .output()
+            .unwrap()
+    }
+
     /// As the superuser of the test database.
     fn sql(&self, sql: &str) {
         self.user(&["run", "test-postgres", sql, "--yes"]);
@@ -724,6 +732,11 @@ fn on_production_an_agent_runs_only_what_certainly_reads() {
     assert_eq!(parts(&rows).1, "[\"count\"]\n[2]");
     let explained = json!({"connection": "live", "sql": read});
     agent.call("explain", explained).unwrap();
+    for connection in ["shop", "live"] {
+        let output = home.explain_as_agent(connection, &read);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{connection}: {said}");
+    }
     for sql in [
         "select pg_terminate_backend(1)",
         "select pg_advisory_lock(1)",
@@ -868,6 +881,13 @@ fn explains_and_changes_nothing(
     }
     let analyzed = json!({"connection": connection, "sql": format!("analyze {query}")});
     agent.call("explain", analyzed).unwrap_err();
+    // The command shows an agent what the tool shows.
+    let output = scratch.home.explain_as_agent(connection, &query);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{connection}: {said}");
+    let plan = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    let table = table.rsplit('.').next().unwrap().to_lowercase();
+    assert!(plan.contains(&table), "{plan}");
 }
 
 /// `QUERENT_TEST_MYSQL_PORT=33079` runs this against MariaDB.

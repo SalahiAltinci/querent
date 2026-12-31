@@ -211,3 +211,130 @@ impl Drop for Dropped<'_> {
         let _ = self.0.run(&["run", "root", &self.1, "--yes"]);
     }
 }
+
+/// The planner computes immutable and stable functions, and those can call one that writes. A
+/// view hides the call, so nothing is asked, also on production.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn planning_in_postgres_cannot_write_through_a_view() {
+    let home = Home::new("");
+    let schema = Schema::new(&home);
+    let name = &schema.name;
+    schema.run(&format!("create table {name}.log (line text)"));
+    schema.run(&format!(
+        "create function {name}.w(x int) returns int language plpgsql volatile as \
+         $$ begin insert into {name}.log values ('written'); return 1; end $$"
+    ));
+    for kind in ["immutable", "stable"] {
+        schema.run(&format!(
+            "create function {name}.{kind}_1(x int) returns int language plpgsql {kind} as \
+             $$ begin return (select {name}.w(1)); end $$"
+        ));
+        schema.run(&format!(
+            "create view {name}.v_{kind} as select * from {name}.t where id = {name}.{kind}_1(1)"
+        ));
+        for connection in ["shop", "live"] {
+            let sql = format!("select * from {name}.v_{kind}");
+            let error = bad(&home.run(&["explain", connection, &sql]));
+            assert!(
+                error.contains("read-only transaction"),
+                "{connection} {kind}: {error}"
+            );
+            let log = count(&home, "shop", &format!("{name}.log"));
+            assert_eq!(log, "0", "{connection} {kind}");
+        }
+    }
+}
+
+/// Oracle runs SQL macros while it parses, so also while it explains.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn planning_in_oracle_cannot_write_through_a_macro() {
+    let home = Home::new("");
+    let port = std::env::var("QUERENT_TEST_ORACLE_PORT").unwrap_or("15219".to_owned());
+    let profile = |user: &str, password: &str| {
+        format!(
+            "kind = \"oracle\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"FREEPDB1\"\n\
+             user = \"{user}\"\npassword = \"{password}\"\n"
+        )
+    };
+    good(&home.add("system", &profile("system", "querent")));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let owner = format!("q10am{:x}", now.as_nanos() % (1 << 48));
+    let system = |sql: &str| home.run(&["run", "system", sql, "--yes"]);
+    good(&system(&format!(
+        "create user {owner} identified by \"only-a-test\" quota unlimited on users"
+    )));
+    let drop = DroppedBy(&home, "system", format!("drop user {owner} cascade"));
+    good(&system(&format!(
+        "grant create session, create table, create view, create procedure to {owner}"
+    )));
+    good(&home.add("shop", &profile(&owner, "only-a-test")));
+    good(&home.add(
+        "live",
+        &format!("{}production = true\n", profile(&owner, "only-a-test")),
+    ));
+    let run = |sql: &str| good(&home.run(&["run", "shop", sql, "--yes"]));
+    run("create table t (a number)");
+    run("create table log (line varchar2(10))");
+    run(
+        "create function m return varchar2 sql_macro(scalar) is pragma autonomous_transaction; \
+         begin insert into log values ('written'); commit; return '1'; end;",
+    );
+    run("create view v as select * from t where a = m()");
+    // Making the view has run the macro already.
+    let before = count(&home, "shop", "log");
+    for connection in ["shop", "live"] {
+        let output = home.run(&["explain", connection, "select * from v", "--yes"]);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(count(&home, "shop", "log"), before, "{connection}: {said}");
+    }
+    drop.0.run(&["connection", "list"]);
+}
+
+/// A statement that something drops at the end of the test, also when it fails.
+struct DroppedBy<'a>(&'a Home, &'static str, String);
+
+impl Drop for DroppedBy<'_> {
+    fn drop(&mut self) {
+        // Sessions of the user need a moment until they are gone.
+        for _ in 0..50 {
+            let output = self.0.run(&["run", self.1, &self.2, "--yes"]);
+            if output.status.success() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+/// `--analyze` says that a statement did not run only when that is the whole answer of MySQL.
+/// The words can also be a part of the statement.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_text_in_the_statement_does_not_say_that_it_did_not_run() {
+    let home = Home::new("");
+    good(&home.add(
+        "root",
+        "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = 33069\nuser = \"root\"\n\
+         password = \"querent\"\n",
+    ));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let name = format!("querent_explain_{:x}", now.as_nanos());
+    let run = |sql: &str| home.run(&["run", "root", sql, "--yes"]);
+    good(&run(&format!("create database {name}")));
+    let drop = DroppedBy(&home, "root", format!("drop database {name}"));
+    good(&run(&format!(
+        "create table {name}.t (id int primary key, note text)"
+    )));
+    good(&run(&format!("insert into {name}.t values (1, 'a')")));
+    let analyze = |sql: &str| good(&home.run(&["explain", "root", "--analyze", "--yes", sql]));
+    let not_run = "<not executable by iterator executor>";
+    let said = analyze(&format!("select * from {name}.t where note <> '{not_run}'"));
+    assert!(said.contains("The statement has run."), "{said}");
+    // A change of one table is not measured, and not run.
+    let said = analyze(&format!("delete from {name}.t"));
+    assert!(said.contains("did not run"), "{said}");
+    assert_eq!(count(&home, "root", &format!("{name}.t")), "1");
+    drop.0.run(&["connection", "list"]);
+}
