@@ -8,12 +8,15 @@ mod common;
 
 use std::{
     fs,
-    io::Write,
-    net::TcpListener,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
-    sync::OnceLock,
-    thread::sleep,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::{sleep, spawn},
     time::{Duration, Instant},
 };
 
@@ -251,6 +254,122 @@ fn a_broken_tunnel_is_reported_and_the_next_connection_makes_a_new_one() {
     assert!(new.len() == 1 && new != old);
     good(&home.run(&["stop"]));
     home.assert_nothing_is_left(&new);
+}
+
+/// The network between here and the SSH server.
+struct Network {
+    port: u16,
+    /// Connections with a lower number get nothing through any more, and nobody tells them.
+    first_alive: Arc<AtomicUsize>,
+    made: Arc<AtomicUsize>,
+}
+
+impl Network {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let network = Self {
+            port: listener.local_addr().unwrap().port(),
+            first_alive: Arc::default(),
+            made: Arc::default(),
+        };
+        let (first_alive, made) = (network.first_alive.clone(), network.made.clone());
+        spawn(move || {
+            for near in listener.incoming() {
+                let near = near.unwrap();
+                let far = TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+                let number = made.fetch_add(1, Ordering::SeqCst);
+                for (mut from, mut to) in [
+                    (near.try_clone().unwrap(), far.try_clone().unwrap()),
+                    (far, near),
+                ] {
+                    let first_alive = Arc::clone(&first_alive);
+                    spawn(move || {
+                        let mut buffer = [0; 16 * 1024];
+                        while let Ok(length @ 1..) = from.read(&mut buffer) {
+                            let is_alive = number >= first_alive.load(Ordering::SeqCst);
+                            if is_alive && to.write_all(&buffer[..length]).is_err() {
+                                break;
+                            }
+                        }
+                        if number >= first_alive.load(Ordering::SeqCst) {
+                            let _ = to.shutdown(std::net::Shutdown::Both);
+                        }
+                    });
+                }
+            }
+        });
+        network
+    }
+
+    /// As when the computer has slept, or is in another network.
+    fn forget_connections(&self) {
+        let made = self.made.load(Ordering::SeqCst);
+        self.first_alive.store(made, Ordering::SeqCst);
+    }
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_tunnel_that_died_without_a_word_is_replaced_quickly() {
+    let home = Home::new();
+    let network = Network::new();
+    let here = format!("]:{}", network.port);
+    let keys = server_keys().replace(&format!("]:{PORT}"), &here);
+    fs::write(home.path("config/ssh/known_hosts"), keys).unwrap();
+    // A common setting, with which ssh would notice it after minutes.
+    fs::write(home.path("config/ssh/config"), "ServerAliveInterval 60\n").unwrap();
+    let ssh = server("querent").replace(&PORT.to_string(), &network.port.to_string());
+    home.add("shop", "host = \"localhost\"", &ssh);
+    home.select("shop", "select 1");
+    let old = home.tunnels();
+    network.forget_connections();
+    let started = Instant::now();
+    assert_eq!(home.select("shop", "select 1 as one"), "one\n1\n");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    wait_until("the old one is gone", || !is_alive(old[0]));
+    assert_eq!(home.tunnels().len(), 1);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_ssh_that_hangs_holds_up_nobody() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    home.add("other", "host = \"postgres\"", &server("querent"));
+    home.select("shop", "select 1");
+    let old = home.tunnels();
+    // SAFETY: the process belongs to this test.
+    assert_eq!(unsafe { libc::kill(old[0], libc::SIGSTOP) }, 0);
+    let started = Instant::now();
+    home.select("other", "select 1");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    wait_until("the old one is gone", || !is_alive(old[0]));
+
+    let new = home.tunnels();
+    assert_eq!(new.len(), 1);
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(new[0], libc::SIGSTOP) }, 0);
+    good(&home.run(&["stop"]));
+    home.assert_nothing_is_left(&new);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn first_sessions_at_the_same_moment_share_a_tunnel() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    good(&home.run(&["connection", "list"]));
+    let programs: Vec<Child> = (0..5)
+        .map(|_| {
+            let mut command = home.command(&["run", "shop", "select pg_sleep(0.5)"]);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command.spawn().unwrap()
+        })
+        .collect();
+    for program in programs {
+        good(&program.wait_with_output().unwrap());
+    }
+    assert_eq!(home.tunnels().len(), 1);
 }
 
 #[test]

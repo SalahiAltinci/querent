@@ -343,7 +343,9 @@ impl Engine {
                  sees it",
             ));
         };
+        let mut attempts = 3;
         loop {
+            attempts -= 1;
             let reached = self.tunnels.reach(ssh, host, port, eager).await?;
             let through = Profile {
                 tunnel_socket: Some(reached.socket.clone()),
@@ -358,7 +360,7 @@ impl Engine {
                 // Its network was gone, and nobody had noticed.
                 Explained::Broken {
                     is_reused: true, ..
-                } => {}
+                } if attempts > 0 => {}
                 Explained::Broken { error, .. } => return Err(error),
             }
         }

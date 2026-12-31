@@ -403,6 +403,32 @@ fn files_and_folders_are_closed_to_others() {
     assert_eq!(mode(&home.file("shop.age")), 0o600);
 }
 
+/// With umask 002, as on most Linux distributions. macOS has no such groups.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_only_a_group_without_others_can_write_is_fine() {
+    let ask = |program: &str, arguments: &[&str]| {
+        let output = std::process::Command::new(program).args(arguments).output();
+        String::from_utf8(output.unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let (user, group) = (ask("id", &["-un"]), ask("id", &["-gn"]));
+    let entry = ask("getent", &["group", &group]);
+    let is_private = user == group && entry.ends_with(':');
+    let home = Home::new();
+    let vault = home.vault(&home.ed25519("own"));
+    vault.create("shop", &profile(), Vec::new()).unwrap();
+    fs::set_permissions(home.file("shop.age"), Permissions::from_mode(0o664)).unwrap();
+    fs::set_permissions(
+        home.path("config/connections"),
+        Permissions::from_mode(0o775),
+    )
+    .unwrap();
+    assert_eq!(vault.load("shop").is_ok(), is_private, "{user} in {entry}");
+}
+
 #[test]
 fn nothing_is_read_or_written_where_others_can_write() {
     let home = Home::new();

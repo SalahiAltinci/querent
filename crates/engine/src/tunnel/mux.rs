@@ -66,11 +66,20 @@ impl Mux {
     }
 
     /// Lets `ssh` listen at a path and pass every connection on to a port that the machine at the
-    /// other end can reach. That machine looks up the host.
-    pub async fn forward(&mut self, socket: &Path, host: &str, port: u16) -> io::Result<()> {
+    /// other end can reach. That machine looks up the host. Without a port, the host is the path of
+    /// a Unix socket there.
+    pub async fn forward(
+        &mut self,
+        socket: &Path,
+        host: &str,
+        port: Option<u16>,
+    ) -> io::Result<()> {
         let path = socket.to_str().ok_or_else(unexpected)?;
         let mut body = LOCAL.to_be_bytes().to_vec();
-        for (host, port) in [(path, UNIX_SOCKET), (host, u32::from(port))] {
+        for (host, port) in [
+            (path, UNIX_SOCKET),
+            (host, port.map_or(UNIX_SOCKET, u32::from)),
+        ] {
             let length = u32::try_from(host.len()).map_err(|_| unexpected())?;
             body.extend(length.to_be_bytes());
             body.extend(host.as_bytes());

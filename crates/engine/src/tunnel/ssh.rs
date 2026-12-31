@@ -13,6 +13,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Stdio,
+    time::{Duration, Instant},
 };
 
 use querent_core::{Error, ErrorKind, SshTunnel};
@@ -44,6 +45,10 @@ const FOLDERS: [&str; 9] = [
 pub const CONTROL: &str = "c";
 const CONFIG: &str = "config";
 const LOG: &str = "log";
+/// What `ssh -G` complains about.
+const CHECK: &str = "check";
+/// For `ssh` when it only looks at its configuration. That can run commands of the user.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Answers when `ssh` asks whether somebody may use the control socket. Every program of the user
 /// can connect there until the engine deletes it. They get no shell or command on the server, only
 /// what the engine itself does: sockets in the folder that lead to a port.
@@ -64,7 +69,7 @@ const LARGEST_FILE: libc::rlim_t = 10 * 1024 * 1024;
 const MOST_LOG: u64 = 4096;
 
 /// Come before the user's configuration, so they win over it, also for the machines that the
-/// user's `ProxyJump` names.
+/// user's `ProxyJump` names. After 20 seconds without an answer, the connection counts as broken.
 const RULES: &str = "\
 VerifyHostKeyDNS no
 NoHostAuthenticationForLocalhost no
@@ -78,6 +83,8 @@ RequestTTY no
 ControlMaster no
 ControlPersist no
 LogLevel INFO
+ServerAliveInterval 5
+ServerAliveCountMax 3
 ";
 
 /// The same, but older versions of `ssh` don't know them and would refuse to start.
@@ -86,12 +93,9 @@ const NEWER_RULES: [&str; 2] = [
     "NoHostAuthenticationForProxyCommand no",
 ];
 
-/// Come after the user's configuration, for what it leaves open. A connection that breaks without
-/// a word is noticed after about 20 seconds.
+/// Come after the user's configuration, for what it leaves open.
 const DEFAULTS: &str = "\
 Host *
-ServerAliveInterval 5
-ServerAliveCountMax 3
 ConnectTimeout 10
 ";
 
@@ -321,9 +325,6 @@ pub async fn prepare(
     ssh.check()
         .map_err(|error| Error::new(ErrorKind::Profile, error))?;
     let program = find_ssh()?;
-    if *files == Files::OfUser {
-        check_permissions(&program, &ssh.host, parent).await?;
-    }
     let mut rules = Vec::new();
     for rule in NEWER_RULES {
         if knows(&program, rule).await {
@@ -337,6 +338,10 @@ pub async fn prepare(
     // The sockets of the forwarded ports.
     check_socket_path(&folder.path().join("f00"))
         .map_err(|error| Error::new(ErrorKind::Tunnel, error))?;
+    if *files == Files::OfUser {
+        let arguments = ["-G".into(), "--".into(), OsString::from(&ssh.host)];
+        check_configuration(&program, &arguments, &folder, CHECK_TIMEOUT).await?;
+    }
     let config = folder.path().join(CONFIG);
     write_private(&config, &configuration).map_err(|error| no_folder(&config, &error))?;
     let log = folder.path().join(LOG);
@@ -380,16 +385,30 @@ fn no_folder(path: &Path, error: &io::Error) -> Error {
 
 /// `ssh` refuses a configuration that others can write to, because it can name programs to run. It
 /// doesn't look when another file includes that one, as here, so this asks it without ours.
-async fn check_permissions(program: &Path, host: &str, folder: &Path) -> Result<(), Error> {
-    let output = Command::new(program)
-        .args(["-G", "--", host])
-        .env_clear()
-        .envs(environment(None, folder))
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    let printed = output.map(|output| String::from_utf8_lossy(&output.stderr).into_owned());
-    match permission_problem(&printed.unwrap_or_default()) {
+async fn check_configuration(
+    program: &Path,
+    arguments: &[OsString],
+    folder: &Folder,
+    limit: Duration,
+) -> Result<(), Error> {
+    let failed = |error: &io::Error| no_start(program, error);
+    let mut running = launch(program, arguments, folder, None, CHECK)
+        .await
+        .map_err(|error| failed(&error))?;
+    let is_done = timeout(limit, running.wait()).await.is_ok();
+    running.end().await;
+    if !is_done {
+        return Err(Error::new(
+            ErrorKind::Tunnel,
+            format!(
+                "ssh wasn't done with your configuration after {} seconds",
+                limit.as_secs()
+            ),
+        )
+        .hint("A command in a line `Match exec` of `~/.ssh/config` can be the reason."));
+    }
+    let printed = fs::read(folder.path().join(CHECK)).map_err(|error| failed(&error))?;
+    match permission_problem(&String::from_utf8_lossy(&printed)) {
         Some(problem) => Err(Error::new(
             ErrorKind::Tunnel,
             "ssh doesn't use your configuration, because others can change it",
@@ -399,6 +418,11 @@ async fn check_permissions(program: &Path, host: &str, folder: &Path) -> Result<
         // Anything else that is wrong comes up again when it connects.
         None => Ok(()),
     }
+}
+
+pub fn no_start(program: &Path, error: &io::Error) -> Error {
+    let message = format!("cannot start `{}`: {error}", program.display());
+    Error::new(ErrorKind::Tunnel, message)
 }
 
 fn permission_problem(printed: &str) -> Option<&str> {
@@ -416,8 +440,10 @@ async fn knows(program: &Path, rule: &str) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .status();
-    status.await.is_ok_and(|status| status.success())
+    let status = timeout(CHECK_TIMEOUT, status).await;
+    status.is_ok_and(|status| status.is_ok_and(|status| status.success()))
 }
 
 /// Ends `ssh` when the engine is gone, however that happened. It is a shell that waits until the
@@ -473,25 +499,62 @@ fn leave_terminal(command: &mut Command, largest_file: Option<libc::rlim_t>) {
     }
 }
 
-/// `ssh`, connecting or connected.
+/// A program that the engine has started, with everything that it has started itself. All of it
+/// ends with this value.
 pub struct Running {
-    /// Goes first, so that it can't hit another program that gets the number of `ssh`.
-    pub watcher: Watcher,
-    pub child: Child,
+    /// Goes first, so that it can't hit another program that gets the number of this one.
+    watcher: Option<Watcher>,
+    /// None for an `ssh` that somebody has started in a terminal.
+    child: Option<Child>,
 }
 
 impl Running {
+    /// For an `ssh` that is no child of the engine.
+    pub fn watched(watcher: Watcher) -> Self {
+        Self {
+            watcher: Some(watcher),
+            child: None,
+        }
+    }
+
+    pub fn has_ended(&mut self) -> bool {
+        let child = self.child.as_mut();
+        child.is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    }
+
+    async fn wait(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.wait().await;
+        }
+    }
+
+    /// It has a number only as long as nobody has waited for it, so no other program has it.
+    fn process(&self) -> Option<i32> {
+        let id = self.child.as_ref()?.id()?;
+        i32::try_from(id).ok()
+    }
+
     pub async fn end(mut self) {
-        self.watcher.dismiss().await;
-        // It has a number only as long as nobody has waited for it, so no other program has it.
-        let process = self.child.id().and_then(|id| i32::try_from(id).ok());
+        if let Some(watcher) = self.watcher.take() {
+            watcher.dismiss().await;
+        }
         for signal in [libc::SIGTERM, libc::SIGKILL] {
-            if let Some(process) = process {
-                end_group(process, signal);
-            }
-            if timeout(END_TIMEOUT, self.child.wait()).await.is_ok() {
+            let Some(process) = self.process() else {
+                return;
+            };
+            end_group(process, signal);
+            if timeout(END_TIMEOUT, self.wait()).await.is_ok() {
                 return;
             }
+        }
+    }
+}
+
+/// When nobody waits for the connection any more.
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(process) = self.process() {
+            end_group(process, libc::SIGKILL);
         }
     }
 }
@@ -505,35 +568,54 @@ pub fn end_group(process: i32, signal: i32) {
 impl Call {
     /// Starts it without anybody to ask.
     pub async fn start(&self, agent: Option<&Path>) -> io::Result<Running> {
-        // It waits for a line, so that the watcher is there before `ssh` is. Without that line,
-        // because the engine has ended, it never starts.
-        const SCRIPT: &str = "read _ && exec \"$@\" </dev/null";
-        let log = OpenOptions::new()
-            .append(true)
-            .open(self.folder.path().join(LOG))?;
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", SCRIPT, "querent-ssh"])
-            .arg(&self.program)
-            .args(&self.arguments)
-            .current_dir(self.folder.path())
-            .env_clear()
-            .envs(environment(agent, self.folder.path()))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(log)
-            .kill_on_drop(true);
-        // Without a terminal, not even the `ssh` for a jump host can ask there.
-        leave_terminal(&mut command, Some(LARGEST_FILE));
-        let mut child = command.spawn()?;
-        let process = child.id().and_then(|id| i32::try_from(id).ok());
-        let process = process.ok_or_else(|| io::Error::other("ssh ended at once"))?;
-        let watcher = Watcher::start(process, &self.folder)?;
-        if let Some(mut start) = child.stdin.take() {
-            tokio::io::AsyncWriteExt::write_all(&mut start, b"\n").await?;
-        }
-        Ok(Running { watcher, child })
+        launch(&self.program, &self.arguments, &self.folder, agent, LOG).await
     }
+}
+
+/// Starts `ssh` in the folder, where it writes what it says to the file `output`.
+async fn launch(
+    program: &Path,
+    arguments: &[OsString],
+    folder: &Folder,
+    agent: Option<&Path>,
+    output: &str,
+) -> io::Result<Running> {
+    // It waits for a line, so that the watcher is there before `ssh` is. Without that line,
+    // because the engine has ended, it never starts.
+    const SCRIPT: &str = "read _ && exec \"$@\" </dev/null";
+    let output = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(folder.path().join(output))?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", SCRIPT, "querent-ssh"])
+        .arg(program)
+        .args(arguments)
+        .current_dir(folder.path())
+        .env_clear()
+        .envs(environment(agent, folder.path()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(output)
+        .kill_on_drop(true);
+    // Without a terminal, not even the `ssh` for a jump host can ask there.
+    leave_terminal(&mut command, Some(LARGEST_FILE));
+    let mut child = command.spawn()?;
+    let start = child.stdin.take();
+    let mut running = Running {
+        watcher: None,
+        child: Some(child),
+    };
+    let process = running
+        .process()
+        .ok_or_else(|| io::Error::other("ssh ended at once"))?;
+    running.watcher = Some(Watcher::start(process, folder)?);
+    if let Some(mut start) = start {
+        tokio::io::AsyncWriteExt::write_all(&mut start, b"\n").await?;
+    }
+    Ok(running)
 }
 
 /// Removes what an engine has left behind that was killed together with its watchers. Only for the
@@ -569,16 +651,28 @@ fn process_behind(control: &Path) -> Option<i32> {
     if !control.exists() {
         return None;
     }
-    let output = std::process::Command::new(find_ssh().ok()?)
+    let mut asked = std::process::Command::new(find_ssh().ok()?)
         .args(["-F", "none", "-O", "check", "-S"])
         .arg(control)
         .arg("localhost")
         .env_clear()
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .ok()?;
+    let deadline = Instant::now() + END_TIMEOUT;
+    while asked.try_wait().ok()?.is_none() {
+        if Instant::now() > deadline {
+            let _ = asked.kill();
+            let _ = asked.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // Master running (pid=123)
-    let printed = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut printed = String::new();
+    asked.stderr?.read_to_string(&mut printed).ok()?;
     let (_, rest) = printed.split_once("pid=")?;
     rest.split(')').next()?.parse().ok()
 }
@@ -594,9 +688,11 @@ pub fn explain(ssh: &SshTunnel, printed: &str) -> Error {
             format!(
                 "the SSH server `{server}`, or one on the way to it, has another key than before"
             ),
-            "Somebody could be in between, or the server was set up anew. Nothing was sent. Ask \
-             whoever runs it. If the new key is right, `ssh-keygen -R` with the name of the server \
-             forgets the old one.",
+            format!(
+                "Somebody could be in between, or the server was set up anew. Nothing was sent. Ask \
+                 whoever runs it. If the new key is right, `ssh-keygen -R {}` forgets the old one.",
+                changed_name(printed).unwrap_or("<name of the server>")
+            ),
         )
     } else if has("Host key verification failed") || has("host key is known for") {
         (
@@ -604,24 +700,58 @@ pub fn explain(ssh: &SshTunnel, printed: &str) -> Error {
                 "the SSH server `{server}`, or one on the way to it, isn't known yet, so nobody \
                  can tell whether it is the right one"
             ),
-            "`querent connection login <name>` in a terminal shows its key and asks you.",
+            "`querent connection login <name>` in a terminal shows its key and asks you."
+                .to_owned(),
         )
     } else if has("Permission denied") || has("Too many authentication failures") {
         (
             format!("the SSH server `{server}`, or one on the way to it, didn't let you in"),
-            "If your key has a passphrase, open it with `ssh-add`. If the server wants a password \
-             or a code, or you don't use an ssh-agent, run `querent connection login <name>` in a \
-             terminal, where ssh can ask you.",
+            format!(
+                "{} If your key has a passphrase, open it with `ssh-add`. If the server wants a \
+                 password or a code, or you don't use an ssh-agent, run `querent connection login \
+                 <name>` in a terminal, where ssh can ask you.",
+                match &ssh.user {
+                    Some(user) => format!("Is `{user}` the right user there?"),
+                    None => "The connection names no user for the SSH server. Without one in \
+                             `~/.ssh/config` either, ssh takes the name that you have on this \
+                             computer."
+                        .to_owned(),
+                }
+            ),
         )
     } else {
-        (format!("no connection to the SSH server `{server}`"), "")
+        (
+            format!("no connection to the SSH server `{server}`"),
+            String::new(),
+        )
     };
     let filled = |text: String| Some(text).filter(|text| !text.is_empty());
     Error {
         detail: filled(said(printed)),
-        hint: filled(hint.to_owned()),
+        hint: filled(hint),
         ..Error::new(ErrorKind::Tunnel, message)
     }
+}
+
+/// How `ssh` calls the server in its list, such as `[jump]:2222`, ready for a shell.
+fn changed_name(printed: &str) -> Option<&str> {
+    let (_, rest) = printed.split_once("ost key for ")?;
+    let (name, _) = rest.split_once(" has changed")?;
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "._-:[]".contains(c);
+    name.chars().all(is_plain).then_some(name)
+}
+
+/// Whether this computer seems to have no network, as in the seconds after it wakes up.
+pub fn is_offline(printed: &str) -> bool {
+    [
+        "Could not resolve hostname",
+        "Network is unreachable",
+        "Network is down",
+        "No route to host",
+        "assign requested address",
+    ]
+    .iter()
+    .any(|text| printed.contains(text))
 }
 
 /// Whether the server has refused the user. Some block an address after a few such attempts.
@@ -652,6 +782,29 @@ pub fn refused_forwarding(printed: &str) -> Option<&str> {
 pub fn last_words(printed: &str) -> Option<&str> {
     let mut lines = printed.lines().rev().map(str::trim);
     lines.find(|line| !line.is_empty() && !line.contains("open failed: "))
+}
+
+/// The SSH server of `scripts/test-db.sh`, and a folder for [`Files::Only`] with a key for it.
+#[cfg(test)]
+pub async fn way_to_test_server() -> (tempfile::TempDir, SshTunnel) {
+    // The path of a socket has to be short.
+    let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(home.path().join("key"))
+        .status();
+    assert!(made.await.unwrap().success());
+    let scan = Command::new("ssh-keyscan")
+        .args(["-p", "22229", "127.0.0.1"])
+        .output();
+    fs::write(home.path().join("known_hosts"), scan.await.unwrap().stdout).unwrap();
+    fs::write(home.path().join("config"), "").unwrap();
+    let ssh = SshTunnel {
+        host: "127.0.0.1".to_owned(),
+        port: Some(22229),
+        user: Some("querent".to_owned()),
+    };
+    (home, ssh)
 }
 
 #[cfg(test)]
@@ -721,7 +874,7 @@ mod tests {
             LocalForward 1234 localhost:1\nRemoteForward 1235 localhost:1\n\
             StrictHostKeyChecking no\nForwardAgent yes\nPermitLocalCommand yes\n\
             LocalCommand touch /tmp/x\nRemoteCommand id\nControlMaster auto\n\
-            ControlPath /tmp/cm-%C\nControlPersist yes\nRequestTTY force\nLogLevel QUIET\n\
+            ControlPath /tmp/cm-%C\nServerAliveInterval 600\nControlPersist yes\nRequestTTY force\nLogLevel QUIET\n\
             NoHostAuthenticationForLocalhost yes\nBatchMode no\n";
         for (asking, strict, batch) in [(Asking::No, "true", "yes"), (Asking::Yes, "ask", "no")] {
             let settings = settings(config, asking).await;
@@ -738,6 +891,7 @@ mod tests {
                 ("controlpath", CONTROL),
                 ("controlpersist", "no"),
                 ("requesttty", "false"),
+                ("serveraliveinterval", "5"),
                 ("nohostauthenticationforlocalhost", "no"),
                 ("loglevel", "INFO"),
             ] {
@@ -747,27 +901,66 @@ mod tests {
         }
     }
 
+    /// `ssh` is signed in, but the engine and its watcher are gone before they knew the process.
+    #[tokio::test]
+    #[ignore = "needs scripts/test-db.sh up"]
+    async fn an_engine_ends_an_ssh_that_an_earlier_one_has_never_met() {
+        let (home, ssh) = way_to_test_server().await;
+        let files = Files::Only(home.path().to_owned());
+        let parent = home.path().join("t");
+        fs::create_dir(&parent).unwrap();
+        let call = prepare(&parent, &files, &ssh, Asking::No).await.unwrap();
+        let mut running = call.start(None).await.unwrap();
+        while !call.folder.control().exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        running.watcher.take().unwrap().dismiss().await;
+        fs::remove_file(call.folder.path().join(PROCESS)).unwrap();
+        clean_up(&parent).unwrap();
+        timeout(Duration::from_secs(5), running.wait())
+            .await
+            .unwrap();
+        assert!(!call.folder.path().exists());
+    }
+
+    /// `Match exec` runs commands of the user, and one can take for ever.
+    #[tokio::test]
+    async fn a_command_in_the_configuration_gets_a_limit_and_ends_with_its_programs() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, pid) = (home.path().join("config"), home.path().join("sleeping"));
+        let command = format!("echo $$ > {}; sleep 1000", pid.display());
+        fs::write(&config, format!("Match exec \"{command}\"\nUser me\n")).unwrap();
+        let program = find_ssh().unwrap();
+        let arguments = ["-F".into(), config.into(), "-G".into(), "x".into()];
+        let is_gone = async |process: i32| {
+            // SAFETY: signal 0 only asks whether the process exists.
+            while unsafe { libc::kill(process, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        for is_dropped in [false, true] {
+            let folder = Folder::create(home.path()).unwrap();
+            let limit = Duration::from_secs(if is_dropped { 100 } else { 1 });
+            let checked = check_configuration(&program, &arguments, &folder, limit);
+            if is_dropped {
+                // The client has gone away.
+                assert!(timeout(Duration::from_secs(1), checked).await.is_err());
+            } else {
+                let error = checked.await.unwrap_err();
+                assert!(error.hint.unwrap().contains("Match exec"));
+            }
+            let process = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+            timeout(Duration::from_secs(5), is_gone(process))
+                .await
+                .unwrap();
+        }
+    }
+
     /// Until the engine deletes it, every program of the user can connect to the control socket.
     #[tokio::test]
     #[ignore = "needs scripts/test-db.sh up"]
     async fn whoever_gets_to_the_control_socket_can_run_nothing_on_the_server() {
-        let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-        let key = home.path().join("key");
-        let made = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&key)
-            .status();
-        assert!(made.await.unwrap().success());
-        let scan = Command::new("ssh-keyscan")
-            .args(["-p", "22229", "127.0.0.1"])
-            .output();
-        fs::write(home.path().join("known_hosts"), scan.await.unwrap().stdout).unwrap();
-        fs::write(home.path().join("config"), "").unwrap();
-        let ssh = SshTunnel {
-            port: Some(22229),
-            user: Some("querent".to_owned()),
-            ..server("127.0.0.1")
-        };
+        let (home, ssh) = way_to_test_server().await;
         let files = Files::Only(home.path().to_owned());
         let call = prepare(home.path(), &files, &ssh, Asking::No)
             .await
@@ -837,6 +1030,10 @@ mod tests {
         assert!(message("me@jump: Permission denied (publickey).").contains("didn't let you in"));
         assert!(message("ssh: Could not resolve hostname jump").contains("no connection"));
         assert_eq!(explain(&server("jump"), "").detail, None);
+        let hint = |printed: &str| explain(&server("jump"), printed).hint.unwrap();
+        let named = format!("{changed}Host key for [jump]:2222 has changed and you have");
+        assert!(hint(&named).contains("`ssh-keygen -R [jump]:2222`"));
+        assert!(hint("Permission denied (publickey).").contains("names no user"));
     }
 
     #[test]
