@@ -1,8 +1,9 @@
 --- What the tests of the plugin share: folders, an engine, a database, and Neovims to drive.
 local M = {}
 
---- Checks in here wait this long for the screen to show something.
-local PATIENCE = 15000
+--- Checks in here wait this long for the screen to show something. Only a failure takes that long. With
+--- several checks on one computer, the catalog of Oracle alone has taken more than 15 seconds.
+local PATIENCE = 60000
 
 local open = {}
 local program, environment

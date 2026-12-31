@@ -273,6 +273,8 @@ return {
       editor:sees('    2.50')
       editor:keys('q')
       editor:sees_no('    2.50')
+      -- The hints change once Neovim has noticed that the cursor is back.
+      editor:sees('Y copy')
       editor:click('Y copy')
       editor:sees('All 1 row as CSV')
       editor:keys('<Esc>')
