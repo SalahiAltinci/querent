@@ -636,6 +636,14 @@ async fn a_read_ends_at_the_limit_also_when_further_rows_come_slowly() {
         assert!(result.unwrap().truncated);
         assert_eq!(ran.rows.len(), 10);
         assert!(started.elapsed() < soon, "{:?}", started.elapsed());
+        // The request to stop it has arrived by now. An interrupted `sleep` ends at once.
+        let started = Instant::now();
+        run(s, "do sleep(1)").await;
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
 
         // They are still with the server when the time is up.
         let limits = Limits {
@@ -716,5 +724,99 @@ async fn a_statement_that_may_write_and_was_stopped_is_not_silently_a_success() 
             ),
             (Err(error), _) => assert_eq!(error.kind, ErrorKind::Timeout, "{sql}: {error:?}"),
         }
+    }
+}
+
+/// Stopping it would undo the write.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_statement_that_may_write_is_not_stopped_at_the_limit() {
+    in_database(async |s, _| {
+        run(s, "create table t (i int)").await;
+        run(s, "create table log (i int)").await;
+        run(s, &format!("insert into t {}", numbers(4))).await;
+        run(
+            s,
+            "create function writes(i int) returns int deterministic begin \
+             insert into log values (i); return i; end",
+        )
+        .await;
+        let (result, ran) = run_with(s, "select writes(i) from t", limit(10, true)).await;
+        assert!(result.unwrap().truncated);
+        assert_eq!(ran.rows.len(), 10);
+        assert_eq!(value(s, "select count(*) from log").await, "10000");
+    })
+    .await;
+}
+
+/// A deadlock ends the transaction of one side, which its error doesn't say.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn an_error_that_ends_the_transaction_is_noticed() {
+    in_database(async |s, database| {
+        run(s, "create table t (i int primary key, n int)").await;
+        run(s, "insert into t values (1, 0), (2, 0)").await;
+        let mut other = admin().await;
+        run(&mut *other, &format!("use {database}")).await;
+        for (session, row) in [(&mut *s, 1), (&mut *other, 2)] {
+            run(session, "begin").await;
+            run(session, &format!("update t set n = 1 where i = {row}")).await;
+        }
+        let (first, second) = tokio::join!(
+            run_with(s, "update t set n = 2 where i = 2", Limits::default()),
+            async {
+                sleep(Duration::from_millis(300)).await;
+                run_with(
+                    &mut *other,
+                    "update t set n = 2 where i = 1",
+                    Limits::default(),
+                )
+                .await
+            }
+        );
+        let (error, loser) = match (first.0, second.0) {
+            (Err(error), Ok(_)) => (error, s.transaction()),
+            (Ok(_), Err(error)) => (error, other.transaction()),
+            results => panic!("one of them has to lose: {results:?}"),
+        };
+        assert_eq!(error.code.as_deref(), Some("1213"), "{error:?}");
+        assert_eq!(loser, TransactionState::Idle);
+        run(s, "rollback").await;
+        run(&mut *other, "rollback").await;
+    })
+    .await;
+}
+
+/// The protocol cuts what is longer than 16 MB into parts, and the length of such a value
+/// begins with the same byte as the end of a result.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn statements_and_values_of_16_mb_arrive_whole() {
+    let mut session = admin().await;
+    let (_, ran) = run(&mut *session, "select repeat('x', 16777216), 'after'").await;
+    assert!(
+        matches!(
+            ran.rows[0][0],
+            Cell::Cut {
+                length: 16_777_216,
+                ..
+            }
+        ),
+        "{:?}",
+        ran.rows[0][1]
+    );
+    assert_eq!(ran.rows[0][1].as_str(), Some("after"));
+    // With the byte that says it is a statement, exactly one full part, which an empty one has
+    // to follow. And one that needs two parts, which is more than MariaDB takes by default.
+    let mariadb = value(&mut *session, "select version() like '%MariaDB%'").await == "1";
+    let two_parts = (!mariadb).then_some(0xff_ffff);
+    for length in std::iter::once(0xff_fffe).chain(two_parts) {
+        let text = "x".repeat(length - "select length('')".len());
+        let sql = format!("select length('{text}')");
+        assert_eq!(
+            value(&mut *session, &sql).await,
+            text.len().to_string(),
+            "{length}"
+        );
     }
 }

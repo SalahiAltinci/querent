@@ -472,6 +472,10 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
     use super::*;
 
     /// A connection to a server that sends these packets.
@@ -487,8 +491,13 @@ mod tests {
                     return;
                 }
             }
-            // What the driver says is read, so that it is never stuck.
-            let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+            // What the driver says is read, so that it is never stuck. Then the server hangs up,
+            // so that a test can't wait for ever.
+            let _ = timeout(
+                Duration::from_secs(2),
+                tokio::io::copy(&mut server, &mut tokio::io::sink()),
+            )
+            .await;
         });
         Wire::new(Box::new(driver))
     }

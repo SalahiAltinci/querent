@@ -105,6 +105,28 @@ pub struct Canceler {
     unanswered: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+impl Canceler {
+    /// Of a connection that was never made.
+    pub fn unencrypted_at(address: &str) -> Self {
+        Self {
+            address: Address::Tcp(address.parse().unwrap()),
+            tls: None,
+            mode: TlsMode::Prefer,
+            login: Login {
+                user: "test".to_owned(),
+                password: None,
+                database: None,
+            },
+            connection_id: 0,
+            unencrypted: true,
+            asked: AtomicBool::new(false),
+            pending: watch::Sender::new(0),
+            unanswered: Arc::default(),
+        }
+    }
+}
+
 /// Counts as on its way until it is dropped.
 struct Flight(watch::Sender<usize>);
 
@@ -584,4 +606,45 @@ fn proof(plugin: &str, password: &str, nonce: &[u8]) -> Vec<u8> {
         .zip(mask.as_ref())
         .map(|(a, b)| a ^ b)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn require_does_not_go_on_with_a_server_without_tls() {
+        // What a server says first, with everything that the driver needs, except TLS.
+        let mut greeting = vec![10];
+        greeting.extend_from_slice(b"8.4.0\0\x01\0\0\x0012345678\0");
+        let capabilities = PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH | DEPRECATE_EOF;
+        let [a, b, c, d] = capabilities.to_le_bytes();
+        greeting.extend_from_slice(&[a, b, UTF8MB4, 2, 0, c, d, 21]);
+        greeting.extend_from_slice(&[0; 10]);
+        greeting.extend_from_slice(b"123456789012\0mysql_native_password\0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let header = [greeting.len() as u8, 0, 0, 0];
+            client.write_all(&header).await.unwrap();
+            client.write_all(&greeting).await.unwrap();
+            // Kept open, so that a driver that goes on doesn't fail for another reason.
+            let _ = tokio::io::copy(&mut client, &mut tokio::io::sink()).await;
+        });
+        let profile = Profile {
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(port),
+            user: Some("test".to_owned()),
+            tls: TlsMode::Require,
+            ..Profile::new(DatabaseKind::Mysql)
+        };
+        let result = timeout(Duration::from_secs(2), connect(&profile, Purpose::User)).await;
+        let Ok(Err(error)) = result else {
+            panic!("the driver went on");
+        };
+        assert_eq!(error.kind, ErrorKind::Tls, "{error:?}");
+    }
 }

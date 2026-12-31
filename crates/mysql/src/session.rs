@@ -683,3 +683,58 @@ impl Drop for MysqlSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A column of text, `utf8mb4`.
+    fn column() -> Vec<u8> {
+        let mut packet = Vec::new();
+        for text in ["def", "", "", "", "a", ""] {
+            packet.push(text.len() as u8);
+            packet.extend_from_slice(text.as_bytes());
+        }
+        packet.extend_from_slice(&[0x0c, 45, 0, 8, 0, 0, 0, 253, 0, 0, 0, 0, 0]);
+        packet
+    }
+
+    /// Without a server, because a real one only sends text that is UTF-8, and a test can't
+    /// reach one over a network.
+    #[tokio::test]
+    async fn an_unencrypted_network_and_text_that_is_not_utf8_are_reported() {
+        let (driver, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut command = [0; 1024];
+            let _ = server.read(&mut command).await;
+            let end = vec![0xfe, 0, 0, 2, 0, 0, 0];
+            let packets = [vec![1], column(), vec![2, b'a', 0xff], end];
+            for (number, packet) in (1u8..).zip(packets) {
+                let header = [packet.len() as u8, 0, 0, number];
+                let _ = server.write_all(&header).await;
+                let _ = server.write_all(&packet).await;
+            }
+        });
+        let mut wire = Wire::new(Box::new(driver));
+        wire.signed_in();
+        let canceler = Canceler::unencrypted_at("192.0.2.1:3306");
+        let mut session = MysqlSession::new(wire, canceler, Purpose::User, Access::ReadWrite)
+            .await
+            .unwrap();
+        let (sender, mut receiver) = mpsc::channel(16);
+        session
+            .run("select a", Limits::default(), sender)
+            .await
+            .unwrap();
+        let mut notices = Vec::new();
+        while let Some(output) = receiver.recv().await {
+            if let Output::Notice(notice) = output {
+                notices.push(notice.message);
+            }
+        }
+        assert!(notices[0].contains("not encrypted"), "{notices:?}");
+        assert!(notices[1].contains("not UTF-8"), "{notices:?}");
+    }
+}
