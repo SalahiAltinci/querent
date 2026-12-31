@@ -17,6 +17,11 @@ use querent_core::Secret;
 
 use crate::terminal::{NOT_UTF8, end_of_input};
 
+/// Bracketed paste: the terminal then says where a pasted text begins and ends, so that its line
+/// breaks don't answer questions.
+const PASTE_ON: &[u8] = b"\x1b[?2004h";
+const PASTE_OFF: &[u8] = b"\x1b[?2004l";
+
 /// The terminal while it doesn't show what is typed. It is back to normal when this is dropped,
 /// and also when a signal ends the program.
 pub struct Hidden {
@@ -30,6 +35,8 @@ struct Modes {
     file: c_int,
     normal: termios,
     hidden: termios,
+    /// For a line editor, which wants to know what is pasted.
+    is_editor: bool,
 }
 
 /// For the signal handler. Null while nothing is hidden.
@@ -71,6 +78,7 @@ impl Hidden {
             file: terminal.as_raw_fd(),
             normal,
             hidden,
+            is_editor: !ctrl_c_is_a_signal,
         }));
         HIDDEN.store(modes, Ordering::Release);
         let mut hidden = Self {
@@ -122,9 +130,10 @@ impl Hidden {
         if usize::try_from(file).is_ok_and(|file| file >= libc::FD_SETSIZE) {
             return true;
         }
+        // `select` refuses a million microseconds or more.
         let mut time = libc::timeval {
-            tv_sec: 0,
-            tv_usec: (milliseconds * 1000) as libc::suseconds_t,
+            tv_sec: (milliseconds / 1000).into(),
+            tv_usec: (milliseconds % 1000 * 1000) as libc::suseconds_t,
         };
         // SAFETY: all zeros is an empty `fd_set`, the file is below its size, and all pointers
         // are valid for the call or null.
@@ -141,7 +150,11 @@ impl Hidden {
     }
 
     fn hide(&self) -> io::Result<()> {
-        set(self.modes.file, &self.modes.hidden, libc::TCSANOW)
+        set(self.modes.file, &self.modes.hidden, libc::TCSANOW)?;
+        if self.modes.is_editor {
+            (&self.terminal).write_all(PASTE_ON)?;
+        }
+        Ok(())
     }
 
     fn catch(&mut self, signal: c_int, handler: extern "C" fn(c_int)) {
@@ -169,6 +182,9 @@ impl Drop for Hidden {
     fn drop(&mut self) {
         // What was typed ahead goes away: it may be a passphrase, and whoever reads next would
         // show it. An error means that the terminal is gone.
+        if self.modes.is_editor {
+            let _ = self.terminal.write_all(PASTE_OFF);
+        }
         let _ = set(self.modes.file, &self.modes.normal, libc::TCSAFLUSH);
         HIDDEN.store(ptr::null_mut(), Ordering::Release);
         for (signal, old) in &self.actions {
@@ -207,6 +223,9 @@ extern "C" fn restore_and_end(signal: c_int) {
         if let Some(modes) = HIDDEN.load(Ordering::Acquire).as_ref()
             && libc::tcgetpgrp(modes.file) == libc::getpgrp()
         {
+            if modes.is_editor {
+                libc::write(modes.file, PASTE_OFF.as_ptr().cast(), PASTE_OFF.len());
+            }
             libc::tcsetattr(modes.file, libc::TCSANOW, &modes.normal);
         }
         libc::signal(signal, libc::SIG_DFL);

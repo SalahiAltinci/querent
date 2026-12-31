@@ -65,6 +65,8 @@ toml = "1.2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Without "tracing-log": some database libraries log SQL through the log crate.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# For the line editor of `connection add`: what a person sees as one character.
+unicode-segmentation = "1.13"
 unicode-width = "0.2"
 # "hazmat" only adds a way to read certificates with an unusual serial number.
 x509-cert = { version = "0.3", default-features = false, features = ["hazmat", "std"] }

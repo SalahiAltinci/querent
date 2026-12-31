@@ -32,6 +32,7 @@ querent-vault.workspace = true
 roxmltree.workspace = true
 rpassword.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
 zeroize.workspace = true
 

@@ -9,7 +9,7 @@ use std::fs;
 use common::{
     CTRL_C, Terminal,
     home::{Home, bad, good},
-    screen::screen,
+    screen::{reflowed, screen},
 };
 
 const WIDTHS: [u16; 2] = [40, 100];
@@ -586,8 +586,203 @@ fn a_typed_password_is_overwritten_also_when_the_person_leaves() {
     );
     let (_, seen) = terminal.end();
     let screen = screen(&seen, 100);
-    assert!(screen.text.contains("app:***@db"), "{}", screen.text);
+    assert!(screen.text.contains("postgres://***"), "{}", screen.text);
     assert!(!screen.text.contains("hunter"), "{}", screen.text);
+}
+
+/// Nothing can tell for sure whether a line that is left or refused holds a password, so only
+/// its beginning stays.
+#[test]
+fn a_line_that_is_left_or_refused_keeps_only_its_beginning() {
+    let home = Home::new("");
+    // At the question for the database, or for the host.
+    let cases: [(&[&str], &[u8]); 11] = [
+        (&["Host"], b"postgres://app:Hunter2x\x1b"),
+        (&["Host"], b"postgres://app:Hunter2x\x03"),
+        (&["Host"], b"postgres://app:Hunter2x\x1b[A"),
+        (&["Host"], b"postgres://app:Hunter2x\r"),
+        (&["Host"], b"jdbc:oracle:thin:app/Hunter2x\x03"),
+        (&[], b" jdbc:oracle:thin:app/Hunter2x@tcps://db/s\r"),
+        (&["Host"], b"app/Hunter2x@db/s\r"),
+        (&[], b"host=db user=a password = Hunter2x\r"),
+        (&["Host"], b"app:Hunter2x\x03"),
+        (&["Host"], b"app:Hunter2x\r"),
+        // An address that is taken, with a secret under another name.
+        (&["Host"], b"postgres://db/s?user=a&pass=Hunter2x\r"),
+    ];
+    for (before, keys) in cases {
+        let mut terminal = add(&home, "shop", 100);
+        if !before.is_empty() {
+            answer(&mut terminal, &[("Database (", ""), ("SSH server", "")]);
+        }
+        let question = before.first().copied().unwrap_or("Database (");
+        press(&mut terminal, question, keys);
+        // Whatever comes next, leave there.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        terminal.press(ESC);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        terminal.press(ESC);
+        let (_, seen) = terminal.end();
+        let text = screen(&seen, 100).text;
+        let typed = String::from_utf8_lossy(keys);
+        assert!(!text.contains("Hunter"), "{typed:?}\n{text}");
+    }
+    // A password at the question for the user is refused, and not said again.
+    let mut terminal = add(&home, "shop", 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("SSH server", ""),
+            ("Host", "db"),
+            ("Port", ""),
+            ("Name of the database", ""),
+            ("User", "app:Hunter2x@db"),
+            ("holds a password", "app"),
+        ],
+    );
+    press(&mut terminal, "Password", ESC);
+    let (_, seen) = terminal.end();
+    let text = screen(&seen, 100).text;
+    assert!(!text.contains("Hunter"), "{text}");
+}
+
+#[test]
+fn a_window_that_becomes_narrower_leaves_no_password_behind() {
+    let home = Home::new("");
+    for keys in [&b"\r"[..], ESC] {
+        let mut terminal = add(&home, "shop", 100);
+        answer(&mut terminal, &[("Database (", ""), ("SSH server", "")]);
+        press(
+            &mut terminal,
+            "Host",
+            b"postgres://app:Hunter2x-and-more-of-it",
+        );
+        terminal.wait_for("more-of-it");
+        let at = terminal.seen().len();
+        terminal.resize(30);
+        terminal.press(b"@db.example.com/shop");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        terminal.press(keys);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        terminal.press(ESC);
+        let (_, seen) = terminal.end();
+        let text = reflowed(&seen, at, 100, 30);
+        let whole: String = text.lines().collect();
+        assert!(
+            !whole.contains("Hunter") && !whole.contains("more-of"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_pasted_text_answers_one_question() {
+    let home = Home::new("");
+    // With bracketed paste, line breaks in a pasted text are nothing.
+    let mut terminal = add(&home, "shop", 100);
+    press(
+        &mut terminal,
+        "Database (",
+        b"\x1b[200~postgres://app:sec\nret@db.example.com/shop\n\n\n\n\x1b[201~\r",
+    );
+    answer(&mut terminal, &[("SSH server", ""), ("TLS (", "")]);
+    answer(&mut terminal, &REST);
+    answer(&mut terminal, &[("Test it now?", "n")]);
+    let text = finish(terminal, 100);
+    assert!(
+        home.plain("shop").contains("password = \"secret\""),
+        "{text}"
+    );
+    // Without it, what comes at once behind an address doesn't answer the next question.
+    let mut terminal = add(&home, "other", 100);
+    press(
+        &mut terminal,
+        "Database (",
+        b"postgres://app@db.example.com/shop\n\n\n\n\n\n\n\n\n\n",
+    );
+    terminal.wait_for("left out");
+    press(&mut terminal, "SSH server", ESC);
+    let (_, seen) = terminal.end();
+    assert!(!seen.contains("Added"), "{seen}");
+    // Every way out turns bracketed paste off again.
+    for keys in [ESC, CTRL_C] {
+        let mut terminal = add(&home, "third", 100);
+        press(&mut terminal, "Database (", keys);
+        let (_, seen) = terminal.end();
+        assert!(
+            seen.rfind("\x1b[?2004l") > seen.rfind("\x1b[?2004h"),
+            "{seen:?}"
+        );
+    }
+    let mut terminal = add(&home, "third", 100);
+    terminal.expect("Database (");
+    terminal.send_signal(libc::SIGTERM);
+    let (_, seen) = terminal.end();
+    assert!(
+        seen.rfind("\x1b[?2004l") > seen.rfind("\x1b[?2004h"),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn what_is_seen_as_one_character_is_removed_as_one() {
+    let home = Home::new("");
+    let mut terminal = add(&home, "shop", 100);
+    answer(
+        &mut terminal,
+        &[
+            ("Database (", ""),
+            ("SSH server", ""),
+            ("Host", ""),
+            ("Port", ""),
+        ],
+    );
+    // A family of two, a letter with its accent, and Backspace twice.
+    let name = "shop\u{1f468}\u{200d}\u{1f469}e\u{301}";
+    press(
+        &mut terminal,
+        "Name of the database",
+        format!("{name}\x7f\x7f\r").as_bytes(),
+    );
+    answer(
+        &mut terminal,
+        &[("User", "app"), ("Password", ""), ("TLS (", "")],
+    );
+    answer(&mut terminal, &REST);
+    answer(&mut terminal, &[("Test it now?", "n")]);
+    finish(terminal, 100);
+    assert!(home.plain("shop").contains("database = \"shop\""));
+}
+
+#[test]
+fn an_address_in_quotes_is_taken_and_one_without_a_user_asks_for_it() {
+    let home = Home::new("");
+    for (name, address) in [
+        ("one", "\"postgres://:secret@db.example.com/shop\""),
+        ("two", "jdbc:mysql://db.example.com/shop?password=secret"),
+    ] {
+        let mut terminal = add(&home, name, 100);
+        answer(
+            &mut terminal,
+            &[
+                ("Database (", address),
+                ("SSH server", ""),
+                ("User", ""),
+                ("needs an answer", "app"),
+                ("TLS (", ""),
+            ],
+        );
+        answer(&mut terminal, &REST);
+        answer(&mut terminal, &[("Test it now?", "n")]);
+        let text = finish(terminal, 100);
+        assert!(!text.contains("secret"), "{text}");
+        let plain = home.plain(name);
+        assert!(
+            plain.contains("user = \"app\"") && plain.contains("password = \"secret\""),
+            "{plain}"
+        );
+    }
 }
 
 #[test]

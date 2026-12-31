@@ -4,9 +4,11 @@
 
 use std::io::{self, Read, Write};
 
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use zeroize::Zeroizing;
 
+use super::address;
 use crate::{
     hidden::Hidden,
     terminal::{end_of_input, note_wrapped, printable, width, wrap_label},
@@ -19,6 +21,8 @@ const SHORT: usize = 8;
 const HIDDEN: usize = 0;
 /// How long after Esc the rest of an arrow key can follow, also over a slow connection.
 const ESCAPE: i32 = 100;
+/// How long a pasted text can pause.
+const PASTE: i32 = 2000;
 
 /// What the person did instead of, or with, an answer.
 pub enum Reply {
@@ -34,6 +38,19 @@ pub enum Reply {
 /// gets lost or shown.
 pub struct Console {
     terminal: Hidden,
+    /// The line that was typed last, for blanking it when it is refused.
+    last: Option<Typed>,
+    /// Between the two sequences around what is pasted.
+    is_pasting: bool,
+}
+
+/// A line as it stays on the screen.
+struct Typed {
+    prefix: String,
+    text: Zeroizing<String>,
+    /// What is shown of it, after the prefix.
+    part: String,
+    width: Option<usize>,
 }
 
 /// Prints to stderr, broken between words.
@@ -41,16 +58,85 @@ pub fn say(text: &str) {
     note_wrapped(text);
 }
 
+/// Goes back to the line above, where the last answer stands, and draws only its beginning.
+fn blank_above(last: &Typed) -> io::Result<()> {
+    let Some(text) = blanked(&last.text) else {
+        return Ok(());
+    };
+    let now = width();
+    // A window that has become narrower has broken the line into rows.
+    let rows = match now {
+        Some(now) if Some(now) != last.width => (last.prefix.width() + last.part.width())
+            .div_ceil(now)
+            .max(1),
+        _ => 1,
+    };
+    let chars: Vec<char> = printable(&text).chars().collect();
+    let (part, _) = window(&chars, 0, room(now, &last.prefix));
+    let mut out = io::stderr();
+    writeln!(out, "\r\x1b[{rows}A\x1b[J{}{part}", last.prefix)
+}
+
 /// The line that is being typed.
 struct Line<'a> {
     prefix: String,
-    /// Columns for the answer, unlimited without a terminal that tells its width.
+    /// The width of the terminal when the line was drawn last, `None` when it tells none.
+    width: Option<usize>,
+    /// Columns for the answer.
     room: usize,
     text: Zeroizing<Vec<char>>,
     cursor: usize,
+    /// The column of the cursor, counted from the start of the line, also over several rows.
+    column: usize,
+    /// What the screen shows of the text.
+    part: String,
     /// Whether what is typed is shown.
     shown: bool,
     out: &'a mut io::Stderr,
+}
+
+/// One column stays free, or the terminal wraps by itself.
+fn room(width: Option<usize>, prefix: &str) -> usize {
+    width.map_or(usize::MAX, |width| {
+        width.saturating_sub(prefix.width() + 1).max(8)
+    })
+}
+
+/// What stays on the screen of a line that is left or refused. It can be a part of an address
+/// with a password, which nothing can tell for sure, so only its beginning stays.
+fn blanked(text: &str) -> Option<String> {
+    // Behind `postgres://` or `jdbc:mysql://`, else behind the first `:`, `/` or `=`. A `://`
+    // further on doesn't count: a password can stand in front of it.
+    let is_scheme = |start: &str| {
+        let start = start.trim_start_matches([' ', '"', '\'']);
+        let start = start.strip_prefix("jdbc:").unwrap_or(start);
+        start.starts_with(|c: char| c.is_ascii_alphabetic())
+            && start
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    };
+    let end = match text.find("://").filter(|at| is_scheme(&text[..*at])) {
+        Some(at) => at + 3,
+        None => text.find([':', '/', '='])? + 1,
+    };
+    (end < text.len()).then(|| format!("{}***", &text[..end]))
+}
+
+/// The places where the cursor can stand: between what a person sees as one character, such as
+/// a letter with its mark, or an emoji of several parts.
+fn places(text: &[char]) -> Vec<usize> {
+    let text: Zeroizing<String> = Zeroizing::new(text.iter().collect());
+    let mut at = 0;
+    let mut places = vec![0];
+    for cluster in text.graphemes(true) {
+        at += cluster.chars().count();
+        places.push(at);
+    }
+    places
+}
+
+fn columns(text: &[char]) -> usize {
+    text.iter().map(|c| c.width().unwrap_or(0)).sum()
 }
 
 /// The part of the answer that fits, and how far the cursor is from its end. A line never wraps,
@@ -97,26 +183,52 @@ impl Line<'_> {
         if !self.shown {
             return Ok(());
         }
+        let now = width();
+        if now != self.width {
+            self.start_over(now)?;
+        }
         let (part, behind) = window(&self.text, self.cursor, self.room);
         write!(self.out, "\r{}{part}\x1b[K", self.prefix)?;
         if behind > 0 {
             write!(self.out, "\x1b[{behind}D")?;
         }
+        self.column = self.prefix.width() + part.width() - behind;
+        self.part = part;
         self.out.flush()
     }
 
-    /// Draws the line again without the password, if there is one to see, before it stays.
-    fn hide_password(&mut self, mask: &dyn Fn(&str) -> Option<String>) -> io::Result<()> {
-        let text = Zeroizing::new(self.text.iter().collect::<String>());
-        if let Some(masked) = mask(&text) {
-            self.text = Zeroizing::new(printable(&masked).chars().collect());
+    /// A terminal that becomes narrower breaks the line into several rows, and drawing the last
+    /// one again would leave the others, perhaps with a password in them. So the line is cleared
+    /// from its first row.
+    fn start_over(&mut self, width: Option<usize>) -> io::Result<()> {
+        let above = width.map_or(0, |width| self.column / width);
+        write!(self.out, "\r")?;
+        if above > 0 {
+            write!(self.out, "\x1b[{above}A")?;
+        }
+        write!(self.out, "\x1b[J")?;
+        if width.is_some_and(|width| self.prefix.width() + 8 >= width) {
+            "> ".clone_into(&mut self.prefix);
+        }
+        self.width = width;
+        self.room = room(width, &self.prefix);
+        Ok(())
+    }
+
+    /// Draws the line once more before it stays, with `text` in place of what was typed, or as
+    /// it is when the window has changed.
+    fn end_with(&mut self, text: Option<String>) -> io::Result<()> {
+        let is_other = text.is_some();
+        if let Some(text) = text {
+            self.text = Zeroizing::new(printable(&text).chars().collect());
             // Of a long one the beginning says most: the kind and the user.
-            let width: usize = self.text.iter().map(|c| c.width().unwrap_or(0)).sum();
-            self.cursor = if width <= self.room {
+            self.cursor = if columns(&self.text) <= self.room {
                 self.text.len()
             } else {
                 0
             };
+        }
+        if is_other || width() != self.width {
             self.draw()?;
         }
         Ok(())
@@ -125,10 +237,12 @@ impl Line<'_> {
     fn insert(&mut self, c: char) -> io::Result<()> {
         self.text.insert(self.cursor, c);
         self.cursor += 1;
-        let width: usize = self.text.iter().map(|c| c.width().unwrap_or(0)).sum();
         // Writing the one character keeps what a person copies from the screen in one piece.
-        if self.shown && self.cursor == self.text.len() && width <= self.room {
+        let is_at_end = self.cursor == self.text.len() && columns(&self.text) <= self.room;
+        if self.shown && is_at_end && width() == self.width {
             write!(self.out, "{c}")?;
+            self.column += c.width().unwrap_or(0);
+            self.part.push(c);
             return self.out.flush();
         }
         self.draw()
@@ -143,6 +257,18 @@ impl Line<'_> {
     fn move_to(&mut self, cursor: usize) -> io::Result<()> {
         self.cursor = cursor.min(self.text.len());
         self.draw()
+    }
+
+    fn before_cursor(&self) -> usize {
+        let places = places(&self.text);
+        let before = places.iter().rev().find(|at| **at < self.cursor);
+        before.copied().unwrap_or(0)
+    }
+
+    fn after_cursor(&self) -> usize {
+        let places = places(&self.text);
+        let after = places.iter().find(|at| **at > self.cursor);
+        after.copied().unwrap_or(self.text.len())
     }
 
     /// Ctrl-W: the word in front of the cursor.
@@ -171,6 +297,8 @@ enum Key {
     Home,
     End,
     Up,
+    PasteStart,
+    PasteEnd,
     Escape,
     Interrupt,
     EndOfInput,
@@ -184,7 +312,19 @@ impl Console {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             terminal: Hidden::for_editing()?,
+            last: None,
+            is_pasting: false,
         })
+    }
+
+    /// Says why the line that was just typed can't be taken, and blanks what of it could be a
+    /// part of a password.
+    pub fn refuse(&mut self, problem: &str) {
+        if let Some(last) = self.last.take() {
+            // There is nothing to do when the terminal is gone.
+            let _ = blank_above(&last);
+        }
+        say(&format!("  {problem}"));
     }
 
     /// Asks for one line. `mask` changes what stays on the screen afterwards.
@@ -272,21 +412,21 @@ impl Console {
         if let Some(above) = above {
             writeln!(out, "{above}")?;
         }
-        // One column stays free, or the terminal wraps by itself.
-        let room = width.map_or(usize::MAX, |width| {
-            width.saturating_sub(prefix.width() + 1).max(8)
-        });
         write!(out, "{prefix}")?;
         out.flush()?;
         let mut line = Line {
+            column: prefix.width(),
+            room: room(width, &prefix),
+            width,
             prefix,
-            room,
             text: Zeroizing::default(),
             cursor: 0,
+            part: String::new(),
             shown,
             out: &mut out,
         };
         let mut is_invalid = false;
+        let mut typed = Zeroizing::new(String::new());
         let reply = loop {
             match self.key()? {
                 Key::Char(c) => line.insert(c)?,
@@ -295,43 +435,91 @@ impl Console {
                     line.insert(char::REPLACEMENT_CHARACTER)?;
                 }
                 Key::Enter => {
-                    let text = Zeroizing::new(line.text.iter().collect::<String>());
-                    line.hide_password(mask)?;
-                    break Reply::Line(text);
+                    typed = Zeroizing::new(line.text.iter().collect());
+                    line.end_with(mask(&typed))?;
+                    break Reply::Line(typed.clone());
                 }
                 Key::Backspace if line.cursor > 0 => {
-                    line.remove(line.cursor - 1, line.cursor)?;
+                    line.remove(line.before_cursor(), line.cursor)?;
                 }
                 Key::Delete if line.cursor < line.text.len() => {
-                    line.remove(line.cursor, line.cursor + 1)?;
+                    line.remove(line.cursor, line.after_cursor())?;
                 }
-                Key::Left if line.cursor > 0 => line.move_to(line.cursor - 1)?,
-                Key::Right => line.move_to(line.cursor + 1)?,
+                Key::Left if line.cursor > 0 => line.move_to(line.before_cursor())?,
+                Key::Right => line.move_to(line.after_cursor())?,
                 Key::Home => line.move_to(0)?,
                 Key::End => line.move_to(usize::MAX)?,
                 Key::ClearBefore => line.remove(0, line.cursor)?,
                 Key::ClearAfter => line.remove(line.cursor, line.text.len())?,
                 Key::DeleteWord => line.remove(line.word_start(), line.cursor)?,
-                Key::Up => {
-                    line.hide_password(mask)?;
-                    break Reply::Back;
-                }
-                Key::Escape | Key::Interrupt => {
-                    line.hide_password(mask)?;
-                    break Reply::Leave;
-                }
-                Key::EndOfInput if line.text.is_empty() => {
-                    writeln!(line.out)?;
-                    return Err(end_of_input());
-                }
-                Key::EndOfInput if line.cursor < line.text.len() => {
-                    line.remove(line.cursor, line.cursor + 1)?;
+                key @ (Key::Up | Key::Escape | Key::Interrupt | Key::EndOfInput) => {
+                    let text: Zeroizing<String> = Zeroizing::new(line.text.iter().collect());
+                    match key {
+                        Key::EndOfInput if !text.is_empty() => {
+                            if line.cursor < line.text.len() {
+                                line.remove(line.cursor, line.after_cursor())?;
+                            }
+                        }
+                        Key::EndOfInput => {
+                            writeln!(line.out)?;
+                            return Err(end_of_input());
+                        }
+                        key => {
+                            line.end_with(blanked(&text).filter(|_| shown))?;
+                            break match key {
+                                Key::Up => Reply::Back,
+                                _ => Reply::Leave,
+                            };
+                        }
+                    }
                 }
                 _ => {}
             }
         };
+        self.last = (shown && matches!(reply, Reply::Line(_))).then(|| Typed {
+            prefix: line.prefix.clone(),
+            text: typed.clone(),
+            part: line.part.clone(),
+            width: line.width,
+        });
         writeln!(out)?;
-        Ok((!(is_invalid && matches!(reply, Reply::Line(_)))).then_some(reply))
+        // Without bracketed paste, the rest of a pasted text that was broken into lines is not
+        // taken as the answers to the next questions.
+        if shown && address::is_address(typed.trim()) && self.drop_typed_ahead()? {
+            say("  the rest of what came with it was left out");
+            self.last = None;
+        }
+        if is_invalid && matches!(reply, Reply::Line(_)) {
+            self.last = None;
+            return Ok(None);
+        }
+        Ok(Some(reply))
+    }
+
+    /// Reads away what has arrived already. Returns whether there was something.
+    fn drop_typed_ahead(&mut self) -> io::Result<bool> {
+        let mut dropped = false;
+        while self.terminal.has_input(ESCAPE) && self.byte()?.is_some() {
+            dropped = true;
+        }
+        Ok(dropped)
+    }
+
+    /// The next key. In a pasted text, line breaks and other keys are no keys.
+    fn key(&mut self) -> io::Result<Key> {
+        loop {
+            // A terminal that never says where the pasted text ends can't hold up for good.
+            if self.is_pasting && !self.terminal.has_input(PASTE) {
+                self.is_pasting = false;
+            }
+            match self.read_key()? {
+                Key::PasteStart => self.is_pasting = true,
+                Key::PasteEnd => self.is_pasting = false,
+                key @ (Key::Char(_) | Key::Invalid) => return Ok(key),
+                _ if self.is_pasting => {}
+                key => return Ok(key),
+            }
+        }
     }
 
     fn byte(&mut self) -> io::Result<Option<u8>> {
@@ -339,7 +527,7 @@ impl Console {
         Ok((self.terminal.read(&mut byte)? == 1).then_some(byte[0]))
     }
 
-    fn key(&mut self) -> io::Result<Key> {
+    fn read_key(&mut self) -> io::Result<Key> {
         let Some(first) = self.byte()? else {
             return Err(end_of_input());
         };
@@ -415,6 +603,8 @@ impl Console {
             b"H" | b"1~" | b"7~" => Key::Home,
             b"F" | b"4~" | b"8~" => Key::End,
             b"3~" => Key::Delete,
+            b"200~" => Key::PasteStart,
+            b"201~" => Key::PasteEnd,
             _ => Key::Other,
         })
     }
@@ -433,6 +623,32 @@ mod tests {
         assert_eq!(window(&text, 10, 5), ("…ghij".to_owned(), 0));
         assert_eq!(window(&text, 0, 5), ("abcd…".to_owned(), 5));
         assert_eq!(window(&text, 6, 5), ("…def…".to_owned(), 1));
+    }
+
+    #[test]
+    fn only_the_beginning_of_a_line_stays_when_it_is_refused() {
+        for (typed, stays) in [
+            ("postgres://app:Hunter2x", "postgres://***"),
+            ("jdbc:mysql://db/x?password=Hunter2x", "jdbc:mysql://***"),
+            ("jdbc:oracle:thin:app/Hunter2x", "jdbc:***"),
+            (" jdbc:oracle:thin:app/Hunter2x@tcps://db/s", " jdbc:***"),
+            ("app/Hunter2x@db/s", "app/***"),
+            ("app:Hunter2x", "app:***"),
+            ("app:pw://Hunter2x", "app:***"),
+            ("host=db user=a password = Hunter2x", "host=***"),
+            ("postgres://db/s?user=a&pass=Hunter2x", "postgres://***"),
+        ] {
+            assert_eq!(blanked(typed).as_deref(), Some(stays), "{typed}");
+        }
+        for typed in ["", "5433", "db.example.com", "yes", "app:"] {
+            assert_eq!(blanked(typed), None, "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_cursor_steps_over_what_is_seen_as_one() {
+        let text: Vec<char> = "ae\u{301}👨\u{200d}👩b".chars().collect();
+        assert_eq!(places(&text), [0, 1, 3, 6, 7]);
     }
 
     proptest! {

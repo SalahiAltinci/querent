@@ -30,8 +30,17 @@ const SPECIAL: &str = "the password seems to have characters such as `/`, `?`, `
                        address they are written as `%2F`, `%3F`, `%23` and `%40`, or type only \
                        the host, and the password at its question";
 
+/// The text without the quotes around it, as it is often copied from a file of settings.
+fn unquoted(text: &str) -> &str {
+    let inside = ['"', '\'']
+        .iter()
+        .find_map(|quote| text.strip_prefix(*quote)?.strip_suffix(*quote));
+    inside.unwrap_or(text)
+}
+
 /// Whether a text is meant as an address, not as the name of a host.
 pub fn is_address(text: &str) -> bool {
+    let text = unquoted(text.trim());
     let lower = text.to_ascii_lowercase();
     lower.contains("://")
         || lower.starts_with("jdbc:")
@@ -55,43 +64,96 @@ fn host_and_port(text: &str) -> Option<(&str, &str)> {
     (!host.is_empty() && host.chars().all(is_name) && is_port).then_some((host, port))
 }
 
-/// Replaces the password in a text with `***`. `None` when there is none to see.
+/// The parameters whose values are no secrets.
+const SHOWN: [&str; 8] = [
+    "user",
+    "sslmode",
+    "ssl-mode",
+    "ssl",
+    "tls",
+    "usessl",
+    "requiressl",
+    "verifyservercertificate",
+];
+
+/// Replaces what can be a password in a text with `***`. `None` when there is nothing to hide.
 pub fn mask(text: &str) -> Option<String> {
-    if !is_address(text) {
-        // `user:password@host`, typed where only a host belongs.
-        let (login, host) = text.rsplit_once('@')?;
-        let (user, password) = login.split_once(':')?;
-        return (!password.is_empty() && !user.contains('/')).then(|| format!("{user}:***@{host}"));
-    }
-    let lower = text.to_ascii_lowercase();
     let mut masked = text.to_owned();
+    if is_address(text) {
+        mask_login(&mut masked);
+        mask_parameters(&mut masked);
+    } else if let Some((login, host)) = text.rsplit_once('@')
+        // `user:password@host`, or `user/password@service` as for sqlplus.
+        && let Some(at) = login.find([':', '/'])
+        && at > 0
+        && at + 1 < login.len()
+    {
+        masked = format!("{}***@{host}", &login[..=at]);
+    }
+    mask_named(&mut masked);
+    (masked != text).then_some(masked)
+}
+
+/// The password in front of the host of an address.
+fn mask_login(masked: &mut String) {
+    let lower = masked.to_ascii_lowercase();
     // `jdbc:oracle:thin:user/password@...`
-    if let Some(start) = lower.strip_prefix("jdbc:oracle:thin:").map(str::len) {
-        let start = text.len() - start;
-        if let Some(at) = text[start..].rfind('@')
-            && let Some(slash) = text[start..start + at].find('/')
+    if let Some(start) = lower.find("jdbc:oracle:thin:") {
+        let start = start + "jdbc:oracle:thin:".len();
+        if let Some(at) = masked[start..].rfind('@')
+            && let Some(slash) = masked[start..start + at].find('/')
         {
             masked.replace_range(start + slash + 1..start + at, "***");
         }
     } else if let Some(start) = lower.find("://").map(|at| at + 3)
-        && let Some(at) = text[start..].rfind('@')
-        && let Some(colon) = text[start..start + at].find(':')
+        && let Some(at) = masked[start..].rfind('@')
+        && let Some(colon) = masked[start..start + at].find(':')
         // Not the `@` of a parameter behind an address without a user.
-        && !text[start..start + colon].contains(['/', '?'])
-        && !is_in_a_parameter(&text[start + colon + 1..start + at])
+        && !masked[start..start + colon].contains(['/', '?'])
+        && !is_in_a_parameter(&masked[start + colon + 1..start + at])
     {
         masked.replace_range(start + colon + 1..start + at, "***");
     }
+}
+
+/// The values of parameters that Querent doesn't know: any of them can be a secret.
+fn mask_parameters(masked: &mut String) {
+    let Some(start) = masked.find('?').map(|at| at + 1) else {
+        return;
+    };
+    let hidden: Vec<String> = masked[start..]
+        .split('&')
+        .map(|item| match item.split_once('=') {
+            Some((name, value)) if !value.is_empty() => {
+                if SHOWN.contains(&name.to_ascii_lowercase().as_str()) {
+                    item.to_owned()
+                } else {
+                    format!("{name}=***")
+                }
+            }
+            _ => item.to_owned(),
+        })
+        .collect();
+    masked.replace_range(start.., &hidden.join("&"));
+}
+
+/// `password=`, also with blanks around the `=`, as in the settings of a driver.
+fn mask_named(masked: &mut String) {
     let lower = masked.to_ascii_lowercase();
-    let secret = ["password=", "passwd=", "pwd="]
+    let secret = ["password", "passwd", "pwd"]
         .iter()
-        .filter_map(|name| lower.find(name).map(|at| at + name.len()))
+        .filter_map(|name| {
+            let after = lower.find(name)? + name.len();
+            let value = lower[after..].trim_start().strip_prefix('=')?.trim_start();
+            Some(lower.len() - value.len())
+        })
         .min();
     // All of the rest, because a password that isn't written right can hold anything.
-    if let Some(at) = secret.filter(|at| *at < masked.len()) {
+    if let Some(at) = secret.filter(|at| *at < masked.len())
+        && &masked[at..] != "***"
+    {
         masked.replace_range(at.., "***");
     }
-    (masked != text).then_some(masked)
 }
 
 /// Whether what stands between a `:` and an `@` is a port, a path and the beginning of a
@@ -108,6 +170,7 @@ fn is_in_a_parameter(between: &str) -> bool {
 }
 
 pub fn parse(text: &str) -> Result<Address, String> {
+    let text = unquoted(text);
     if text.chars().any(char::is_control) {
         return Err("an address has no control characters in it".to_owned());
     }
@@ -284,6 +347,9 @@ fn server(kind: DatabaseKind, rest: &str, is_jdbc: bool) -> Result<Address, Stri
             }
         }
         None => match host.split_once(':') {
+            Some((_, port)) if port.contains(':') => {
+                return Err("an address of IPv6 needs brackets, as in [::1]".to_owned());
+            }
             Some((host, port)) => (host, Some(port)),
             None => (host, None),
         },
@@ -625,6 +691,8 @@ mod tests {
                 "sqlite - - /tmp/My Project/a.db - - -",
             ),
             ("db.example.com:5433", "- db.example.com 5433 - - - -"),
+            ("\"postgres://app@db/x\"", "postgres db - x app - -"),
+            ("'jdbc:sqlite:/tmp/a.db'", "sqlite - - /tmp/a.db - - -"),
             ("[::1]:5433", "- ::1 5433 - - - -"),
         ] {
             assert_eq!(read(text), expected, "{text}");
@@ -652,6 +720,7 @@ mod tests {
             ("redis://cache/shop", "is a number"),
             ("postgres://db/a/b", "`/` in the name"),
             ("postgres://db/x y", "no spaces"),
+            ("postgres://u@::1/db", "needs brackets"),
         ] {
             let problem = read(text);
             assert!(problem.contains(expected), "{text}: {problem}");
@@ -752,6 +821,17 @@ mod tests {
                 "jdbc:oracle:thin:a/***@//db/s",
             ),
             ("redis://:hunter2@cache", "redis://:***@cache"),
+            ("\"redis://:hunter2@cache\"", "\"redis://:***@cache\""),
+            ("app/hunter2@db/s", "app/***@db/s"),
+            ("app:hunter2@db", "app:***@db"),
+            (
+                "postgres://db/s?user=a&pass=hunter2",
+                "postgres://db/s?user=a&pass=***",
+            ),
+            (
+                "host=db user=a password = hunter2",
+                "host=db user=a password = ***",
+            ),
         ] {
             assert_eq!(mask(text).as_deref(), Some(masked));
         }

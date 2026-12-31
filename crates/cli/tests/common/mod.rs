@@ -203,6 +203,19 @@ impl Terminal {
         }
     }
 
+    /// Makes the window wider or narrower, as a person does.
+    pub fn resize(&mut self, columns: u16) {
+        // SAFETY: all zeros is a valid `winsize`, and the call only reads it.
+        let done = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            size.ws_col = columns;
+            size.ws_row = 50;
+            let file = std::os::fd::AsRawFd::as_raw_fd(&self.keyboard_and_screen);
+            libc::ioctl(file, libc::TIOCSWINSZ as _, &size)
+        };
+        assert_eq!(done, 0);
+    }
+
     /// Everything that has been on the terminal so far.
     pub fn seen(&self) -> &str {
         &self.seen

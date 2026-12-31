@@ -106,6 +106,9 @@ pub enum Needed {
     No,
 }
 
+const SECRET_HERE: &str = "this looks like it holds a password, which has no place here. \
+     Leave it out, it has a question of its own";
+
 /// Enter takes the old value, `-` none.
 pub fn text(
     console: &mut Console,
@@ -113,6 +116,18 @@ pub fn text(
     old: Option<&str>,
     needed: Needed,
     check: impl Fn(&str) -> Result<(), String>,
+) -> Asked<Option<String>> {
+    line_of_text(console, label, old, needed, check, true)
+}
+
+/// With `holds_no_path`, what looks like a password is refused. A path can look like one.
+fn line_of_text(
+    console: &mut Console,
+    label: &str,
+    old: Option<&str>,
+    needed: Needed,
+    check: impl Fn(&str) -> Result<(), String>,
+    holds_no_path: bool,
 ) -> Asked<Option<String>> {
     loop {
         let shown = old.map(|old| format!(" [{}]", in_brackets(old)));
@@ -122,9 +137,18 @@ pub fn text(
             "-" => None,
             answer => Some(answer),
         };
-        match problem_of(value, needed, &check) {
+        // A value that Enter keeps is not one that somebody has just typed.
+        let typed = (!matches!(&*answer, "" | "-")).then_some(&*answer);
+        let problem = problem_of(value, needed, &check).and_then(|()| {
+            match typed.and_then(address::mask) {
+                // It would be on the screen, and in the file, where nothing hides it.
+                Some(_) if holds_no_path => Err(SECRET_HERE.to_owned()),
+                _ => Ok(()),
+            }
+        });
+        match problem {
             Ok(()) => return Ok(value.map(ToOwned::to_owned)),
-            Err(problem) => say(&format!("  {problem}")),
+            Err(problem) => console.refuse(&problem),
         }
     }
 }
@@ -175,7 +199,7 @@ pub fn choose<T: Copy + PartialEq>(
         }
         match matching(names, answer) {
             Some(value) => return Ok(value),
-            None => say(&format!("  please answer with one of: {all}")),
+            None => console.refuse(&format!("please answer with one of: {all}")),
         }
     }
 }
@@ -448,7 +472,7 @@ impl Wizard<'_> {
             if address::is_address(&answer) {
                 match self.address(&answer) {
                     Ok(()) => return Ok(()),
-                    Err(problem) => say(&format!("  {problem}")),
+                    Err(problem) => self.console.refuse(&problem),
                 }
                 continue;
             }
@@ -462,8 +486,8 @@ impl Wizard<'_> {
                     self.set_kind(kind);
                     return Ok(());
                 }
-                None => say(&format!(
-                    "  please answer with one of: {}, or an address such as \
+                None => self.console.refuse(&format!(
+                    "please answer with one of: {}, or an address such as \
                      postgres://user@host/database",
                     choices(&KINDS)
                 )),
@@ -526,9 +550,10 @@ impl Wizard<'_> {
             self.new.tls = tls;
             self.given.insert(Step::Tls);
         }
-        // Who signs in is one thing, so an address with a password names the user too, also
-        // when there is none.
-        if found.user.is_some() || found.password.is_some() {
+        // Redis signs in with a password alone, so an address with one says that there is no
+        // user. The others need one, which is asked.
+        let is_password_alone = kind == DatabaseKind::Redis && found.password.is_some();
+        if found.user.is_some() || is_password_alone {
             self.new.user = found.user;
             self.given.insert(Step::User);
         }
@@ -618,7 +643,7 @@ impl Wizard<'_> {
             if address::is_address(&answer) {
                 match self.address(&answer) {
                     Ok(()) => return Ok(()),
-                    Err(problem) => say(&format!("  {problem}")),
+                    Err(problem) => self.console.refuse(&problem),
                 }
                 continue;
             }
@@ -627,12 +652,22 @@ impl Wizard<'_> {
                 "-" => None,
                 answer => Some(answer),
             };
-            match problem_of(value, Needed::Yes, check_host) {
+            // `app:secret` has one `:`, and an address of IPv6 has more.
+            let check = |host: &str| {
+                check_host(host)?;
+                match !answer.is_empty() && host.matches(':').count() == 1 {
+                    true => Err("a host has no `:`. A port can be typed behind it, as in \
+                                 db:5432, or at its question"
+                        .to_owned()),
+                    false => Ok(()),
+                }
+            };
+            match problem_of(value, Needed::Yes, check) {
                 Ok(()) => {
                     self.new.host = value.map(ToOwned::to_owned);
                     return Ok(());
                 }
-                Err(problem) => say(&format!("  {problem}")),
+                Err(problem) => self.console.refuse(&problem),
             }
         }
     }
@@ -733,7 +768,7 @@ impl Wizard<'_> {
             if address::is_address(&answer) {
                 match self.address(&answer) {
                     Ok(()) => return Ok(()),
-                    Err(problem) => say(&format!("  {problem}")),
+                    Err(problem) => self.console.refuse(&problem),
                 }
                 continue;
             }
@@ -743,7 +778,7 @@ impl Wizard<'_> {
                 answer => Some(answer),
             };
             if let Err(problem) = problem_of(value, Needed::Yes, anything) {
-                say(&format!("  {problem}"));
+                self.console.refuse(&problem);
                 continue;
             }
             match value.map(absolute_text).transpose() {
@@ -752,7 +787,7 @@ impl Wizard<'_> {
                     self.note_missing_file();
                     return Ok(());
                 }
-                Err(error) => say(&format!("  {error}")),
+                Err(error) => self.console.refuse(&error),
             }
         }
     }
@@ -771,10 +806,10 @@ impl Wizard<'_> {
 
     fn path(&mut self, label: &str, old: Option<&str>, needed: Needed) -> Asked<Option<String>> {
         loop {
-            let path = text(self.console, label, old, needed, anything)?;
+            let path = line_of_text(self.console, label, old, needed, anything, false)?;
             match path.as_deref().map(absolute_text).transpose() {
                 Ok(path) => return Ok(path),
-                Err(error) => say(&format!("  {error}")),
+                Err(error) => self.console.refuse(&error),
             }
         }
     }
