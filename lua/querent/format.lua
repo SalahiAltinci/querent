@@ -210,10 +210,11 @@ local function kind_of(connection)
 end
 
 --- Says in one line why something is as it was. `what` is `statement`, `selection` or `file`.
-local function report(left, what, is_bare)
+local function report(left, what, is_bare, changed)
   local shown = vim.tbl_filter(function(its)
-    -- A short `grant` or `commit` has nothing to lay out, unless somebody asks for just that one.
-    return what == 'statement' or its.kind ~= 'layout' or its.long
+    -- A short `grant` or `commit` has nothing to lay out. Among a whole file's changes it goes
+    -- without saying, else it is why nothing happens.
+    return what ~= 'file' or not changed or its.kind ~= 'layout' or its.long
   end, left)
   local first = shown[1]
   if not first then
@@ -297,7 +298,7 @@ local function format(buffer, part, what)
     util.say('there is no statement here')
   else
     apply(buffer, answer.edits)
-    report(answer.left, what, not connection)
+    report(answer.left, what, not connection, #answer.edits > 0)
   end
 end
 

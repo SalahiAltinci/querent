@@ -210,6 +210,11 @@ return {
       editor:sees_no('Cmd-Alt-L')
       editor:keys('ggg=')
       editor:sees('not formatted: no layout for `grant`')
+      editor:command('echo')
+      editor:sees_no('not formatted')
+      -- `gq` formats lines, so it names the line.
+      editor:keys('gggqq')
+      editor:sees('line 1 kept: no layout for `grant`')
       editor:command('Querent format')
       editor:sees('line 2 kept: There is no `)`')
       wait_for(editor, { 'grant select on orders to public;', 'select (1;', 'select 2;' })

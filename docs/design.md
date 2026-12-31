@@ -504,6 +504,8 @@ The engine is a language server for editors: buffers with incremental changes, c
 
 **What stays as it is:** a statement in which the check for marks finds a mistake, `create function`, `procedure`, `trigger` and `type`, PL/SQL, commands of `psql` and SQL*Plus, everything between `delimiter` and `delimiter ;`, statements with `{`, `\` or, in Oracle, `&`, `match_recognize`, statements of more than 1 MB or nested more than 40 deep, and the kinds that have no layout, such as `drop`, `grant` and `set`. Redis has nothing to format. A document of more than 16 MB is refused by the language server.
 
+**It says why.** For each statement that stays, `querent format` names the line and the reason, and Neovim says one line. Short statements without a layout go without saying when something else in the file has changed. `--check` writes nothing and fails when the text isn't formatted or a statement has a mistake or isn't understood. `-w` replaces the file by renaming, keeps its mode and extended attributes, and refuses a file that can't be written or has a second name (hard link).
+
 **The style** has no options besides the width, the indentation and the case of keywords:
 
 - **What somebody has broken stays broken.** A query stays open when a line ends before one of its clauses, behind `select` or `set`, before the first `when`, before or behind `and` and `or`, or behind a comma of a list. This needs no option, and formatting again finds the same breaks.

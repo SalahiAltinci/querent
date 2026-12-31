@@ -3,12 +3,13 @@
 use std::{
     fs,
     io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     process,
 };
 
 use querent_sql::{
-    Dialect, Document, Encoding, Formatted, KeywordCase, Style, apply, format, piece_at, split,
+    Dialect, Document, Encoding, Formatted, KeywordCase, Style, Why, apply, format, piece_at, split,
 };
 use serde_json::{Value, json};
 
@@ -49,6 +50,10 @@ pub struct Args {
     /// Write the result into the file, not to stdout
     #[arg(short, long, requires = "file")]
     write: bool,
+    /// Change and print nothing. Fail when the text isn't formatted, or a statement of it has a
+    /// mistake or isn't understood
+    #[arg(long, conflicts_with_all = ["write", "json"])]
+    check: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -141,6 +146,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
     }
     let new = format!("{mark}{}", apply(sql, &done.edits));
     match &file {
+        _ if args.check => {}
         Some(file) if args.write => {
             if new != text {
                 replace(file, &new).map_err(|error| format!("can't write {name}: {error}"))?;
@@ -148,27 +154,49 @@ pub fn run(args: Args) -> Result<(), Failure> {
         }
         _ => write_out(new.as_bytes())?,
     }
-    if done.unclear() > 0 {
-        let hint = match args.dialect {
-            Some(_) => "",
-            None => " `--dialect` may help",
+    let hint = match args.dialect {
+        Some(_) => "",
+        None => " (`--dialect` may help)",
+    };
+    // A short `grant` has nothing to lay out. It is named when nothing at all has changed.
+    let shown = done
+        .left
+        .iter()
+        .filter(|left| !matches!(left.why, Why::NoLayout(_)) || left.long || done.edits.is_empty());
+    let places = Document::new(sql.to_owned(), None);
+    for (number, left) in shown.clone().take(MOST_NAMED).enumerate() {
+        let line = places.position(left.at, Encoding::Utf8).0 + 1;
+        let why = match &left.why {
+            Why::Mistake(what) => format!("has a mistake: {what}{hint}"),
+            Why::Unsure => format!("{}{hint}", left.why),
+            _ => left.why.to_string(),
         };
-        let what = match done.unclear() {
-            1 => "1 statement stays as it is, because it has a mistake or isn't".to_owned(),
-            left => {
-                format!("{left} statements stay as they are, because they have a mistake or aren't")
-            }
-        };
-        note!("{what} understood.{hint}");
+        note!("{name}, line {line}: {why}");
+        if number + 1 == MOST_NAMED && shown.clone().count() > MOST_NAMED {
+            note!("and {} statements more", shown.clone().count() - MOST_NAMED);
+        }
+    }
+    if args.check {
+        if new != text {
+            return Err(format!("{name} isn't formatted").into());
+        }
+        if done.unclear() > 0 {
+            return Err(format!("not all of {name} can be formatted").into());
+        }
     }
     Ok(())
 }
 
+/// More statements that stay than this are only counted.
+const MOST_NAMED: usize = 10;
+
 fn write_out(bytes: &[u8]) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
-    out.write_all(bytes)?;
-    out.flush()?;
-    Ok(())
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        // Whoever has read, such as `head`, has had enough.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
 }
 
 fn print(answer: &Value) -> Result<(), Failure> {
@@ -188,10 +216,10 @@ fn report(places: &Document, done: &Formatted) -> Value {
     });
     let left = done.left.iter().map(|left| {
         let kind = match left.why {
-            querent_sql::Why::Mistake(_) => "mistake",
-            querent_sql::Why::Unsure => "unsure",
-            querent_sql::Why::TooLong => "long",
-            querent_sql::Why::NoLayout(_) => "layout",
+            Why::Mistake(_) => "mistake",
+            Why::Unsure => "unsure",
+            Why::TooLong => "long",
+            Why::NoLayout(_) => "layout",
         };
         json!({
             "line": places.position(left.at, Encoding::Utf8).0 + 1,
@@ -203,16 +231,28 @@ fn report(places: &Document, done: &Formatted) -> Value {
     json!({"edits": edits.collect::<Vec<_>>(), "left": left.collect::<Vec<_>>()})
 }
 
-/// Puts a new text in place of a file, or leaves the old one: never a half. A link stays a link.
+/// Puts a new text in place of a file, or leaves the old one: never a half. A link stays a link,
+/// and the file keeps its mode and its extended attributes.
 fn replace(file: &Path, text: &str) -> io::Result<()> {
     let file = fs::canonicalize(file)?;
+    // A new file would take the place of one that nobody may write to.
+    let old = fs::OpenOptions::new().write(true).open(&file)?;
+    let metadata = old.metadata()?;
+    if metadata.nlink() > 1 {
+        return Err(io::Error::other(
+            "it has another name too (a hard link), which would keep the old text. Without \
+             `--write` the result goes to stdout",
+        ));
+    }
     let mut temporary = file.clone().into_os_string();
     temporary.push(format!(".querent-{}", process::id()));
     let temporary = PathBuf::from(temporary);
     let written = (|| {
         let mut new = fs::File::create_new(&temporary)?;
-        new.set_permissions(fs::metadata(&file)?.permissions())?;
         new.write_all(text.as_bytes())?;
+        // The old one is open for writing only, and attributes are read from it.
+        copy_attributes(&fs::File::open(&file)?, &new);
+        new.set_permissions(metadata.permissions())?;
         new.sync_all()?;
         fs::rename(&temporary, &file)
     })();
@@ -222,3 +262,42 @@ fn replace(file: &Path, text: &str) -> io::Result<()> {
     }
     written
 }
+
+/// What an editor or the system has noted at a file, such as a label. As far as the file system
+/// lets it: a text without its label is better than no text.
+#[cfg(target_os = "macos")]
+fn copy_attributes(from: &fs::File, to: &fs::File) {
+    let what = libc::COPYFILE_XATTR | libc::COPYFILE_ACL;
+    // SAFETY: both descriptors are open for as long as the call takes, and without a state and a
+    // callback `fcopyfile` touches no memory of this program.
+    unsafe {
+        libc::fcopyfile(from.as_raw_fd(), to.as_raw_fd(), std::ptr::null_mut(), what);
+    }
+}
+
+/// What an editor or the system has noted at a file, such as a label. As far as the file system
+/// lets it: a text without its label is better than no text.
+#[cfg(target_os = "linux")]
+fn copy_attributes(from: &fs::File, to: &fs::File) {
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    let mut names = vec![0_u8; 1 << 16];
+    // SAFETY: the list is as long as the call is told.
+    let length = unsafe { libc::flistxattr(from, names.as_mut_ptr().cast(), names.len()) };
+    let Ok(length) = usize::try_from(length) else {
+        return;
+    };
+    let mut value = vec![0_u8; 1 << 16];
+    for name in names[..length].split_inclusive(|&byte| byte == 0) {
+        let name = name.as_ptr().cast();
+        // SAFETY: the name ends with a zero, as the list gives it, and the value is as long as
+        // the call is told.
+        let size = unsafe { libc::fgetxattr(from, name, value.as_mut_ptr().cast(), value.len()) };
+        if let Ok(size) = usize::try_from(size) {
+            // SAFETY: the name ends with a zero, and `size` bytes of the value have been filled.
+            unsafe { libc::fsetxattr(to, name, value.as_ptr().cast(), size, 0) };
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn copy_attributes(_: &fs::File, _: &fs::File) {}

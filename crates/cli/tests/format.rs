@@ -3,8 +3,8 @@
 
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -91,8 +91,9 @@ fn what_is_not_understood_stays_and_is_said() {
     let output = format(folder.path(), &[], input);
     assert_eq!(text(&output.stdout), "select  `a b` from t;\nselect 1;\n");
     let note = text(&output.stderr);
-    assert!(note.contains("1 statement stays"), "{note}");
+    assert!(note.contains("the input, line 1: "), "{note}");
     assert!(note.contains("--dialect"), "{note}");
+    assert_eq!(note.lines().count(), 1, "{note}");
 
     let output = format(folder.path(), &["--dialect", "mariadb"], input);
     assert_eq!(text(&output.stdout), "select `a b` from t;\nselect 1;\n");
@@ -164,4 +165,137 @@ fn the_plugin_learns_the_changes_and_why_something_stays() {
     assert_eq!(one["left"], serde_json::json!([]));
     let nothing = answer(&["--json", "--at", "0:0"], "\n\n\nselect 1;");
     assert_eq!(nothing["nothing"], true);
+}
+
+#[test]
+fn what_stays_is_named_with_its_line_and_reason() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(
+        folder.path().join("a.sql"),
+        "select  1;\ndrop table if exists a_table_with_a_long_name, another_one cascade\n;\nselect (1;\n",
+    )
+    .unwrap();
+    let output = format(folder.path(), &["--dialect", "postgres", "a.sql"], b"");
+    let note = text(&output.stderr);
+    assert!(
+        note.contains("a.sql, line 4: has a mistake: There is no `)`"),
+        "{note}"
+    );
+    // A short `drop` is as it should be.
+    assert!(!note.contains("line 2"), "{note}");
+    // Nothing changes at all, so it is said.
+    let output = format(folder.path(), &[], b"drop table t;\n");
+    let note = text(&output.stderr);
+    assert!(
+        note.contains("line 1: no layout for `drop table`"),
+        "{note}"
+    );
+
+    let many = "select (1;\n".repeat(15);
+    let output = format(folder.path(), &[], many.as_bytes());
+    let note = text(&output.stderr);
+    assert!(note.contains("and 5 statements more"), "{note}");
+    assert_eq!(note.lines().count(), 11, "{note}");
+}
+
+#[test]
+fn check_changes_nothing_and_fails_when_there_is_something_to_do() {
+    let folder = tempfile::tempdir().unwrap();
+    for (input, good) in [
+        ("select 1;\n", true),
+        ("grant select on t to u;\n", true),
+        ("select  1;\n", false),
+        ("select (1;\n", false),
+    ] {
+        fs::write(folder.path().join("a.sql"), input).unwrap();
+        let output = format(folder.path(), &["--check", "a.sql"], b"");
+        assert_eq!(
+            output.status.success(),
+            good,
+            "{input} {}",
+            text(&output.stderr)
+        );
+        assert_eq!(text(&output.stdout), "");
+        assert_eq!(
+            fs::read_to_string(folder.path().join("a.sql")).unwrap(),
+            input
+        );
+    }
+    let output = format(folder.path(), &["--check"], b"select  1;");
+    assert_eq!(output.status.code(), Some(1));
+    let output = format(folder.path(), &["--check", "--write", "a.sql"], b"");
+    assert!(!output.status.success());
+}
+
+#[test]
+fn write_replaces_the_file_as_a_whole_and_minds_what_it_is() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.sql");
+    fs::write(&file, "select  1;\n").unwrap();
+    let before = fs::metadata(&file).unwrap().ino();
+    if cfg!(target_os = "macos") {
+        let done = Command::new("xattr")
+            .args(["-w", "com.example.label", "red"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+    let output = format(folder.path(), &["-w", "a.sql"], b"");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // Another file stands there, so a full disk or a crash can't leave a half one.
+    assert_ne!(fs::metadata(&file).unwrap().ino(), before);
+    if cfg!(target_os = "macos") {
+        let label = Command::new("xattr")
+            .args(["-p", "com.example.label"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(text(&label.stdout), "red\n");
+    }
+
+    // Nobody may write to it.
+    fs::write(&file, "select  2;\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    let output = format(folder.path(), &["-w", "a.sql"], b"");
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("can't write a.sql"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "select  2;\n");
+
+    // It has another name, which would keep the old text.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(&file, folder.path().join("b.sql")).unwrap();
+    let output = format(folder.path(), &["-w", "a.sql"], b"");
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("hard link"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "select  2;\n");
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_reader_that_has_had_enough_is_no_error() {
+    let folder = tempfile::tempdir().unwrap();
+    // More than a pipe holds.
+    fs::write(folder.path().join("a.sql"), "select  1;\n".repeat(100_000)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_querent"))
+        .args(["format", "a.sql"])
+        .current_dir(folder.path())
+        .env("QUERENT_STATE_DIR", folder.path().join("state"))
+        .env("QUERENT_CONFIG_DIR", folder.path().join("config"))
+        .env("QUERENT_SSH_KEY", folder.path().join("key"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0; 10];
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut first).unwrap();
+    drop(stdout);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stderr), "");
 }

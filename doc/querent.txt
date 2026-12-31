@@ -447,6 +447,7 @@ have set 'expandtab', 'shiftwidth' or 'tabstop', and else four spaces.
 Neovim's own `gw` doesn't ask Querent.
 
 In a shell, `querent format file.sql` prints the formatted file, `-w` writes
-it, and `--dialect mysql` says for which database it is.
+it, `--check` only says whether it is formatted, and `--dialect mysql` says
+for which database it is.
 
  vim:tw=78:ts=8:noet:ft=help:norl:
