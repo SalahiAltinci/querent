@@ -169,6 +169,7 @@ return {
       editor:keys('first<CR>')
       for _, step in ipairs({
         { 'Database (', 'postgres' },
+        { 'SSH server', '' },
         { 'Host', '127.0.0.1' },
         { 'Port', '54329' },
         { 'Name of the database', world.database },
@@ -202,6 +203,41 @@ return {
       editor:sees('which is not a')
       editor:command('checkhealth querent')
       editor:sees('/nowhere/querent')
+    end,
+  },
+  {
+    'a new SSH server is met in a terminal window and then the statement runs',
+    function()
+      -- `ssh` reads nothing but the folder `ssh` in the config folder, see `person.rs`.
+      local folder = world.folder .. '/c/ssh'
+      vim.fn.mkdir(folder, 'p', tonumber('700', 8))
+      world.file('known_hosts', '')
+      vim.uv.fs_copyfile(world.folder .. '/files/known_hosts', folder .. '/known_hosts')
+      world.add_connection(
+        'behind',
+        '[ssh]\nhost = "127.0.0.1"\nport = 22229\nuser = "typed"',
+        { host = 'localhost', port = 5432 }
+      )
+      local editor = world.with('behind', 'select 8 as eight;\n', { width = 130 })
+      editor:command('Querent')
+      editor:sees('behind PostgreSQL via 127.0.0.1')
+      editor:keys('<C-w>l')
+      editor:keys('<CR>')
+      editor:sees('isn\'t known yet')
+      editor:answers('n')
+      editor:sees('failed')
+      -- It is about the way to the database, so nothing in the text is wrong.
+      equal(editor:lua('return #vim.diagnostic.get(0)'), 0)
+      equal(editor:lines()[2]:find('failed', 1, true), nil)
+      editor:keys('<CR>')
+      editor:sees('Sign in at the SSH server')
+      editor:answers('s')
+      editor:sees('(yes/no')
+      editor:keys('yes<CR>')
+      editor:sees('password: ')
+      editor:keys('querent<CR>')
+      editor:sees('row 1 · eight')
+      world.querent('connection', 'remove', 'behind', '--yes')
     end,
   },
 }

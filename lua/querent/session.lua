@@ -120,8 +120,10 @@ function M.stopped(order)
   end
 end
 
+local open
+
 --- Makes sure that there is a session in the engine for this order. Returns whether, or an error.
-local function open(order)
+function open(order)
   local session = order.session
   if session.id then
     if not order.version or session.version == order.version then
@@ -148,7 +150,9 @@ local function open(order)
     end)
   end)
   order.give_up = nil
-  if not answer then
+  if not answer and not M.stopped(order) and require('querent.connections').sign_in(order.connection, err) then
+    return open(order)
+  elseif not answer then
     return false, err
   elseif M.stopped(order) then
     end_in_engine(answer.session)

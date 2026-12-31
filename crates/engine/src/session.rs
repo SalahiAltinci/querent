@@ -547,6 +547,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_statement_cannot_fail_as_if_there_were_no_connection() {
         for (from_driver, expected) in [
+            (ErrorKind::Tunnel, ErrorKind::Statement),
             (ErrorKind::Unreachable, ErrorKind::Statement),
             (ErrorKind::Authentication, ErrorKind::Statement),
             (ErrorKind::Tls, ErrorKind::Statement),

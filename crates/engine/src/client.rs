@@ -25,8 +25,8 @@ use querent_protocol::{
         CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
         DefinitionResult, Empty, Export, GetCatalog, GetCell, GetRelation, InitializationOptions,
         Open, OpenResult, Outline, RelationResult, Release, Rows, Run, RunParams, Shutdown,
-        Statements, StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult,
-        Unlock,
+        SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status,
+        StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
 use querent_sql::{Dialect, select_all};
@@ -60,6 +60,7 @@ use crate::{
     results::StoredResult,
     room::{Room, Taken},
     session::{Session, limits},
+    tunnel::{self, Login},
 };
 
 /// Messages that wait for a client that is slow to read. Large answers also need [`Room`],
@@ -167,6 +168,8 @@ struct Client {
     /// It has asked for the end of the engine.
     ends_engine: AtomicBool,
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
+    /// Where somebody is typing a password or a code for an SSH server.
+    logins: Mutex<HashMap<u64, Login>>,
 }
 
 struct Hello {
@@ -233,6 +236,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         running,
         ends_engine: AtomicBool::new(false),
         sessions: Mutex::default(),
+        logins: Mutex::default(),
     });
 
     let mut messages = FrameReader::new(input);
@@ -482,6 +486,20 @@ impl Client {
                 let params = read::<TestAgentLogin>(params)?;
                 work(async move { client.test_agent_login(params.connection).await })
             }
+            SshLogin::NAME => {
+                let params = read::<SshLogin>(params)?;
+                work(async move { client.ssh_login(params.connection).await })
+            }
+            SshLoginDone::NAME => {
+                let params = read::<SshLoginDone>(params)?;
+                let login = lock(&self.logins).remove(&params.login).ok_or_else(|| {
+                    RpcError::new(code::NOT_FOUND, "there is no such login at an SSH server")
+                })?;
+                work(async move {
+                    client.engine.tunnels.finish_login(login).await?;
+                    Ok(Empty {})
+                })
+            }
             Close::NAME => {
                 let params = read::<Close>(params)?;
                 let session = lock(&self.sessions)
@@ -728,6 +746,10 @@ impl Client {
         }
         let role = self.role(Some(options.client))?;
         self.check_files(&options)?;
+        // An agent can't choose who signs in for the user.
+        if let Some(socket) = options.ssh_auth_sock.clone().filter(|_| role == Role::User) {
+            self.engine.tunnels.learn_agent(socket);
+        }
         let host = Host {
             engine: Arc::clone(&self.engine),
             role,
@@ -889,6 +911,10 @@ impl Client {
                         name,
                         rules: Some(rules(&profile)),
                         agent_login: profile.agent_login.is_some(),
+                        via: match role {
+                            Role::User => profile.ssh.as_ref().map(|ssh| ssh.host.clone()),
+                            Role::Agent => None,
+                        },
                         problem: None,
                     })
                 }
@@ -898,6 +924,7 @@ impl Client {
                     name,
                     rules: None,
                     agent_login: false,
+                    via: None,
                     problem: (error != querent_core::StoreError::Locked).then(|| error.to_string()),
                 }),
             })
@@ -955,6 +982,44 @@ impl Client {
         }
         database.close().await;
         Ok(TestAgentLoginResult { exists: true })
+    }
+
+    async fn ssh_login(&self, connection: String) -> Result<SshLoginResult, RpcError> {
+        let engine = &self.engine;
+        let profile = engine.profile(Role::User, &connection, Need::Rows).await?;
+        let Some(ssh) = profile.ssh else {
+            return Err(RpcError::new(
+                code::REFUSED,
+                format!(
+                    "`{connection}` doesn't go through an SSH server, so there is nowhere to sign \
+                     in. `querent connection edit {connection}` can add one"
+                ),
+            ));
+        };
+        let server = ssh.host.clone();
+        let Some(login) = engine.tunnels.begin_login(&ssh).await? else {
+            let command = None;
+            return Ok(SshLoginResult { server, command });
+        };
+        let id = engine.next_id();
+        let environment = |folder: &Path| {
+            let variables = tunnel::askpass(folder).into_iter();
+            variables
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect()
+        };
+        let command = SshCommand {
+            login: id,
+            program: login.program.clone(),
+            arguments: login.arguments.clone(),
+            environment: login.folder().map(environment).unwrap_or_default(),
+            folder: login.folder().map(Path::to_owned).unwrap_or_default(),
+        };
+        lock(&self.logins).insert(id, login);
+        Ok(SshLoginResult {
+            server,
+            command: Some(command),
+        })
     }
 
     fn message(&self, id: Option<RequestId>, reply: Reply) -> Outgoing {

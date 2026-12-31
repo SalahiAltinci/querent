@@ -320,8 +320,19 @@ async fn a_client_that_disappears_leaves_nothing_behind() {
     assert!(events.contains(&"cancel".to_owned()), "{events:?}");
     assert!(!events.contains(&"run select 2".to_owned()), "{events:?}");
     let other = engine.client(ClientKind::Cli).await;
-    let status = other.request::<Status>(Empty {}).unwrap().await.unwrap();
-    assert_eq!((status.clients, status.sessions), (1, 0));
+    let gone = async {
+        loop {
+            let status = other.request::<Status>(Empty {}).unwrap().await.unwrap();
+            if (status.clients, status.sessions) == (1, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // The client counts for a moment longer than its last session.
+    tokio::time::timeout(Duration::from_secs(5), gone)
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -895,7 +906,10 @@ async fn rows_can_be_exported_in_three_formats() {
     let error = rpc(export(many, ExportFormat::Json, 0, None).await);
     assert!(error.message.contains("too much to copy"), "{error}");
     let error = rpc(export(many, ExportFormat::Insert, 0, None).await);
-    assert!(error.message.contains("don't come from one table"), "{error}");
+    assert!(
+        error.message.contains("don't come from one table"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

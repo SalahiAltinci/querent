@@ -160,6 +160,9 @@ local function outcome(answer)
   return table.concat(parts, ', ')
 end
 
+--- Errors about the way to the database, which say nothing about the statement.
+local ON_THE_WAY = { 'tunnel', 'unreachable', 'authentication', 'tls', 'noDatabase', 'profile' }
+
 --- Shows an error at its place in the text and in the results.
 local function show_error(order, statement, err, options)
   local buffer = options.buffer
@@ -171,7 +174,9 @@ local function show_error(order, statement, err, options)
       order.connection
     )
   end
-  if buffer then
+  if buffer and vim.list_contains(ON_THE_WAY, data.kind) then
+    M.clear(buffer)
+  elseif buffer then
     local cancelled = data.kind == 'cancelled'
     if data.position and data.position ~= vim.NIL and not cancelled then
       local line, column = place(statement, data.position)

@@ -263,11 +263,17 @@ function M.request(method, params, options)
         options.on_start(id)
       end
     end)
-    if not (err and err.code == M.LOCKED) or options.quiet then
+    if not err or options.quiet then
       return result, err
     end
-    if not require('querent.connections').unlock(type(params) == 'table' and params.connection or nil) then
-      return nil, { code = M.LOCKED, message = 'the SSH key is still locked' }
+    local connections = require('querent.connections')
+    local name = type(params) == 'table' and params.connection or nil
+    if err.code == M.LOCKED then
+      if not connections.unlock(name) then
+        return nil, { code = M.LOCKED, message = 'the SSH key is still locked' }
+      end
+    elseif not connections.sign_in(name, err) then
+      return nil, err
     end
   end
 end

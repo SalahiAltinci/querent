@@ -4,7 +4,14 @@ use std::sync::Arc;
 
 use querent_core::{Driver, demo::DemoDriver};
 use querent_postgres::PostgresDriver;
+use querent_redis::RedisDriver;
+use querent_sqlite::SqliteDriver;
 
 pub fn all() -> Vec<Arc<dyn Driver>> {
-    vec![Arc::new(DemoDriver), Arc::new(PostgresDriver)]
+    vec![
+        Arc::new(DemoDriver),
+        Arc::new(PostgresDriver),
+        Arc::new(SqliteDriver),
+        Arc::new(RedisDriver),
+    ]
 }

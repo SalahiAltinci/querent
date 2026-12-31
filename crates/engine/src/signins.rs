@@ -20,6 +20,7 @@ use crate::{
     Engine,
     catalogs::{KEEP_FAILURE, KEEP_REFUSAL},
     policy,
+    tunnel::Eager,
 };
 
 /// Sessions of all agents together. Each of their tools opens one for a moment.
@@ -81,6 +82,8 @@ impl SignIns {
             profile.kind,
             place,
             profile.port.or(profile.kind.default_port()),
+            // `localhost` is another server behind each of them.
+            &profile.ssh,
             user,
             password.map(Secret::expose),
         )))
@@ -108,7 +111,7 @@ impl Entry {
         let keep = match failed.error.kind {
             ErrorKind::Authentication => KEEP_REFUSAL,
             // Everybody who waits for a turn would wait that long again.
-            ErrorKind::Unreachable | ErrorKind::Timeout => KEEP_FAILURE,
+            ErrorKind::Unreachable | ErrorKind::Timeout | ErrorKind::Tunnel => KEEP_FAILURE,
             // The next connection with this login can be to another database.
             _ => Duration::ZERO,
         };
@@ -125,7 +128,7 @@ impl Engine {
         purpose: Purpose,
     ) -> Result<Box<dyn Session>, Error> {
         match purpose {
-            Purpose::User => self.try_login(profile, purpose).await,
+            Purpose::User => self.log_in(profile, purpose, Eager::No).await,
             Purpose::Agent => {
                 let turn = self.turn(connection, profile).await?;
                 self.sign_in_agent(turn, connection, profile).await
@@ -154,7 +157,16 @@ impl Engine {
         profile: &Profile,
         purpose: Purpose,
     ) -> Result<Box<dyn Session>, Error> {
-        let session = self.connect(profile, purpose).await;
+        self.log_in(profile, purpose, Eager::Yes).await
+    }
+
+    async fn log_in(
+        &self,
+        profile: &Profile,
+        purpose: Purpose,
+        eager: Eager,
+    ) -> Result<Box<dyn Session>, Error> {
+        let session = self.connect(profile, purpose, eager).await;
         let session = session.map_err(|error| self.origin.explain(error))?;
         let login = self.sign_ins.login(profile, purpose);
         self.sign_ins.entry(login).remember(None);
@@ -181,7 +193,7 @@ impl Engine {
         let owned = profile.clone();
         // On its own, so that the outcome is remembered when the client doesn't wait for it.
         let attempt = tokio::spawn(async move {
-            let connected = engine.connect(&owned, Purpose::Agent).await;
+            let connected = engine.connect(&owned, Purpose::Agent, Eager::No).await;
             turn.entry.remember(connected.as_ref().err());
             drop(turn);
             connected
@@ -198,7 +210,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use querent_core::{DatabaseKind, Login as Names};
+    use querent_core::{DatabaseKind, Login as Names, SshTunnel};
 
     use super::*;
 
@@ -241,6 +253,14 @@ mod tests {
             },
             Profile {
                 port: Some(5433),
+                ..profile.clone()
+            },
+            Profile {
+                ssh: Some(SshTunnel {
+                    host: "jump".to_owned(),
+                    port: None,
+                    user: None,
+                }),
                 ..profile.clone()
             },
             Profile {

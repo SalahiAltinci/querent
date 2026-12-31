@@ -2,6 +2,7 @@
 local async = require('querent.async')
 local client = require('querent.client')
 local events = require('querent.events')
+local float = require('querent.float')
 local memory = require('querent.memory')
 local picker = require('querent.picker')
 local sessions = require('querent.session')
@@ -88,6 +89,9 @@ function M.marks(connection)
   if rules.access == 'read-only' then
     table.insert(parts, { ' read-only', 'QuerentDim' })
   end
+  if connection.via then
+    table.insert(parts, { ' via ' .. util.one_line(connection.via), 'QuerentDim' })
+  end
   if not connection.rules then
     table.insert(parts, { ' locked', 'QuerentDim' })
   end
@@ -118,6 +122,54 @@ function M.unlock(name)
   if worked then
     M.load()
   end
+  for _, done in ipairs(others) do
+    done(worked)
+  end
+  return worked
+end
+
+--- Whether `ssh` has to ask the user something before a connection works: whether a server is the
+--- right one, or for a password, a passphrase or a code.
+local function wants_login(err)
+  local data = type(err.data) == 'table' and err.data or {}
+  return data.kind == 'tunnel'
+    and type(data.hint) == 'string'
+    and data.hint:find('querent connection login', 1, true) ~= nil
+end
+
+local signing_in = {}
+
+--- After an error on the way through an SSH server: offers to sign in there, in a terminal window.
+--- Returns whether that worked, so whatever has failed can be tried again. Several that need the
+--- same connection share one question.
+function M.sign_in(name, err)
+  if not name or not wants_login(err) then
+    return false
+  end
+  if signing_in[name] then
+    return async.wait(function(done)
+      table.insert(signing_in[name], done)
+    end)
+  end
+  signing_in[name] = {}
+  local agreed = async.wait(function(done)
+    float.ask({
+      title = 'SSH server of ' .. name,
+      lines = vim.list_extend(
+        util.wrap(err.message .. '.', 70),
+        { '', 'A terminal window can let `ssh` ask you what it needs.' }
+      ),
+      choices = { { key = 's', text = 'Sign in at the SSH server', value = true } },
+      no = 'Not now',
+    }, done)
+  end)
+  local worked = agreed ~= nil
+    and terminal.querent({ 'connection', 'login', name }, {
+      title = 'Sign in at the SSH server of ' .. name,
+      close = true,
+    })
+  local others = signing_in[name]
+  signing_in[name] = nil
   for _, done in ipairs(others) do
     done(worked)
   end

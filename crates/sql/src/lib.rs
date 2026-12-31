@@ -13,6 +13,7 @@ mod index;
 mod live;
 mod marks;
 mod parse;
+pub mod redis;
 mod resolve;
 mod split;
 mod token;

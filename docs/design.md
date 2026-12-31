@@ -26,6 +26,8 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
+| `crates/sqlite` | `querent-sqlite` | SQLite driver. |
+| `crates/redis` | `querent-redis` | Redis driver. |
 | `crates/tls` | `querent-tls` | What the TLS modes mean, for all drivers. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
@@ -42,9 +44,9 @@ A profile is everything needed to reach one database: kind, host, port, database
 - `agents`: `none`, `schema` (default) or `rows`. What agents may see. An optional second user and password for agents lets the database limit them too.
 - `production`: when true, a statement that may write needs a confirmation from the user.
 
-A profile with a tunnel is refused until task 9 builds tunnels. Connecting directly instead could send the password to another host.
+A profile with a tunnel never connects directly, see "SSH tunnels": that could send the password to another host.
 
-Host, user and password always travel together. No code path combines a password from one place with a host from another, because an edited host would then receive the password.
+Host, user and password always travel together. No code path combines a password from one place with a host from another, because an edited host would then receive the password. With another SSH server the same host is another machine, so `edit` asks for the passwords again then, and `edit --stdin` keeps old ones only with `--yes`.
 
 `core` defines a `ProfileStore` trait: list the names, load one profile, tell whether the key is locked, unlock. The vault implements it. The engine only knows the trait, and calls it on threads where it may block.
 
@@ -60,7 +62,7 @@ Host, user and password always travel together. No code path combines a password
   - So `edit` needs a yes before the first question when other keys can open the file, or when it sets `ssh`, `options` or `ca-file`, which have a say in where the password goes. It shows all of them. With `--stdin` it needs `--yes` instead. `share` shows what it hands out and who has it already, and asks too. The user's own key can't be taken out.
 - Without the key a file shows its name, how many keys open it, and for each SSH key a short digest. Whoever has a public key can test whether it is one of them. Everything else is encrypted.
 - A mistake in the TOML is reported with the line and key, never with the text that the `toml` crate adds to its errors: it quotes the line, which can be the one with the password.
-- Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames. It fails when the file isn't the one any more that was read before. Every change of a file or a name locks the folder `connections`, then the folder of the target if the file is a link. Folders and files that other users can write to are refused, also for reading. This looks at the owner and the mode, not at access control lists.
+- Files have mode 0600, folders 0700. Writing goes to a temporary file in the same folder, then renames. It fails when the file isn't the one any more that was read before. Every change of a file or a name locks the folder `connections`, then the folder of the target if the file is a link. Folders and files that other users can write to are refused, also for reading. A group with nobody else in it is fine on Linux, see there. This looks at the owner and the mode, not at access control lists.
 - A file can be a link, as with many dotfile managers. A change goes to its target and `remove` deletes only the link. `add` refuses a name that is taken, also by a link to nowhere. Only regular files of at most 1 MB are read.
 - `querent connection edit <name> --stdin` replaces a connection with a text, for example the changed output of `show`. It is the way to values that have no question. It keeps the readers, and it keeps passwords and options that the text doesn't mention, because `show` can't print them, and says so. An empty text removes one.
 - The commands under `querent connection` work on the files themselves and ask for the passphrase each time, because the engine never hands out a password. Only `list` and `test` ask the engine, and only these two work for an agent. No command prints a password: `show` names the options without their values, and leaves out a host that is a URL and other values that look like they contain a password.
@@ -75,24 +77,76 @@ Host, user and password always travel together. No code path combines a password
 - `QUERENT_SOCKET` points clients at another socket and turns off starting an engine. Forwarding over SSH uses this.
 - These variables hold absolute paths, because the engine runs in another folder than its clients.
 - Everybody shares one engine, whoever has started it, and an agent often has another environment than the user. So:
-  - A client starts the engine with `HOME`, `QUERENT_DEMO` and its state folder, config folder and key, and nothing else. In particular, `SSL_CERT_FILE` has no effect on it. Whoever needs other certificates sets `ca-file`, and what a later task needs, such as `SSH_AUTH_SOCK`, has to be added on purpose.
+  - A client starts the engine with `HOME`, `QUERENT_DEMO` and its state folder, config folder and key, and nothing else. In particular, `SSL_CERT_FILE` has no effect on it. Whoever needs other certificates sets `ca-file`, and what something else needs has to be added on purpose. The ssh-agent is no part of this: clients name it when they connect, see "SSH tunnels".
   - A client says which config folder and key it would use. If the engine uses others, the answer to `initialize` is an error that names both and what to do. `querent lsp` asks this before it starts to copy, because the editor doesn't know the paths.
   - The engine keeps the sandbox of whoever has started it, and nothing can take that away. At its start it looks whether it can see the processes above itself. If not, it would take everybody for an agent, and says so in the log and in `querent status`. If an agent has started it, `querent status` says that too, and so does the hint of the user's error when a server can't be reached.
   - `querent stop` always works for a person: when the engine refuses because it takes them for an agent, the program ends it with a signal. Before that, it looks at itself, and makes sure that the process at the other end of the socket is called `querent engine` and that the lock of the state folder is taken. It never does this behind `QUERENT_SOCKET`.
 - A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides. The lock file stays when the engine ends.
 - macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
 - The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates, because some database libraries log every statement. It does name connections, also those with `agents = "none"` once the user opens them, and an agent that can read the user's files can read that.
-- The engine accepts only peers with its own user id, and clients refuse an engine of another user.
+- The engine accepts only peers with its own user id, and clients refuse an engine of another user, or one in a state folder that others can write to: they could have put a link there to a socket of the user that leads to them.
 - Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
 - A statement that ignores cancelling for 30 seconds loses its connection.
 - The engine exits after 30 minutes without clients.
 - When the engine is stopped, its sessions get 10 seconds to roll back. The connection that has sent `querent/shutdown` ends last, when the next engine can start. `querent stop` waits for that, and a client that starts an engine waits up to 30 seconds for the one before to end.
 
+## SSH tunnels
+
+A profile with `ssh` reaches its database through that machine. The engine starts the `ssh` of the system for that and doesn't speak SSH itself. What the user has set up in `~/.ssh/config` (names, jump hosts, hardware keys, certificates) then works as it does in their terminal, and security updates come with the system. The other way, the crate `russh`, would leave the list of known servers, the ways to sign in and the configuration to us. It would also be the only part of Querent that talks to a stranger on the network before a server has shown who it is.
+
+**One `ssh` per server**
+
+- Connections with the same `ssh` values share one. It ends 60 seconds after its last session, and with the engine. Two names in `~/.ssh/config` for the same server count as two.
+- It has a folder `ssh/<4 letters>` in the state folder, mode 0700, with a configuration, a log of at most 10 MB, and a Unix socket for each database (`f0`, `f1`). The driver gets such a socket as `tunnel_socket`. A port on 127.0.0.1 would be open to every user of the computer.
+- The engine adds these sockets over the control socket of `ssh` (`PROTOCOL.mux` in OpenSSH), so no host of a database appears in a command line. Every program of the user can connect to that control socket until the engine has deleted it, right after connecting. So `ssh` asks before it does anything for somebody there (`-M` twice), and a small script in the folder answers: it allows a socket in this folder that leads to a port, and refuses commands, shells and everything else. The engine ends `ssh` with a signal, because the request for that is refused too.
+- A connection can die without a word, above all when a computer has slept or has changed the network. So before a session uses a tunnel that is there already, the server has to answer: the engine asks for a Unix socket that can't exist there (`/dev/null/querent`), and the refusal is the sign of life. That costs one round trip. Without an answer in 3 seconds, nobody gets this tunnel any more and a new one is made. If the computer has no network at that moment, the engine tries again for some 8 seconds, because it takes a moment to come back. A tunnel for which somebody has typed a password gets 10 seconds, because a new one needs them again.
+- An error says that the SSH server works only when it has just answered in this way.
+- `ssh` itself asks after 5 seconds of silence whether the server is still there, and gives up after three times without an answer. This is how sessions that are open already learn that the connection is gone. The configuration of the user can't change it: a common `ServerAliveInterval 60` would let a statement hang for minutes. When `ssh` has ended, its sessions are lost and say so with the last words of `ssh`. The next connection starts a new one.
+- Everything has a time limit: 10 seconds for `ssh` to look at the configuration, 20 to connect, 2 to add a socket, 2 to end before it is killed. An `ssh` that hangs is ended and replaced, and holds up only those who go through the same server, and only for that time. What `ssh` has started itself ends with it, also when the client leaves while it waits.
+- A small shell next to each `ssh` waits until the engine is gone and then ends `ssh` and deletes the folder. That also works when the engine is killed. If both are killed, the next engine cleans up.
+
+**Nothing is asked in the dark, and nothing is trusted silently**
+
+- `ssh` runs without a terminal, in a session of its own, with `BatchMode`, also for jump hosts, and never opens a window. The script above says no to whatever else it asks.
+- The rules of the engine come before the user's configuration, so they win: `StrictHostKeyChecking yes`, no forwarding of ports, agents or X11, no `LocalCommand`, no use of keys that only DNS vouches for. They hold for the servers of `ProxyJump` too. They don't hold for an `ssh` that a `ProxyCommand` of the user starts; that one follows the user's configuration alone.
+- The configuration of the user can name programs, such as `ProxyCommand` and `Match exec`, and `ssh` runs them. `ssh` refuses such a file when others can write to it, but doesn't look when another file includes it, as here. So the engine asks `ssh` about it separately first.
+- `querent connection login <name>` is the way on when a server is unknown, or wants a password, a code or the passphrase of a key. It runs `ssh` in the user's terminal, so Querent never sees what is typed. What `ssh` says goes to its log, because it goes on using that in the background, and the command shows it from there with control characters made visible. That comes a moment after the next question, so then the command says that `ssh` still waits for an answer. Then the engine takes over that `ssh`, and keeps it for 30 minutes after its last use. It isn't possible through `QUERENT_SOCKET`, see "Use from a server".
+- A changed key is an error with no way around it in Querent. The user has to remove the old key with `ssh-keygen -R`.
+- After the server has refused the user, completion and agents get that answer for ten minutes, because some servers block an address after a few attempts. When the user asks for a session, it is tried again at once.
+- Errors tell apart whether the SSH server or the database behind it is the problem.
+
+**What `ssh` gets**
+
+- `HOME`, a fixed `PATH`, and the ssh-agent. Clients name the socket of theirs when they connect. The engine believes only clients that count as the user, takes the newest one that belongs to the user and answers, and tells agents nothing about it. The cost: if so far only agents have used an engine, it knows no ssh-agent. Any `querent` command of the user changes that.
+- `connection add`, `edit` and `--stdin` also take the SSH server as `me@server:2222`, and show what they have understood.
+- `host` and `user` of `ssh` can't begin with a hyphen and have only letters that mean nothing to `ssh` or a shell, and `--` stands before the host.
+- `person`, the program for tests, never uses `~/.ssh`. It reads `config`, `known_hosts` and `key` in the folder `ssh` of its config folder, and an ssh-agent only if its socket is in there.
+
+**What remains**
+
+- Programs of the same user, and root, can connect to `f0` and reach the port of the database. They still need a login for it. In the moment before the control socket is deleted, they can also add a socket for another port that the SSH server reaches. A program that changes the files of the tunnel or `~/.ssh/config` in time can do more, and one that can use the ssh-agent can sign in by itself. Nothing here protects from a program of the same user that sets out to do harm.
+- The administrator of the SSH server sees which hosts and ports are used and when, and can send the connection to another machine. The password and the rows are safe from them only with `tls = "verify-full"` (or `verify-ca`), because the encryption of SSH ends at that server. The default, `prefer`, accepts any certificate and also none. Then a notice says that the last part of the way isn't encrypted, unless `host` is a loopback address. The database is then on the SSH server as a rule, but something there can also pass the port on to another machine, for example a tunnel of its own. Querent can't see that and says nothing.
+- Somebody on the way sees that there is a connection and how much it carries. They can't take the place of the server as long as its key was right the first time.
+
+## Use from a server
+
+Two ways, and they are for different needs.
+
+1. **An engine on the server.** The server has an SSH key of its own, `querent connection share <name> <its public key>` encrypts the file for it too, and the user copies the file there. Everything works as on the user's computer, and somebody who works there over SSH counts as a person. The password is then on that server: its administrator, and everybody who gets hold of that key, can read it. `unshare` doesn't take back what somebody has copied, so afterwards the password has to change.
+2. **The engine of the user's computer, through a forwarded socket.** `ssh -R` brings `engine.sock` to the server and `QUERENT_SOCKET` names it there. No password and no key leaves the computer. Another program on the server can answer at that path in place of the engine, because `ssh -R` doesn't replace a socket that is there already. So with `QUERENT_SOCKET` no command asks for the passphrase or sends it, whatever the other side says about itself, and `connection login` doesn't run what it names. The paths of the configuration, the key and the ssh-agent aren't sent either. What such a program does get are the names of connections, the SQL and, from an editor, the text of its buffers, and it can answer with rows it has made up. Everybody on that side counts as an agent, see below, so they can only read, and only where `agents` allows it. Such an engine isn't started from there and has to run already.
+
+Why everybody behind a relay is an agent, for good: the engine sees `ssh` at the other end of its socket and no process behind it. Whatever the server says about who is there, any program on that server that can open the forwarded socket can say too: an agent that runs there under the same user, and root. A token or a key on the server doesn't help, because the agent can read it. The only sound way would be a question on the user's own computer for each connection or statement, where nothing on the server can answer it. That needs a window for it, and may come with the approval of writes in the Neovim plugin. Until then the refusal is the right answer, and way 1 is there for everybody who needs more.
+
+## Linux
+
+- It runs with glibc and with musl. A build with musl is one file without libraries, for older distributions. The README says how to make one.
+- Most distributions give each user a group of their own and let new files be writable for it (umask 002). Querent takes such files as private, as OpenSSH does there: when the group has the name of the user, is their main group in `/etc/passwd`, no other user has it, and it has no other members in `/etc/group`. The system is asked for the members too, because a directory service such as LDAP can add some. When something is unclear, for example for an account that isn't in the file, the group counts as others, and `chmod go-w` helps. Two cases stay hidden: a user whose main group this is only in the directory, and with a build with musl, which reads only the files, all members from there. On macOS everybody is in the group `staff`, so there it always counts as others.
+
 ## Protocol
 
 JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
 
-A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "...", "requests": 1}`. `requests` grows with every new request or field, so a client can tell an engine that is too old from its version alone; add to it with each change of this table. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle", and `sshAuthSock` is the socket of its ssh-agent, see "SSH tunnels"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "...", "requests": 1}`. `requests` grows with every new request or field, so a client can tell an engine that is too old from its version alone; add to it with each change of this table. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
 
 Requests, all with camelCase fields:
 
@@ -100,9 +154,11 @@ Requests, all with camelCase fields:
 |---|---|---|
 | `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `requests` as above, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
 | `querent/unlock` | `passphrase` | |
-| `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
+| `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, `via` for the SSH server on the way (not for agents), or the `problem` with its file |
 | `querent/open` | `connection` | `session`, and the `version` of the connection file: a text that changes when somebody edits it |
 | `querent/testAgentLogin` | `connection` | `exists`: whether agents have a login of their own. If so, it has worked. Only for the user. |
+| `querent/sshLogin` | `connection` | `server`, and `command` with `login`, `program`, `arguments`, `environment` and `folder`: what to run in a terminal to sign in at the SSH server. `command` is null when the tunnel is open already. Only for the user, on the machine of the engine. |
+| `querent/sshLoginDone` | `login` | The command has ended well, and the engine takes over. Only for the user. |
 | `querent/close` | `session` | |
 | `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?`, `connection?`, `version?` | see below |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
@@ -180,9 +236,10 @@ Rules for every driver:
 3. At `limits.rows` the driver stops sending. With `limits.may_write` it lets the statement finish and drops the extra rows, because cancelling would undo the write. Otherwise it cancels the rest, but never in a way that makes the user's open transaction fail. Drivers don't look at the SQL for this: the engine asks `querent-sql`, where an unknown statement counts as a write, and says false for sessions that can't write anyway. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
 4. A cancelled or timed out statement leaves the session usable, or marks it as lost. The driver enforces `limits.time`. The engine repeats a request to cancel until `run` returns, because the first one can arrive before the statement does. It starts nothing else on the session before the last request is through.
 5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
-6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0. The kinds `unreachable`, `authentication`, `tls` and `noDatabase` are only for `connect`, where the engine explains them in its own words. A function in the database can fail with any code and text, so the engine turns these kinds into `statement` when they come from a session.
+6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0. The kinds `tunnel`, `unreachable`, `authentication`, `tls` and `noDatabase` are only for `connect`, where the engine explains them in its own words. A function in the database can fail with any code and text, so the engine turns these kinds into `statement` when they come from a session.
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
 8. The driver's own queries can't be made to run code that another user of the database has planted, for example through the search path.
+9. A driver that connects to `profile.tunnel_socket` says so with `knows_tunnels`. The engine refuses `ssh` for all others, so that a driver that has forgotten it can't connect from here. With `profile.tunnel_socket` the driver connects to this Unix socket instead of to `host` and `port`, also for the second connection of a request to cancel. Everything else stays: TLS as `tls` says, because the tunnel ends before the database does, certificates checked against `host`, and `host` and `port` in messages. It never looks up `host`, which only the machine at the end of the tunnel may know. A profile with `ssh` but without `tunnel_socket` is refused, because a direct connection could send the password somewhere else.
 
 ### PostgreSQL
 
@@ -223,6 +280,61 @@ What an agent can still do, because a rollback doesn't undo it or it isn't a wri
 - Whatever functions were written for that are in other languages than SQL and PL/pgSQL, or that run with the rights of their owner (`security definer`). Such a function of a superuser can also write files and run programs.
 
 So the login of agents should only be able to read. That also keeps them away from the user's sessions.
+
+### SQLite
+
+- SQLite is built into the program. Each session has a thread of its own that owns the connection, because every call blocks. A panic on that thread loses the connection, not the engine. A stack overflow would end the engine, and SQLite calls itself once per level of patterns, expressions, views and triggers. So the thread has a stack of 128 MB, of which memory is only used as far as a statement goes, and SQLite's own limits stay at their defaults (agents have a shorter limit for patterns). They don't bound generated columns that use each other, so nothing runs on a database that has a table with generated columns and a definition of more than 100,000 bytes. `create table` compiles them at once, so a statement that creates or changes a table has the same limit.
+- `database` is the path of the file, absolute or beginning with `~/`. A missing file is an error. The option `create = "true"` lets the user's own session make it, and `foreign-keys = "true"` enforces foreign keys. Options `attach.<name> = "<path>"` attach further files, which are schemas of the catalog, also for agents. There are no other options.
+- The text is split before SQLite prepares anything, because it carries out some pragmas while it prepares them. A statement with parameters is refused.
+- Values are written as `sqlite3` writes them, blobs as `X'0AFF'`. A column without a declared type gets the type of its first value. Texts that aren't UTF-8 are shown with U+FFFD and a notice.
+- Foreign keys are not enforced, as in `sqlite3`, unless the option or `pragma foreign_keys` says so. Enforced, `drop table` first deletes the rows, so the usual way to rebuild a table would silently delete the rows that point to it with `on delete cascade`.
+- Only SQLite opens a database file, never Querent's own code in the engine, not even to look at its header. On POSIX, closing any descriptor of a file drops the locks that the process holds on it, so other sessions would lose theirs and another program could destroy the database.
+- Some errors, and cancelling a write, make SQLite roll back the whole transaction. The error says so.
+- A statement waits up to 5 seconds for another program that is writing, then fails with "the database is locked". Cancelling and the time limit end the wait.
+- Files can come from anywhere, so every session turns on the defensive mode, turns off `trusted_schema` and the two-argument `fts3_tokenizer`, checks cell sizes, maps no memory, and loads no extensions. All sessions together may use 1 GB of memory.
+- The driver's own queries are pragmas and reads of `sqlite_schema`. It uses no table functions such as `pragma_table_info`, whose names a view in the file could take.
+- A database in WAL mode needs its `-wal` and `-shm` files also for reading. If they aren't there and the folder can't be written to, the file can't be opened, and the error says why. When the folder can be written to, reading makes them, also for agents.
+- With `access = "read-only"` the file is opened for reading only, and statements that SQLite doesn't call read-only are refused, `vacuum into` among them.
+
+An agent's session opens the file for reading only, also the attached ones, and each statement runs in a transaction that is rolled back. An authorizer refuses everything that isn't `select`, reading a column, calling a function (not `load_extension` or `fts3_tokenizer`) or one of the pragmas that only report. So there is no `attach`, no temporary table, no `begin` and no pragma with a value. No further database can be attached at all, which also stops `vacuum into`. One exception: `rtree` prepares statements that write to its own tables as soon as it is used. They are allowed to be prepared and can't run, because the file is open for reading and the defensive mode keeps everybody but the module away from these tables. Texts and blobs are limited to 64 MB, and what a statement sorts or keeps aside stays in memory, under the limit of 1 GB, so that it can't fill the disk.
+
+What an agent can still do:
+
+- Read the whole file, and the paths of the files through `pragma database_list`.
+- Keep the file busy with a long read until the time limit, which makes writers wait in the rollback journal mode.
+- Use memory up to the limit and a processor until its statement ends. The limit is shared, so the user's statements can fail for lack of memory meanwhile. A single step that takes very long, such as a huge function, ends only when it is done.
+- A new virtual table that another program creates while an agent is connected may be refused until the next connection, if its module prepares writes.
+
+### Redis
+
+- With `ssh`, the driver connects to the socket of the tunnel, also to wake a command, and treats it like another machine: `tls` applies, `prefer` sends its `ping`, and the notice about missing encryption names the way behind the SSH server, unless `host` is a loopback address. SQLite refuses `ssh`, because it would open a file of this computer instead of one behind the tunnel.
+- "Cancelled" means that nothing happened. Once the answer of a command that may write has begun, the command has run: the session keeps its rows, up to the row limit, and says so in a notice. Without an answer, the error says that it may have run.
+- The session signs in as the user that the profile names, also without a password, which works where the server needs none. It never signs in as `default` in that user's place.
+- The driver speaks the protocol itself (version 3, or 2 with servers before 6). So it keeps only the beginning of a long string and handles one element of a long list at a time, whatever the size of an answer.
+- A statement is one command on one line, with the quotes and escapes of `redis-cli`. Lines that begin with `#` are comments. A semicolon is part of an argument. The arguments go to the server one by one, so a text can't hide a second command.
+- An answer becomes a table: one column, or two for hashes, sorted sets with scores and other pairs. A `scan` shows what it found and says the next cursor in a notice. Lists inside of lists are written like `["a", [1, null]]`. What isn't plain text is shown in quotes with escapes, as `redis-cli` does.
+- `database` is the number of the database, 0 by default. There are no options.
+- Redis has no way to ask for TLS on a port. So `prefer`, the default, first sends a `ping` in the clear, which tells nothing: an answer of Redis means that this port has no TLS, and the user gets a notice unless the server is on this computer. Otherwise it connects with TLS and accepts any certificate. An error in answer to the `ping`, other than one that asks to sign in, is why there is no connection. So `prefer` protects against nobody in between: whoever answers that `ping` in plain text gets the password, as with `prefer` for the other databases. For any server beyond this computer use `verify-full`. `require`, `verify-ca` and `verify-full` mean the same as for PostgreSQL, through `querent-tls`.
+- `subscribe`, `monitor`, `sync` and the like never end, and `hello`, `auth`, `reset`, `quit` and `client reply` would change the connection behind the driver's back. Nobody can run them.
+- A cancelled or late command that waits for data is woken with `client unblock` from a second connection. Any other one gets 2 seconds to end. Then its connection is dropped, and the error says that the command may still take effect.
+- `multi` shows as an open transaction, and as a failed one after a command that the server didn't take.
+- The catalog can't list all keys. For each database it shows groups of keys by what stands before the first colon, from at most 10,000 keys that `scan` gives, with estimated numbers and marked as a sample. `keys *` is never used. Agents see the groups of the database of the connection only, because they can't `select` another. The beginnings of key names are what `agents = "schema"` shows, which can name customers.
+- `querent-sql` doesn't ask a server. It tells what a command does from a table of its own, and counts everything it doesn't know as a write. This decides about confirmations on production databases and about limits, not about what agents may run.
+
+Redis has no read-only transactions, so for agents the rule "the database itself prevents writes" can't be kept by the driver alone. It asks the server with `command info` what it knows about each command and lets only those run that are flagged `readonly` and neither `write`, `admin`, `blocking` nor `pubsub`. Of these it also refuses `pfcount` (writes its cache into the key), `touch`, `sort`, `lcs` (very expensive), scripts, `xread block`, more than 10,000 repeated members from `srandmember` and the like, and `keys` in a database with more than 10,000 keys. A user with `access = "read-only"` may run the `readonly` ones and a few that change no data, such as `ping`, `select` and `multi`.
+
+A login that may not ask `command info` could run nothing, so for agents and read-only connections connecting fails, and `connection test` says so. The login of agents should be one that the server limits too. This is what agents and the catalog need:
+
+```
+ACL SETUSER querent_agent on >a-long-password ~* resetchannels -@all +@read -keys +select +ping +info +command|info +client|no-touch
+```
+
+What an agent can still do:
+
+- Make the server work: `smembers`, `zunion` or `scan` with a large count on huge values, until the command ends by itself. A time limit drops the connection, not the work.
+- Change what is counted for eviction, where `client no-touch` doesn't exist, and remove keys that have expired, by reading them.
+- Run the `readonly` commands of modules, which are trusted as the server flags them.
+- With a login that may write: nothing more through Querent, but the login is only as safe as these rules.
 
 ## Catalog
 
@@ -268,7 +380,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 - The engine looks at the process on the other end of the socket as soon as it connects, and at all processes above it. The first match decides:
   1. The name, the program file, the name it was called by, or the script of node, bun, deno or python is one of aider, amp, auggie, claude, cline, codex, copilot, crush, cursor-agent, droid, gemini, goose, kilocode, opencode, qwen. Some are recognized by the folder of their program, because the file is called `node` or `2.1.358`.
   2. It has a variable that one of these agents sets for its commands. `caller.rs` has the list. Each was found in the documentation, change log or source of the agent; for `CURSOR_AGENT` there is only the word of its developers in their forum, and for `AMP_CURRENT_THREAD_ID` only the program itself. Some agents live in an editor and have no program of their own: the terminals that the agent of VS Code and the Cline extension open for themselves have `COPILOT_AGENT` and `CLINE_ACTIVE`, those of the user don't. `AI_AGENT`, on which several agents have agreed, counts with any value but `0` and `false`. `AGENT` counts only if the value names one of the agents above, because others use this name too. `CLAUDECODE` alone doesn't count in the terminal of VS Code or a JetBrains editor, because the extensions of Claude Code set it there for the user too; the agent's own commands also have `CLAUDE_CODE_CHILD_SESSION`.
-  3. The client itself is `ssh`, `sshd`, `socat`, `nc` or similar. The person may be at the other end, or not. This holds until task 9 finds something better. A person who works on a server through SSH is no such case: there `querent` is the client, and `sshd` is only above it.
+  3. The client itself is `ssh`, `sshd`, `socat`, `nc` or similar. The person may be at the other end, or not, and nothing can prove it, see "Use from a server". A person who works on a server through SSH is no such case: there `querent` is the client, and `sshd` is only above it.
   4. There is nothing but shells between the client and the first process of the system. Whoever started it is gone. A job of launchd or systemd looks the same.
 - When the process or one above it can't be read at all, the client counts as an agent. A variable that can't be read is normal on both systems and means nothing.
 - Looking at the processes takes less than a millisecond, on a thread of its own. If it still takes more than 3 seconds, or crashes, the engine looks again with the next message. Until it knows, a client can't introduce itself and gets an error that says to try again, so nobody counts as an agent for as long as they are connected because the computer was busy once.
@@ -366,4 +478,5 @@ The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because 
 
 - The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker. An engine that runs with `QUERENT_DEMO=1` has the connection `demo`. With `QUERENT_DEMO=test` it also has `test-postgres`, and later one for each of the other test databases.
 - The tests of the plugin run in Neovim itself. Each starts another one in a terminal, presses keys and reads the screen, with the program that trusts its callers and a clipboard of its own.
+- An SSH server runs in Docker at 127.0.0.1:22229. Behind it, `localhost:5432` is the PostgreSQL below. Its user `querent` gets in with any key, `typed` with the password `querent`, and `closed` may not forward ports. Tests give `ssh` only files of their own, and one of them checks with `ssh -G` that nothing of the user's is left.
 - Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, Redis 63799, Oracle 15219. The user, password and database are all `querent`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.

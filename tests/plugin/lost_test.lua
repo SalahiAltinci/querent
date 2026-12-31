@@ -163,6 +163,7 @@ return {
       editor:command('Querent add hidden')
       for _, step in ipairs({
         { 'Database (', 'postgres' },
+        { 'SSH server', '' },
         { 'Host', '127.0.0.1' },
         { 'Port', '54329' },
         { 'Name of the database', 'querent' },

@@ -21,11 +21,11 @@ function M.querent(...)
 end
 
 --- - `more`: other lines for its file
---- - `port`, `database`: instead of the usual ones
+--- - `host`, `port`, `database`: instead of the usual ones
 local function profile(options)
   return table.concat({
     'kind = "postgres"',
-    'host = "127.0.0.1"',
+    ('host = "%s"'):format(options.host or '127.0.0.1'),
     ('port = %d'):format(options.port or 54329),
     ('database = "%s"'):format(options.database or M.database),
     'user = "querent"',
@@ -144,6 +144,9 @@ function M.set_up(root)
     XDG_STATE_HOME = M.folder .. '/x',
     XDG_DATA_HOME = M.folder .. '/x',
     XDG_CACHE_HOME = M.folder .. '/x',
+    -- Nothing of the user's for `ssh`.
+    SSH_AUTH_SOCK = '',
+    SSH_ASKPASS = '',
   }
   sh({ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'test', '-f', M.folder .. '/key' })
   M.database = 'plugin_' .. vim.fn.sha256(M.folder .. vim.uv.hrtime()):sub(1, 12)

@@ -1,6 +1,6 @@
 //! The requests that the engine knows, with the types of their parameters and results.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
     Access, AgentAccess, Cell, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
@@ -62,6 +62,11 @@ methods! {
     /// Signs in as agents do, if they have a login of their own, and tells the user what is wrong
     /// with it. If it works, agents may use it again at once.
     TestAgentLogin = "querent/testAgentLogin", OpenParams => TestAgentLoginResult;
+    /// Asks how to sign in at the SSH server of a connection in a terminal, for a server that wants
+    /// more than a key.
+    SshLogin = "querent/sshLogin", OpenParams => SshLoginResult;
+    /// Tells that the command of `querent/sshLogin` has worked. The engine takes over from there.
+    SshLoginDone = "querent/sshLoginDone", SshLoginDoneParams => Empty;
 }
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
@@ -88,6 +93,9 @@ pub struct InitializationOptions {
     pub config_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_key: Option<PathBuf>,
+    /// The socket of the user's ssh-agent, for SSH tunnels. The engine believes only a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_auth_sock: Option<PathBuf>,
 }
 
 /// No parameters, or nothing to say in return.
@@ -141,6 +149,10 @@ pub struct ConnectionInfo {
     /// Agents sign in as somebody else than the user.
     #[serde(default)]
     pub agent_login: bool,
+    /// The SSH server on the way to the database, as the connection names it. Agents don't learn
+    /// it, as they don't learn the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     /// Why the file can't be read, unless the key is just locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -196,6 +208,35 @@ impl From<String> for ProfileVersion {
 pub struct TestAgentLoginResult {
     /// False when there is none, so nothing was tried.
     pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshLoginResult {
+    /// The SSH server, as the connection names it.
+    pub server: String,
+    /// `None` when there is a tunnel already.
+    pub command: Option<SshCommand>,
+}
+
+/// A command for a terminal on the computer where the engine runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshCommand {
+    /// For `querent/sshLoginDone`.
+    pub login: u64,
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    /// Variables to set.
+    pub environment: BTreeMap<String, String>,
+    /// Where it has to run. It also writes a file `log` there.
+    pub folder: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshLoginDoneParams {
+    pub login: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
