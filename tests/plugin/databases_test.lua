@@ -208,4 +208,121 @@ return vim.list_extend(tests, {
       world.querent('connection', 'remove', 'my', '--yes')
     end,
   },
+  {
+    'oracle shows packages, output, compile errors and cancels',
+    function()
+      add(KINDS[5])
+      local x = world.database:sub(-8):upper()
+      local package, table_name, broken = 'PK_' .. x, 'T_' .. x, 'BAD_' .. x
+      world.querent('run', 'ora', ('create table %s (id number primary key, name varchar2(20))'):format(table_name))
+      world.querent('run', 'ora', ("insert into %s values (1, 'Ada')"):format(table_name))
+      world.querent(
+        'run',
+        'ora',
+        ('create package %s as function twice(n number) return number; procedure hello(who varchar2); end;'):format(
+          package
+        )
+      )
+      world.querent(
+        'run',
+        'ora',
+        ([[create package body %s as
+          function twice(n number) return number is begin return 2 * n; end;
+          procedure hello(who varchar2) is begin dbms_output.put_line('hello ' || who); end;
+        end;]]):format(package)
+      )
+      local ok, problem = xpcall(function()
+        local editor = world.with(
+          'ora',
+          table.concat({
+            ("begin %s.hello('Ada'); end;"):format(package),
+            '/',
+            ('create procedure %s as begin nonsense(1); end;'):format(broken),
+            '/',
+            'begin loop null; end loop; end;',
+            '/',
+          }, '\n') .. '\n',
+          { width = 120, height = 40 }
+        )
+        editor:keys('<CR>')
+        editor:sees('OUTPUT: hello Ada')
+        editor:keys('3G<CR>')
+        editor:sees("identifier 'NONSENSE' must be declared")
+        editor:sees("was saved, but can't run")
+        editor:keys('5G<CR>')
+        editor:sees('running')
+        vim.wait(300)
+        editor:keys('<C-c>')
+        editor:sees('User requested cancel')
+        editor:is_done()
+
+        local function open(text)
+          editor:until_true([[return vim.fn.search(..., 'w') > 0]], text)
+          editor:keys('<CR>')
+        end
+        editor:command('Querent')
+        editor:sees('ora Oracle')
+        open('▸ ora Oracle')
+        editor:sees('▾ QUERENT')
+        editor:sees('types')
+        open('▸ functions')
+        editor:sees('TWICE')
+        editor:sees('HELLO')
+        open('▸ types')
+        editor:until_true([[return vim.fn.search(...) > 0]], '▾ types')
+        editor:until_true([[return vim.fn.search(...) > 0]], package .. '\\>')
+        editor:keys('d')
+        editor:sees('PACKAGE BODY')
+        editor:sees('return 2 * n')
+        editor:lua([[vim.cmd.wincmd('t')]])
+        editor:until_true([[return vim.fn.search(..., 'w') > 0]], '▸ ' .. table_name)
+        editor:keys('r')
+        editor:sees('│ Ada')
+      end, debug.traceback)
+      pcall(world.querent, 'run', 'ora', 'drop procedure ' .. broken)
+      world.querent('run', 'ora', 'drop package ' .. package)
+      world.querent('run', 'ora', 'drop table ' .. table_name)
+      world.querent('connection', 'remove', 'ora', '--yes')
+      if not ok then
+        error(problem, 0)
+      end
+    end,
+  },
+  {
+    'mariadb shows its tables, rows and definitions',
+    function()
+      add(KINDS[4])
+      local t = own('m')
+      world.querent('run', 'maria', ("create table %s (id int primary key, name varchar(20) comment 'full name')"):format(t))
+      world.querent('run', 'maria', ("insert into %s values (1, 'Ada')"):format(t))
+      local ok, problem = xpcall(function()
+        local editor = world.with('maria', 'select sleep(30);\n', { width = 120, height = 60 })
+        editor:keys('<CR>')
+        editor:sees('running')
+        vim.wait(300)
+        editor:keys('<C-c>')
+        editor:sees('cancelled')
+        editor:is_done()
+        editor:command('Querent')
+        editor:sees('maria MySQL')
+        editor:until_true([[return vim.fn.search(..., 'w') > 0]], '▸ maria')
+        editor:keys('<CR>')
+        editor:until_true([[return vim.fn.search(..., 'w') > 0]], '▸ ' .. t)
+        editor:keys('<CR>')
+        editor:sees('varchar(20)')
+        editor:until_true([[return vim.fn.search(..., 'w') > 0]], '▾ ' .. t)
+        editor:keys('r')
+        editor:sees('│ Ada')
+        editor:lua([[vim.cmd.wincmd('t')]])
+        editor:until_true([[return vim.fn.search(..., 'w') > 0]], '▾ ' .. t)
+        editor:keys('d')
+        editor:sees('ENGINE=')
+      end, debug.traceback)
+      world.querent('run', 'maria', 'drop table ' .. t)
+      world.querent('connection', 'remove', 'maria', '--yes')
+      if not ok then
+        error(problem, 0)
+      end
+    end,
+  },
 })
