@@ -124,12 +124,11 @@ impl Home {
     }
 }
 
-/// Waits until PostgreSQL runs a statement with this text, seen from outside of the tunnel. How
-/// long a program takes to get there depends on how busy the computer is.
-fn wait_until_it_runs(text: &str) {
+/// Waits until a server answers a question about itself in the way that is looked for. It is asked
+/// directly, not through a tunnel. How long a program takes to get to its statement depends on how
+/// busy the computer is.
+fn wait_until_the_server_shows(toml: &str, question: &str, is_there: impl Fn(&str) -> bool) {
     let direct = Home::new();
-    let toml = "kind = \"postgres\"\nhost = \"127.0.0.1\"\nport = 54329\ndatabase = \"querent\"\n\
-                user = \"querent\"\npassword = \"querent\"";
     let mut program = direct
         .command(&["connection", "add", "direct", "--stdin"])
         .stdin(Stdio::piped())
@@ -141,13 +140,25 @@ fn wait_until_it_runs(text: &str) {
     input.write_all(toml.as_bytes()).unwrap();
     drop(input);
     assert!(program.wait().unwrap().success());
-    let sql = format!(
+    wait_until("the statement runs", || {
+        is_there(&direct.select("direct", question))
+    });
+}
+
+/// Whether the one number of an answer is more than none.
+fn counts_some(answer: &str) -> bool {
+    answer.lines().nth(1) != Some("0")
+}
+
+/// Waits until PostgreSQL runs a statement with this text.
+fn wait_until_it_runs(text: &str) {
+    let toml = "kind = \"postgres\"\nhost = \"127.0.0.1\"\nport = 54329\ndatabase = \"querent\"\n\
+                user = \"querent\"\npassword = \"querent\"";
+    let question = format!(
         "select count(*) from pg_stat_activity where state = 'active' and pid <> pg_backend_pid() \
          and query like '%{text}%'"
     );
-    wait_until("the statement runs", || {
-        direct.select("direct", &sql).lines().nth(1) != Some("0")
-    });
+    wait_until_the_server_shows(toml, &question, counts_some);
 }
 
 impl Drop for Home {
@@ -181,7 +192,8 @@ fn kill(process: i32) {
 }
 
 fn wait_until(what: &str, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Only a failure takes this long.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !condition() {
         assert!(Instant::now() < deadline, "waited too long: {what}");
         sleep(Duration::from_millis(20));
@@ -254,9 +266,11 @@ fn ctrl_c_cancels_a_statement_behind_a_tunnel() {
     let home = Home::new();
     home.add("shop", "host = \"localhost\"", &server("querent"));
     home.select("shop", "select 1");
+    let mark = format!("cancel {}", std::process::id());
+    let sql = format!("select pg_sleep(50) /* {mark} */");
+    let mut terminal = Terminal::start(home.command(&["run", "shop", &sql]));
+    wait_until_it_runs(&mark);
     let started = Instant::now();
-    let mut terminal = Terminal::start(home.command(&["run", "shop", "select pg_sleep(50)"]));
-    sleep(Duration::from_secs(1));
     terminal.press(CTRL_C);
     let (_, seen) = terminal.end();
     assert!(seen.contains("the statement was cancelled"), "{seen}");
@@ -268,10 +282,12 @@ fn ctrl_c_cancels_a_statement_behind_a_tunnel() {
 #[ignore = "needs scripts/test-db.sh up"]
 fn redis_behind_a_tunnel_runs_cancels_and_says_why_it_cannot_be_reached() {
     let home = Home::new();
-    let database = "host = \"redis\"\ndatabase = \"11\"";
-    home.add_kind("redis", "cache", database, &server("querent"));
+    // A database of its own for this process, in which the server can be seen to wait.
+    let number = 1 + std::process::id() % 15;
+    let database = format!("host = \"redis\"\ndatabase = \"{number}\"");
+    home.add_kind("redis", "cache", &database, &server("querent"));
     let output = home.run(&["run", "cache", "client info"]);
-    assert!(good(&output).contains("db=11"));
+    assert!(good(&output).contains(&format!("db={number}")));
     // `prefer` found no TLS, and the server is another machine than the SSH server.
     let notices = text(&output.stderr);
     assert!(notices.contains("from the SSH server"), "{notices}");
@@ -279,9 +295,15 @@ fn redis_behind_a_tunnel_runs_cancels_and_says_why_it_cannot_be_reached() {
 
     // It waits for a key that nobody makes, until a second connection wakes it.
     let waiting = format!("blpop querent_nobody_{} 0", std::process::id());
-    let started = Instant::now();
     let mut terminal = Terminal::start(home.command(&["run", "cache", &waiting]));
-    sleep(Duration::from_secs(1));
+    let direct = "kind = \"redis\"\nhost = \"127.0.0.1\"\nport = 63799\nuser = \"querent\"\n\
+                  password = \"querent\"";
+    wait_until_the_server_shows(direct, "client list", |clients| {
+        clients.lines().any(|client| {
+            client.contains(&format!(" db={number} ")) && client.contains("cmd=blpop")
+        })
+    });
+    let started = Instant::now();
     terminal.press(CTRL_C);
     let (_, seen) = terminal.end();
     assert!(seen.contains("the statement was cancelled"), "{seen}");
@@ -313,11 +335,20 @@ fn mysql_behind_a_tunnel_runs_and_cancels() {
     assert_eq!(home.tunnels().len(), 1);
 
     // A read that goes on for hours and ends with an error when it is stopped.
-    let endless = "select count(*) from information_schema.columns a, \
-                   information_schema.columns b, information_schema.columns c";
+    let mark = format!("tunnel {}", std::process::id());
+    let endless = format!(
+        "select /* {mark} */ count(*) from information_schema.columns a, \
+         information_schema.columns b, information_schema.columns c"
+    );
+    let mut terminal = Terminal::start(home.command(&["run", "shop", &endless]));
+    let direct = "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = 33069\ndatabase = \"querent\"\n\
+                  user = \"querent\"\npassword = \"querent\"";
+    let question = format!(
+        "select count(*) from information_schema.processlist where id <> connection_id() \
+         and info like '%{mark}%'"
+    );
+    wait_until_the_server_shows(direct, &question, counts_some);
     let started = Instant::now();
-    let mut terminal = Terminal::start(home.command(&["run", "shop", endless]));
-    sleep(Duration::from_secs(1));
     terminal.press(CTRL_C);
     let (_, seen) = terminal.end();
     assert!(seen.contains("the statement was cancelled"), "{seen}");
@@ -338,10 +369,19 @@ fn oracle_behind_a_tunnel_runs_cancels_and_says_why_it_cannot_be_reached() {
     assert!(notices.contains("from the SSH server"), "{notices}");
     assert_eq!(home.tunnels().len(), 1);
 
+    let mark = format!("tunnel {}", std::process::id());
+    let endless = format!("begin /* {mark} */ loop null; end loop; end;");
+    let mut terminal = Terminal::start(home.command(&["run", "shop", &endless]));
+    // Only an administrator can look at the sessions of others.
+    let direct = "kind = \"oracle\"\nhost = \"127.0.0.1\"\nport = 15219\ndatabase = \"querent\"\n\
+                  user = \"system\"\npassword = \"querent\"";
+    let question = format!(
+        "select count(*) from v$session s join v$sqlarea q on q.sql_id = s.sql_id \
+         where s.status = 'ACTIVE' and s.sid <> sys_context('userenv', 'sid') \
+         and q.sql_text like '%{mark}%'"
+    );
+    wait_until_the_server_shows(direct, &question, counts_some);
     let started = Instant::now();
-    let endless = "begin loop null; end loop; end;";
-    let mut terminal = Terminal::start(home.command(&["run", "shop", endless]));
-    sleep(Duration::from_secs(1));
     terminal.press(CTRL_C);
     let (_, seen) = terminal.end();
     assert!(seen.contains("the statement was cancelled"), "{seen}");

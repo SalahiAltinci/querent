@@ -175,6 +175,7 @@ return {
         { 'AI agents see', '' },
         { 'Another user', '' },
         { 'Production', '' },
+        { 'Test it now?', 'n' },
       }) do
         editor:sees(step[1])
         editor:keys(step[2] .. '<CR>')

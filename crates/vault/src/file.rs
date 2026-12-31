@@ -61,6 +61,11 @@ impl Version {
     pub fn folder(&self) -> Option<&Path> {
         self.path.parent()
     }
+
+    /// The version that writing this content over it gives.
+    pub fn with_content(&self, content: &[u8]) -> Self {
+        Self::new(self.path.clone(), content)
+    }
 }
 
 /// Creates a file that must not exist yet. A link counts as existing, even one to nowhere:

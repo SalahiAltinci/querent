@@ -35,7 +35,10 @@ pub fn run(args: Args, trust_clients: bool) -> Result<(), Failure> {
     };
     // The log has it too, but nobody looks there without a reason.
     if !trust_clients && let Some(problem) = Origin::find().note() {
-        note!("Note: {problem}.");
+        note!(
+            "Note: {}.",
+            crate::terminal::printable(&problem.to_string())
+        );
     }
     if block_on(querent_engine::run(options))?? == Outcome::AlreadyRunning {
         // Not an error: whoever starts an engine wants one to run.

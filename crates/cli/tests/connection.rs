@@ -5,135 +5,14 @@ mod common;
 
 use std::{
     fs,
-    io::Write,
     os::unix::process::{CommandExt, ExitStatusExt},
-    path::PathBuf,
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
 };
 
-use common::{CTRL_C, Terminal};
-use tempfile::TempDir;
-
-const PASSPHRASE: &str = "correct horse";
-
-/// Folders and keys of its own, so that a test never meets the user's.
-struct Home(TempDir);
-
-impl Home {
-    fn new(passphrase: &str) -> Self {
-        // Some systems let the group write to new files, and Querent refuses such files.
-        // SAFETY: this only changes a number of the process, to the same value in every test.
-        unsafe { libc::umask(0o022) };
-        let home = Self(tempfile::tempdir().unwrap());
-        home.key("key", passphrase);
-        home
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.path().join(name)
-    }
-
-    fn key(&self, name: &str, passphrase: &str) -> String {
-        let made = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-C", name, "-N", passphrase, "-f"])
-            .arg(self.path(name))
-            .status();
-        assert!(made.unwrap().success());
-        self.path(name).with_extension("pub").display().to_string()
-    }
-
-    fn command_of(&self, program: &str, arguments: &[&str]) -> Command {
-        let mut command = Command::new(program);
-        command
-            .args(arguments)
-            .env("QUERENT_STATE_DIR", self.path("state"))
-            .env("QUERENT_CONFIG_DIR", self.path("config"))
-            .env("QUERENT_SSH_KEY", self.path("key"))
-            .env_remove("QUERENT_SOCKET")
-            .env_remove("QUERENT_DEMO")
-            .current_dir(self.0.path());
-        command
-    }
-
-    fn command(&self, arguments: &[&str]) -> Command {
-        self.command_of(common::person(), arguments)
-    }
-
-    fn run(&self, arguments: &[&str]) -> Output {
-        self.command(arguments)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
-    }
-
-    fn add(&self, name: &str, toml: &str) -> Output {
-        self.run_with(&["connection", "add", name, "--stdin"], toml)
-    }
-
-    fn run_with(&self, arguments: &[&str], stdin: &str) -> Output {
-        let mut program = self
-            .command(arguments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // It may refuse before it reads.
-        let _ = program.stdin.take().unwrap().write_all(stdin.as_bytes());
-        program.wait_with_output().unwrap()
-    }
-
-    /// What is really in a file.
-    fn plain(&self, name: &str) -> String {
-        let read = Command::new("age")
-            .args(["-d", "-i", "key"])
-            .arg(self.path("config/connections").join(format!("{name}.age")))
-            .current_dir(self.0.path())
-            .output()
-            .unwrap();
-        // It warns that the key isn't safe against quantum computers.
-        good(&read);
-        text(&read.stdout)
-    }
-
-    /// Makes a file by hand, for the user's own key.
-    fn age(&self, name: &str, toml: &str) {
-        fs::write(self.path("plain"), toml).unwrap();
-        let made = Command::new("age")
-            .args(["-a", "-R", "key.pub", "-o"])
-            .arg(self.path("config/connections").join(name))
-            .arg("plain")
-            .current_dir(self.0.path())
-            .output();
-        good(&made.unwrap());
-    }
-
-    fn terminal(&self, arguments: &[&str]) -> Terminal {
-        Terminal::start(self.command(arguments))
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        self.run(&["stop"]);
-    }
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-/// Everything that a successful command prints.
-fn good(output: &Output) -> String {
-    let printed = text(&output.stdout) + &text(&output.stderr);
-    assert!(output.status.success(), "{printed}");
-    printed
-}
-
-fn bad(output: &Output) -> String {
-    assert!(!output.status.success(), "{}", text(&output.stdout));
-    text(&output.stderr)
-}
+use common::{
+    CTRL_C, Terminal,
+    home::{Home, PASSPHRASE, bad, good, text},
+};
 
 #[test]
 fn a_connection_is_added_shown_and_edited_in_a_terminal() {
@@ -143,7 +22,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
         ("Database", "x"),
         ("one of", ""),
         ("SSH server", ""),
-        ("Host [localhost]:", "postgres://app:oops@db/shop"),
+        ("Host or a whole address [localhost]:", "app:oops@db"),
         ("not a URL", "db.example.com"),
         ("Port [5432]:", "0"),
         ("from 1 to 65535", "5433"),
@@ -157,12 +36,16 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
         ("Another user", "reader"),
         ("Password for reader at", "hunter3"),
         ("Production", "yes"),
+        ("Test it now?", "n"),
     ] {
         terminal.answer(question, answer);
     }
     let (status, seen) = terminal.end();
     assert!(status.success() && seen.contains("Added `shop`."), "{seen}");
+    // The password in front of the host was on the screen while it was typed, and was then
+    // overwritten.
     assert!(!seen.contains("hunter"), "{seen}");
+    assert!(seen.contains("app:***@db"), "{seen}");
     assert!(!seen.contains("no passphrase"), "{seen}");
     assert!(seen.contains("some data is part of a schema"), "{seen}");
 
@@ -200,7 +83,10 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
         ("Is all of this right?", "y"),
         ("Database", ""),
         ("SSH server", ""),
-        ("Host [db.example.com]:", "db2.example.com"),
+        (
+            "Host or a whole address [db.example.com]:",
+            "db2.example.com",
+        ),
         ("Port [5433]:", "-"),
         ("Name of the database [shop]:", ""),
         ("User [app]:", ""),
@@ -215,6 +101,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
             "",
         ),
         ("Production", "no"),
+        ("Test it now?", "n"),
     ] {
         terminal.answer(question, answer);
     }
@@ -409,7 +296,10 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
         printed[start..].matches("SHA256:").count()
     };
     let shared = good(&share(&server));
-    assert!(shared.contains("Shared `shop` with SHA256:"), "{shared}");
+    assert!(
+        shared.contains("Shared `shop` with:\n  SHA256:"),
+        "{shared}"
+    );
     assert_eq!(list(&shared), 2, "{shared}");
     assert!(good(&share(&server)).contains("already"));
     let shown = good(&as_server(&show));
@@ -662,6 +552,7 @@ fn edit(home: &Home, name: &str, answers: &[(&str, &str)]) -> String {
         let answer = answers.iter().find(|(at, _)| question.starts_with(at));
         terminal.answer(question, answer.map_or("", |(_, answer)| answer));
     }
+    terminal.answer("Test it now?", "n");
     let (status, seen) = terminal.end();
     assert!(status.success(), "{seen}");
     assert!(!seen.contains("hunter"), "{seen}");
@@ -713,7 +604,10 @@ fn an_ssh_server_can_be_typed_as_after_the_command() {
         ("SSH server", "me@jump:2222"),
         ("SSH port, if not the usual one [2222]", ""),
         ("SSH user, if not the usual one [me]", ""),
-        ("Host, as the SSH server sees it [localhost]", ""),
+        (
+            "Host as the SSH server sees it, or a whole address [localhost]",
+            "",
+        ),
         ("Port", ""),
         ("Name", ""),
         ("User", "app"),
@@ -790,6 +684,7 @@ fn a_password_does_not_move_to_a_machine_behind_another_ssh_server() {
             "",
         ),
         ("Production", ""),
+        ("Test it now?", "n"),
     ] {
         terminal.answer(question, answer);
     }
@@ -812,12 +707,13 @@ fn redis_is_asked_for_a_number_and_a_missing_sqlite_file_is_mentioned() {
         ("Port [6379]:", ""),
         ("Number of the database [0]:", "shop"),
         ("is a number", "3"),
-        ("User:", ""),
+        ("User, if any:", ""),
         ("Password", ""),
         ("TLS", ""),
         ("Your own access", ""),
         ("AI agents see", "none"),
         ("Production", ""),
+        ("Test it now?", "n"),
     ] {
         terminal.answer(question, answer);
     }
@@ -965,14 +861,17 @@ fn keys_that_are_no_text_do_not_end_up_in_a_value() {
     for (question, answer) in [
         ("Database", ""),
         ("SSH server", ""),
+        // Left, then b: the line editor puts it in front of the d.
         ("Host", "d\u{1b}[Db"),
-        ("arrow key. Please type it again", "db"),
         ("Port", ""),
-        ("Name of the database", "x\u{1b}[A"),
-        ("arrow key. Please type it again", "orders"),
     ] {
         terminal.answer(question, answer);
     }
+    // Up goes back to the question before, and Enter keeps its answer.
+    terminal.wait_for("Name of the database");
+    terminal.press(b"x\x1b[A");
+    terminal.answer("Port [5432]", "");
+    terminal.answer("Name of the database", "orders");
     terminal.wait_for("User");
     terminal.press(b"b\xfccher\n");
     terminal.answer("not UTF-8 text", "app");
@@ -982,10 +881,11 @@ fn keys_that_are_no_text_do_not_end_up_in_a_value() {
     for question in ["TLS", "Your own", "AI agents", "Another user", "Production"] {
         terminal.answer(question, "");
     }
+    terminal.answer("Test it now?", "n");
     let (status, seen) = terminal.end();
     assert!(status.success(), "{seen}");
     let plain = home.plain("shop");
-    for expected in ["\"orders\"", "\"app\"", "\"hunter2\""] {
+    for expected in ["\"bd\"", "\"orders\"", "\"app\"", "\"hunter2\""] {
         assert!(plain.contains(expected), "{plain}");
     }
     let error = bad(&home.add("x", "kind = \"demo\"\nssh.host = \"a\\u0007\""));
@@ -1008,6 +908,7 @@ fn another_kind_of_database_starts_without_the_old_values() {
         ("Your own", ""),
         ("AI agents", ""),
         ("Production", ""),
+        ("Test it now?", "n"),
     ] {
         terminal.answer(question, answer);
     }
@@ -1086,7 +987,7 @@ fn a_url_as_host_is_not_shown_and_has_to_be_corrected() {
     let mut terminal = home.terminal(&["connection", "edit", "shop"]);
     terminal.answer("Database (", "");
     terminal.answer("SSH server", "");
-    terminal.answer("Host [not shown", "");
+    terminal.answer("Host or a whole address [not shown", "");
     terminal.answer("not a URL", "db.example.com");
     terminal.wait_for("Port");
     terminal.press(CTRL_C);
