@@ -517,11 +517,12 @@ impl Saving<'_> {
         let result = &self.order.result;
         let plan = &self.order.plan;
         let key: Vec<usize> = plan.key().collect();
+        let rows: Vec<usize> = plan.steps.iter().filter_map(|step| step.row).collect();
         let has_changed = plan.steps.iter().any(|step| step.after != After::Gone);
         self.incomplete
             || (has_changed && plan.own.len() < result.columns.len())
             // The same row can be on the screen again.
-            || !result.is_unique(&key)
+            || result.has_twins(&rows, &key)
     }
 
     /// The rows as they are now.

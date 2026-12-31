@@ -116,9 +116,9 @@ return {
       editor:sees('statement 12 of 13')
       editor:keys('1gb')
       editor:sees(' n1  ')
-      editor:keys('x')
+      editor:keys('gX')
       editor:sees('you keep this result')
-      editor:keys('px')
+      editor:keys('pgX')
       editor:sees_no('• select 1')
     end,
   },
@@ -127,7 +127,7 @@ return {
     function()
       local editor = rows_of('select 1;\n')
       local id = editor:lua([[return require('querent.buffers').current_session().tabs[1].id]])
-      editor:keys('x')
+      editor:keys('gX')
       editor:sees_no('row 1 ')
       editor:lua(
         [[
@@ -291,11 +291,16 @@ return {
     end,
   },
   {
-    'keys that change text say that rows can not be changed yet',
+    'keys that change text in a file name the right ones and close nothing',
     function()
       local editor = rows_of('select 1 as one;\n')
-      editor:keys('dd')
-      editor:sees('rows can\'t be changed here yet')
+      for _, key in ipairs({ 'x', 'C', 'rA', 'P' }) do
+        editor:keys(key)
+        editor:sees('i changes a value')
+        editor:sees(' one ')
+        editor:lua([[require('querent.util').clear_message()]])
+        editor:sees_no('i changes a value')
+      end
     end,
   },
   {

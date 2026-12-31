@@ -143,6 +143,17 @@ local function activity(session)
   elseif session.lost then
     table.insert(parts, { ' transaction lost ', 'QuerentTransaction' })
   end
+  local unsaved = 0
+  local results = require('querent.results')
+  local window = results.window()
+  local shown = window and results.tab_of(vim.api.nvim_win_get_buf(window))
+  for _, tab in ipairs(session.tabs) do
+    -- The one on the screen says it itself.
+    unsaved = unsaved + (tab == shown and 0 or tab.unsaved)
+  end
+  if unsaved > 0 then
+    table.insert(parts, { (' %s not saved '):format(util.many(unsaved, 'row')), 'QuerentTransaction' })
+  end
   return parts
 end
 
@@ -257,7 +268,7 @@ function M.results()
       number = other.number,
       parts = {
         { index .. ' ', 'QuerentTabDim' },
-        { (other.kept and '• ' or '') .. other.title, other.kind == 'error' and 'QuerentTabError' or nil },
+        { (other.kept and '• ' or '') .. other.title .. (other.unsaved > 0 and ' +' or ''), other.kind == 'error' and 'QuerentTabError' or nil },
       },
     })
   end

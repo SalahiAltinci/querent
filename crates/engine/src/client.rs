@@ -811,7 +811,13 @@ impl Client {
             .get(&params.session)
             .cloned()
             .ok_or_else(|| no_session(params.session))?;
-        let (_, owner, result) = self.result(params.result)?;
+        // Not `NOT_FOUND`, which would mean that the session has lost its connection.
+        let (_, owner, result) = self.result(params.result).map_err(|_| {
+            RpcError::new(
+                code::OUTDATED,
+                "the engine doesn't have these rows any more, so nothing was run",
+            )
+        })?;
         for session in [&session, &owner] {
             let named = (Some(&params.connection), Some(params.version));
             check_session(session, named)?;

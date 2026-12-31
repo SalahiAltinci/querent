@@ -176,7 +176,7 @@ function M.ask(options, done)
     border = 'none',
     zindex = 71,
   })
-  util.plain_window(window, { wrap = true, linebreak = true, cursorline = false })
+  util.plain_window(window, { wrap = true, linebreak = true, breakindent = true, cursorline = false })
   vim.wo[window].winhighlight = util.FLOAT
   vim.wo[outer].winhighlight = options.danger
       and 'NormalFloat:QuerentFloat,FloatBorder:QuerentProductionName,FloatTitle:QuerentProduction,FloatFooter:QuerentFloatTitle'

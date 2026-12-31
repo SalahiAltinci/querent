@@ -15,6 +15,8 @@ local FILES = {
   'questions',
   'lost',
   'results',
+  'editing',
+  'saving',
   'tabs',
   'windows',
   'writing',

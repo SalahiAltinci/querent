@@ -1,4 +1,4 @@
---- Asks before Neovim ends with an open transaction.
+--- Asks before Neovim ends with an open transaction, or with changes in a result that aren't saved.
 local async = require('querent.async')
 local sessions = require('querent.session')
 local util = require('querent.util')
@@ -53,20 +53,20 @@ vim.api.nvim_create_autocmd('ExitPre', {
     local confirms = vim.o.confirm
     vim.o.confirm = false
     local guard = vim.api.nvim_create_buf(false, false)
-    vim.api.nvim_buf_set_name(guard, 'an open transaction - Cancel keeps it, No loses it')
+    vim.api.nvim_buf_set_name(guard, 'something that is not saved yet - Cancel keeps it, No loses it')
     vim.bo[guard].buftype = 'acwrite'
     vim.bo[guard].modified = true
     vim.api.nvim_create_autocmd('BufWriteCmd', {
       buffer = guard,
       callback = function()
         -- `:wqall` would leave otherwise.
-        error('a transaction is open', 0)
+        error('a transaction is open, or a result has changes', 0)
       end,
     })
     vim.schedule(function()
       vim.o.confirm = confirms
-      -- Neovim shows the buffer that has kept it from leaving.
-      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == guard then
+      -- Neovim shows the buffer that has kept it from leaving: this one, or a result with changes.
+      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) ~= before then
         vim.api.nvim_win_set_buf(window, before)
       end
       vim.api.nvim_buf_delete(guard, { force = true })

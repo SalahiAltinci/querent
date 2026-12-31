@@ -4,6 +4,8 @@ local util = require('querent.util')
 local M = {}
 
 M.SEPARATOR = ' │ '
+--- As wide as the separator.
+M.CHANGED = ' │*'
 M.NULL = '<null>'
 
 local function visible(text)
@@ -15,10 +17,12 @@ end
 
 --- What a cell looks like in at most `limit` columns of the screen: the text, its width, and the
 --- highlight group if it is not an ordinary value. A cell is a text, `vim.NIL`, or a table for a
---- value that the engine has cut.
+--- value that the engine has cut, or for one that nobody has given yet, with `unset`.
 function M.cell(value, limit)
   if value == vim.NIL or value == nil then
     return M.NULL, #M.NULL, 'QuerentNull'
+  elseif type(value) == 'table' and value.unset then
+    return value.unset, #value.unset, 'QuerentNull'
   end
   local is_cut = type(value) == 'table'
   local text = visible(is_cut and value.cut or value)
@@ -83,15 +87,21 @@ function M.header(grid)
 end
 
 --- One row as a line, and the parts of it that look different: first byte, last one, group.
-function M.line(grid, row)
+---
+--- `look` is for a row with changes: its `mark` stands in front, a `*` in front of each value of
+--- `changed`, so that one sees it without colors too. The `group` is for these, or for the whole
+--- line with `all`.
+function M.line(grid, row, look)
+  look = look or {}
   local cells, marks = {}, nil
-  local at = 1
+  local at = #(look.mark or ' ')
+  local starred = {}
   for index, column in ipairs(grid.columns) do
     local text, width, group = M.cell(row[index], grid.limit)
     local wanted = math.max(grid.widths[index], width)
     local right = column.kind == 'number'
+    local start = at + (right and wanted - width or 0)
     if group then
-      local start = at + (right and wanted - width or 0)
       marks = marks or {}
       if group == 'cut' then
         table.insert(marks, { start + #text - #'…', start + #text, 'QuerentDim' })
@@ -100,9 +110,31 @@ function M.line(grid, row)
       end
     end
     cells[index] = pad(text, width, wanted, right)
+    if look.changed and look.changed[index] then
+      marks = marks or {}
+      -- The star takes the place of a space in front: one of the cell, or that of the separator.
+      if start > at then
+        cells[index] = (' '):rep(wanted - width - 1) .. '*' .. text
+      else
+        starred[index] = true
+      end
+      table.insert(marks, { index == 1 and start == at and start or start - 1, start + #text, look.group })
+    end
     at = at + #cells[index] + #M.SEPARATOR
   end
-  return ' ' .. table.concat(cells, M.SEPARATOR) .. ' ', marks
+  local line = look.mark or ' '
+  for index, cell in ipairs(cells) do
+    if index > 1 then
+      line = line .. (starred[index] and M.CHANGED or M.SEPARATOR)
+    end
+    line = line .. cell
+  end
+  line = line .. ' '
+  if look.mark then
+    marks = marks or {}
+    table.insert(marks, { 0, look.all and #line or #look.mark, look.group })
+  end
+  return line, marks
 end
 
 --- The number of the column at a column of the screen, and where it begins there. Both count

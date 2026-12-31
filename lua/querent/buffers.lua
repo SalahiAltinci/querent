@@ -302,6 +302,9 @@ end
 --- Asks what should become of an open transaction before `what` happens. Returns whether it may
 --- go on. Has to be called with `async.go`.
 function M.settle(session, what)
+  if not require('querent.edit').settle_all(session, what) then
+    return false
+  end
   -- Most statements are over before anybody could read a question about them.
   for _ = 1, 20 do
     if session.order then
@@ -690,10 +693,11 @@ function forget(buffer)
   elseif state.file then
     left_behind[state.file] = session
     util.warn(
-      ('%s still has an open transaction on %s. Open the file again to commit it or roll it back'):format(
-        session.label,
-        session.connection
-      )
+      (
+        session.transaction == 'idle'
+          and '%s still has rows with changes on %s that aren\'t saved. Open the file again and `:Querent results` to save them'
+        or '%s still has an open transaction on %s. Open the file again to commit it or roll it back'
+      ):format(session.label, session.connection)
     )
   else
     -- Nothing leads back to it, so the question comes now.
@@ -702,9 +706,11 @@ function forget(buffer)
         sessions.drop(session)
       else
         util.warn(
-          ('the transaction on %s stays open, without a file. Leaving Neovim asks again'):format(
-            session.connection
-          )
+          (
+            session.transaction == 'idle'
+              and 'the changes on %s stay unsaved, without a file. Leaving Neovim asks again'
+            or 'the transaction on %s stays open, without a file. Leaving Neovim asks again'
+          ):format(session.connection)
         )
       end
     end)

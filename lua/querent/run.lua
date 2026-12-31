@@ -4,6 +4,7 @@ local client = require('querent.client')
 local config = require('querent.config')
 local connections = require('querent.connections')
 local events = require('querent.events')
+local edit = require('querent.edit')
 local float = require('querent.float')
 local problems = require('querent.problems')
 local results = require('querent.results')
@@ -355,6 +356,8 @@ local function run_all(order, statements, agreed, options)
       buffer = buffer,
       many = options.max_rows ~= nil,
       row = options.row,
+      column = options.column,
+      instead = options.instead,
       -- Some databases end a statement normally that somebody has cancelled.
       cancelled = order.cancelled,
     }
@@ -444,6 +447,14 @@ local function carry_out(order, what, options)
       M.clear(buffer)
     end
   end
+  for _, statement in ipairs(statements) do
+    -- Its rows would take the place of those that somebody has changed.
+    local tab = results.last_of(order.session, statement.text)
+    if tab and not edit.settle(tab, 'Run it again', order) then
+      util.say('nothing was run')
+      return false
+    end
+  end
   local go_on, agreed = prepare(order, statements)
   if not go_on then
     util.say(agreed)
@@ -460,7 +471,8 @@ end
 ---
 --- - `buffer` and `tick`: where the text is from, and its `changedtick` then
 --- - `max_rows`: instead of the usual limit
---- - `row`: where the cursor goes in the results
+--- - `row` and `column`: where the cursor goes in the results
+--- - `instead`: the result whose place the rows take
 --- - `version`: of the connection that the user means, if it isn't the present one
 ---
 --- Returns whether all of them worked.

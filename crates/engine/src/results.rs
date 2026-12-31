@@ -157,6 +157,23 @@ impl StoredResult {
         })
     }
 
+    /// Whether another row has the same values in these columns as one of `rows`.
+    pub fn has_twins(&self, rows: &[usize], columns: &[usize]) -> bool {
+        let key = |row: &Row| -> Vec<Option<String>> {
+            let cells = columns.iter().map(|at| row.get(*at));
+            cells
+                .map(|cell| cell.and_then(Cell::as_str).map(str::to_owned))
+                .collect()
+        };
+        let keys: HashSet<_> = rows
+            .iter()
+            .filter_map(|at| self.rows.get(*at))
+            .map(key)
+            .collect();
+        let same = self.rows.iter().filter(|row| keys.contains(&key(row)));
+        same.take(rows.len() + 1).count() > rows.len()
+    }
+
     /// The same result after some of its rows have changed. Those in `new` come at the end.
     pub fn with(
         &self,
@@ -400,6 +417,7 @@ mod tests {
             ..StoredResult::default()
         };
         assert!(result.is_unique(&[0]) && !result.is_unique(&[1]));
+        assert!(!result.has_twins(&[0, 1], &[0]) && result.has_twins(&[0], &[1]));
         let changed = HashMap::from([(2, row("C"))]);
         let result = result.with(changed, &HashSet::from([0]), vec![row("d")]);
         assert_eq!(result.rows(0, 9), [row("b"), row("C"), row("d")]);
