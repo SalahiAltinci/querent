@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ColumnSource, Error};
+use crate::{Cell, ColumnSource, Error};
 
 /// Which table the rows of a result belong to, and what of them can be changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +18,10 @@ pub struct Origin {
     /// The columns of the result that together find a row of the table again, from 0.
     #[serde(default)]
     pub key: Vec<usize>,
+    /// The table to which rows can be added. Without `table` when its rows can't be found again,
+    /// because that takes no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adds_to: Option<TablePath>,
     /// Why there can be no new rows here and none can be deleted, although values can be changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_rows: Option<String>,
@@ -104,7 +108,7 @@ impl RowChange {
 }
 
 /// Why a change can't be saved, or wasn't.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeProblem {
     /// The number of the change, from 0.
@@ -116,4 +120,32 @@ pub struct ChangeProblem {
     /// What the database has said, if it has refused the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Error>,
+    /// What stands in the database by now, because somebody else has changed this row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub theirs: Vec<Theirs>,
+    /// The row isn't in the table any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Theirs {
+    /// The number of the column in the result, from 0.
+    pub column: usize,
+    /// At most the first 1,000 characters.
+    pub value: Cell,
+}
+
+/// A value in a statement, so that whoever shows the statement can tell it from the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Span {
+    /// In bytes. `end` is behind the last one.
+    pub start: usize,
+    pub end: usize,
+    /// The number of the column in the result, from 0.
+    pub column: usize,
+    /// What is written, and not the old value in the condition.
+    pub is_new: bool,
 }

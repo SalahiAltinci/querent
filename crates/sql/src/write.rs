@@ -89,7 +89,8 @@ pub fn single_table<'c>(
     let (parsed, query) = read(statement, dialect)?;
     let resolver = Resolver::new(&parsed, None, dialect);
     let uses = uses(&parsed, &resolver, query)?;
-    (uses.count(&dialect.catalog_key(&first.relation)) == 1).then_some(first)
+    let count = uses.count(&first.relation, dialect, None);
+    (count == 1 && !resolver.is_doubtful()).then_some(first)
 }
 
 fn literal(text: &mut String, value: &str, kind: ValueKind, dialect: Dialect) {

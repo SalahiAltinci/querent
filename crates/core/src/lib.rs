@@ -13,7 +13,9 @@ mod statement;
 pub mod text;
 mod value;
 
-pub use change::{ChangeProblem, NewValue, Origin, OriginColumn, RowChange, TablePath, Unset};
+pub use change::{
+    ChangeProblem, NewValue, Origin, OriginColumn, RowChange, Span, TablePath, Theirs, Unset,
+};
 pub use driver::{
     Cancel, Driver, Limits, Notice, Output, Purpose, Session, Summary, TransactionState,
 };

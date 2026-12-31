@@ -13,8 +13,8 @@ use std::{
 
 use futures_util::{FutureExt, future::BoxFuture};
 use querent_core::{
-    Access, Cancel, DatabaseKind, Error, ErrorKind, Limits, Notice, Session as Database,
-    TransactionState,
+    Access, Cancel, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Notice, Row,
+    Session as Database, TransactionState,
 };
 use querent_protocol::{
     RpcError, code,
@@ -86,6 +86,11 @@ enum Job {
         room: Room,
         check: Check,
         answer: oneshot::Sender<SaveAnswer>,
+    },
+    /// A question of the engine itself, with the row of the answer if there is just one.
+    Ask {
+        sql: String,
+        answer: oneshot::Sender<Option<Row>>,
     },
     Close(oneshot::Sender<()>),
 }
@@ -159,7 +164,14 @@ impl Session {
         }
     }
 
-    /// The same for changes of rows.
+    /// Reads one row in this session. `None` when the database doesn't answer with one.
+    pub async fn ask(&self, sql: String) -> Option<Row> {
+        let (answer, receiver) = oneshot::channel();
+        self.jobs.send(Job::Ask { sql, answer }).ok()?;
+        receiver.await.ok().flatten()
+    }
+
+    /// As `run`, for changes of rows.
     pub fn save(
         &self,
         order: Order,
@@ -245,11 +257,29 @@ impl Worker {
         let mut usable = true;
         // Whether a temporary table can stand in front of another one of the same name.
         let mut may_hide = false;
+        // How often a statement can have changed the settings of the session.
+        let mut settings = 0;
         while let Some(job) = jobs.recv().await {
             let (params, limits, cancel, room, check, answer) = match job {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
+                }
+                Job::Ask { sql, answer } => {
+                    let mut collector = Collector::default();
+                    let limits = Limits {
+                        may_write: false,
+                        ..Limits::default()
+                    };
+                    let never = CancellationToken::new();
+                    let ended = run(&mut *database, &sql, limits, &never, &mut collector).await;
+                    let row = (collector.rows.len() == 1).then(|| collector.rows.remove(0));
+                    let _ = answer.send(row);
+                    if matches!(ended, Ended::GivenUp) || database.is_lost() {
+                        usable = false;
+                        break;
+                    }
+                    continue;
                 }
                 Job::Save {
                     order,
@@ -265,6 +295,15 @@ impl Worker {
                     }
                     if let Some(Err(error)) = checked {
                         let _ = answer.send((Err(error), None));
+                        continue;
+                    }
+                    let (result, owner) = (&order.result, &replaces.1);
+                    let same_session = Arc::ptr_eq(&owner.results, &self.results);
+                    let same_settings = same_session && result.settings == settings;
+                    if !same_settings && !order.plan.settings.is_empty() {
+                        let problems = order.plan.settings;
+                        let refused = not_saved(problems, database.transaction());
+                        let _ = answer.send((Ok(refused), None));
                         continue;
                     }
                     let saved = self.save(&mut *database, &order, replaces, &cancel, &room);
@@ -301,7 +340,10 @@ impl Worker {
                 continue;
             }
             may_hide |= can_hide_tables(&params.sql, self.rules.kind);
-            let executed = self.execute(&mut *database, &params, limits, &cancel, &room, may_hide);
+            let sets = can_change_settings(&params.sql, self.rules.kind, settings > 0);
+            settings += u64::from(sets);
+            let seen = (may_hide, settings);
+            let executed = self.execute(&mut *database, &params, limits, &cancel, &room, seen);
             let result;
             (result, usable) = AssertUnwindSafe(executed)
                 .catch_unwind()
@@ -425,7 +467,7 @@ impl Worker {
         limits: Limits,
         cancel: &CancellationToken,
         room: &Room,
-        may_hide: bool,
+        (may_hide, settings): (bool, u64),
     ) -> (RunAnswer, bool) {
         let started = Instant::now();
         let mut collector = Collector::default();
@@ -452,6 +494,7 @@ impl Worker {
                 let mut stored =
                     collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
                 stored.may_hide = may_hide;
+                stored.settings = settings;
                 let stored = Arc::new(stored);
                 let result = columns.is_some().then(|| {
                     let id = self.engine.next_id();
@@ -545,15 +588,38 @@ fn can_hide_tables(sql: &str, kind: DatabaseKind) -> bool {
         && (sql.contains("temporary") || matches!(first, Some("call" | "execute")))
 }
 
+/// `set time_zone`, and whatever can do the same out of sight.
+fn can_change_settings(sql: &str, kind: DatabaseKind, has_before: bool) -> bool {
+    match querent_sql::classify(sql, kind) {
+        StatementClass::Unknown => true,
+        // `set local` ends here, and a `rollback` takes back what was set.
+        StatementClass::Transaction => has_before,
+        _ => {
+            let sql = sql.to_ascii_lowercase();
+            let words: Vec<&str> = sql.split_whitespace().collect();
+            sql.contains("set_config") || words.windows(2).any(|pair| pair == ["alter", "session"])
+        }
+    }
+}
+
 /// Nobody knows how far it had come.
 fn crashed_while_saving() -> SaveResult {
     SaveResult {
         outcome: SaveOutcome::Unknown,
-        problems: Vec::new(),
         error: Some(Error::new(
             ErrorKind::Lost,
             "a part of the engine crashed, and the connection is gone",
         )),
+        lost: true,
+        ..not_saved(Vec::new(), TransactionState::Idle)
+    }
+}
+
+fn not_saved(problems: Vec<ChangeProblem>, transaction: TransactionState) -> SaveResult {
+    SaveResult {
+        outcome: SaveOutcome::NotSaved,
+        problems,
+        error: None,
         result: None,
         rows: Vec::new(),
         row_count: 0,
@@ -561,8 +627,8 @@ fn crashed_while_saving() -> SaveResult {
         notes: Vec::new(),
         elapsed_ms: 0,
         notices: Vec::new(),
-        transaction: TransactionState::Idle,
-        lost: true,
+        transaction,
+        lost: false,
     }
 }
 
@@ -752,6 +818,31 @@ mod tests {
         let error = error.database_error().unwrap();
         assert!(error.message.starts_with("üü") && error.message.ends_with("ü…"));
         assert_eq!(error.detail.unwrap(), "x");
+    }
+
+    #[test]
+    fn what_can_change_the_settings_of_a_session_is_told() {
+        use DatabaseKind::{Mysql, Oracle, Postgres};
+        for (kind, sql) in [
+            (Postgres, "-- mine\nset datestyle = 'SQL, DMY'"),
+            (Postgres, "reset all"),
+            (Postgres, "do 'begin end'"),
+            (Postgres, "select set_config('TimeZone', 'UTC', false)"),
+            (Mysql, "set time_zone = '+05:00'"),
+            (Mysql, "call p()"),
+            (Oracle, "alter session set time_zone = 'UTC'"),
+        ] {
+            assert!(can_change_settings(sql, kind, false), "{sql}");
+        }
+        for sql in [
+            "select 1",
+            "update t set a = 1",
+            "insert into t values (1)",
+            "commit",
+        ] {
+            assert!(!can_change_settings(sql, Postgres, false), "{sql}");
+        }
+        assert!(can_change_settings("rollback", Postgres, true));
     }
 
     #[test]

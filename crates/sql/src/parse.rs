@@ -18,6 +18,9 @@ use crate::{
 pub(crate) struct Name {
     /// In the form in which names are compared, see [`Dialect::key`].
     pub key: String,
+    /// As the catalog would have it. In MySQL and SQLite that is how it is written here, and tables
+    /// that differ only in capitals can be two.
+    pub text: String,
     pub quoted: bool,
     pub at: Range<usize>,
 }
@@ -85,6 +88,8 @@ pub(crate) struct Scope {
     pub apart: bool,
     /// `union` and the like put rows of other queries behind those of this one.
     pub combined: bool,
+    /// One row stands for several, by `group by` or `distinct`.
+    pub grouped: bool,
 }
 
 /// A column, or something that looks like one.
@@ -661,8 +666,13 @@ impl Parser<'_> {
             Kind::Quoted | Kind::String => (unquote(text), true),
             _ => (text.to_owned(), false),
         };
+        let key = dialect.key(&text, quoted);
         Name {
-            key: dialect.key(&text, quoted),
+            text: match dialect {
+                Dialect::Postgres | Dialect::Oracle => key.clone(),
+                Dialect::Mysql | Dialect::Sqlite => text,
+            },
+            key,
             quoted,
             at: token.start..token.end,
         }
@@ -1038,6 +1048,7 @@ impl Parser<'_> {
                 let excluded = Source {
                     alias: Some(Name {
                         key: self.dialect.key("excluded", false),
+                        text: self.dialect.key("excluded", false),
                         quoted: false,
                         at: 0..0,
                     }),
@@ -2077,6 +2088,7 @@ impl Parser<'_> {
             match self.word() {
                 "all" => self.at += 1,
                 "distinct" | "unique" => {
+                    self.parsed.scopes[scope].grouped = true;
                     self.at += 1;
                     if self.accept_word("on") && self.accept(b'(') {
                         let mode = Mode {
@@ -2282,6 +2294,7 @@ impl Parser<'_> {
     }
 
     fn group_by(&mut self, scope: usize) {
+        self.parsed.scopes[scope].grouped = true;
         if self.cursor(scope, PlaceKind::Words(&["by"])) {
             return;
         }

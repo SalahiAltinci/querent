@@ -56,14 +56,22 @@ pub(crate) struct Uses<'p> {
     pub tables: Vec<&'p [Name]>,
     /// There are functions among it, which can repeat the rows of a table.
     pub others: bool,
+    /// One row of the result can stand for several of a table.
+    pub grouped: bool,
     followed: usize,
 }
 
 impl Uses<'_> {
-    /// How often a table of this name is used, whatever its schema.
-    pub fn count(&self, key: &str) -> usize {
+    /// How often a table of this name is used, whatever its schema. One whose name differs only in
+    /// capitals counts too, unless it is certainly another one.
+    pub fn count(&self, name: &str, dialect: Dialect, exact: Option<bool>) -> usize {
+        let key = dialect.catalog_key(name);
         let last = self.tables.iter().filter_map(|path| path.last());
-        last.filter(|name| name.key == key).count()
+        let same = last.filter(|used| {
+            let is_other = dialect == Dialect::Mysql && exact == Some(true) && used.text != name;
+            used.key == key && !is_other
+        });
+        same.count()
     }
 }
 
@@ -90,6 +98,7 @@ fn follow<'p>(
     if parsed.scopes[scope].combined || depth > MAX_DEPTH {
         return None;
     }
+    uses.grouped |= parsed.scopes[scope].grouped;
     for source in &parsed.scopes[scope].sources {
         uses.followed += 1;
         if uses.followed > MOST_USES {
@@ -145,7 +154,8 @@ pub fn origin(
         );
     };
     let sources = match sources(columns, &parsed, query, &resolver, index, knows_schema) {
-        Ok(sources) => sources,
+        Ok(sources) if !resolver.is_doubtful() => sources,
+        Ok(_) => return nothing(NOT_UNDERSTOOD),
         Err(problem) => return nothing(&problem),
     };
     choose(columns, index, &uses, &sources, is_unique)
@@ -176,11 +186,9 @@ fn sources(
             let found = index
                 .exact(&source.schema, &source.relation)
                 .and_then(|id| {
-                    let key = dialect.catalog_key(&source.column);
-                    let its = &index.relation(id).columns;
-                    let at = its
-                        .iter()
-                        .position(|other| dialect.catalog_key(&other.name) == key)?;
+                    // The server writes the name as it is.
+                    let mut its = index.relation(id).columns.iter();
+                    let at = its.position(|other| other.name == source.column)?;
                     Some(Source::Known(id, at))
                 });
             found.unwrap_or_else(|| Source::Strange(source.clone()))
@@ -329,13 +337,8 @@ fn keys(relation: &Relation) -> Vec<Vec<&str>> {
     keys
 }
 
-/// The columns of the result with which a row of this table can be found, or why there are none.
-fn find_key(
-    id: RelationId,
-    index: &Index,
-    uses: &Uses<'_>,
-    sources: &[Source],
-) -> Result<Vec<usize>, String> {
+/// Whether the rows certainly are those of a table that can be changed at all.
+fn check_table(id: RelationId, index: &Index, uses: &Uses<'_>) -> Result<(), String> {
     let dialect = index.dialect;
     let relation = index.relation(id);
     let name = dialect.written(&relation.name);
@@ -357,7 +360,7 @@ fn find_key(
             relation.comment.as_deref().unwrap_or_default()
         ));
     }
-    match uses.count(&dialect.catalog_key(&relation.name)) {
+    match uses.count(&relation.name, dialect, index.exact_names()) {
         1 => {}
         // The name of something else in the statement, or the table behind a view.
         0 => {
@@ -372,6 +375,20 @@ fn find_key(
             ));
         }
     }
+    Ok(())
+}
+
+/// The columns of the result with which a row of this table can be found, or why there are none.
+fn find_key(
+    id: RelationId,
+    index: &Index,
+    uses: &Uses<'_>,
+    sources: &[Source],
+) -> Result<Vec<usize>, String> {
+    check_table(id, index, uses)?;
+    let dialect = index.dialect;
+    let relation = index.relation(id);
+    let name = dialect.written(&relation.name);
     let place = |wanted: &str| {
         sources.iter().position(|source| {
             matches!(source, Source::Known(its, at)
@@ -388,6 +405,12 @@ fn find_key(
             .collect();
         if !missing.is_empty() {
             problem.get_or_insert_with(|| {
+                if uses.grouped {
+                    return format!(
+                        "a row here can stand for several rows of `{name}`. Read them without \
+                         `group by` and `distinct`"
+                    );
+                }
                 format!(
                     "add {} to the statement: without the whole key nobody can tell which row of \
                      `{name}` this is",
@@ -463,7 +486,13 @@ fn choose(
         Source::Strange(source) => Some(source.clone()),
         Source::Expression => None,
     };
-    let Some((id, key)) = chosen else {
+    let is_alone = uses.tables.len() == 1 && !uses.others;
+    // Who only adds rows needs no key.
+    let addable = match tables.as_slice() {
+        [id] if is_alone && !uses.grouped => check_table(*id, index, uses).ok().map(|()| *id),
+        _ => None,
+    };
+    let problem_of_all = || {
         let mut reasons = found.iter().filter_map(|(_, key)| key.as_ref().err());
         let strange = sources.iter().find_map(|source| match source {
             Source::Strange(source) => Some(format!(
@@ -474,11 +503,13 @@ fn choose(
             )),
             _ => None,
         });
-        let problem = reasons.next().cloned().or(strange).unwrap_or_else(|| {
+        reasons.next().cloned().or(strange).unwrap_or_else(|| {
             "no value here comes straight from a table, so there is nothing to change".to_owned()
-        });
+        })
+    };
+    let Some(id) = chosen.map(|(id, _)| id).or(addable) else {
         return Origin {
-            problem: Some(problem),
+            problem: Some(problem_of_all()),
             columns: sources
                 .iter()
                 .map(|source| OriginColumn {
@@ -504,7 +535,10 @@ fn choose(
             Source::Known(its, at) if *its == id => {
                 let column = &relation.columns[*at];
                 let twice = times.get(at).is_some_and(|times| *times > 1);
-                (problem(index, column, shown, twice), unset(column))
+                (
+                    problem(index, column, shown, twice),
+                    unset(relation, column),
+                )
             }
             Source::Known(..) | Source::Strange(_) => (
                 Some(format!(
@@ -526,14 +560,15 @@ fn choose(
             unset,
         }
     };
-    let is_alone = uses.tables.len() == 1 && !uses.others;
+    let path = TablePath {
+        schema: index.schema(id).name.clone(),
+        relation: relation.name.clone(),
+    };
     Origin {
-        table: Some(TablePath {
-            schema: index.schema(id).name.clone(),
-            relation: relation.name.clone(),
-        }),
-        problem: None,
-        key: key.clone(),
+        table: chosen.map(|_| path.clone()),
+        problem: chosen.is_none().then(problem_of_all),
+        key: chosen.map(|(_, key)| key.clone()).unwrap_or_default(),
+        adds_to: is_alone.then_some(path),
         fixed_rows: (!is_alone).then(|| {
             format!(
                 "these rows are put together from several tables, so here one can change values of \
@@ -548,8 +583,19 @@ fn choose(
     }
 }
 
-fn unset(column: &RelationColumn) -> Unset {
-    if column.default.is_some() || column.generated.is_some() || column.identity.is_some() {
+/// Triggers can fill in what is missing. Before version 12, that was the way of Oracle to number
+/// rows.
+fn has_filling_trigger(relation: &Relation) -> bool {
+    let mut triggers = relation.triggers.iter();
+    triggers.any(|trigger| trigger.action.to_ascii_lowercase().contains("insert"))
+}
+
+fn unset(relation: &Relation, column: &RelationColumn) -> Unset {
+    if column.default.is_some()
+        || column.generated.is_some()
+        || column.identity.is_some()
+        || (!column.nullable && has_filling_trigger(relation))
+    {
         Unset::Default
     } else if column.nullable {
         Unset::Null

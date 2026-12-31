@@ -14,6 +14,7 @@ mod literal;
 #[path = "../tests/common/live.rs"]
 mod live;
 mod marks;
+mod number;
 mod origin;
 mod parse;
 pub mod redis;
@@ -25,7 +26,7 @@ mod unlimited;
 mod words;
 mod write;
 
-pub use change::{After, Plan, Step, plan};
+pub use change::{After, Given, GivenKind, Plan, Rounded, Step, plan, rounded};
 pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
@@ -33,6 +34,7 @@ pub use document::{Document, Encoding, Numbered};
 pub use hover::{Hover, hover};
 pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
+pub use number::canonical_number;
 pub use origin::origin;
 pub use querent_core::StatementClass;
 pub use split::{Piece, piece_at, split};

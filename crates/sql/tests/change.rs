@@ -281,6 +281,16 @@ fn a_result_that_cannot_be_changed_says_why() {
             "select alias, note from codes",
             "add `code`",
         ),
+        (
+            "customers.name",
+            "select distinct name from customers",
+            "can stand for several rows",
+        ),
+        (
+            "customers.name",
+            "select name from customers group by name",
+            "can stand for several rows",
+        ),
     ] {
         for kind in [Postgres, Mysql, Sqlite, Oracle] {
             let origin = origin_of(kind, list, statement);
@@ -434,7 +444,7 @@ fn plan_of(kind: DatabaseKind, rows: &[Row], changes: &[RowChange]) -> Result<Pl
         true,
         |_| true,
     );
-    plan(&index, &origin, changes, |at| rows.get(at)).map_err(|problems| {
+    plan(&index, &origin, changes, true, |at| rows.get(at)).map_err(|problems| {
         let texts: Vec<String> = problems
             .iter()
             .map(|problem| format!("{}: {}", problem.change, problem.message))
@@ -457,7 +467,7 @@ fn each_row_becomes_one_statement_with_only_what_has_changed() {
     let changes = [
         insert(&[(1, Some("Bo"))]),
         update(0, &[(1, Some("Ida")), (2, Some("x")), (3, Some("0.25"))]),
-        update(1, &[(0, Some("7")), (1, None)]),
+        update(1, &[(0, Some("7")), (1, Some("x"))]),
         RowChange::Delete { row: 2 },
         insert(&[]),
     ];
@@ -470,9 +480,9 @@ fn each_row_becomes_one_statement_with_only_what_has_changed() {
         texts(&plan),
         [
             "delete from shop.customers where id = 3",
-            "update shop.customers set name = 'Ida', email = 'x', weight = 0.25 where id = 1 and \
+            "update shop.customers set name = 'Ida', email = 'x', weight = 0.25\nwhere id = 1 and \
              name = 'Ada' and email is null and weight::text = '0.1'",
-            "update shop.customers set id = 7, name = null where id = 2 and \
+            "update shop.customers set id = 7, name = 'x' where id = 2 and \
              name = E'it''s \\\\ ''x'''",
             "insert into shop.customers (name) values ('Bo') returning id",
         ]
@@ -489,9 +499,9 @@ fn each_row_becomes_one_statement_with_only_what_has_changed() {
     assert_eq!(
         texts(&plan)[1..],
         [
-            "update shop.customers set name = 'Ida', email = 'x', weight = 0.25 where id = 1 and \
+            "update shop.customers set name = 'Ida', email = 'x', weight = 0.25\nwhere id = 1 and \
              name = 'Ada' and email is null and cast(weight as char) = '0.1'",
-            "update shop.customers set id = 7, name = null where id = 2 and \
+            "update shop.customers set id = 7, name = 'x' where id = 2 and \
              name = 'it''s \\\\ ''x'''",
             "insert into shop.customers (name) values ('Bo')",
         ]
@@ -500,13 +510,282 @@ fn each_row_becomes_one_statement_with_only_what_has_changed() {
     assert_eq!(
         texts(&plan)[1..],
         [
-            "update SHOP.CUSTOMERS set NAME = 'Ida', EMAIL = 'x', WEIGHT = 0.25 where ID = 1 and \
+            "update SHOP.CUSTOMERS set NAME = 'Ida', EMAIL = 'x', WEIGHT = 0.25\nwhere ID = 1 and \
              NAME = 'Ada' and EMAIL is null",
-            "update SHOP.CUSTOMERS set ID = 7, NAME = null where ID = 2 and \
+            "update SHOP.CUSTOMERS set ID = 7, NAME = 'x' where ID = 2 and \
              NAME = 'it''s \\ ''x'''",
             "insert into SHOP.CUSTOMERS (NAME) values ('Bo')",
         ]
     );
+}
+
+#[test]
+fn the_places_of_the_values_in_a_statement_are_known() {
+    let rows = [row(&[Some("1"), Some("Ä'a"), None, None])];
+    let changes = [
+        update(0, &[(1, Some("ü")), (2, Some("x"))]),
+        insert(&[(1, Some("b"))]),
+    ];
+    let plan = plan_of(Postgres, &rows, &changes).unwrap();
+    let values = |step: usize| -> Vec<(&str, usize, bool)> {
+        let step = &plan.steps[step];
+        step.spans
+            .iter()
+            .map(|span| (&step.text[span.start..span.end], span.column, span.is_new))
+            .collect()
+    };
+    assert_eq!(
+        values(0),
+        [("'ü'", 1, true), ("'x'", 2, true), ("'Ä''a'", 1, false)]
+    );
+    assert_eq!(values(1), [("'b'", 1, true)]);
+}
+
+/// Tables and columns whose names differ only in capitals.
+fn capitals(kind: DatabaseKind, exact_names: Option<bool>) -> Index {
+    let relation = |name: &str, list: &[&str]| Relation {
+        name: name.to_owned(),
+        columns: columns(list),
+        primary_key: Some(key(&["id"])),
+        ..Relation::default()
+    };
+    let schema = |name: &str, relations| Schema {
+        name: name.to_owned(),
+        relations,
+        ..Schema::default()
+    };
+    let catalog = Catalog {
+        exact_names,
+        default_schemas: vec!["shop".to_owned()],
+        schemas: vec![
+            schema("Shop", vec![relation("orders", &["id integer"])]),
+            schema(
+                "shop",
+                vec![
+                    relation("Orders", &["id integer", "note text"]),
+                    relation("orders", &["id integer", "note text"]),
+                    relation("É", &["id integer", "É text", "é text"]),
+                    relation("é", &["id integer", "É text", "é text"]),
+                    relation("Alone", &["id integer"]),
+                ],
+            ),
+        ],
+        ..Catalog::default()
+    };
+    Index::new(Arc::new(catalog), kind).unwrap()
+}
+
+#[test]
+fn a_name_with_other_capitals_is_another_table_where_the_server_says_so() {
+    let table = |index: &Index, list: &str, statement: &str| {
+        let columns = shown(Mysql, list);
+        let table = origin(&columns, statement, index, true, |_| true).table;
+        table.map(|table| table.relation)
+    };
+    let index = capitals(Mysql, Some(true));
+    for name in ["orders", "Orders"] {
+        let list = format!("{name}.id {name}.note");
+        let found = table(&index, &list, &format!("select id, note from {name}"));
+        assert_eq!(found.as_deref(), Some(name));
+        // The other one is another table, and so is an alias.
+        let other = if name == "orders" { "Orders" } else { "orders" };
+        let joined = format!("select a.id, a.note from {name} a join {other} A on true");
+        assert_eq!(table(&index, &list, &joined).as_deref(), Some(name));
+        let hidden =
+            format!("with {name} as (select 1 as id, 2 as note) select id, note from {other}");
+        let list = format!("{other}.id {other}.note");
+        assert_eq!(table(&index, &list, &hidden).as_deref(), Some(other));
+    }
+    assert_eq!(table(&index, "alone.id", "select id from alone"), None);
+    // Where the server doesn't mind, or hasn't said, two that fit are one too many.
+    for exact_names in [Some(false), None] {
+        let index = capitals(Mysql, exact_names);
+        assert_eq!(table(&index, "ORDERS.id", "select id from ORDERS"), None);
+        let found = table(&index, "alone.id", "select id from alone");
+        assert_eq!(found.as_deref(), Some("Alone"));
+    }
+    let index = capitals(Mysql, None);
+    let doubtful = "with ORDERS as (select 1 as id) select id from orders";
+    assert_eq!(table(&index, "orders.id", doubtful), None);
+
+    // SQLite tells apart what isn't in ASCII, and PostgreSQL and Oracle everything in quotes.
+    for kind in [Sqlite, Postgres] {
+        let index = capitals(kind, None);
+        for (name, column) in [("É", "é"), ("é", "É"), ("é", "é")] {
+            let columns = shown(kind, &format!("{name}.id {name}.{column}"));
+            let statement = format!("select id, \"{column}\" from \"{name}\"");
+            let origin = origin(&columns, &statement, &index, true, |_| true);
+            let table = origin.table.as_ref().map(|table| table.relation.as_str());
+            assert_eq!(table, Some(name), "{kind:?} {:?}", origin.problem);
+            let changes = [update(0, &[(1, Some("x"))])];
+            let rows = [row(&[Some("1"), None])];
+            let plan = plan(&index, &origin, &changes, true, |at| rows.get(at)).unwrap();
+            let end = format!(
+                "shop.\"{name}\" set \"{column}\" = 'x' where id = 1 and \"{column}\" is null"
+            );
+            assert!(plan.steps[0].text.ends_with(&end), "{}", plan.steps[0].text);
+        }
+    }
+}
+
+#[test]
+fn sqlite_deletes_no_row_to_make_room_for_another() {
+    let rows = [row(&[Some("1"), Some("Ada"), None, None])];
+    let changes = [
+        update(0, &[(1, Some("x"))]),
+        insert(&[(1, Some("y"))]),
+        insert(&[(0, Some("5")), (1, Some("z"))]),
+    ];
+    let plan = plan_of(Sqlite, &rows, &changes).unwrap();
+    let starts = texts(&plan);
+    assert!(starts[0].starts_with("update or abort shop.customers set "));
+    assert!(
+        starts[1..]
+            .iter()
+            .all(|text| text.starts_with("insert or abort into shop.customers "))
+    );
+}
+
+#[test]
+fn bytes_and_a_text_that_looks_like_them_are_both_looked_for() {
+    let catalog = Catalog {
+        default_schemas: vec!["main".to_owned()],
+        schemas: vec![Schema {
+            name: "main".to_owned(),
+            relations: vec![Relation {
+                name: "b".to_owned(),
+                columns: columns(&["id blob", "note text?"]),
+                primary_key: Some(key(&["id"])),
+                ..Relation::default()
+            }],
+            ..Schema::default()
+        }],
+        ..Catalog::default()
+    };
+    let index = Index::new(Arc::new(catalog), Sqlite).unwrap();
+    let mut columns = shown(Sqlite, "b.id b.note");
+    for column in &mut columns {
+        column.source.as_mut().unwrap().schema = "main".to_owned();
+    }
+    let origin = origin(&columns, "select * from b", &index, true, |_| true);
+    let rows = [row(&[Some("X'0A'"), None])];
+    let delete = [RowChange::Delete { row: 0 }];
+    let plan = plan(&index, &origin, &delete, true, |at| rows.get(at)).unwrap();
+    assert_eq!(texts(&plan), ["delete from main.b where id = x'0A'"]);
+    let before = plan.steps[0].before.as_deref();
+    assert_eq!(before, Some("(id = x'0A' or id = 'X''0A''')"));
+}
+
+#[test]
+fn rows_that_move_up_run_in_the_order_that_works() {
+    let person = |id| row(&[Some(id), Some("x"), None, None]);
+    let rows = [person("1"), person("2"), person("3"), person("4")];
+    let order = |moves: &[(usize, &str)]| {
+        let changes: Vec<RowChange> = moves
+            .iter()
+            .map(|(row, id)| update(*row, &[(0, Some(id))]))
+            .collect();
+        plan_of(Mysql, &rows, &changes).map(|plan| {
+            let rows = plan.steps.iter().filter_map(|step| step.row);
+            rows.collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(order(&[(0, "2"), (1, "3.0"), (2, "9")]).unwrap(), [2, 1, 0]);
+    assert_eq!(order(&[(0, "0"), (1, "1"), (2, "2")]).unwrap(), [0, 1, 2]);
+    assert_eq!(order(&[(0, "7"), (1, "8")]).unwrap(), [0, 1]);
+    // Only those that trade are in the way.
+    let error = order(&[(0, "2"), (1, "1"), (2, "8")]).unwrap_err();
+    assert_eq!(error.lines().count(), 2, "{error}");
+    assert!(error.contains("trade a value"), "{error}");
+}
+
+#[test]
+fn known_mistakes_are_refused_before_the_database_sees_them() {
+    let rows = [row(&[Some("1"), Some("Ada"), None, None])];
+    let long = "a text that is too long";
+    for kind in [Postgres, Mysql, Oracle] {
+        for (column, value, reason) in [
+            (1, None, "can't be null"),
+            (
+                1,
+                Some(long),
+                "it has 23 characters, and there is room for 20",
+            ),
+            (0, Some("abc"), "`abc` is no number"),
+            (3, Some("1,5"), "is no number"),
+        ] {
+            let error = plan_of(kind, &rows, &[update(0, &[(column, value)])]).unwrap_err();
+            assert!(error.contains(reason), "{kind}: {error}");
+        }
+        for (column, value) in [(0, "1e3"), (0, "-7"), (3, "1.5")] {
+            let change = [update(0, &[(column, Some(value))])];
+            if kind == Mysql || value != "1e3" {
+                assert!(plan_of(kind, &rows, &change).is_ok(), "{kind}: {value}");
+            }
+        }
+    }
+    let error = plan_of(Postgres, &rows, &[update(0, &[(0, Some("1.5"))])]).unwrap_err();
+    assert!(error.contains("no whole number"), "{error}");
+    for value in ["NaN", "-infinity", "1_000.5", " 5 "] {
+        assert!(plan_of(Postgres, &rows, &[update(0, &[(3, Some(value))])]).is_ok());
+    }
+    // SQLite takes everything.
+    assert!(plan_of(Sqlite, &rows, &[update(0, &[(1, Some(long))])]).is_ok());
+}
+
+#[test]
+fn rows_can_be_added_without_a_key() {
+    for (kind, end) in [
+        (Postgres, " returning line"),
+        (Sqlite, " returning line"),
+        (Mysql, ""),
+    ] {
+        let index = shop(kind);
+        let origin = origin_of(kind, "log.line", "select * from log");
+        assert!(origin.table.is_none() && origin.problem.is_some());
+        assert_eq!(origin.adds_to.as_ref().unwrap().relation, "log");
+        assert_eq!(origin.columns[0].problem, None);
+        let made = |changes: &[RowChange]| {
+            let rows = [row(&[Some("a")])];
+            plan(&index, &origin, changes, true, |at| rows.get(at)).map(|plan| {
+                let texts = plan.steps.iter().map(|step| step.text.clone());
+                texts.collect::<Vec<_>>()
+            })
+        };
+        let abort = if kind == Sqlite { "or abort " } else { "" };
+        let text = format!("insert {abort}into shop.log (line) values ('x'){end}");
+        assert_eq!(made(&[insert(&[(0, Some("x"))])]).unwrap(), [text]);
+        let error = made(&[insert(&[(0, Some("x"))]), RowChange::Delete { row: 0 }]);
+        assert!(error.unwrap_err()[0].message.contains("no primary key"));
+    }
+    // Only where a row is one of this table.
+    for statement in [
+        "select distinct line from log",
+        "select line from log group by line",
+        "select l.line from log l, orders",
+    ] {
+        let origin = origin_of(Postgres, "log.line", statement);
+        assert_eq!(origin.adds_to, None, "{statement}");
+    }
+}
+
+#[test]
+fn a_connection_that_checks_no_foreign_keys_says_so() {
+    let index = shop(Sqlite);
+    let rows = [row(&[Some("1"), Some("Ada"), None, None])];
+    let columns = shown(Sqlite, ALL);
+    let origin = origin(&columns, "select * from customers", &index, true, |_| true);
+    let notes = |checks_keys| {
+        let changes = [RowChange::Delete { row: 0 }];
+        plan(&index, &origin, &changes, checks_keys, |at| rows.get(at))
+            .unwrap()
+            .notes
+    };
+    assert_eq!(
+        notes(true),
+        ["Rows of `orders` that belong to a deleted row go with it"]
+    );
+    assert!(notes(false).len() == 1 && notes(false)[0].contains("doesn't check foreign keys"));
 }
 
 proptest! {
@@ -528,7 +807,7 @@ proptest! {
             update(0, &[(0, Some(&value)), (2, Some(&value))]),
             insert(&[(0, Some(&value)), (2, Some(&key))]),
         ];
-        let plan = plan(&index, &origin, &changes, |at| rows.get(at)).unwrap();
+        let plan = plan(&index, &origin, &changes, true, |at| rows.get(at)).unwrap();
         for step in &plan.steps {
             let pieces = split(&step.text, Dialect::of(kind));
             let bodies: Vec<&str> = pieces

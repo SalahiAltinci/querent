@@ -16,7 +16,7 @@ use std::{
 
 use querent_core::{
     Cell, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Notice, Row, Session as Database,
-    TransactionState,
+    Theirs, TransactionState,
 };
 use querent_protocol::methods::SaveOutcome;
 use querent_sql::{After, Plan, Step};
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     results::{Collector, StoredResult},
+    same::is_same_value,
     session::{Ended, run},
 };
 
@@ -32,6 +33,7 @@ const AT_ONCE: usize = 50;
 /// More than the statement can find, unless something is wrong.
 const MOST_ROWS: usize = 1_000;
 const MOST_NOTES: usize = 5;
+const LONGEST_THEIRS: usize = 1_000;
 const SAVEPOINT: &str = "savepoint querent_rows";
 /// A table that can't undo changes was changed, by a trigger for example.
 const NOT_UNDONE: &str = "1196";
@@ -69,6 +71,15 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self::Error(error)
     }
+}
+
+/// Where a row is after its statement.
+enum Found {
+    Nowhere,
+    /// This condition finds it.
+    Where(String),
+    /// The statement has returned it, with the columns of the table.
+    Here(Row),
 }
 
 struct Answer {
@@ -220,15 +231,21 @@ impl Saving<'_> {
             };
             return (outcome, Some(failure));
         }
-        self.release().await;
-        (SaveOutcome::Open, None)
+        let Some(error) = self.release().await else {
+            return (SaveOutcome::Open, None);
+        };
+        // The savepoint alone would do no harm, but its transaction can be gone with it.
+        if self.is_usable() && self.database.transaction() == TransactionState::Open {
+            return (SaveOutcome::Open, None);
+        }
+        (self.undo_part().await, Some(error.into()))
     }
 
-    /// The savepoint does no harm, so nothing depends on this.
-    async fn release(&mut self) {
-        if self.order.kind != DatabaseKind::Oracle {
-            let _ = self.insist("release savepoint querent_rows").await;
+    async fn release(&mut self) -> Option<Error> {
+        if self.order.kind == DatabaseKind::Oracle {
+            return None;
         }
+        self.insist("release savepoint querent_rows").await.err()
     }
 
     /// Everything up to the `commit`.
@@ -299,7 +316,7 @@ impl Saving<'_> {
                     change: step.change,
                     column,
                     message: message.to_owned(),
-                    error: None,
+                    ..ChangeProblem::default()
                 };
                 let Some(old) = order.result.rows(*at, 1).first() else {
                     problems.push(problem(None, "the engine doesn't have this row any more"));
@@ -307,7 +324,10 @@ impl Saving<'_> {
                 };
                 let mut same = found.iter().filter(|new| self.is_same_key(old, new));
                 let Some(new) = same.next() else {
-                    problems.push(problem(None, "this row isn't in the table any more"));
+                    problems.push(ChangeProblem {
+                        gone: true,
+                        ..problem(None, "this row isn't in the table any more")
+                    });
                     continue;
                 };
                 if same.next().is_some() {
@@ -329,7 +349,14 @@ impl Saving<'_> {
                         .iter()
                         .map(|column| self.difference(*column, old, &new))
                         .collect();
-                    problems.push(problem(Some(*first), &texts.join(", and ")));
+                    let theirs = changed.iter().map(|column| Theirs {
+                        column: *column,
+                        value: new.get(*column).map_or(Cell::Null, beginning),
+                    });
+                    problems.push(ChangeProblem {
+                        theirs: theirs.collect(),
+                        ..problem(Some(*first), &texts.join(", and "))
+                    });
                 }
                 self.fresh.insert(*at, new);
             }
@@ -373,7 +400,7 @@ impl Saving<'_> {
     }
 
     /// Runs the statements. Returns for each how to find its row afterwards.
-    async fn write(&mut self) -> Result<Vec<Option<String>>, Failure> {
+    async fn write(&mut self) -> Result<Vec<Found>, Failure> {
         let order = self.order;
         let mut after = Vec::new();
         for step in &order.plan.steps {
@@ -383,6 +410,7 @@ impl Saving<'_> {
                     column: None,
                     message,
                     error,
+                    ..ChangeProblem::default()
                 }])
             };
             let answer = match self.ask(&step.text).await {
@@ -428,8 +456,13 @@ impl Saving<'_> {
                 }
             }
             self.notices.extend(answer.notices);
-            after.push(match &step.after {
+            let condition = match &step.after {
                 After::Gone => None,
+                After::ReturnedRow => {
+                    let row = answer.rows.into_iter().next();
+                    after.push(row.map_or(Found::Nowhere, Found::Here));
+                    continue;
+                }
                 After::Where(condition) => Some(condition.clone()),
                 After::Returned => answer.rows.first().and_then(|key| {
                     let key: Vec<Option<&str>> = key.iter().map(Cell::as_str).collect();
@@ -443,22 +476,26 @@ impl Saving<'_> {
                     order.plan.with_key(&key)
                 }
                 After::Unknown => self.database.last_row(),
-            });
+            };
+            after.push(condition.map_or(Found::Nowhere, Found::Where));
         }
         Ok(after)
     }
 
     /// Reads what the database has made of each row.
-    async fn read_again(&mut self, after: Vec<Option<String>>) -> Result<(), Failure> {
+    async fn read_again(&mut self, after: Vec<Found>) -> Result<(), Failure> {
         let order = self.order;
         let plan = &order.plan;
-        for (step, condition) in plan.steps.iter().zip(after) {
+        for (step, place) in plan.steps.iter().zip(after) {
             if step.after == After::Gone {
                 continue;
             }
-            let found = match condition {
-                Some(condition) => self.ask(&plan.reading(&[&condition], false)).await?.rows,
-                None => Vec::new(),
+            let found = match place {
+                Found::Where(condition) => {
+                    self.ask(&plan.reading(&[&condition], false)).await?.rows
+                }
+                Found::Here(row) => vec![row],
+                Found::Nowhere => Vec::new(),
             };
             if let [row] = found.as_slice() {
                 self.note_differences(step, row);
@@ -481,22 +518,30 @@ impl Saving<'_> {
 
     /// A type can round a number, and a trigger can do anything.
     fn note_differences(&mut self, step: &Step, row: &Row) {
-        for (column, given) in &step.given {
-            let place = self.order.plan.own.iter().position(|own| own == column);
+        for given in &step.given {
+            let place = self
+                .order
+                .plan
+                .own
+                .iter()
+                .position(|own| *own == given.column);
             let Some(stored) = place.and_then(|at| row.get(at)) else {
                 continue;
             };
-            let text = stored.as_str().unwrap_or_default();
-            // `1.50` for `1.5`, and `ab   ` for `ab`.
-            let same_number = |text: &str| -> Option<bool> {
-                Some(text.parse::<f64>().ok()? == given.parse::<f64>().ok()?)
-            };
             let is_cut = matches!(stored, Cell::Cut { .. });
-            if is_cut || text.trim_end() == given.trim_end() || same_number(text) == Some(true) {
+            if is_cut
+                || stored
+                    .as_str()
+                    .is_some_and(|text| is_same_value(given, text))
+            {
                 continue;
             }
-            let name = &self.order.result.columns[*column].name;
-            let note = format!("`{name}` is {} and not {}", shown(stored), quoted(given));
+            let name = &self.order.result.columns[given.column].name;
+            let stored = stored
+                .as_str()
+                .map_or("null".to_owned(), |text| beginning_of(text, 80));
+            let typed = beginning_of(&given.text, 80);
+            let note = format!("`{name}` is {stored} now, typed was {typed}");
             if self.notes.len() < MOST_NOTES {
                 self.notes.push(note);
             }
@@ -573,13 +618,28 @@ impl Saving<'_> {
     }
 }
 
+fn beginning(cell: &Cell) -> Cell {
+    match cell {
+        Cell::Null => Cell::Null,
+        Cell::Text(text) => Cell::text(text, LONGEST_THEIRS),
+        Cell::Cut { start, length } => Cell::Cut {
+            start: start.chars().take(LONGEST_THEIRS).collect(),
+            length: *length,
+        },
+    }
+}
+
 fn shown(cell: &Cell) -> String {
     cell.as_str().map_or_else(|| "null".to_owned(), quoted)
 }
 
 /// The beginning of a value, on one line.
 fn quoted(text: &str) -> String {
-    let line: String = text.chars().take(40).collect();
+    beginning_of(text, 40)
+}
+
+fn beginning_of(text: &str, length: usize) -> String {
+    let line: String = text.chars().take(length).collect();
     let dots = if line.len() < text.len() { "…" } else { "" };
     format!("'{}{dots}'", line.replace(['\r', '\n', '\t'], " "))
 }
@@ -587,4 +647,290 @@ fn quoted(text: &str) -> String {
 fn is_not_undone(answer: &Answer) -> bool {
     let mut notices = answer.notices.iter();
     notices.any(|notice| notice.code.as_deref() == Some(NOT_UNDONE))
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use querent_core::{
+        Cancel, Column, ColumnSource, Output, RowChange, Summary, ValueKind,
+        catalog::{self, Catalog, Key, ObjectPath, Relation, Schema},
+    };
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// What it does differently from a database in which everything works.
+    #[derive(Default, Clone)]
+    struct Oddities {
+        affected: Option<u64>,
+        begins_nothing: bool,
+        has_twins: bool,
+        warns_after_rollback: bool,
+        /// The request to cancel comes with this statement.
+        cancelled_with: Option<&'static str>,
+        /// The connection ends with this statement.
+        ends_with: Option<&'static str>,
+    }
+
+    struct Fake {
+        oddities: Oddities,
+        cancel: CancellationToken,
+        state: TransactionState,
+        is_lost: bool,
+        ran: Vec<String>,
+    }
+
+    struct Nothing;
+
+    #[async_trait]
+    impl Cancel for Nothing {
+        async fn cancel(&self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Database for Fake {
+        async fn run(
+            &mut self,
+            sql: &str,
+            _: Limits,
+            output: mpsc::Sender<Output>,
+        ) -> Result<Summary, Error> {
+            self.ran.push(sql.to_owned());
+            let is = |wanted: Option<&str>| wanted.is_some_and(|wanted| sql.starts_with(wanted));
+            if is(self.oddities.cancelled_with) {
+                self.cancel.cancel();
+            }
+            if is(self.oddities.ends_with) {
+                self.is_lost = true;
+                return Err(Error::new(ErrorKind::Lost, "gone"));
+            }
+            let mut affected = None;
+            let row = || vec![Cell::text("1", 10), Cell::text("Ada", 10)];
+            if sql.starts_with("begin") || sql.starts_with("start transaction") {
+                if !self.oddities.begins_nothing {
+                    self.state = TransactionState::Open;
+                }
+            } else if sql == "commit" || sql == "rollback" {
+                self.state = TransactionState::Idle;
+                if self.oddities.warns_after_rollback {
+                    let notice = Notice {
+                        severity: "Warning".to_owned(),
+                        code: Some("1196".to_owned()),
+                        message: "some tables couldn't be rolled back".to_owned(),
+                        detail: None,
+                        hint: None,
+                    };
+                    let _ = output.send(Output::Notice(notice)).await;
+                }
+            } else if sql.contains("sql_mode") {
+                let row = vec![Cell::text("", 10), Cell::text("YES", 10)];
+                let _ = output.send(Output::Rows(vec![row])).await;
+            } else if sql.starts_with("select") {
+                let twins = self.oddities.has_twins && sql.ends_with("for update");
+                let rows = (0..=usize::from(twins)).map(|_| row()).collect();
+                let _ = output.send(Output::Rows(rows)).await;
+            } else if sql.starts_with("update") {
+                affected = Some(self.oddities.affected.unwrap_or(1));
+            }
+            Ok(Summary {
+                affected,
+                truncated: false,
+            })
+        }
+
+        fn canceler(&self) -> Arc<dyn Cancel> {
+            Arc::new(Nothing)
+        }
+
+        fn transaction(&self) -> TransactionState {
+            self.state
+        }
+
+        fn is_lost(&self) -> bool {
+            self.is_lost
+        }
+
+        async fn catalog(&mut self) -> Result<Catalog, Error> {
+            Ok(Catalog::default())
+        }
+
+        async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {
+            Ok(String::new())
+        }
+
+        async fn close(self: Box<Self>) {}
+    }
+
+    /// Changes the name of one row, whose name the database keeps as it was.
+    async fn save_with(
+        kind: DatabaseKind,
+        state: TransactionState,
+        oddities: Oddities,
+    ) -> (Saved, Vec<String>) {
+        let columns = || {
+            [("id", "integer"), ("name", "text")].map(|(name, type_name)| catalog::RelationColumn {
+                name: name.to_owned(),
+                type_name: type_name.to_owned(),
+                nullable: name != "id",
+                ..catalog::RelationColumn::default()
+            })
+        };
+        let catalog = Catalog {
+            default_schemas: vec!["shop".to_owned()],
+            schemas: vec![Schema {
+                name: "shop".to_owned(),
+                relations: vec![Relation {
+                    name: "people".to_owned(),
+                    columns: columns().into(),
+                    primary_key: Some(Key {
+                        columns: vec!["id".to_owned()],
+                        ..Key::default()
+                    }),
+                    ..Relation::default()
+                }],
+                ..Schema::default()
+            }],
+            ..Catalog::default()
+        };
+        let index = querent_sql::Index::new(Arc::new(catalog), kind).unwrap();
+        let shown = columns().map(|column| Column {
+            name: column.name.clone(),
+            type_name: column.type_name,
+            kind: ValueKind::Text,
+            source: Some(ColumnSource {
+                schema: "shop".to_owned(),
+                relation: "people".to_owned(),
+                column: column.name,
+            }),
+        });
+        let statement = "select id, name from people";
+        let origin = querent_sql::origin(&shown, statement, &index, true, |_| true);
+        let mut collector = Collector::default();
+        collector.add(Output::Columns(shown.into()));
+        let row = vec![Cell::text("1", 10), Cell::text("Ada", 10)];
+        collector.add(Output::Rows(vec![row]));
+        let result = collector.into_result(statement, None, 10, None);
+        let changes = [RowChange::Update {
+            row: 0,
+            values: vec![querent_core::NewValue {
+                column: 1,
+                value: Some("Eva".to_owned()),
+            }],
+        }];
+        let plan = querent_sql::plan(&index, &origin, &changes, true, |at| {
+            result.rows(at, 1).first()
+        });
+        let order = Order {
+            plan: plan.unwrap(),
+            kind,
+            result: Arc::new(result),
+        };
+        let cancel = CancellationToken::new();
+        let mut database = Fake {
+            oddities,
+            cancel: cancel.clone(),
+            state,
+            is_lost: false,
+            ran: Vec::new(),
+        };
+        let saved = save(&mut database, &order, &cancel).await;
+        (saved, database.ran)
+    }
+
+    use DatabaseKind::{Mysql, Postgres, Sqlite};
+    use TransactionState::{Idle, Open};
+
+    #[tokio::test]
+    async fn a_statement_has_to_change_exactly_one_row() {
+        for (affected, outcome) in [
+            (1, SaveOutcome::Saved),
+            (0, SaveOutcome::NotSaved),
+            (2, SaveOutcome::NotSaved),
+        ] {
+            for kind in [Postgres, Mysql, Sqlite] {
+                let oddities = Oddities {
+                    affected: Some(affected),
+                    ..Oddities::default()
+                };
+                let (saved, ran) = save_with(kind, Idle, oddities).await;
+                assert_eq!(saved.outcome, outcome, "{kind} {affected}");
+                let end = if affected == 1 { "commit" } else { "rollback" };
+                assert_eq!(ran.last().unwrap(), end);
+                assert_eq!(saved.problems.len(), usize::from(affected != 1));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_rows_with_the_same_key_stay_as_they_are() {
+        let oddities = Oddities {
+            has_twins: true,
+            ..Oddities::default()
+        };
+        let (saved, ran) = save_with(Postgres, Idle, oddities).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved);
+        assert!(saved.problems[0].message.contains("more than one row"));
+        assert!(!ran.iter().any(|sql| sql.starts_with("update")));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_without_a_transaction() {
+        let oddities = Oddities {
+            begins_nothing: true,
+            ..Oddities::default()
+        };
+        let (saved, ran) = save_with(Postgres, Idle, oddities).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved);
+        assert_eq!(ran, ["begin"]);
+    }
+
+    /// Two programs that both read first would wait for each other.
+    #[tokio::test]
+    async fn sqlite_locks_the_file_before_it_compares() {
+        let (saved, ran) = save_with(Sqlite, Idle, Oddities::default()).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved);
+        assert_eq!(ran[0], "begin immediate");
+    }
+
+    #[tokio::test]
+    async fn what_mysql_could_not_undo_is_not_called_undone() {
+        let oddities = Oddities {
+            affected: Some(2),
+            warns_after_rollback: true,
+            ..Oddities::default()
+        };
+        let (saved, _) = save_with(Mysql, Idle, oddities).await;
+        assert_eq!(saved.outcome, SaveOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_request_to_cancel_counts_until_the_commit() {
+        let oddities = |with| Oddities {
+            cancelled_with: Some(with),
+            ..Oddities::default()
+        };
+        for with in ["begin", "update", "select"] {
+            let (saved, ran) = save_with(Postgres, Idle, oddities(with)).await;
+            assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{with}");
+            assert_eq!(ran.last().unwrap(), "rollback");
+        }
+        let (saved, _) = save_with(Postgres, Idle, oddities("commit")).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_leaves_nothing_in_an_open_transaction() {
+        for with in ["savepoint", "update", "select", "release"] {
+            let oddities = Oddities {
+                ends_with: Some(with),
+                ..Oddities::default()
+            };
+            let (saved, _) = save_with(Postgres, Open, oddities).await;
+            let state = (saved.outcome, saved.transaction, saved.usable);
+            assert_eq!(state, (SaveOutcome::NotSaved, Idle, false), "{with}");
+        }
+    }
 }

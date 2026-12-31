@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
     Access, AgentAccess, Cell, ChangeProblem, Column, DatabaseKind, Error, Notice, Origin, Row,
-    RowChange, Secret, StatementClass, TransactionEnd, TransactionState, TransactionStep,
+    RowChange, Secret, Span, StatementClass, TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -49,6 +49,8 @@ methods! {
     Release = "querent/release", ReleaseParams => Empty;
     /// Which table the rows of a result belong to, and what of them can be changed.
     GetOrigin = "querent/origin", OriginParams => Origin;
+    /// The values of a row that the result shows only rounded, for a copy of the row.
+    GetExact = "querent/exact", ExactParams => ExactResult;
     /// The statements that changes of rows mean, for the user to read. Nothing runs.
     Changes = "querent/changes", ChangesParams => ChangesResult;
     /// Runs these statements, all of them or none.
@@ -436,6 +438,31 @@ pub struct OriginParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExactParams {
+    pub result: u64,
+    /// From 0.
+    pub row: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactResult {
+    /// None for most rows. All others are exact as they are.
+    pub values: Vec<ExactValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactValue {
+    /// The number of the column in the result, from 0.
+    pub column: usize,
+    /// `None` when the database doesn't say, because the row has changed since for example.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChangesParams {
     pub result: u64,
     pub changes: Vec<RowChange>,
@@ -461,6 +488,8 @@ pub struct ChangeStatement {
     pub text: String,
     /// The number of the change that it is for, from 0.
     pub change: usize,
+    /// Where the values stand in the text.
+    pub spans: Vec<Span>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -677,7 +706,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "bbea19497f3b241c"),
+            (3, "297121e9fe023280"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

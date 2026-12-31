@@ -21,8 +21,8 @@ pub(crate) struct RelationId(u32, u32);
 pub struct Index {
     catalog: Arc<Catalog>,
     pub(crate) dialect: Dialect,
-    /// By [`Dialect::catalog_key`].
-    schemas: HashMap<String, u32>,
+    /// By [`Dialect::catalog_key`]. Several can have the same, see [`Index::pick`].
+    schemas: HashMap<String, Vec<u32>>,
     relations: HashMap<String, Vec<RelationId>>,
     routines: HashMap<String, Vec<(u32, u32)>>,
     /// Sequences and types, in lower case. PostgreSQL can select from a sequence.
@@ -68,9 +68,8 @@ impl Index {
             catalog: Arc::clone(&catalog),
         };
         for (number, schema) in (0..).zip(&catalog.schemas) {
-            index
-                .schemas
-                .insert(dialect.catalog_key(&schema.name), number);
+            let same = index.schemas.entry(dialect.catalog_key(&schema.name));
+            same.or_default().push(number);
             for (at, relation) in (0..).zip(&schema.relations) {
                 let key = dialect.catalog_key(&relation.name);
                 index.lower.insert(relation.name.to_lowercase());
@@ -94,8 +93,8 @@ impl Index {
             index.others.extend(names.map(|name| name.to_lowercase()));
         }
         for name in &catalog.default_schemas {
-            match index.schemas.get(&dialect.catalog_key(name)) {
-                Some(number) => index.search.push(*number),
+            match index.schema_number(&dialect.catalog_key(name), name) {
+                Some(number) => index.search.push(number),
                 None => index.search_is_known = false,
             }
         }
@@ -115,7 +114,7 @@ impl Index {
     /// For a session that looks for names in another schema than the one that has loaded the
     /// catalog.
     pub fn looking_in(mut self, schema: &str) -> Self {
-        let number = self.schemas.get(&self.dialect.catalog_key(schema)).copied();
+        let number = self.schema_number(&self.dialect.catalog_key(schema), schema);
         self.search_is_known = number.is_some();
         self.search = number.into_iter().collect();
         self
@@ -133,36 +132,61 @@ impl Index {
         &self.schema(id).relations[id.1 as usize]
     }
 
-    /// A relation by the names that the catalog itself uses.
+    /// Whether tables whose names differ only in capitals are two. `None` if nobody knows.
+    pub(crate) fn exact_names(&self) -> Option<bool> {
+        self.dialect.is_exact().or(self.catalog.exact_names)
+    }
+
+    /// Of those whose names have the same key, the one that `text` means. What is written in the
+    /// same way comes first. Otherwise there must be no doubt: a wrong table is worse than none.
+    fn pick<'n, T: Copy>(&self, same: &[T], text: &str, name: impl Fn(T) -> &'n str) -> Option<T> {
+        if let Some(found) = same.iter().find(|one| name(**one) == text) {
+            return Some(*found);
+        }
+        match same {
+            [one] if self.exact_names() != Some(true) => Some(*one),
+            _ => None,
+        }
+    }
+
+    fn schema_number(&self, key: &str, text: &str) -> Option<u32> {
+        let same = self.schemas.get(key)?;
+        self.pick(same, text, |number| {
+            &self.catalog.schemas[number as usize].name
+        })
+    }
+
+    /// A relation by the names that the catalog or the server itself uses.
     pub(crate) fn exact(&self, schema: &str, relation: &str) -> Option<RelationId> {
-        let schema = *self.schemas.get(&self.dialect.catalog_key(schema))?;
-        self.in_schema(schema, &self.dialect.catalog_key(relation))
+        let number = self.schema_number(&self.dialect.catalog_key(schema), schema)?;
+        self.in_schema(number, &self.dialect.catalog_key(relation), relation)
     }
 
-    fn in_schema(&self, schema: u32, key: &str) -> Option<RelationId> {
+    fn in_schema(&self, schema: u32, key: &str, text: &str) -> Option<RelationId> {
         let same = self.relations.get(key)?;
-        same.iter().find(|id| id.0 == schema).copied()
+        let same: Vec<RelationId> = same.iter().filter(|id| id.0 == schema).copied().collect();
+        self.pick(&same, text, |id| &self.relation(id).name)
     }
 
-    pub(crate) fn find_schema(&self, key: &str) -> Option<&Schema> {
-        let number = *self.schemas.get(key)?;
+    pub(crate) fn find_schema(&self, name: &Name) -> Option<&Schema> {
+        let number = self.schema_number(&name.key, &name.text)?;
         self.catalog.schemas.get(number as usize)
     }
 
     /// Whether names in this schema work without its name in front.
     pub(crate) fn is_searched(&self, schema: &Schema) -> bool {
-        self.schemas
-            .get(&self.dialect.catalog_key(&schema.name))
-            .is_some_and(|number| self.search.contains(number))
+        self.schema_number(&self.dialect.catalog_key(&schema.name), &schema.name)
+            .is_some_and(|number| self.search.contains(&number))
     }
 
     /// Whether the name of this relation is enough to find it, and not another one.
     pub(crate) fn is_visible(&self, id: RelationId) -> bool {
-        let key = self.dialect.catalog_key(&self.relation(id).name);
+        let name = &self.relation(id).name;
+        let key = self.dialect.catalog_key(name);
         let first = self
             .search
             .iter()
-            .find_map(|&schema| self.in_schema(schema, &key));
+            .find_map(|&schema| self.in_schema(schema, &key, name));
         first == Some(id)
     }
 
@@ -187,11 +211,11 @@ impl Index {
         match path {
             [name] => self.lookup_name(name),
             [schema, name] => {
-                let Some(&number) = self.schemas.get(&schema.key) else {
+                let Some(number) = self.schema_number(&schema.key, &schema.text) else {
                     // It may exist, but nobody may see it.
                     return Lookup::Unsure;
                 };
-                match self.in_schema(number, &name.key) {
+                match self.in_schema(number, &name.key, &name.text) {
                     Some(id) => Lookup::Found(id),
                     None if self.catalog.schemas[number as usize].system => Lookup::Unsure,
                     None if self.can_be_something_else(name) => Lookup::Unsure,
@@ -206,7 +230,7 @@ impl Index {
         let found = self
             .search
             .iter()
-            .find_map(|&schema| self.in_schema(schema, &name.key));
+            .find_map(|&schema| self.in_schema(schema, &name.key, &name.text));
         if let Some(id) = found {
             return Lookup::Found(id);
         }
@@ -267,7 +291,7 @@ impl Index {
             [schema, package, name] => (Some(schema), member_key(&package.key, &name.key)),
             _ => return Vec::new(),
         };
-        let number = schema.and_then(|schema| self.schemas.get(&schema.key).copied());
+        let number = schema.and_then(|schema| self.schema_number(&schema.key, &schema.text));
         if schema.is_some() && number.is_none() {
             return Vec::new();
         }

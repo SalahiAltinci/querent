@@ -327,7 +327,7 @@ impl Finder<'_> {
         }
         if let [.., schema] = place.path.as_slice() {
             // Only what is in this schema.
-            let schema = index.and_then(|index| index.find_schema(&schema.key));
+            let schema = index.and_then(|index| index.find_schema(schema));
             for (at, relation) in schema
                 .iter()
                 .flat_map(|schema| &schema.relations)
@@ -704,7 +704,7 @@ impl Finder<'_> {
         }
         let Some(index) = self.index else { return };
         self.members(index, schema, name);
-        let Some(schema) = index.find_schema(&name.key).filter(|_| schema.is_none()) else {
+        let Some(schema) = index.find_schema(name).filter(|_| schema.is_none()) else {
             return;
         };
         let alone = |(_, routine): &(usize, &Routine)| routine.package.is_none();

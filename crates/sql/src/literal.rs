@@ -478,23 +478,138 @@ fn shortened(value: &str) -> String {
     }
 }
 
-/// A condition that a column still has its old value. `None` when the database can't compare it
-/// exactly: the engine has read the row before and has locked it, and goes by that.
+/// What is certainly wrong with a value, so that nobody has to wait for the database to refuse it.
+pub(crate) fn mistake(
+    dialect: Dialect,
+    class: Class,
+    type_name: &str,
+    value: &str,
+) -> Option<String> {
+    match class {
+        // SQLite takes any text there, and for Oracle `literal` knows it.
+        Class::Integer | Class::Decimal | Class::Float
+            if matches!(dialect, Dialect::Postgres | Dialect::Mysql) =>
+        {
+            let plain = value.trim().replace('_', "").to_ascii_lowercase();
+            let is_other = ["0x", "0o", "0b"]
+                .iter()
+                .any(|start| plain.starts_with(start));
+            if !is_other && plain.parse::<f64>().is_err() {
+                return Some(format!("`{}` is no number", shortened(value)));
+            }
+            let is_whole = is_other || !plain.contains(['.', 'e', 'n']);
+            (class == Class::Integer && dialect == Dialect::Postgres && !is_whole)
+                .then(|| format!("`{}` is no whole number", shortened(value)))
+        }
+        // `03/02/2024` is in March or in February, as the session has been told.
+        Class::Day if dialect == Dialect::Postgres => {
+            let is_sure =
+                day_and_time(value).is_some() || matches!(value.trim(), "infinity" | "-infinity");
+            (!is_sure).then(|| {
+                "write a date as `2024-01-31`, with a time as `2024-01-31 12:30:00`. Any other way \
+                 can mean another day"
+                    .to_owned()
+            })
+        }
+        Class::Text | Class::National if dialect != Dialect::Sqlite => {
+            // `varchar(20)`, `VARCHAR2(20 BYTE)`. With bytes, it could fit even less.
+            let (_, rest) = type_name.split_once('(')?;
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            let most: usize = digits.parse().ok()?;
+            let length = value.chars().count();
+            (length > most)
+                .then(|| format!("it has {length} characters, and there is room for {most}"))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a setting of the session has a say in what this value means, such as its time zone.
+pub(crate) fn depends_on_session(
+    dialect: Dialect,
+    class: Class,
+    type_name: &str,
+    value: &str,
+) -> bool {
+    // `+01`, `+01:00`, `-0330` or `Z` at the end of a time.
+    let has_zone = || {
+        let time = day_and_time(value).map_or(value, |(_, time)| time);
+        let zone = time.rfind(['+', '-']).map(|at| &time[at + 1..]);
+        time.ends_with(['Z', 'z'])
+            || zone.is_some_and(|zone| {
+                let is_digit = |byte: u8| byte.is_ascii_digit() || byte == b':';
+                !zone.is_empty() && zone.bytes().all(is_digit)
+            })
+    };
+    match (class, dialect) {
+        (Class::Moment, Dialect::Mysql) => !has_zone(),
+        (Class::Day, Dialect::Postgres) => type_name.contains("with time zone") && !has_zone(),
+        (Class::AsText, Dialect::Postgres) => {
+            let name = type_name.trim_end_matches("[]");
+            let name = name.split_once('(').map_or(name, |(name, _)| name);
+            // Dates in lists and ranges, intervals, amounts of money, names that are looked up, and
+            // whatever else an extension brings.
+            ![
+                "bigint",
+                "bit",
+                "bit varying",
+                "boolean",
+                "box",
+                "character",
+                "character varying",
+                "cidr",
+                "circle",
+                "citext",
+                "inet",
+                "int4range",
+                "int8range",
+                "integer",
+                "json",
+                "jsonb",
+                "line",
+                "lseg",
+                "macaddr",
+                "macaddr8",
+                "numeric",
+                "numrange",
+                "path",
+                "point",
+                "polygon",
+                "smallint",
+                "text",
+                "tsvector",
+                "uuid",
+                "xml",
+            ]
+            .contains(&name)
+        }
+        _ => false,
+    }
+}
+
+/// A condition that a column still has its old value, and where in it the value begins. `None` when the
+/// database can't compare it exactly: the engine has read the row before and has locked it, and goes
+/// by that.
 pub(crate) fn still(
     dialect: Dialect,
     class: Class,
     type_name: &str,
     column: &str,
     value: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     let Some(value) = value else {
-        return Some(format!("{column} is null"));
+        let text = format!("{column} is null");
+        let end = text.len();
+        return Some((text, end));
     };
     if value.len() > LONGEST_CONDITION {
         return None;
     }
     let as_text = |expression: String| {
-        (!value.contains('\0')).then(|| format!("{expression} = {}", quoted(value, dialect)))
+        (!value.contains('\0')).then(|| {
+            let begin = expression.len() + " = ".len();
+            (format!("{expression} = {}", quoted(value, dialect)), begin)
+        })
     };
     match (class, dialect) {
         (Class::Float, Dialect::Postgres) => as_text(format!("{column}::text")),
@@ -517,7 +632,8 @@ pub(crate) fn still(
         (Class::Float | Class::Opaque | Class::Large | Class::Fixed | Class::Untyped, _) => None,
         _ => {
             let value = literal(dialect, class, type_name, Some(value)).ok()?;
-            Some(format!("{column} = {value}"))
+            let begin = column.len() + " = ".len();
+            Some((format!("{column} = {value}"), begin))
         }
     }
 }
@@ -537,10 +653,22 @@ pub(crate) fn can_be_key(class: Class) -> bool {
     )
 }
 
+/// Another value that looks the same as this one of a key, as it is written. Only a column of SQLite
+/// without an affinity can hold both: the bytes `x'0a'` and the text `X'0A'`.
+pub(crate) fn twin(dialect: Dialect, class: Class, value: &str) -> Option<String> {
+    let is_untyped = dialect == Dialect::Sqlite && class == Class::Bytes;
+    is_untyped.then(|| quoted(value, dialect))
+}
+
 /// Whether this value of a key certainly means only one row, whatever the settings were with which
 /// it was written.
-pub(crate) fn is_sure_key(dialect: Dialect, class: Class, value: &str) -> bool {
+pub(crate) fn is_sure_key(dialect: Dialect, class: Class, type_name: &str, value: &str) -> bool {
     if value.contains(['\u{fffd}', '\0']) {
+        return false;
+    }
+    // MySQL shows a value that an enum doesn't have as an empty text, which can also be one of its
+    // own.
+    if dialect == Dialect::Mysql && value.is_empty() && type_name.starts_with("enum") {
         return false;
     }
     match (class, dialect) {

@@ -5,7 +5,7 @@ mod common;
 
 use std::{fs, io::Write, process::Command, process::Stdio};
 
-use querent_core::{Cell, NewValue, Origin, Row, RowChange, TransactionState};
+use querent_core::{Cell, NewValue, Origin, Row, RowChange, Theirs, TransactionState, Unset};
 use querent_protocol::{Client, ClientError, ClientKind, RpcError, code, methods::*};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -535,6 +535,11 @@ async fn what_somebody_else_has_changed_is_never_overwritten() {
             (saved.problems[0].change, saved.problems[0].column),
             (0, Some(1))
         );
+        let theirs = Theirs {
+            column: 1,
+            value: Cell::Text("ADA".to_owned()),
+        };
+        assert_eq!(saved.problems[0].theirs, [theirs]);
         assert!(saved.problems[0].message.contains("now 'ADA'"), "{saved:?}");
         assert_eq!(
             other.rows(&select).await.len(),
@@ -581,7 +586,10 @@ async fn what_somebody_else_has_changed_is_never_overwritten() {
         let changes = [update(1, &[(1, Some("x"))]), update(0, &[(1, Some("x"))])];
         let saved = shop.save(result, &changes).await;
         assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
-        assert_eq!(saved.problems[0].change, 1);
+        assert_eq!(
+            (saved.problems[0].change, saved.problems[0].gone),
+            (1, true)
+        );
         assert!(saved.problems[0].message.contains("isn't in the table"));
         assert_eq!(saved.transaction, TransactionState::Idle);
         let names: Vec<String> = other
@@ -756,6 +764,23 @@ async fn a_new_row_shows_what_the_database_has_filled_in() {
             .await;
         assert!(saved.incomplete, "{kind}");
         shop.run(&format!("drop table {table}")).await;
+
+        // Adding needs no key.
+        shop.run(&format!("create table {table} (name varchar(20))"))
+            .await;
+        let result = shop.run(&select).await.result.unwrap();
+        assert!(shop.origin(result).await.table.is_none());
+        let changes = [insert(&[(0, Some("a"))]), insert(&[(0, Some("a"))])];
+        let saved = shop.save(result, &changes).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        // MySQL can't say which rows these were.
+        let is_mysql = matches!(kind, "mysql" | "mariadb");
+        assert_eq!(
+            (saved.incomplete, saved.row_count == 2),
+            (is_mysql, !is_mysql)
+        );
+        assert_eq!(shop.rows(&select).await, [["a"], ["a"]], "{kind}");
+        shop.run(&format!("drop table {table}")).await;
     }
 }
 
@@ -810,6 +835,54 @@ async fn a_statement_that_would_change_something_else_does_not_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
+async fn a_key_that_a_trigger_gives_may_be_left_out() {
+    let home = Home::new().await;
+    let shop = home.open("oracle").await;
+    let (table, trigger) = (shop.table("g"), shop.table("gt"));
+    shop.run(&format!(
+        "create table {table} (id number primary key, name varchar2(20))"
+    ))
+    .await;
+    shop.run(&format!(
+        "create trigger {trigger} before insert on {table} for each row \
+         begin select nvl(max(id), 0) + 41 into :new.id from {table}; end;"
+    ))
+    .await;
+    let result = shop.run(&format!("select * from {table}")).await;
+    let result = result.result.unwrap();
+    assert_eq!(shop.origin(result).await.columns[0].unset, Unset::Default);
+    let saved = shop.save(result, &[insert(&[(1, Some("a"))])]).await;
+    assert_eq!(saved.outcome, SaveOutcome::Saved, "{saved:?}");
+    assert_eq!(texts(&saved.rows), [["41", "a"]]);
+    shop.run(&format!("drop table {table}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn sqlite_says_whether_it_checks_foreign_keys() {
+    let home = Home::new().await;
+    let shop = home.open("sqlite").await;
+    let table = shop.fill().await;
+    let child = shop.table("child");
+    shop.run(&format!(
+        "create table {child} (id integer primary key, parent int references {table} on delete cascade)"
+    ))
+    .await;
+    let result = shop
+        .run(&format!("select * from {table}"))
+        .await
+        .result
+        .unwrap();
+    let delete = [RowChange::Delete { row: 0 }];
+    let notes = shop.changes(result, &delete).await.notes;
+    assert!(notes[0].contains("doesn't check foreign keys"), "{notes:?}");
+    shop.run("pragma foreign_keys = on").await;
+    let notes = shop.changes(result, &delete).await.notes;
+    assert!(notes[0].contains("go with it"), "{notes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
 async fn agents_cannot_change_rows() {
     let home = Home::new().await;
     let stream = UnixStream::connect(home.folder.path().join("s/engine.sock")).await;
@@ -852,12 +925,14 @@ async fn mysql_never_stores_something_else_in_silence() {
         let before = shop.rows(&select).await;
         shop.run("set session sql_mode = ''").await;
         let result = shop.run(&select).await.result.unwrap();
+        let saved = shop
+            .save(result, &[update(0, &[(2, Some("99999999999"))])])
+            .await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}: {saved:?}");
+        assert!(saved.problems[0].message.contains("something else"));
         for value in [(1, "a text that is longer than the column"), (2, "abc")] {
-            let saved = shop
-                .save(result, &[update(0, &[(value.0, Some(value.1))])])
-                .await;
-            assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}: {saved:?}");
-            assert!(saved.problems[0].message.contains("something else"));
+            let changes = [update(0, &[(value.0, Some(value.1))])];
+            assert_eq!(shop.changes(result, &changes).await.problems.len(), 1);
         }
         shop.run("set session sql_mode = 'NO_BACKSLASH_ESCAPES'")
             .await;
@@ -875,7 +950,11 @@ async fn mysql_never_stores_something_else_in_silence() {
         // Rounding is no warning for the server, but the user hears of it.
         let result = saved.result.unwrap();
         let saved = shop.save(result, &[update(0, &[(2, Some("7.6"))])]).await;
-        assert_eq!(saved.notes, ["`points` is '8' and not '7.6'"], "{kind}");
+        assert_eq!(
+            saved.notes,
+            ["`points` is '8' now, typed was '7.6'"],
+            "{kind}"
+        );
         assert_ne!(shop.rows(&select).await, before);
         // A temporary table hides the real one, and a new session would have only that.
         let hidden = home.open(kind).await;
@@ -942,4 +1021,372 @@ async fn a_connection_that_ends_tells_whether_anybody_can_know() {
     }
     shop.run(&format!("drop table {table}")).await;
     shop.run(&format!("drop function {function}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_table_whose_name_differs_only_in_capitals_is_left_alone() {
+    let home = Home::new().await;
+    for kind in ["mysql", "mariadb", "sqlite", "postgres", "oracle"] {
+        let shop = home.open(kind).await;
+        let tail = &home.tail;
+        let names = match kind {
+            // The same table otherwise.
+            "sqlite" => ["\"É\"".to_owned(), "\"é\"".to_owned()],
+            "postgres" | "oracle" => ["O", "o"].map(|name| format!("\"q6b_{name}_{tail}\"")),
+            _ => ["O", "o"].map(|name| format!("`q6b_{name}_{tail}`")),
+        };
+        for table in &names {
+            shop.run(&format!(
+                "create table {table} (id int primary key, name varchar(20))"
+            ))
+            .await;
+            shop.run(&format!("insert into {table} values (1, 'x')"))
+                .await;
+        }
+        for (at, table) in names.iter().enumerate() {
+            let result = shop.run(&format!("select * from {table}")).await.result;
+            let result = result.unwrap();
+            let changes = [
+                update(0, &[(1, Some("y"))]),
+                insert(&[(0, Some("2")), (1, Some("new"))]),
+            ];
+            let saved = shop.save(result, &changes).await;
+            assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+            let saved = shop
+                .save(saved.result.unwrap(), &[RowChange::Delete { row: 0 }])
+                .await;
+            assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+            let rows = async |at: usize| {
+                let sql = format!("select * from {} order by id", names[at]);
+                shop.rows(&sql).await
+            };
+            assert_eq!(rows(at).await, [["2", "new"]], "{kind}");
+            if at == 0 {
+                assert_eq!(rows(1).await, [["1", "x"]], "{kind}");
+            }
+        }
+        for table in &names {
+            shop.run(&format!("drop table {table}")).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn sqlite_deletes_and_changes_no_other_row() {
+    let home = Home::new().await;
+    let shop = home.open("sqlite").await;
+    shop.run("create table a (id integer primary key on conflict replace, email text unique on conflict replace)")
+        .await;
+    shop.run("insert into a values (1, 'a@x'), (2, 'b@x')")
+        .await;
+    let before = shop.rows("select * from a").await;
+    let result = shop.run("select * from a").await.result.unwrap();
+    for change in [
+        update(1, &[(1, Some("a@x"))]),
+        update(0, &[(0, Some("2"))]),
+        insert(&[(1, Some("b@x"))]),
+        insert(&[(0, Some("2")), (1, Some("new"))]),
+    ] {
+        let saved = shop.save(result, &[change]).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{saved:?}");
+        assert_eq!(shop.rows("select * from a").await, before);
+    }
+
+    // Bytes, and a text that looks like them.
+    shop.run("create table b (id blob primary key, name text)")
+        .await;
+    shop.run("insert into b values (x'0a', 'same'), ('X''0A''', 'same')")
+        .await;
+    let read = "select id, name from b order by typeof(id)";
+    let result = shop.run(read).await.result.unwrap();
+    for row in 0..2 {
+        for change in [update(row, &[(1, Some("x"))]), RowChange::Delete { row }] {
+            let saved = shop.save(result, &[change]).await;
+            assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{saved:?}");
+        }
+    }
+    shop.run("delete from b where typeof(id) = 'text'").await;
+    let saved = shop.save(result, &[RowChange::Delete { row: 0 }]).await;
+    assert_eq!(saved.outcome, SaveOutcome::Saved, "{saved:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn digits_that_got_lost_are_told() {
+    let home = Home::new().await;
+    for (kind, type_name, typed, stored) in [
+        (
+            "sqlite",
+            "integer",
+            "9223372036854775809",
+            Some("9.2233720368547758e+18"),
+        ),
+        (
+            "sqlite",
+            "numeric(20,2)",
+            "12345678901234567.89",
+            Some("12345678901234568"),
+        ),
+        ("sqlite", "string", "007", Some("7")),
+        ("sqlite", "text", "007", None),
+        ("sqlite", "numeric(20,2)", "1e500", Some("Inf")),
+        ("sqlite", "numeric(20,2)", "1.50", None),
+        (
+            "postgres",
+            "double precision",
+            "9007199254740993",
+            Some("9.007199254740992e+15"),
+        ),
+        ("postgres", "double precision", "1e3", None),
+        ("postgres", "numeric(9,1)", "1.25", Some("1.3")),
+        (
+            "mysql",
+            "double",
+            "9007199254740993",
+            Some("9.007199254740992e15"),
+        ),
+        (
+            "mysql",
+            "json",
+            "[12345678901234567890123.10]",
+            Some("[1.2345678901234568e22]"),
+        ),
+        ("mysql", "json", "{\"b\":1,\"a\":[2.0]}", None),
+        (
+            "oracle",
+            "number",
+            "12345678901234567890123456789012345678901234567890",
+            Some("12345678901234567890123456789012345678900000000000"),
+        ),
+    ] {
+        let shop = home.open(kind).await;
+        let table = shop.table("d");
+        shop.run(&format!(
+            "create table {table} (id int primary key, v {type_name})"
+        ))
+        .await;
+        let result = shop.run(&format!("select * from {table}")).await.result;
+        let change = insert(&[(0, Some("1")), (1, Some(typed))]);
+        let saved = shop.save(result.unwrap(), &[change]).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        let note = stored.map(|stored| format!("`v` is '{stored}' now, typed was '{typed}'"));
+        let note: Vec<String> = note.into_iter().collect();
+        let notes: Vec<String> = saved
+            .notes
+            .iter()
+            .map(|note| note.replacen("`V`", "`v`", 1))
+            .collect();
+        assert_eq!(notes, note, "{kind} {type_name}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_date_means_the_same_in_every_session() {
+    let home = Home::new().await;
+    for (kind, type_name, set, plain, whole) in [
+        (
+            "postgres",
+            "timestamptz",
+            "set time zone 'Asia/Tokyo'",
+            "2024-02-01 10:00:00",
+            "2024-02-01 10:00:00+00",
+        ),
+        (
+            "mysql",
+            "timestamp",
+            "set time_zone = '+05:00'",
+            "2024-02-01 10:00:00",
+            "2024-02-01 10:00:00+00:00",
+        ),
+    ] {
+        let (shop, other) = (home.open(kind).await, home.open(kind).await);
+        let table = shop.table("z");
+        shop.run(&format!(
+            "create table {table} (id int primary key, at {type_name})"
+        ))
+        .await;
+        let select = format!("select * from {table}");
+        let add = |id, at| [insert(&[(0, Some(id)), (1, Some(at))])];
+        let result = shop.run(&select).await.result.unwrap();
+        let saved = other.save(result, &add("1", plain)).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+        assert!(saved.problems[0].message.contains("time zone"));
+        assert_eq!(
+            other.save(result, &add("1", whole)).await.outcome,
+            SaveOutcome::Saved
+        );
+        // The same session, but it has another zone since.
+        let result = shop.run(&select).await.result.unwrap();
+        shop.run(set).await;
+        let saved = shop.save(result, &add("2", plain)).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+        let result = shop.run(&select).await.result.unwrap();
+        let saved = shop.save(result, &add("2", plain)).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+    let shop = home.open("postgres").await;
+    let table = shop.table("y");
+    shop.run(&format!(
+        "create table {table} (id int primary key, d date)"
+    ))
+    .await;
+    let result = shop.run(&format!("select * from {table}")).await.result;
+    let changes = [insert(&[(0, Some("1")), (1, Some("03/02/2024"))])];
+    let problems = shop.changes(result.unwrap(), &changes).await.problems;
+    assert!(problems[0].message.contains("`2024-01-31`"), "{problems:?}");
+    shop.run(&format!("drop table {table}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn keys_can_move_up_but_not_trade_places() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let shop = home.open(kind).await;
+        let table = shop.fill().await;
+        let select = format!("select * from {table} order by id");
+        let result = shop.run(&select).await.result.unwrap();
+        let moves = ["2", "3", "4"];
+        let up: Vec<RowChange> = (0..3)
+            .map(|row| update(row, &[(0, Some(moves[row]))]))
+            .collect();
+        let saved = shop.save(result, &up).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        let rows = shop.rows(&select).await;
+        let ids: Vec<&str> = rows.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(ids, moves, "{kind}");
+        let result = shop.run(&select).await.result.unwrap();
+        let swap = [update(0, &[(0, Some("3"))]), update(1, &[(0, Some("2"))])];
+        let problems = shop.changes(result, &swap).await.problems;
+        assert_eq!(problems.len(), 2, "{kind}");
+        assert!(problems[0].message.contains("trade a value"));
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_long_value_next_to_a_change_is_no_conflict() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let shop = home.open(kind).await;
+        let table = shop.fill().await;
+        shop.run(&format!(
+            "update {table} set name = 'twelve chars' where id = 1"
+        ))
+        .await;
+        let params = RunParams {
+            max_cell: Some(5),
+            ..RunParams::new(
+                shop.session,
+                format!("select * from {table} order by id").as_str(),
+            )
+        };
+        let read = home.client.request::<Run>(params).unwrap().await.unwrap();
+        assert!(matches!(read.rows[0][1], Cell::Cut { .. }), "{kind}");
+        // The whole row is compared.
+        let change = [RowChange::Delete { row: 0 }];
+        let saved = shop.save(read.result.unwrap(), &change).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_statement_that_changes_the_schema_of_its_session_has_no_certain_table() {
+    let home = Home::new().await;
+    let shop = home.open("oracle").await;
+    let table = shop.fill().await;
+    let function = shop.table("s");
+    shop.run(&format!(
+        "create function {function} return number is begin \
+         execute immediate 'alter session set current_schema = SYSTEM'; return 1; end;"
+    ))
+    .await;
+    let result = shop
+        .run(&format!("select t.*, {function} as x from {table} t"))
+        .await
+        .result
+        .unwrap();
+    let origin = shop.origin(result).await;
+    assert!(origin.table.is_none(), "{origin:?}");
+    let shop = home.open("oracle").await;
+    shop.run(&format!("drop table {table}")).await;
+    shop.run(&format!("drop function {function}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_copy_of_a_row_gets_the_digits_that_the_result_hides() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let shop = home.open(kind).await;
+        let table = shop.table("f");
+        let float = match kind {
+            "postgres" => "real",
+            "oracle" => "binary_float",
+            _ => "float",
+        };
+        shop.run(&format!(
+            "create table {table} (id int primary key, f {float}, g {float})"
+        ))
+        .await;
+        for values in ["1, 3.14159274, 16777217", "2, 0.1, null"] {
+            shop.run(&format!("insert into {table} values ({values})"))
+                .await;
+        }
+        let select = format!("select * from {table} order by id");
+        let read = shop.run(&select).await;
+        let result = read.result.unwrap();
+        let exact = async |row| {
+            let params = ExactParams { result, row };
+            let asked = home.client.request::<GetExact>(params);
+            asked.unwrap().await.unwrap().values
+        };
+        let (mut copies, mut hidden) = (Vec::new(), 0);
+        for (row, id) in [(0, "3"), (1, "4")] {
+            let mut values = texts(&read.rows)[row].clone();
+            id.clone_into(&mut values[0]);
+            for its in exact(row).await {
+                values[its.column] = its.value.unwrap();
+                hidden += 1;
+            }
+            let list = values
+                .iter()
+                .map(|value| Some(value.as_str()).filter(|value| *value != "<null>"));
+            let list: Vec<_> = list.enumerate().collect();
+            copies.push(insert(&list));
+        }
+        let is_mysql = matches!(kind, "mysql" | "mariadb");
+        assert_eq!(hidden, if is_mysql { 3 } else { 0 }, "{kind}");
+        let changed = exact(0).await;
+        let saved = shop.save(result, &copies).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        let same = format!(
+            "select count(*) from {table} a join {table} b on a.id = b.id + 2 and a.f = b.f \
+             and (a.g = b.g or a.g is null and b.g is null)"
+        );
+        assert_eq!(shop.rows(&same).await, [["2"]], "{kind}");
+        if is_mysql {
+            assert!(changed.iter().all(|its| its.value.is_some()));
+            // Somebody else has changed it since.
+            let read = shop.run(&select).await.result.unwrap();
+            shop.run(&format!("update {table} set f = 7 where id = 1"))
+                .await;
+            let params = ExactParams {
+                result: read,
+                row: 0,
+            };
+            let asked = home.client.request::<GetExact>(params);
+            let values = asked.unwrap().await.unwrap().values;
+            assert_eq!((values[0].value.as_deref(), values.len()), (None, 2));
+        }
+        shop.run(&format!("drop table {table}")).await;
+    }
 }

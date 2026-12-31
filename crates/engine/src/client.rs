@@ -15,8 +15,8 @@ use std::{
 
 use futures_util::FutureExt;
 use querent_core::{
-    Access, AgentAccess, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Origin,
-    OriginColumn, Purpose, RowChange,
+    Access, AgentAccess, Cell, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Origin,
+    OriginColumn, Profile, Purpose, RowChange,
     catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
 };
 use querent_protocol::{
@@ -24,14 +24,15 @@ use querent_protocol::{
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
         CellResult, ChangeStatement, Changes, ChangesResult, Close, ConnectionInfo, Connections,
-        ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction, Export, GetCatalog,
-        GetCell, GetOrigin, GetRelation, InitializationOptions, Open, OpenResult, Outline,
-        ProfileVersion, ReadKey, ReadKeyResult, RelationResult, Release, Rows, Run, RunParams,
-        Save, SaveParams, Shutdown, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
-        StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction, ExactResult,
+        ExactValue, Export, GetCatalog, GetCell, GetExact, GetOrigin, GetRelation,
+        InitializationOptions, Open, OpenResult, Outline, ProfileVersion, ReadKey, ReadKeyResult,
+        RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown, SshCommand,
+        SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status, StatusResult,
+        TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
-use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, select_all};
+use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, rounded, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value, json,
@@ -604,6 +605,15 @@ impl Client {
                 let host = self.host()?;
                 work(async move { Ok(changeable(&host, &session, &result).await?.1) })
             }
+            GetExact::NAME => {
+                let params = read::<GetExact>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let host = self.host()?;
+                work(async move {
+                    let values = exact(&host, &session, &result, params.row).await?;
+                    Ok(ExactResult { values })
+                })
+            }
             Changes::NAME => {
                 let params = read::<Changes>(params)?;
                 let (_, session, result) = self.result(params.result)?;
@@ -616,12 +626,15 @@ impl Client {
                     if version != session.version {
                         return Err(outdated(name));
                     }
-                    let planned = plan(&host, &session, &result, params.changes).await?;
+                    let checks_keys = checks_keys(&session, &profile).await;
+                    let planned =
+                        plan(&host, &session, &result, params.changes, checks_keys).await?;
                     let (statements, notes, problems) = match planned {
                         Ok(plan) => {
                             let steps = plan.steps.into_iter().map(|step| ChangeStatement {
                                 text: step.text,
                                 change: step.change,
+                                spans: step.spans,
                             });
                             (steps.collect(), plan.notes, Vec::new())
                         }
@@ -832,7 +845,8 @@ impl Client {
         let room = self.room.clone();
         let cancel = cancel.clone();
         Ok(Box::pin(async move {
-            let planned = plan(&host, &owner, &result, params.changes);
+            // What the notes say doesn't matter any more.
+            let planned = plan(&host, &owner, &result, params.changes, true);
             let plan = match cancel.run_until_cancelled(planned).await {
                 Some(Ok(Ok(plan))) => plan,
                 Some(Err(error)) => return Err(error).into(),
@@ -1319,10 +1333,58 @@ async fn changeable(
     };
     if problem.is_some() {
         origin.table = None;
+        origin.adds_to = None;
         origin.key.clear();
         origin.problem = problem;
     }
     Ok((Some(index), origin))
+}
+
+/// The values of a row that its result shows only rounded, in full.
+async fn exact(
+    host: &Host,
+    session: &Session,
+    result: &Arc<StoredResult>,
+    row: usize,
+) -> Result<Vec<ExactValue>, RpcError> {
+    let (Some(index), origin) = changeable(host, session, result).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(row) = result.rows(row, 1).first() else {
+        return Ok(Vec::new());
+    };
+    let Some(found) = rounded(&index, &origin, row) else {
+        return Ok(Vec::new());
+    };
+    let read = match found.sql {
+        Some(sql) => session.ask(sql).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let values = found.columns.into_iter().enumerate().map(|(at, column)| {
+        let is_same = read.get(2 * at) == row.get(column);
+        let value = read.get(2 * at + 1).filter(|_| is_same);
+        ExactValue {
+            column,
+            value: value.and_then(Cell::as_str).map(str::to_owned),
+        }
+    });
+    Ok(values.collect())
+}
+
+/// Whether the database looks after foreign keys. SQLite does only when the connection or the user
+/// has told it to.
+async fn checks_keys(session: &Session, profile: &Profile) -> bool {
+    if session.rules.kind != DatabaseKind::Sqlite {
+        return true;
+    }
+    match session.ask("pragma foreign_keys".to_owned()).await {
+        Some(row) => row.first().and_then(Cell::as_str) == Some("1"),
+        // The next session will do as the connection says.
+        None => profile
+            .options
+            .get("foreign-keys")
+            .is_some_and(|value| value == "true"),
+    }
 }
 
 async fn plan(
@@ -1330,6 +1392,7 @@ async fn plan(
     session: &Session,
     result: &Arc<StoredResult>,
     changes: Vec<RowChange>,
+    checks_keys: bool,
 ) -> Result<Result<Plan, Vec<ChangeProblem>>, RpcError> {
     if changes.len() > MOST_CHANGES {
         return Err(RpcError::new(
@@ -1350,7 +1413,9 @@ async fn plan(
     };
     let result = Arc::clone(result);
     let planned = tokio::task::spawn_blocking(move || {
-        querent_sql::plan(&index, &origin, &changes, |at| result.rows(at, 1).first())
+        querent_sql::plan(&index, &origin, &changes, checks_keys, |at| {
+            result.rows(at, 1).first()
+        })
     });
     planned.await.map_err(|_| crashed())
 }
@@ -1386,6 +1451,7 @@ fn outline(catalog: &Catalog, wanted: Option<&str>) -> Catalog {
         })
         .collect();
     Catalog {
+        exact_names: catalog.exact_names,
         server: catalog.server.clone(),
         default_schemas: catalog.default_schemas.clone(),
         missing: catalog.missing.clone(),
