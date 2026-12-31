@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use querent_core::{
     Access, Cancel, Error, ErrorKind, Limits, Notice, Session as Database, TransactionState,
 };
@@ -60,12 +60,16 @@ pub struct Session {
 /// With the memory that it takes until the client has read it.
 pub type RunAnswer = (Result<RunResult, RpcError>, Option<Taken>);
 
+/// Whether the client may still do this. Comes last of all, when it is the turn of the statement.
+pub type Check = BoxFuture<'static, Result<(), RpcError>>;
+
 enum Job {
     Run {
         params: RunParams,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
+        check: Check,
         answer: oneshot::Sender<RunAnswer>,
     },
     Close(oneshot::Sender<()>),
@@ -119,6 +123,7 @@ impl Session {
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
+        check: Check,
     ) -> impl Future<Output = RunAnswer> + use<> {
         let (answer, receiver) = oneshot::channel();
         let lost = lost(&self.connection);
@@ -127,6 +132,7 @@ impl Session {
             limits,
             cancel,
             room,
+            check,
             answer,
         });
         async move {
@@ -193,7 +199,7 @@ impl Worker {
         let mut closing = None;
         let mut usable = true;
         while let Some(job) = jobs.recv().await {
-            let (params, limits, cancel, room, answer) = match job {
+            let (params, limits, cancel, room, check, answer) = match job {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
@@ -203,12 +209,18 @@ impl Worker {
                     limits,
                     cancel,
                     room,
+                    check,
                     answer,
-                } => (params, limits, cancel, room, answer),
+                } => (params, limits, cancel, room, check, answer),
             };
-            if cancel.is_cancelled() {
+            let checked = cancel.run_until_cancelled(check).await;
+            let refused = if cancel.is_cancelled() {
                 let error = Error::new(ErrorKind::Cancelled, "cancelled before it started");
-                let error = failure(error, database.transaction(), &[]);
+                Some(failure(error, database.transaction(), &[]))
+            } else {
+                checked.and_then(Result::err)
+            };
+            if let Some(error) = refused {
                 let _ = answer.send((Err(error), None));
                 continue;
             }

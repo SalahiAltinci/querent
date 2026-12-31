@@ -41,6 +41,8 @@ pub struct TestStore {
     pub locked: AtomicBool,
     /// Like a file with a mistake. Fails to load once the key is open.
     pub damaged: Option<&'static str>,
+    /// How long it takes to load one that exists. Only one at a time.
+    pub slow: Option<Mutex<Duration>>,
 }
 
 /// The text of the error for the damaged file.
@@ -54,6 +56,7 @@ impl TestStore {
             changes: Mutex::default(),
             locked: AtomicBool::new(false),
             damaged: None,
+            slow: None,
         }
     }
 
@@ -82,7 +85,12 @@ impl ProfileStore for TestStore {
             _ if self.damaged == Some(name) => Err(StoreError::Locked),
             None => Err(StoreError::NotFound(name.to_owned())),
             Some(_) if self.is_locked() => Err(StoreError::Locked),
-            Some(profile) => Ok(profile.clone()),
+            Some(profile) => {
+                if let Some(slow) = &self.slow {
+                    std::thread::sleep(*slow.lock().unwrap());
+                }
+                Ok(profile.clone())
+            }
         }
     }
 

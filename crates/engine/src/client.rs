@@ -34,6 +34,7 @@ use tokio::{
     sync::{
         Mutex as AsyncMutex,
         mpsc::{self, error::TrySendError},
+        oneshot,
     },
     time::{Instant, timeout},
 };
@@ -41,8 +42,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
 use crate::{
-    Engine,
-    caller::{self, Sign},
+    Engine, Look,
+    caller::Sign,
     catalogs::Change,
     host::{Host, rules},
     internal,
@@ -141,8 +142,9 @@ struct NotReading;
 struct Client {
     engine: Arc<Engine>,
     process: Option<i32>,
-    /// Why it counts as an agent, whatever it says.
-    sign: Option<Sign>,
+    /// Why it counts as an agent, whatever it says. Empty while nobody knows, and then the
+    /// client can't even introduce itself.
+    sign: OnceLock<Option<Sign>>,
     output: mpsc::Sender<Outgoing>,
     room: Room,
     /// Held while an answer is written whose size nobody knows before, so that there is only
@@ -164,17 +166,20 @@ struct Hello {
     claimed: ClientKind,
 }
 
-/// Looks at the program behind a client. Not longer than somebody would wait who starts Neovim.
-async fn recognize(engine: &Engine, process: Option<i32>) -> Option<Sign> {
-    const PATIENCE: Duration = Duration::from_secs(3);
-    if engine.trust_clients {
-        return None;
-    }
-    let look = tokio::task::spawn_blocking(move || caller::sign_of(process));
-    match timeout(PATIENCE, look).await {
-        Ok(Ok(sign)) => sign,
-        Ok(Err(_)) | Err(_) => Some(Sign::Unknown),
-    }
+/// How long a look at the program behind a client may take. Longer than that, and somebody who
+/// starts Neovim would notice.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// `None` when it took too long, so that nobody knows yet.
+async fn recognize(look: Look, process: Option<i32>) -> Option<Option<Sign>> {
+    let (sender, sign) = oneshot::channel();
+    // Not one of tokio's threads for slow work. Decrypting can keep all of them busy, and then
+    // the user would count as an agent.
+    std::thread::Builder::new()
+        .name("look".to_owned())
+        .spawn(move || sender.send(look(process)))
+        .ok()?;
+    timeout(PATIENCE, sign).await.ok()?.ok()
 }
 
 /// Returns when the client has gone and everything it had is cleaned up or about to be.
@@ -182,7 +187,10 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
     engine.clients.fetch_add(1, Ordering::Relaxed);
     let number = engine.next_id();
     // Before anything is read, because a program can become another one while it waits.
-    let sign = recognize(&engine, process).await;
+    let sign = OnceLock::new();
+    if let Some(found) = recognize(engine.look, process).await {
+        let _ = sign.set(found);
+    }
     info!(client = number, process, ?sign, "client connected");
     let (input, mut socket) = stream.into_split();
     let (output, mut queue) = mpsc::channel::<Outgoing>(QUEUE);
@@ -226,6 +234,9 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         };
         match message {
             Ok(Some(frame)) => {
+                if client.sign.get().is_none() {
+                    client.look_again(number).await;
+                }
                 if client.receive(number, &frame).is_break() {
                     break;
                 }
@@ -264,6 +275,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Client {
+    fn sign(&self) -> Option<&Sign> {
+        self.sign.get()?.as_ref()
+    }
+
+    /// The role of a client that claims to be this.
+    fn role(&self, claimed: Option<ClientKind>) -> Result<Role, RpcError> {
+        match self.sign.get() {
+            Some(sign) => Ok(policy::role(claimed, sign.as_ref())),
+            None => Err(internal(
+                "this computer is so busy that the engine can't find out whether an AI agent has \
+                 started this program. Try again",
+            )),
+        }
+    }
+
+    async fn look_again(&self, number: u64) {
+        let look = recognize(self.engine.look, self.process);
+        if let Some(Some(sign)) = self.gone.run_until_cancelled(look).await {
+            info!(client = number, ?sign, "client recognized");
+            let _ = self.sign.set(sign);
+        }
+    }
+
     /// Handles one message. It never waits, because the next message may be the one that
     /// cancels the slow work.
     fn receive(self: &Arc<Self>, number: u64, frame: &[u8]) -> ControlFlow<()> {
@@ -402,7 +436,7 @@ impl Client {
         }
         let role = match self.hello.get() {
             Some(hello) => hello.host.role,
-            None if method == Shutdown::NAME => policy::role(None, self.sign.as_ref()),
+            None if method == Shutdown::NAME => self.role(None)?,
             None => {
                 return Err(RpcError::new(
                     code::INVALID_REQUEST,
@@ -464,20 +498,12 @@ impl Client {
                     params.confirmed,
                 )?;
                 let limits = limits(role, &session.rules, &params);
-                // For the user it has to be in the queue before the next message is read.
+                // It has to be in the queue before the next message is read, so the last check
+                // happens there.
                 let room = self.room.clone();
                 let cancel = cancel.clone();
-                let answer = if role == Role::User {
-                    session.run(params, limits, cancel, room).boxed()
-                } else {
-                    async move {
-                        match client.check_again(role, params.session, &session).await {
-                            Ok(()) => session.run(params, limits, cancel, room).await,
-                            Err(error) => (Err(error), None),
-                        }
-                    }
-                    .boxed()
-                };
+                let check = client.check_again(role, params.session, &session).boxed();
+                let answer = session.run(params, limits, cancel, room, check);
                 Box::pin(async move {
                     let (result, room) = answer.await;
                     let answer = result.and_then(|mut result| {
@@ -600,7 +626,7 @@ impl Client {
                 ),
             ));
         }
-        let role = policy::role(Some(options.client), self.sign.as_ref());
+        let role = self.role(Some(options.client))?;
         let host = Host {
             engine: Arc::clone(&self.engine),
             role,
@@ -645,7 +671,7 @@ impl Client {
             clients: engine.clients.load(Ordering::Relaxed),
             sessions: engine.sessions.load(Ordering::Relaxed),
             locked: engine.with_store(|store| store.is_locked()).await?,
-            agent: match (&self.sign, self.hello.get().map(|hello| hello.claimed)) {
+            agent: match (self.sign(), self.hello.get().map(|hello| hello.claimed)) {
                 (Some(sign), _) => Some(sign.to_string()),
                 (None, Some(ClientKind::Agent)) => Some("it says so itself.".to_owned()),
                 (None, _) => None,
@@ -655,28 +681,40 @@ impl Client {
 
     /// An agent keeps a session only as long as nobody has changed the connection, so that the
     /// user can take away a permission at once.
-    async fn check_again(&self, role: Role, id: u64, session: &Session) -> Result<(), RpcError> {
-        if role == Role::User {
-            return Ok(());
-        }
-        let name = &session.connection;
-        let profile = self.engine.profile(role, name, Need::Rows).await;
-        let checked = profile.and_then(|profile| {
-            if self.engine.catalogs.version(&profile) == session.version {
+    fn check_again(
+        self: &Arc<Self>,
+        role: Role,
+        id: u64,
+        session: &Session,
+    ) -> impl Future<Output = Result<(), RpcError>> + Send + use<> {
+        let client = Arc::clone(self);
+        let (name, version) = (session.connection.clone(), session.version);
+        async move {
+            if role == Role::User {
                 return Ok(());
             }
-            Err(RpcError::new(
-                code::NOT_FOUND,
-                format!("the user has changed `{name}`, so this session has ended. Open a new one"),
-            ))
-        });
-        if checked.is_err() {
-            lock(&self.sessions).remove(&id);
+            let engine = &client.engine;
+            let profile = engine.profile(role, &name, Need::Rows).await;
+            let checked = profile.and_then(|profile| {
+                if engine.catalogs.version(&profile) == version {
+                    return Ok(());
+                }
+                Err(RpcError::new(
+                    code::NOT_FOUND,
+                    format!(
+                        "the user has changed `{name}`, so this session has ended. Open a new one"
+                    ),
+                ))
+            });
+            if checked.is_err() {
+                lock(&client.sessions).remove(&id);
+            }
+            checked
         }
-        checked
     }
 
     async fn connections(&self, role: Role) -> Result<ConnectionsResult, RpcError> {
+        let _place = self.engine.place_to_load(role).await;
         let started = Instant::now();
         let (locked, profiles) = self
             .engine
@@ -775,7 +813,7 @@ impl Client {
 
     fn message(&self, id: Option<RequestId>, reply: Reply) -> Outgoing {
         let believed = self.hello.get().map(|hello| hello.claimed) == Some(ClientKind::Agent);
-        let answer = reply.answer.map_err(|error| match &self.sign {
+        let answer = reply.answer.map_err(|error| match self.sign() {
             // Somebody who says so knows it already.
             Some(sign) if !believed => policy::explain(error, sign),
             _ => error,
@@ -850,7 +888,79 @@ fn no_result(result: u64) -> RpcError {
 
 #[cfg(test)]
 mod tests {
+    use querent_core::{Secret, StoreError};
+    use querent_protocol::{Client as Other, ClientError};
+
     use super::*;
+
+    struct Nothing;
+
+    impl querent_core::ProfileStore for Nothing {
+        fn names(&self) -> Result<Vec<String>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        fn load(&self, name: &str) -> Result<querent_core::Profile, StoreError> {
+            Err(StoreError::NotFound(name.to_owned()))
+        }
+
+        fn is_locked(&self) -> bool {
+            false
+        }
+
+        fn unlock(&self, _: &Secret) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    /// A client of an engine that looks at processes in this way.
+    fn client_of(look: Look) -> UnixStream {
+        let engine = Engine::new(Arc::new(Nothing), Vec::new(), look);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(Arc::new(engine), theirs, Some(1)));
+        ours
+    }
+
+    #[test]
+    fn work_that_blocks_all_threads_makes_nobody_an_agent() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(|| std::thread::sleep(PATIENCE + PATIENCE / 2));
+            assert_eq!(recognize(|_| None, None).await, Some(None));
+        });
+        runtime.shutdown_background();
+    }
+
+    #[tokio::test]
+    async fn an_engine_without_time_to_look_looks_again_at_the_next_request() {
+        static LOOKS: AtomicBool = AtomicBool::new(false);
+        let stream = client_of(|_| {
+            if !LOOKS.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(PATIENCE * 2);
+            }
+            None
+        });
+        let client = Other::initialize(stream, ClientKind::Cli).await.unwrap();
+        let status = client.request::<Status>(Empty {}).unwrap().await.unwrap();
+        assert_eq!(status.agent, None);
+    }
+
+    #[tokio::test]
+    async fn nobody_gets_in_before_the_engine_knows_who_it_is() {
+        let stream = client_of(|_| panic!("on purpose"));
+        let error = Other::initialize(stream, ClientKind::Cli).await.err();
+        let Some(ClientError::Rpc(error)) = error else {
+            panic!("{error:?}");
+        };
+        assert!(error.message.contains("Try again"), "{error}");
+        let stream = client_of(|_| panic!("on purpose"));
+        let stop = Other::raw(stream).request::<Shutdown>(Empty {}).unwrap();
+        assert!(stop.await.is_err());
+    }
 
     #[test]
     fn requests_are_limited_by_number_and_by_size() {

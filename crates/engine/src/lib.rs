@@ -32,6 +32,7 @@ use querent_protocol::{RpcError, START_TIMEOUT, code};
 use tokio::{
     net::{UnixStream, unix::OwnedWriteHalf},
     signal::unix::{SignalKind, signal},
+    sync::{Semaphore, SemaphorePermit},
     task::JoinSet,
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -39,6 +40,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
 use self::{
+    caller::Sign,
     catalogs::Catalogs,
     policy::{Need, Role},
     signins::SignIns,
@@ -57,6 +59,9 @@ const LONGEST_IDLE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 const GOODBYE: Duration = Duration::from_secs(10);
 // A client that starts the next engine waits until this one has ended.
 const _: () = assert!(GOODBYE.as_secs() * 2 <= START_TIMEOUT.as_secs());
+
+/// How many connection files agents read at the same time.
+const LOADS_OF_AGENTS: usize = 4;
 
 pub struct Options {
     /// Holds the socket, the lock file and the log.
@@ -82,13 +87,17 @@ pub enum Outcome {
     AlreadyRunning,
 }
 
+/// Finds out why the program behind a client counts as an agent, if it does.
+type Look = fn(Option<i32>) -> Option<Sign>;
+
 /// What all clients share.
 struct Engine {
     store: Arc<dyn ProfileStore>,
     drivers: Vec<Arc<dyn Driver>>,
     catalogs: Catalogs,
     sign_ins: SignIns,
-    trust_clients: bool,
+    look: Look,
+    loads_of_agents: Semaphore,
     language: Arc<language::Shared>,
     started: Instant,
     clients: AtomicUsize,
@@ -116,21 +125,12 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     let idle_exit = options.idle_exit.min(LONGEST_IDLE);
     let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
-    let engine = Arc::new(Engine {
-        store: options.store,
-        drivers: options.drivers,
-        catalogs: Catalogs::default(),
-        sign_ins: SignIns::default(),
-        trust_clients: options.trust_clients,
-        language: Arc::default(),
-        started: Instant::now(),
-        clients: AtomicUsize::new(0),
-        sessions: AtomicUsize::new(0),
-        next_id: AtomicU64::new(1),
-        workers: TaskTracker::new(),
-        stop: CancellationToken::new(),
-        farewell: Mutex::default(),
-    });
+    let look: Look = if options.trust_clients {
+        |_| None
+    } else {
+        caller::sign_of
+    };
+    let engine = Arc::new(Engine::new(options.store, options.drivers, look));
     info!(pid = std::process::id(), "engine started");
 
     let mut clients = JoinSet::new();
@@ -207,12 +207,44 @@ fn admit(engine: &Arc<Engine>, clients: &mut JoinSet<()>, stream: UnixStream) {
 }
 
 impl Engine {
+    fn new(store: Arc<dyn ProfileStore>, drivers: Vec<Arc<dyn Driver>>, look: Look) -> Self {
+        Self {
+            store,
+            drivers,
+            catalogs: Catalogs::default(),
+            sign_ins: SignIns::default(),
+            look,
+            loads_of_agents: Semaphore::new(LOADS_OF_AGENTS),
+            language: Arc::default(),
+            started: Instant::now(),
+            clients: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            workers: TaskTracker::new(),
+            stop: CancellationToken::new(),
+            farewell: Mutex::default(),
+        }
+    }
+
+    /// Waits until few enough agents read connection files. The caller keeps the place until its
+    /// answer may go out. Otherwise many requests at once would take longer for names that exist,
+    /// because decrypting keeps the computer busy, and tell them from missing ones.
+    async fn place_to_load(&self, role: Role) -> Option<SemaphorePermit<'_>> {
+        match role {
+            Role::User => None,
+            // It is never closed, so this can't fail.
+            Role::Agent => self.loads_of_agents.acquire().await.ok(),
+        }
+    }
+
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Reads a profile for a client that needs it for this.
     async fn profile(&self, role: Role, name: &str, need: Need) -> Result<Profile, RpcError> {
+        let _place = self.place_to_load(role).await;
+        // Not before, because the place could be free after a time that isn't a whole step.
         let started = Instant::now();
         let owned = name.to_owned();
         let (loaded, locked) = self

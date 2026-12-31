@@ -4,7 +4,7 @@
 mod common;
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -306,6 +306,57 @@ async fn the_time_of_an_answer_does_not_tell_whether_a_name_exists() {
     let list = agent.request::<Connections>(Empty {}).unwrap();
     assert_eq!(list.await.unwrap().connections, []);
     assert!(started.elapsed() >= Duration::from_millis(100));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_requests_at_once_do_not_tell_whether_a_name_exists() {
+    let store = TestStore {
+        // As if decrypting kept every processor busy.
+        slow: Some(Mutex::new(Duration::from_millis(15))),
+        ..TestStore::new([("hidden", watched(AgentAccess::None))])
+    };
+    let engine = TestEngine::with(store, Recorder::default(), LONG);
+    let agent = engine.client(ClientKind::Agent).await;
+    let mut times = Vec::new();
+    for name in ["hidden", "missing"] {
+        let started = Instant::now();
+        let requests: Vec<_> = (0..40)
+            .map(|_| {
+                let connection = name.to_owned();
+                agent.request::<Open>(OpenParams { connection }).unwrap()
+            })
+            .collect();
+        for request in requests {
+            assert_eq!(rpc(request.await).code, code::NOT_FOUND);
+        }
+        times.push(started.elapsed());
+    }
+    let [hidden, missing] = times[..] else {
+        unreachable!()
+    };
+    assert!(hidden < missing * 3 / 2, "{hidden:?} and {missing:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_of_an_agent_comes_before_the_end_of_its_session() {
+    let engine = engine_with(watched(AgentAccess::Rows));
+    let agent = engine.client(ClientKind::Agent).await;
+    for _ in 0..20 {
+        let session = open(&agent, "shop").await.unwrap();
+        let first = agent.request::<Run>(RunParams::new(session, "select 1"));
+        let second = agent.request::<Run>(RunParams::new(session, "select 2"));
+        let close = agent.request::<Close>(CloseParams { session });
+        first.unwrap().await.unwrap();
+        second.unwrap().await.unwrap();
+        close.unwrap().await.unwrap();
+    }
+    let events = engine.recorder.events();
+    let runs: Vec<_> = events
+        .iter()
+        .filter(|event| event.starts_with("run "))
+        .collect();
+    assert_eq!(runs.len(), 40);
+    assert!(runs.chunks(2).all(|two| two[0] < two[1]), "{runs:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
