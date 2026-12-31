@@ -193,6 +193,10 @@ async fn stream(target: &Target) -> Result<(Box<dyn Stream>, Option<&'static str
                 resp::head(&mut plain).await
             };
             match timeout(PROBE, asked).await {
+                // A server that refuses everybody says so here, and may close right after.
+                Ok(Ok(Head::Error(message))) if !message.starts_with("NOAUTH") => {
+                    Err(protocol_refused(&message))
+                }
                 Ok(Ok(Head::Status(_) | Head::Error(_))) => {
                     let warning = (!is_local(&target.endpoint.address.0)).then_some(
                         "the server doesn't use TLS on this port, so this connection is not \

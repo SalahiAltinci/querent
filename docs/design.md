@@ -248,7 +248,7 @@ What an agent can still do:
 - A statement is one command on one line, with the quotes and escapes of `redis-cli`. Lines that begin with `#` are comments. A semicolon is part of an argument. The arguments go to the server one by one, so a text can't hide a second command.
 - An answer becomes a table: one column, or two for hashes, sorted sets with scores and other pairs. A `scan` shows what it found and says the next cursor in a notice. Lists inside of lists are written like `["a", [1, null]]`. What isn't plain text is shown in quotes with escapes, as `redis-cli` does.
 - `database` is the number of the database, 0 by default. There are no options.
-- Redis has no way to ask for TLS on a port. So `prefer`, the default, first sends a `ping` in the clear, which tells nothing: an answer of Redis means that this port has no TLS, and the user gets a notice unless the server is on this computer. Otherwise it connects with TLS and accepts any certificate. `require`, `verify-ca` and `verify-full` mean the same as for PostgreSQL, through `querent-tls`.
+- Redis has no way to ask for TLS on a port. So `prefer`, the default, first sends a `ping` in the clear, which tells nothing: an answer of Redis means that this port has no TLS, and the user gets a notice unless the server is on this computer. Otherwise it connects with TLS and accepts any certificate. An error in answer to the `ping`, other than one that asks to sign in, is why there is no connection. So `prefer` protects against nobody in between: whoever answers that `ping` in plain text gets the password, as with `prefer` for the other databases. For any server beyond this computer use `verify-full`. `require`, `verify-ca` and `verify-full` mean the same as for PostgreSQL, through `querent-tls`.
 - `subscribe`, `monitor`, `sync` and the like never end, and `hello`, `auth`, `reset`, `quit` and `client reply` would change the connection behind the driver's back. Nobody can run them.
 - A cancelled or late command that waits for data is woken with `client unblock` from a second connection. Any other one gets 2 seconds to end. Then its connection is dropped, and the error says that the command may still take effect.
 - `multi` shows as an open transaction, and as a failed one after a command that the server didn't take.
@@ -257,7 +257,7 @@ What an agent can still do:
 
 Redis has no read-only transactions, so for agents the rule "the database itself prevents writes" can't be kept by the driver alone. It asks the server with `command info` what it knows about each command and lets only those run that are flagged `readonly` and neither `write`, `admin`, `blocking` nor `pubsub`. Of these it also refuses `pfcount` (writes its cache into the key), `touch`, `sort`, `lcs` (very expensive), scripts, `xread block`, more than 10,000 repeated members from `srandmember` and the like, and `keys` in a database with more than 10,000 keys. A user with `access = "read-only"` may run the `readonly` ones and a few that change no data, such as `ping`, `select` and `multi`.
 
-The login of agents should be one that the server limits too. This is what agents and the catalog need:
+A login that may not ask `command info` could run nothing, so for agents and read-only connections connecting fails, and `connection test` says so. The login of agents should be one that the server limits too. This is what agents and the catalog need:
 
 ```
 ACL SETUSER querent_agent on >a-long-password ~* resetchannels -@all +@read -keys +select +ping +info +command|info +client|no-touch

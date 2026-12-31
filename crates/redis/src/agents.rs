@@ -80,8 +80,6 @@ pub struct Commands {
     known: HashMap<String, Info>,
     /// Commands that have subcommands.
     containers: HashSet<String>,
-    /// Why the server didn't tell.
-    refusal: Option<Error>,
 }
 
 impl Commands {
@@ -95,8 +93,10 @@ impl Commands {
         match answer {
             Ok(answer) => commands.add(answer.as_array().unwrap_or_default()),
             Err(error) if error.kind == ErrorKind::Lost => return Err(error),
+            // Without this nothing could run for this login, so there is no session, and
+            // a test of the connection says why.
             Err(error) => {
-                commands.refusal = Some(error.hint(
+                return Err(error.hint(
                     "Querent asks the server what its commands do. Grant the login this: \
                      ACL SETUSER <name> +command|info",
                 ));
@@ -191,9 +191,6 @@ pub async fn check(
     // As it is typed, `a|b` isn't the subcommand that `command info` takes it for.
     if first.contains(&b'|') {
         return Err(reading(&name));
-    }
-    if let Some(refusal) = &commands.refusal {
-        return Err(refusal.clone());
     }
     let full = if commands.containers.contains(&name) {
         format!("{name}|{second}")

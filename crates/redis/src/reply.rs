@@ -132,35 +132,59 @@ fn nested(value: &Value, into: &mut String) {
             }
             into.push('}');
         }
-        Value::More => into.push('…'),
+        Value::More(_) => into.push('…'),
+    }
+}
+
+/// How many characters of a list or map are not in what [`nested`] shows.
+fn missing(value: &Value) -> usize {
+    match value {
+        Value::Text(string) | Value::Verbatim(string) => string.missing(),
+        Value::Array(items) => items.iter().map(missing).fold(0, usize::saturating_add),
+        Value::Map(entries) => entries
+            .iter()
+            .map(|(key, value)| missing(key).saturating_add(missing(value)))
+            .fold(0, usize::saturating_add),
+        // The `…` and what separates it are shown.
+        Value::More(length) => length.saturating_sub(3),
+        _ => 0,
+    }
+}
+
+/// A cell whose text is only a part of the value, which has `length` characters in all.
+fn cut(shown: &str, limit: usize, length: usize) -> Cell {
+    Cell::Cut {
+        start: shown.chars().take(limit).collect(),
+        length,
     }
 }
 
 fn cell(value: &Value, limit: usize) -> Cell {
     match value {
         Value::Null => Cell::Null,
-        Value::Text(string) | Value::Verbatim(string) => {
-            let Some(shown) = plain(string) else {
-                return Cell::text(&escaped(&string.bytes), limit);
-            };
-            match Cell::text(shown, limit) {
-                Cell::Text(start) if string.is_cut() => Cell::Cut {
-                    start,
-                    length: string.characters,
-                },
-                Cell::Cut { start, .. } => Cell::Cut {
-                    start,
-                    length: string.characters,
-                },
-                whole => whole,
+        Value::Text(string) | Value::Verbatim(string) => match plain(string) {
+            Some(shown) if string.is_cut() => cut(shown, limit, string.characters),
+            Some(shown) => Cell::text(shown, limit),
+            // What isn't text is as long as its bytes, however long the escapes are.
+            None => {
+                let shown = escaped(&string.bytes);
+                if string.is_cut() || shown.len() > limit {
+                    // Without the closing quote: the value goes on.
+                    cut(&shown[..shown.len() - 1], limit, string.size)
+                } else {
+                    Cell::Text(shown)
+                }
             }
-        }
+        },
         Value::Status(status) => Cell::text(status, limit),
         Value::Error(error) => Cell::text(&format!("(error) {error}"), limit),
         other => {
             let mut shown = String::new();
             nested(other, &mut shown);
-            Cell::text(&shown, limit)
+            match missing(other) {
+                0 => Cell::text(&shown, limit),
+                missing => cut(&shown, limit, shown.chars().count().saturating_add(missing)),
+            }
         }
     }
 }
@@ -295,7 +319,7 @@ impl<'a> Table<'a> {
         for at in 0..count {
             if at > 0 && !self.takes_more() {
                 self.truncated = true;
-                return resp::skip(self.reader, count - at).await;
+                return resp::skip(self.reader, count - at).await.map(drop);
             }
             let value = self.next().await?;
             if at == 0 {
@@ -313,7 +337,7 @@ impl<'a> Table<'a> {
         while at < count {
             if !first && !self.takes_more() {
                 self.truncated = true;
-                return resp::skip(self.reader, count - at).await;
+                return resp::skip(self.reader, count - at).await.map(drop);
             }
             let value = self.next().await?;
             at += 1;
@@ -425,11 +449,44 @@ mod tests {
             Value::Text(Text {
                 bytes: bytes.to_vec(),
                 characters: String::from_utf8_lossy(bytes).chars().count(),
+                size: bytes.len(),
             })
         };
         assert_eq!(cell(&string("ä\nb".as_bytes()), 10), Cell::text("ä\nb", 10));
         assert_eq!(cell(&string(b"\x01"), 10), Cell::text(r#""\x01""#, 10));
         let list = Value::Array(vec![string(b"a b"), Value::Integer(1), Value::Null]);
         assert_eq!(cell(&list, 100), Cell::text(r#"["a b", 1, null]"#, 100));
+    }
+
+    /// Reads an answer as a table does, with its budget, and makes a cell of it.
+    async fn read_cell(bytes: &[u8], limit: usize) -> Cell {
+        let mut reader = tokio::io::BufReader::new(bytes);
+        let mut budget = Budget {
+            bytes: limit * 4 + 8,
+            values: limit + 2,
+        };
+        let head = resp::head(&mut reader).await.unwrap();
+        let value = resp::value(&mut reader, head, &mut budget, 0).await;
+        cell(&value.unwrap(), limit)
+    }
+
+    #[tokio::test]
+    async fn a_cut_value_says_how_long_the_whole_one_is() {
+        let length = |cell| match cell {
+            Cell::Cut { length, .. } => length,
+            other => panic!("not cut: {other:?}"),
+        };
+        let mut binary = b"$1000000\r\n".to_vec();
+        binary.resize(binary.len() + 1_000_000, 0);
+        binary.extend_from_slice(b"\r\n");
+        assert_eq!(length(read_cell(&binary, 50).await), 1_000_000);
+        // `["abcdefgh", "abcdefgh", ...]`
+        let items = 1000;
+        let list = format!("*{items}\r\n{}", "$8\r\nabcdefgh\r\n".repeat(items));
+        let whole = items * 12;
+        assert_eq!(length(read_cell(list.as_bytes(), 50).await), whole);
+        // A long string inside of a list.
+        let list = format!("*1\r\n$5000\r\n{}\r\n", "y".repeat(5000));
+        assert_eq!(length(read_cell(list.as_bytes(), 50).await), 5004);
     }
 }

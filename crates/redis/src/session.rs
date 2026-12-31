@@ -80,17 +80,38 @@ impl RedisSession {
         })
     }
 
-    /// Notes what a command has done to the transaction.
-    fn follow(&mut self, name: &str, failed: bool) {
-        match name {
-            "EXEC" | "DISCARD" => self.transaction = TransactionState::Idle,
-            "MULTI" if !failed => self.transaction = TransactionState::Open,
-            "MULTI" | "WATCH" => {}
-            _ if failed && self.transaction == TransactionState::Open => {
-                self.transaction = TransactionState::Failed;
+    /// Notes what a command that the server has answered has done to the transaction.
+    /// `refusal` is the error that it answered with.
+    fn follow(&mut self, name: &str, refusal: Option<&str>) {
+        self.transaction = match (name, refusal) {
+            // Whatever the answer is, the server has discarded the queue.
+            ("EXEC", _) | ("DISCARD", None) => TransactionState::Idle,
+            ("MULTI", None) => TransactionState::Open,
+            // A command that the server can't queue makes `exec` abort. These two run at once,
+            // and their refusal changes nothing.
+            (_, Some(message))
+                if self.transaction == TransactionState::Open
+                    && !message.contains("can not be nested")
+                    && !message.contains("inside MULTI is not allowed") =>
+            {
+                TransactionState::Failed
             }
-            _ => {}
-        }
+            _ => self.transaction,
+        };
+    }
+}
+
+/// The database that the session is in, which `select` may have changed. A server that doesn't
+/// say is taken to be where the session began.
+async fn current_database(connection: &mut Connection, first: u32) -> Result<u32, Error> {
+    match connection.ask(&["CLIENT", "INFO"]).await {
+        Ok(info) => Ok(info
+            .as_str()
+            .and_then(|line| line.split(' ').find_map(|part| part.strip_prefix("db=")))
+            .and_then(|number| number.parse().ok())
+            .unwrap_or(first)),
+        Err(error) if error.kind == ErrorKind::Lost => Err(error),
+        Err(_) => Ok(first),
     }
 }
 
@@ -248,13 +269,15 @@ impl Session for RedisSession {
         };
         let broken = result.as_ref().is_err_and(|e| e.kind == ErrorKind::Lost);
         self.lost = gone || broken;
-        let failed = result.is_err();
-        self.follow(&name, failed);
+        let answered = answered.load(Ordering::Relaxed);
+        // What the driver refused itself never reached the server.
+        if answered {
+            self.follow(&name, result.as_ref().err().map(|e| e.message.as_str()));
+        }
         let why = stop.or_else(|| self.cancel.borrow().then_some(ErrorKind::Cancelled));
         let Some(why) = why else {
             return result;
         };
-        let answered = answered.load(Ordering::Relaxed);
         // Without an answer the command may still be on its way through the server.
         let unknown = gone && !answered && sent.load(Ordering::Relaxed) && !reading;
         match result {
@@ -309,11 +332,11 @@ impl Session for RedisSession {
         let deadline = Some(Instant::now() + CATALOG);
         let cancelled = self.cancel.subscribe();
         self.lost = true;
-        let work = catalog::load(
-            &mut self.connection,
-            self.target.database,
-            self.purpose == Purpose::Agent,
-        );
+        let work = async {
+            let current = current_database(&mut self.connection, self.target.database).await?;
+            let agent = self.purpose == Purpose::Agent;
+            catalog::load(&mut self.connection, current, agent).await
+        };
         tokio::select! {
             biased;
             result = work => {

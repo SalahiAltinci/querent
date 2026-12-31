@@ -7,9 +7,15 @@ use std::time::{Duration, Instant};
 
 use common::{connect, profile, refusal, run, run_with, user, value, with_keys, with_login};
 use querent_core::{
-    Access, Cell, ErrorKind, Limits, Output, Purpose, Secret, Session, TransactionState, ValueKind,
+    Access, Cell, ErrorKind, Limits, Output, Purpose, Secret, Session, TlsMode, TransactionState,
+    ValueKind,
 };
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+    time::sleep,
+};
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
@@ -347,4 +353,87 @@ async fn a_cancel_around_the_end_of_a_command_says_what_happened() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_state_of_multi_is_the_one_that_the_server_has() {
+    use TransactionState::{Failed, Idle, Open};
+    with_keys(async |s, p| {
+        // What is refused, by the server or by the driver, and whether `exec` then runs.
+        for (refused, state) in [
+            ("monitor", Open),
+            ("multi", Open),
+            ("watch x", Open),
+            ("discard foo", Failed),
+            ("multi foo", Failed),
+            ("nosuchcommand", Failed),
+        ] {
+            run(s, &format!("unlink {p}:k")).await;
+            run(s, "multi").await;
+            run(s, &format!("set {p}:k 1")).await;
+            refusal(s, refused).await;
+            assert_eq!(s.transaction(), state, "after {refused}");
+            let executed = run_with(s, "exec", Limits::default()).await;
+            assert_eq!(executed.is_ok(), state == Open, "after {refused}");
+            assert_eq!(s.transaction(), Idle);
+            let left = value(s, &format!("exists {p}:k")).await;
+            assert_eq!(left == "1", state == Open, "after {refused}");
+        }
+        run(s, "multi").await;
+        refusal(s, "exec foo").await;
+        assert_eq!(s.transaction(), Idle);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_catalog_is_of_the_database_that_the_session_is_in() {
+    with_keys(async |_, p| {
+        let mut session = user().await;
+        // Only reads from here on, so another database is left as it is.
+        run(&mut *session, "select 12").await;
+        let catalog = session.catalog().await.unwrap();
+        assert_eq!(catalog.default_schemas, ["db12"], "{p}");
+    })
+    .await;
+}
+
+/// A server that answers whatever it is asked with one line.
+async fn refusing_server(answer: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut asked = [0; 1024];
+                while client.read(&mut asked).await.is_ok_and(|length| length > 0) {
+                    if client.write_all(answer.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn why_the_server_refuses_everybody_is_said_with_and_without_the_probe() {
+    for answer in [
+        "-DENIED Redis is running in protected mode because no password is set.\r\n",
+        "-ERR max number of clients reached\r\n",
+    ] {
+        let port = refusing_server(answer).await;
+        for tls in [TlsMode::Disable, TlsMode::Prefer] {
+            let mut profile = profile();
+            profile.port = Some(port);
+            profile.tls = tls;
+            let error = connect(&profile, Purpose::User).await.err().unwrap();
+            assert_eq!(error.kind, ErrorKind::Unreachable, "{tls:?} {error:?}");
+            let said = answer[1..].trim_end();
+            assert!(error.message.contains(said), "{tls:?} {error:?}");
+        }
+    }
 }

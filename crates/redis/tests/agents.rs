@@ -105,16 +105,13 @@ async fn a_login_that_may_only_read_is_enough_for_an_agent() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
-async fn a_login_that_may_not_ask_about_commands_is_told_what_to_grant() {
-    with_login("~* +@read", async |_, login| {
+async fn a_login_that_can_run_nothing_for_agents_fails_when_it_connects() {
+    with_login("~* +@read +select", async |_, login| {
         let mut limited = profile();
         limited.agent_login = Some(login);
-        // `select` of the database of the profile is needed too.
-        limited.database = None;
-        let mut agent = connect(&limited, Purpose::Agent).await.unwrap();
-        let error = refusal(&mut *agent, "get nothing").await;
+        let error = connect(&limited, Purpose::Agent).await.err().unwrap();
         let hint = error.hint.unwrap_or_default();
-        assert!(hint.contains("+command|info"), "{}: {hint}", error.message);
+        assert!(hint.contains("+command|info"), "{hint}");
     })
     .await;
 }

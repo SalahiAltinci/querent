@@ -36,11 +36,18 @@ pub struct Text {
     pub bytes: Vec<u8>,
     /// The characters in all of it, counted as in UTF-8.
     pub characters: usize,
+    /// The bytes of all of it.
+    pub size: usize,
 }
 
 impl Text {
     pub fn is_cut(&self) -> bool {
-        characters(&self.bytes) < self.characters
+        self.bytes.len() < self.size
+    }
+
+    /// The characters that weren't kept.
+    pub fn missing(&self) -> usize {
+        self.characters.saturating_sub(characters(&self.bytes))
     }
 }
 
@@ -66,15 +73,16 @@ async fn line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<String, Error>
 
 /// The next value. Attributes and messages that the server pushes by itself are skipped.
 pub async fn head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Head, Error> {
-    Ok(pass(reader, 0).await?.unwrap_or(Head::Null))
+    Ok(pass(reader, 0).await?.0.unwrap_or(Head::Null))
 }
 
-/// Reads this many values and forgets them.
-pub async fn skip(reader: &mut (impl AsyncBufRead + Unpin), count: usize) -> Result<(), Error> {
-    if count > 0 {
-        pass(reader, count).await?;
+/// Reads this many values and forgets them. Returns about how many characters they would
+/// have taken in a list: their own, quotes, and what separates them.
+pub async fn skip(reader: &mut (impl AsyncBufRead + Unpin), count: usize) -> Result<usize, Error> {
+    if count == 0 {
+        return Ok(0);
     }
-    Ok(())
+    Ok(pass(reader, count).await?.1)
 }
 
 /// Forgets `left` values, or with `left` of 0 returns the first line of the next one. It counts
@@ -83,8 +91,9 @@ pub async fn skip(reader: &mut (impl AsyncBufRead + Unpin), count: usize) -> Res
 async fn pass(
     reader: &mut (impl AsyncBufRead + Unpin),
     mut left: usize,
-) -> Result<Option<Head>, Error> {
+) -> Result<(Option<Head>, usize), Error> {
     let skipping = left > 0;
+    let mut length = 0_usize;
     loop {
         let head = match first_line(reader).await? {
             Line::Value(head) => head,
@@ -95,19 +104,28 @@ async fn pass(
             }
         };
         if left == 0 {
-            return Ok(Some(head));
+            return Ok((Some(head), 0));
         }
         left -= 1;
-        match head {
-            Head::Text(length) | Head::Verbatim(length) | Head::BlobError(length) => {
-                text(reader, length, 0).await?;
+        let shown = match head {
+            Head::Text(size) | Head::Verbatim(size) | Head::BlobError(size) => {
+                text(reader, size, 0).await?.characters.saturating_add(2)
             }
-            Head::Array(more) => left = left.saturating_add(more),
-            Head::Map(more) => left = left.saturating_add(more.saturating_mul(2)),
-            _ => {}
-        }
+            Head::Array(more) => {
+                left = left.saturating_add(more);
+                2
+            }
+            Head::Map(more) => {
+                left = left.saturating_add(more.saturating_mul(2));
+                2
+            }
+            Head::Status(line) | Head::Error(line) | Head::Number(line) => line.len(),
+            Head::Integer(number) => number.to_string().len(),
+            Head::Null => 4,
+        };
+        length = length.saturating_add(shown).saturating_add(2);
         if skipping && left == 0 {
-            return Ok(None);
+            return Ok((None, length));
         }
     }
 }
@@ -180,6 +198,7 @@ pub async fn text(
     Ok(Text {
         bytes,
         characters: total,
+        size: length,
     })
 }
 
@@ -195,8 +214,8 @@ pub enum Value {
     Verbatim(Text),
     Array(Vec<Value>),
     Map(Vec<(Value, Value)>),
-    /// What didn't fit.
-    More,
+    /// What didn't fit, and about how long it would have been, see [`skip`].
+    More(usize),
 }
 
 impl Value {
@@ -267,6 +286,7 @@ pub fn value<'a, R: AsyncBufRead + Unpin + Send>(
                 // `txt:` in front.
                 text.bytes.drain(..text.bytes.len().min(4));
                 text.characters = text.characters.saturating_sub(4);
+                text.size = text.size.saturating_sub(4);
                 Value::Verbatim(text)
             }
             Head::BlobError(length) => {
@@ -278,8 +298,7 @@ pub fn value<'a, R: AsyncBufRead + Unpin + Send>(
                 let mut items = Vec::new();
                 for at in 0..count {
                     if budget.values == 0 {
-                        skip(reader, count - at).await?;
-                        items.push(Value::More);
+                        items.push(Value::More(skip(reader, count - at).await?));
                         break;
                     }
                     let head = self::head(reader).await?;
@@ -291,8 +310,8 @@ pub fn value<'a, R: AsyncBufRead + Unpin + Send>(
                 let mut items = Vec::new();
                 for at in 0..count {
                     if budget.values == 0 {
-                        skip(reader, (count - at).saturating_mul(2)).await?;
-                        items.push((Value::More, Value::More));
+                        let rest = skip(reader, (count - at).saturating_mul(2)).await?;
+                        items.push((Value::More(rest), Value::More(0)));
                         break;
                     }
                     let head = self::head(reader).await?;
@@ -346,6 +365,7 @@ mod tests {
             Value::Text(Text {
                 bytes: text.into(),
                 characters: text.chars().count(),
+                size: text.len(),
             })
         };
         let bytes =
@@ -385,7 +405,7 @@ mod tests {
         };
         assert!(first.is_cut());
         assert_eq!((first.bytes.len(), first.characters), (3, 3));
-        assert_eq!(items[2], Value::More);
+        assert!(matches!(items[2], Value::More(_)));
         assert_eq!(items.len(), 3);
     }
 
