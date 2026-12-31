@@ -967,3 +967,50 @@ async fn a_commit_that_fails_ends_the_transaction() {
     })
     .await;
 }
+
+/// With urgent bytes (`scripts/test-oracle.sh`), a request to cancel can also arrive between the
+/// commit and the answer to it.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn what_is_cancelled_was_not_saved_and_everything_else_was() {
+    in_schema(async |session, _| {
+        run(session, "create table t (a number)").await;
+        let canceler = session.canceler();
+        for sql in [
+            "insert into t values (1)",
+            "insert into t select 1 from dual connect by level <= 3000",
+            "begin insert into t values (1); end;",
+        ] {
+            run(session, "truncate table t").await;
+            run(session, sql).await;
+            let rows: usize = value(session, "select count(*) from t")
+                .await
+                .parse()
+                .unwrap();
+            run(session, "truncate table t").await;
+            let mut done = 0;
+            for step in 0..300 {
+                let cancel = async {
+                    // Without a timer, which would only wake up once in a millisecond.
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < Duration::from_micros(step * 10) {
+                        tokio::task::yield_now().await;
+                    }
+                    canceler.cancel().await.unwrap();
+                };
+                let limits = Limits::default();
+                let ((result, _), ()) = tokio::join!(run_with(session, sql, limits), cancel);
+                match result {
+                    Ok(_) => done += 1,
+                    Err(error) => assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}"),
+                }
+            }
+            let saved: usize = value(session, "select count(*) from t")
+                .await
+                .parse()
+                .unwrap();
+            assert_eq!(saved, done * rows, "{sql}");
+        }
+    })
+    .await;
+}

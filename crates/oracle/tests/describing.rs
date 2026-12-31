@@ -462,8 +462,14 @@ async fn comparable(session: &mut dyn Session, name: &str) -> String {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn definitions_create_the_same_objects_again() {
     with_objects(async |session, first| {
+        // The server takes seconds for each kind, so the others only run in
+        // `scripts/test-oracle.sh`.
+        let all = std::env::var_os("QUERENT_STRESS").is_some();
+        let wanted = |path: &ObjectPath| {
+            all || ["MOOD", "COUNTER", "CUSTOMERS"].contains(&path.name.as_str())
+        };
         let mut original = Vec::new();
-        for path in objects(first) {
+        for path in objects(first).into_iter().filter(wanted) {
             let definition = session.definition(&path).await.unwrap();
             assert!(!definition.contains("Put together"), "{definition}");
             for word in ["PCTFREE", "TABLESPACE", "STORAGE", "INITRANS"] {
@@ -483,12 +489,9 @@ async fn definitions_create_the_same_objects_again() {
             }
             // What the server prints about both must be the same, and that includes much that
             // the catalog has no place for. The server takes seconds for each.
-            let slow = |path: &&(ObjectPath, &String)| {
-                ["CUSTOMERS", "ORDERS", "PARTS", "SUMMARY"].contains(&path.0.name.as_str())
-            };
-            let pairs: Vec<_> = objects(&second).into_iter().zip(&original).collect();
-            for (path, original) in pairs.iter().filter(slow) {
-                let copy = other.definition(path).await.unwrap();
+            let copies = objects(&second).into_iter().filter(wanted);
+            for (path, original) in copies.zip(&original) {
+                let copy = other.definition(&path).await.unwrap();
                 // The server adds a space before the condition of a trigger each time.
                 assert_eq!(
                     words(&copy.replace(&second, first)),
@@ -496,10 +499,12 @@ async fn definitions_create_the_same_objects_again() {
                     "{original}"
                 );
             }
-            assert_eq!(
-                comparable(&mut *other, &second).await,
-                comparable(session, first).await
-            );
+            if all {
+                assert_eq!(
+                    comparable(&mut *other, &second).await,
+                    comparable(session, first).await
+                );
+            }
             other.close().await;
         })
         .await;
@@ -646,7 +651,7 @@ async fn describing_leaves_an_open_transaction_as_it_was() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn many_tables_need_no_more_time_for_each() {
     in_schema(async |session, schema| {
-        // Making so many takes minutes: `scripts/vm.sh run 'QUERENT_STRESS=1 cargo test ...'`
+        // Making so many takes minutes, see `scripts/test-oracle.sh`.
         let stress = std::env::var_os("QUERENT_STRESS").is_some();
         let count = if stress { 5_000 } else { 300 };
         let sql = "begin for i in 1..COUNT loop execute immediate 'create table t' || i || ' (id \

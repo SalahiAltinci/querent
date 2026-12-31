@@ -646,3 +646,30 @@ impl Drop for OracleSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+
+    use super::*;
+    use crate::wire::{Framing, Wire};
+
+    #[tokio::test(start_paused = true)]
+    async fn the_driver_gives_up_on_a_statement_that_ignores_requests_to_cancel() {
+        let (near, _far) = tokio::io::duplex(64 * 1024);
+        let framing = Framing {
+            wide: true,
+            largest: 8192,
+        };
+        let wire = Wire::new(Box::new(near), BytesMut::new(), framing);
+        let canceler = wire.canceler();
+        canceler.begin();
+        let limit = Duration::from_secs(10);
+        let started = tokio::time::Instant::now();
+        let given_up = in_time(std::future::pending(), Some(limit), &canceler).await;
+        assert_eq!(given_up, None);
+        assert!(wire.is_cancel_wanted());
+        let waited = started.elapsed();
+        assert!(waited >= limit + CANCEL_PATIENCE && waited < limit + CANCEL_PATIENCE * 2);
+    }
+}

@@ -1,8 +1,7 @@
 //! Whatever a server sends, a session ends with an error and the engine goes on. A long result
 //! doesn't fill the memory, and a statement that only waits can be cancelled. Runs only in a
 //! virtual machine, because a missing limit would use up the memory:
-//! `scripts/vm.sh run 'QUERENT_STRESS=1 cargo test -p querent-oracle --test anything'`. It needs a
-//! test database in there, and `ulimit -v` shows a limit that is missing.
+//! `scripts/vm.sh run 'scripts/test-oracle.sh'`
 #![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
 
 mod common;
@@ -226,7 +225,7 @@ async fn stress_a_million_rows_do_not_fill_the_memory() {
     }
 }
 
-/// Needs a server that listens for urgent data, `QUERENT_TEST_URGENT=1` says that this one does.
+/// Needs a server that listens for urgent bytes, `QUERENT_TEST_URGENT=1` says that this one does.
 /// The usual one for tests has `DISABLE_OOB=ON` in its `sqlnet.ora`.
 #[tokio::test]
 async fn stress_a_statement_that_only_waits_ends_too() {
