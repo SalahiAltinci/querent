@@ -576,8 +576,12 @@ impl Piece {
 fn line(text: &str, start: usize) -> Piece {
     let rest = &text[start..];
     let length = rest.find('\n').map_or(rest.len(), |at| at + 1);
-    let content = rest[..length].trim();
+    let mut content = rest[..length].trim();
     let from = start + (rest.len() - rest.trim_start().len()).min(length);
+    // A comment.
+    if content.starts_with('#') {
+        content = "";
+    }
     Piece {
         start,
         end: start + length,

@@ -27,6 +27,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
 | `crates/sqlite` | `querent-sqlite` | SQLite driver. |
+| `crates/redis` | `querent-redis` | Redis driver. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
@@ -236,6 +237,34 @@ What an agent can still do:
 - Keep the file busy with a long read until the time limit, which makes writers wait in the rollback journal mode.
 - Use memory up to the limit and a processor until its statement ends. The limit is shared, so the user's statements can fail for lack of memory meanwhile. A single step that takes very long, such as a huge function, ends only when it is done.
 - A new virtual table that another program creates while an agent is connected may be refused until the next connection, if its module prepares writes.
+
+### Redis
+
+- The driver speaks the protocol itself (version 3, or 2 with servers before 6). So it keeps only the beginning of a long string and handles one element of a long list at a time, whatever the size of an answer.
+- A statement is one command on one line, with the quotes and escapes of `redis-cli`. Lines that begin with `#` are comments. A semicolon is part of an argument. The arguments go to the server one by one, so a text can't hide a second command.
+- An answer becomes a table: one column, or two for hashes, sorted sets with scores and other pairs. A `scan` shows what it found and says the next cursor in a notice. Lists inside of lists are written like `["a", [1, null]]`. What isn't plain text is shown in quotes with escapes, as `redis-cli` does.
+- `database` is the number of the database, 0 by default. There are no options.
+- Redis has no way to ask for TLS on a port. So `prefer`, the default, first sends a `ping` in the clear, which tells nothing: an answer of Redis means that this port has no TLS, and the user gets a notice unless the server is on this computer. Otherwise it connects with TLS and accepts any certificate. `require`, `verify-ca` and `verify-full` are as for PostgreSQL, but the finer points of its certificate checks aren't copied.
+- `subscribe`, `monitor`, `sync` and the like never end, and `hello`, `auth`, `reset`, `quit` and `client reply` would change the connection behind the driver's back. Nobody can run them.
+- A cancelled or late command that waits for data is woken with `client unblock` from a second connection. Any other one gets 2 seconds to end. Then its connection is dropped, and the error says that the command may still take effect.
+- `multi` shows as an open transaction, and as a failed one after a command that the server didn't take.
+- The catalog can't list all keys. For each database it shows groups of keys by what stands before the first colon, from at most 10,000 keys that `scan` gives, with estimated numbers and marked as a sample. `keys *` is never used. Agents see the groups of the database of the connection only, because they can't `select` another. The beginnings of key names are what `agents = "schema"` shows, which can name customers.
+- `querent-sql` doesn't ask a server. It tells what a command does from a table of its own, and counts everything it doesn't know as a write. This decides about confirmations on production databases and about limits, not about what agents may run.
+
+Redis has no read-only transactions, so for agents the rule "the database itself prevents writes" can't be kept by the driver alone. It asks the server with `command info` what it knows about each command and lets only those run that are flagged `readonly` and neither `write`, `admin`, `blocking` nor `pubsub`. Of these it also refuses `pfcount` (writes its cache into the key), `touch`, `sort`, `lcs` (very expensive), scripts, `xread block`, more than 10,000 repeated members from `srandmember` and the like, and `keys` in a database with more than 10,000 keys. A user with `access = "read-only"` may run the `readonly` ones and a few that change no data, such as `ping`, `select` and `multi`.
+
+The login of agents should be one that the server limits too. This is what agents and the catalog need:
+
+```
+ACL SETUSER querent_agent on >a-long-password ~* resetchannels -@all +@read -keys +select +ping +info +command|info +client|no-touch
+```
+
+What an agent can still do:
+
+- Make the server work: `smembers`, `zunion` or `scan` with a large count on huge values, until the command ends by itself. A time limit drops the connection, not the work.
+- Change what is counted for eviction, where `client no-touch` doesn't exist, and remove keys that have expired, by reading them.
+- Run the `readonly` commands of modules, which are trusted as the server flags them.
+- With a login that may write: nothing more through Querent, but the login is only as safe as these rules.
 
 ## Catalog
 

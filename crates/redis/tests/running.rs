@@ -1,0 +1,261 @@
+//! The rules for every driver, and how answers become tables.
+#![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{connect, profile, refusal, run, run_with, user, value, with_keys};
+use querent_core::{
+    Access, Cell, ErrorKind, Limits, Purpose, Secret, Session, TransactionState, ValueKind,
+};
+use tokio::{sync::mpsc, time::sleep};
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn every_shape_of_answer_becomes_a_table() {
+    with_keys(async |s, p| {
+        run(s, &format!("set {p}:s \"a b\\n\\x00\"")).await;
+        let found = run(s, &format!("get {p}:s")).await;
+        assert_eq!(found.texts(), [["\"a b\\n\\x00\""]]);
+        assert_eq!(run(s, &format!("get {p}:none")).await.rows, [[Cell::Null]]);
+        run(s, &format!("rpush {p}:l a b c")).await;
+        let list = run(s, &format!("lrange {p}:l 0 -1")).await;
+        assert_eq!(list.texts(), [["a"], ["b"], ["c"]]);
+        assert_eq!(list.names(), ["value"]);
+        let count = run(s, &format!("llen {p}:l")).await;
+        assert_eq!(count.texts(), [["3"]]);
+        assert_eq!(count.columns[0].kind, ValueKind::Number);
+        run(s, &format!("hset {p}:h a 1 b 2")).await;
+        let hash = run(s, &format!("hgetall {p}:h")).await;
+        assert_eq!(hash.names(), ["field", "value"]);
+        assert_eq!(hash.texts(), [["a", "1"], ["b", "2"]]);
+        run(s, &format!("zadd {p}:z 1.5 x 2 y")).await;
+        for command in [
+            format!("zrange {p}:z 0 -1 withscores"),
+            format!("zrangebyscore {p}:z -inf +inf WITHSCORES"),
+        ] {
+            let set = run(s, &command).await;
+            assert_eq!(set.names(), ["member", "score"], "{command}");
+            assert_eq!(set.texts(), [["x", "1.5"], ["y", "2"]], "{command}");
+        }
+        let popped = run(s, &format!("zpopmin {p}:z")).await;
+        assert_eq!(popped.texts(), [["x", "1.5"]]);
+        let empty = run(s, &format!("lrange {p}:none 0 -1")).await;
+        assert!(empty.rows.is_empty() && empty.names() == ["value"]);
+        run(s, &format!("sadd {p}:set m")).await;
+        let scanned = run(s, &format!("sscan {p}:set 0")).await;
+        assert_eq!(scanned.texts(), [["m"]]);
+        assert_eq!(scanned.notices[0].message, "the scan is complete");
+        let fields = run(s, &format!("hscan {p}:h 0")).await;
+        assert_eq!(fields.texts(), [["a", "1"], ["b", "2"]]);
+        run(s, &format!("xadd {p}:x 1-1 f v")).await;
+        let stream = run(s, &format!("xrange {p}:x - +")).await;
+        assert_eq!(stream.texts(), [[r#"["1-1", ["f", "v"]]"#]]);
+        let info = run(s, "info server").await;
+        let version = |r: &Vec<&str>| r[0].starts_with("redis_version:");
+        assert!(info.texts().iter().any(version));
+        assert_eq!(value(s, "ping").await, "PONG");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn errors_and_texts_that_are_not_one_command() {
+    with_keys(async |s, p| {
+        run(s, &format!("set {p}:s x")).await;
+        let error = refusal(s, &format!("lpush {p}:s y")).await;
+        assert_eq!(error.kind, ErrorKind::Statement);
+        assert_eq!(error.code.as_deref(), Some("WRONGTYPE"));
+        let error = refusal(s, "nosuchcommand").await;
+        assert_eq!(error.kind, ErrorKind::Statement);
+        let error = refusal(s, &format!("get {p}:s\ndel {p}:s")).await;
+        assert_eq!(error.kind, ErrorKind::SeveralStatements);
+        assert_eq!(value(s, &format!("# read it\nget {p}:s\n")).await, "x");
+        for never in ["subscribe a", "hello 2", "reset", "client reply off"] {
+            let error = refusal(s, never).await;
+            assert_eq!(error.kind, ErrorKind::Unsupported, "{never}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn multi_keeps_the_state_of_the_transaction() {
+    with_keys(async |s, p| {
+        run(s, "multi").await;
+        assert_eq!(s.transaction(), TransactionState::Open);
+        assert_eq!(value(s, &format!("set {p}:a 1")).await, "QUEUED");
+        assert_eq!(value(s, &format!("hgetall {p}:h")).await, "QUEUED");
+        let done = run(s, "exec").await;
+        assert_eq!(done.texts(), [["OK"], ["{}"]]);
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        run(s, "multi").await;
+        refusal(s, "set only-one-argument").await;
+        assert_eq!(s.transaction(), TransactionState::Failed);
+        let error = refusal(s, "exec").await;
+        assert_eq!(error.code.as_deref(), Some("EXECABORT"));
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        run(s, "multi").await;
+        run(s, "discard").await;
+        assert_eq!(s.transaction(), TransactionState::Idle);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_long_answer_is_read_without_keeping_it() {
+    with_keys(async |s, p| {
+        let values: Vec<String> = (0..1000).map(|n| n.to_string()).collect();
+        let push = format!("rpush {p}:big {}", values.join(" "));
+        for _ in 0..100 {
+            run(s, &push).await;
+        }
+        let limits = Limits {
+            rows: 10,
+            may_write: false,
+            ..Limits::default()
+        };
+        let start = Instant::now();
+        let found = run_with(s, &format!("lrange {p}:big 0 -1"), limits).await;
+        let found = found.unwrap();
+        assert_eq!(found.rows.len(), 10);
+        assert!(found.summary.truncated);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(value(s, "ping").await, "PONG");
+        // A long value is cut, and its length is told.
+        run(s, &format!("setrange {p}:long 1000000 x")).await;
+        run(s, &format!("set {p}:text {}", "ä".repeat(100))).await;
+        let limits = Limits {
+            cell: 5,
+            ..Limits::default()
+        };
+        let found = run_with(s, &format!("get {p}:text"), limits).await;
+        assert_eq!(
+            found.unwrap().rows[0][0],
+            Cell::Cut {
+                start: "äääää".to_owned(),
+                length: 100
+            }
+        );
+        let found = run_with(s, &format!("get {p}:long"), limits).await;
+        let cell = &found.unwrap().rows[0][0];
+        assert!(
+            matches!(cell, Cell::Cut { start, .. } if start.len() == 5),
+            "{cell:?}"
+        );
+    })
+    .await;
+}
+
+async fn cancel_after(session: &mut dyn Session, statement: &str, after: Duration) -> ErrorKind {
+    let canceler = session.canceler();
+    let stop = tokio::spawn(async move {
+        sleep(after).await;
+        loop {
+            canceler.cancel().await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let error = refusal(session, statement).await;
+    stop.abort();
+    error.kind
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_cancelled_command_leaves_the_session_usable() {
+    with_keys(async |s, p| {
+        for after in [Duration::ZERO, Duration::from_millis(200)] {
+            let start = Instant::now();
+            let kind = cancel_after(s, &format!("blpop {p}:wait 30"), after).await;
+            assert_eq!(kind, ErrorKind::Cancelled);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(!s.is_lost());
+            assert_eq!(value(s, "ping").await, "PONG");
+        }
+        let limits = Limits {
+            time: Some(Duration::from_millis(300)),
+            ..Limits::default()
+        };
+        let waiting = run_with(s, &format!("blpop {p}:wait 30"), limits).await;
+        assert_eq!(waiting.unwrap_err().kind, ErrorKind::Timeout);
+        assert_eq!(value(s, "ping").await, "PONG");
+        // While rows stream, and when nothing runs.
+        let values: Vec<String> = (0..1000).map(|n| n.to_string()).collect();
+        let push = format!("rpush {p}:l {}", values.join(" "));
+        for _ in 0..50 {
+            run(s, &push).await;
+        }
+        let limits = Limits {
+            rows: usize::MAX,
+            ..Limits::default()
+        };
+        let (sender, mut receiver) = mpsc::channel(1);
+        let canceler = s.canceler();
+        let reading = tokio::spawn(async move {
+            while receiver.recv().await.is_some() {
+                canceler.cancel().await.unwrap();
+            }
+        });
+        let result = s.run(&format!("lrange {p}:l 0 -1"), limits, sender).await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        reading.await.unwrap();
+        s.canceler().cancel().await.unwrap();
+        assert_eq!(value(s, "ping").await, "PONG");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn failed_connections_say_what_failed() {
+    let mut wrong = profile();
+    wrong.password = Some(Secret::new("wrong-password".to_owned()));
+    let error = connect(&wrong, Purpose::User).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Authentication);
+    assert!(!format!("{error:?}").contains("wrong-password"));
+    let mut wrong = profile();
+    wrong.password = None;
+    wrong.user = None;
+    let error = connect(&wrong, Purpose::User).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Authentication);
+    let mut wrong = profile();
+    wrong.port = Some(1);
+    let error = connect(&wrong, Purpose::User).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Unreachable);
+    let mut wrong = profile();
+    wrong.database = Some("5000".to_owned());
+    let error = connect(&wrong, Purpose::User).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::NoDatabase);
+    wrong.database = Some("shop".to_owned());
+    let error = connect(&wrong, Purpose::User).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Profile);
+    assert_eq!(user().await.transaction(), TransactionState::Idle);
+}
+
+/// Only commands that would harm nobody if they ran after all.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_read_only_connection_of_the_user_writes_nothing() {
+    with_keys(async |s, p| {
+        run(s, &format!("set {p}:a 1")).await;
+        let mut read_only = profile();
+        read_only.access = Access::ReadOnly;
+        let mut reader = connect(&read_only, Purpose::User).await.unwrap();
+        assert_eq!(value(&mut *reader, &format!("get {p}:a")).await, "1");
+        run(&mut *reader, "info server").await;
+        run(&mut *reader, "select 11").await;
+        run(&mut *reader, "multi").await;
+        run(&mut *reader, "discard").await;
+        for write in [format!("set {p}:a 2"), format!("del {p}:a")] {
+            let error = refusal(&mut *reader, &write).await;
+            assert_eq!(error.kind, ErrorKind::ReadOnly, "{write}");
+        }
+        assert_eq!(value(s, &format!("get {p}:a")).await, "1");
+    })
+    .await;
+}

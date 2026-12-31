@@ -17,6 +17,7 @@ querent-engine = { path = "crates/engine" }
 querent-mcp = { path = "crates/mcp" }
 querent-postgres = { path = "crates/postgres" }
 querent-protocol = { path = "crates/protocol" }
+querent-redis = { path = "crates/redis" }
 querent-sql = { path = "crates/sql" }
 querent-sqlite = { path = "crates/sqlite" }
 querent-vault = { path = "crates/vault" }
