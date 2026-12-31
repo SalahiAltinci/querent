@@ -2702,6 +2702,9 @@ util.when_released = M.flush_pastes
 --- A paste of the terminal, such as Cmd-V, goes into the value under the cursor.
 local paste = vim.paste
 local pasted = {}
+--- Whether the paste that is just coming was meant for rows that have changed since. A long one comes
+--- in parts.
+local is_ignored = false
 vim.paste = function(lines, phase)
   local tab = by_buffer[vim.api.nvim_get_current_buf()]
   local mode = vim.api.nvim_get_mode().mode
@@ -2712,6 +2715,10 @@ vim.paste = function(lines, phase)
   end
   if phase < 2 then
     pasted = {}
+    is_ignored = not is_cell and not is_held and util.swallows_paste()
+  end
+  if is_ignored then
+    return true
   end
   -- The first line of a part goes on with the last one of the part before.
   if #pasted > 0 then

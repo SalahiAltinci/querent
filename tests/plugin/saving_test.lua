@@ -868,6 +868,13 @@ return {
           for _, keys in ipairs({ 'd', 'cgone', 's', 'p', 'gn', 'y' }) do
             editor:keys(keys)
           end
+          -- Nor does a paste of the terminal, in one piece or in parts.
+          editor:lua([[
+            vim.api.nvim_paste('one\ntwo', true, -1)
+            for phase, part in ipairs({ 'be', 'gin', 'end' }) do
+              vim.api.nvim_paste(part, true, phase)
+            end
+          ]])
           vim.wait(200)
           equal(marked(editor), {}, what)
           equal(editor:lua([[return { vim.api.nvim_get_mode().mode, _G.copied }]]), { 'n', 'nothing' }, what)
@@ -877,6 +884,9 @@ return {
           editor:keys('ggVjd')
           editor:sees('2 deleted')
           equal(#marked(editor), 2, what)
+          editor:keys('u')
+          editor:lua([[vim.api.nvim_paste('pasted', true, -1)]])
+          editor:sees('*pasted')
           world.close_all(holder)
         end
       end
