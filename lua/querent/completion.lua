@@ -15,7 +15,7 @@ end
 
 --- After how many milliseconds to ask again when there was no list. The first time in a database
 --- the engine is still reading its tables, and somebody who types fast has stopped before that.
-local AGAIN = { 250, 750, 2000, 5000 }
+local AGAIN = { 250, 750, 2000, 5000, 10000, 20000 }
 
 --- Whether a list is or was on the screen since the last one ended, and the line in which somebody
 --- has closed one: they don't want it back.

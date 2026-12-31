@@ -6,6 +6,16 @@ local function write(options)
   local editor = world.editor(vim.tbl_extend('keep', options or {}, { file = world.file('write.sql', '\n') }))
   editor:command('Querent connect shop')
   editor:sees('write.sql shop')
+  -- While many tests create databases, PostgreSQL can take 15 seconds for the catalog.
+  editor:lua([[
+    require('querent.async').go(function()
+      _G.has_catalog = require('querent.client').request('querent/outline', { connection = 'shop' }) ~= nil
+    end)
+  ]])
+  vim.wait(30000, function()
+    return editor:lua('return _G.has_catalog') == true
+  end, 50)
+  editor:until_true('return _G.has_catalog == true')
   return editor
 end
 
