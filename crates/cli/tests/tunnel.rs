@@ -124,6 +124,32 @@ impl Home {
     }
 }
 
+/// Waits until PostgreSQL runs a statement with this text, seen from outside of the tunnel. How
+/// long a program takes to get there depends on how busy the computer is.
+fn wait_until_it_runs(text: &str) {
+    let direct = Home::new();
+    let toml = "kind = \"postgres\"\nhost = \"127.0.0.1\"\nport = 54329\ndatabase = \"querent\"\n\
+                user = \"querent\"\npassword = \"querent\"";
+    let mut program = direct
+        .command(&["connection", "add", "direct", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = program.stdin.take().unwrap();
+    input.write_all(toml.as_bytes()).unwrap();
+    drop(input);
+    assert!(program.wait().unwrap().success());
+    let sql = format!(
+        "select count(*) from pg_stat_activity where state = 'active' and pid <> pg_backend_pid() \
+         and query like '%{text}%'"
+    );
+    wait_until("the statement runs", || {
+        direct.select("direct", &sql).lines().nth(1) != Some("0")
+    });
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
         self.run(&["stop"]);
@@ -337,9 +363,11 @@ fn a_broken_tunnel_is_reported_and_the_next_connection_makes_a_new_one() {
     home.add("shop", "host = \"localhost\"", &server("querent"));
     home.select("shop", "select 1");
     let old = home.tunnels();
-    let mut waiting = home.command(&["run", "shop", "select pg_sleep(50)"]);
+    let mark = format!("broken tunnel {}", std::process::id());
+    let sql = format!("select pg_sleep(50) /* {mark} */");
+    let mut waiting = home.command(&["run", "shop", &sql]);
     let waiting = waiting.stderr(Stdio::piped()).spawn().unwrap();
-    sleep(Duration::from_millis(500));
+    wait_until_it_runs(&mark);
     kill(old[0]);
     let error = bad(&waiting.wait_with_output().unwrap());
     let expected = "the connection to the SSH server `127.0.0.1` has ended";
@@ -362,9 +390,11 @@ fn a_password_that_was_wrong_once_is_no_reason_for_the_end_of_the_tunnel() {
     terminal.answer("password: ", "querent");
     let (status, seen) = terminal.end();
     assert!(status.success(), "{seen}");
-    let mut waiting = home.command(&["run", "shop", "select pg_sleep(50)"]);
+    let mark = format!("wrong once {}", std::process::id());
+    let sql = format!("select pg_sleep(50) /* {mark} */");
+    let mut waiting = home.command(&["run", "shop", &sql]);
     let waiting = waiting.stderr(Stdio::piped()).spawn().unwrap();
-    sleep(Duration::from_millis(700));
+    wait_until_it_runs(&mark);
     kill(home.tunnels()[0]);
     let error = bad(&waiting.wait_with_output().unwrap());
     assert!(error.contains("has ended"), "{error}");
