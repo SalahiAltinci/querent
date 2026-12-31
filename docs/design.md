@@ -489,6 +489,28 @@ The engine is a language server for editors: buffers with incremental changes, c
 - Marks appear 250 ms after the last change. Before something is called missing, the engine loads the catalog again, at most every five minutes per connection and for all clients together, because other programs can create tables too. That happens over a session of the engine's own, which sees neither temporary tables nor those of an open transaction. So the engine notes the tables that its sessions create, change or drop, and leaves their names alone in all buffers of the connection: until the transaction ends, and temporary ones until the session ends. Completion doesn't know them.
 - A changed letter splits only the statement around it again, and only that one is checked again. Completion reads one statement.
 
+## Formatting
+
+`querent-sql` formats, the language server offers it (`textDocument/formatting` and `rangeFormatting`) and `querent format` does the same for a file, without engine or database.
+
+**It changes only blanks, line breaks and, on request, the case of keywords.** The text is cut into statements and each into tokens. After formatting, the old and the new tokens are compared, comments included, by every setting that lets a database read them differently (`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` in MySQL, `standard_conforming_strings` in PostgreSQL). Where blanks matter without showing in the tokens, they are compared too: between the characters of an operator, and in MySQL before a `(`, where `count (*)` can call another function. At the end the whole text has to split into the same statements. What fails either test stays as it was. Without knowing the database, a statement changes only if all four read it the same before and after.
+
+**What stays as it is:** a statement in which the check for marks finds a mistake, `create function`, `procedure`, `trigger` and `type`, PL/SQL, commands of `psql` and SQL*Plus, everything between `delimiter` and `delimiter ;`, statements with `{`, `\` or, in Oracle, `&`, `match_recognize`, statements of more than 1 MB or nested more than 40 deep, and the kinds that have no rule, such as `drop`, `grant` and `set`. Redis has nothing to format. A document of more than 16 MB is refused by the language server.
+
+**The style** has no options besides the width, the indentation and the case of keywords:
+
+- Whatever fits in the line stays there, also a whole statement. The width is `textwidth` of the editor, else 100.
+- A statement that doesn't fit has each clause on a line of its own. A list that doesn't fit its line has one item on each, below its clause. A condition breaks before `or` and `and`, with `and` a step further in where both are there, so that what binds more is shown so. Long lists of values fill their lines, long calculations break before their operators.
+- Always on lines of their own: the items of `create table`, the rows of an `insert` with several, several common table expressions, the clauses of a query with two joins or a `union`, the branches of `merge`, and a `case` with three `when` or more.
+- Commas stand at the end of a line. Comments keep their place among the tokens, so a comma that follows a `--` comment begins the next line.
+- Columns aren't aligned: one long name would move every line.
+- Between statements at most two empty lines stay, and each statement begins a line.
+- Keywords keep their case unless `keyword_case` (`--keywords`) says `upper` or `lower`. Names, functions and types are never changed, and in MySQL, where names can depend on their case, only reserved words are.
+
+MySQL and SQLite name the column of an expression without an alias after its text, so `a+1` becomes `a + 1` there too.
+
+**In the editor**, a selection or `gq` formats every statement that has a line in it, as a whole: half a statement has no layout of its own. Neovim sets `formatexpr` when the language server attaches, so `gq` works in SQL files with a connection; `gw` is Neovim's own and doesn't ask. `gq` leaves the cursor where Vim leaves it, `vim.lsp.buf.format()` keeps it on its word, because the answer changes only what is between tokens. The protocol has no place for the width and the case of keywords, so `lua/querent/format.lua` adds `textWidth` and `keywordCase` to the options of the request.
+
 ## Rules for agents
 
 An agent is a client that says so, or one that the engine recognizes. The rules hold for both.

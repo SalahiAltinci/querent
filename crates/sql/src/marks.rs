@@ -154,7 +154,7 @@ pub fn touched(statement: &str, dialect: Dialect) -> Vec<String> {
 }
 
 /// Of a command line client, whose arguments follow no rules.
-fn is_command(text: &str, tokens: &[Token], dialect: Dialect) -> bool {
+pub(crate) fn is_command(text: &str, tokens: &[Token], dialect: Dialect) -> bool {
     let Some(first) = tokens.first() else {
         return true;
     };

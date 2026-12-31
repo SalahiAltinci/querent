@@ -1824,6 +1824,7 @@ dependencies = [
  "proptest",
  "querent-core",
  "querent-postgres",
+ "querent-sqlite",
  "serde",
  "tokio",
 ]
