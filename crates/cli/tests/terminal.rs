@@ -6,7 +6,10 @@ mod common;
 use std::{
     os::unix::process::ExitStatusExt,
     process::Command,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -24,7 +27,12 @@ use tempfile::TempDir;
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
 
 /// The connection `shop` is a production database, and `stuck` never reacts to cancelling.
-struct Store;
+#[derive(Default)]
+struct Store {
+    is_locked: bool,
+    /// Whether somebody has sent a passphrase.
+    was_asked: Arc<AtomicBool>,
+}
 
 impl ProfileStore for Store {
     fn names(&self) -> Result<Vec<String>, StoreError> {
@@ -32,6 +40,9 @@ impl ProfileStore for Store {
     }
 
     fn load(&self, name: &str) -> Result<Profile, StoreError> {
+        if self.is_locked {
+            return Err(StoreError::Locked);
+        }
         Ok(match name {
             "stuck" => Profile::new(DatabaseKind::Sqlite),
             _ => Profile {
@@ -42,10 +53,11 @@ impl ProfileStore for Store {
     }
 
     fn is_locked(&self) -> bool {
-        false
+        self.is_locked
     }
 
     fn unlock(&self, _: &Secret) -> Result<(), StoreError> {
+        self.was_asked.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -108,11 +120,15 @@ struct Engine {
 
 impl Engine {
     fn start() -> Self {
+        Self::with(Store::default())
+    }
+
+    fn with(store: Store) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let runtime = Runtime::new().unwrap();
         let task = runtime.spawn(querent_engine::run(Options {
             state_dir: folder.path().to_owned(),
-            store: Arc::new(Store),
+            store: Arc::new(store),
             files: None,
             drivers: vec![Arc::new(DemoDriver), Arc::new(Stuck)],
             idle_exit: Duration::from_secs(60),
@@ -132,9 +148,12 @@ impl Engine {
     }
 
     fn run(&self, arguments: &[&str]) -> Terminal {
+        self.command(&[&["run"], arguments].concat())
+    }
+
+    fn command(&self, arguments: &[&str]) -> Terminal {
         let mut command = Command::new(common::person());
         command
-            .arg("run")
             .args(arguments)
             .env("QUERENT_SOCKET", self.folder.path().join("engine.sock"))
             .env("QUERENT_STATE_DIR", self.folder.path())
@@ -142,6 +161,33 @@ impl Engine {
             .env("QUERENT_SSH_KEY", self.folder.path().join("key"));
         Terminal::start(command)
     }
+}
+
+/// Somebody on a server can answer in place of the engine, and say what they like. This one says
+/// that it takes the client for a person, and that the key is locked.
+#[test]
+fn an_engine_behind_a_socket_elsewhere_never_gets_the_passphrase() {
+    let was_asked = Arc::default();
+    let engine = Engine::with(Store {
+        is_locked: true,
+        was_asked: Arc::clone(&was_asked),
+    });
+    for arguments in [
+        &["run", "shop", "select 1"][..],
+        &["connection", "test", "shop"],
+        &["unlock"],
+    ] {
+        let mut terminal = engine.command(arguments);
+        terminal.press(b"secret\n");
+        let (status, seen) = terminal.end();
+        assert!(!status.success(), "{seen}");
+        assert!(!seen.contains("Passphrase"), "{seen}");
+        assert!(
+            seen.contains("the computer where the engine runs"),
+            "{seen}"
+        );
+    }
+    assert!(!was_asked.load(Ordering::SeqCst));
 }
 
 #[test]

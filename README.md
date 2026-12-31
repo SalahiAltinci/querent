@@ -97,7 +97,7 @@ export QUERENT_SOCKET=/home/me/querent.sock      # on the server
 querent run shop "select 1"
 ```
 
-The administrator of the server can use that socket too, for as long as you are connected. Delete `querent.sock` there before you connect again, because `ssh` doesn't. The engine still ends after 30 minutes without clients, and nobody can start it from the server.
+Querent never asks for your passphrase there, so unlock on your own computer. The administrator of the server can use that socket too, for as long as you are connected. Delete `querent.sock` there before you connect again, because `ssh` doesn't. Choose a folder that only you can write to: whoever puts a socket there first sees your SQL and can answer with rows of their own. The engine still ends after 30 minutes without clients, and nobody can start it from the server.
 
 ## Linux
 

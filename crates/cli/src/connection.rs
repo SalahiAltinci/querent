@@ -487,7 +487,7 @@ fn login(name: String) -> Result<(), Failure> {
         return Err("run this in a terminal, ssh may have to ask you something".into());
     }
     // The engine says what to run, and that must not be one on another machine.
-    if paths::foreign_socket()?.is_some() {
+    if client::is_elsewhere()? {
         return Err(
             "run this on the machine where the engine runs. With `QUERENT_SOCKET`, that \
                     is another one"

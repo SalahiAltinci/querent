@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     io::ErrorKind,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -54,6 +54,12 @@ pub enum ConnectError {
         .0.display()
     )]
     OtherUser(PathBuf),
+    #[error(
+        "others can change the folder of the engine, `{}`, so nobody can tell whose engine this \
+         is. `chmod 700` closes it, if it belongs to you",
+        .0.display()
+    )]
+    OpenFolder(PathBuf),
     #[error("cannot start the engine: {0}")]
     Spawn(std::io::Error),
     #[error("the engine did not start. Run `querent engine` in a terminal to see why")]
@@ -219,11 +225,19 @@ impl Connector {
             error,
         })?;
         // SAFETY: `geteuid` has no preconditions.
-        if peer.uid() == unsafe { libc::geteuid() } {
-            Ok(stream)
-        } else {
-            Err(ConnectError::OtherUser(self.socket.clone()))
+        let own = unsafe { libc::geteuid() };
+        if peer.uid() != own {
+            return Err(ConnectError::OtherUser(self.socket.clone()));
         }
+        // Somebody else could have put a link there to a socket of the user that leads to them,
+        // such as one that `ssh` forwards. The engine closes its folder when it starts.
+        if let Some(folder) = self.socket.parent().filter(|_| !self.foreign)
+            && !std::fs::metadata(folder)
+                .is_ok_and(|found| found.uid() == own && found.mode() & 0o022 == 0)
+        {
+            return Err(ConnectError::OpenFolder(folder.to_owned()));
+        }
+        Ok(stream)
     }
 }
 
@@ -277,6 +291,24 @@ mod tests {
             };
             let error = connector.open().await.unwrap_err();
             assert!(matches!(error, ConnectError::OtherUser(_)), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_in_a_folder_that_others_can_change_is_refused() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let folder = tempfile::tempdir().unwrap();
+        let connector = Connector {
+            socket: folder.path().join(SOCKET_NAME),
+            program: None,
+            foreign: false,
+        };
+        let _listener = tokio::net::UnixListener::bind(&connector.socket).unwrap();
+        for (mode, is_fine) in [(0o700, true), (0o770, false), (0o707, false)] {
+            std::fs::set_permissions(folder.path(), Permissions::from_mode(mode)).unwrap();
+            let opened = connector.open().await;
+            assert_eq!(opened.is_ok(), is_fine, "{mode:o}");
         }
     }
 

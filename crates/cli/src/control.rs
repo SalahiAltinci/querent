@@ -99,6 +99,8 @@ fn end(connector: &Connector, process: Option<i32>, error: &RpcError) -> Result<
 
 pub fn unlock() -> Result<(), Failure> {
     caller::refuse_agents("unlock")?;
+    // Before anything that the other side says can change what happens.
+    client::refuse_to_unlock_elsewhere()?;
     block_on(async {
         let client = client::connect().await?;
         if !client.request::<Status>(Empty {})?.await?.locked {
