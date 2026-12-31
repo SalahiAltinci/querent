@@ -27,6 +27,8 @@ pub struct Piece {
     /// The data of a `copy ... from stdin` before this has no end, so nobody has to look for one
     /// again.
     endless_copy: bool,
+    /// The piece is a line, as in Redis, where each line is a command.
+    whole_line: bool,
 }
 
 impl Piece {
@@ -75,13 +77,23 @@ pub(crate) fn next_piece(text: &str, dialect: Option<Dialect>, last: &Piece) -> 
 }
 
 /// The statement at a position: the one around it, else the one before it on the same line,
-/// else the one that begins below without an empty line between.
+/// else the one that begins below without an empty line between. Where each line is a command,
+/// only the one on the same line: what stands above or below is never meant.
 pub fn piece_at(text: &str, pieces: &[Piece], offset: usize) -> Option<usize> {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
         offset -= 1;
     }
     let statement = |index: usize| (!pieces.get(index)?.is_empty()).then_some(index);
+    if pieces.first().is_some_and(|piece| piece.whole_line) {
+        let index = pieces.partition_point(|piece| piece.end <= offset);
+        return match pieces.get(index) {
+            Some(_) => statement(index),
+            // At the very end, which is on the last line unless that one has ended.
+            None if !text.ends_with('\n') => statement(index.checked_sub(1)?),
+            None => None,
+        };
+    }
     // The first one that ends at or behind the position. Right behind a semicolon still
     // belongs to it, unless the next statement begins there.
     let index = pieces.partition_point(|piece| piece.end < offset);
@@ -440,6 +452,7 @@ fn piece(
         reach: usize::MAX,
         delimiter: delimiter.clone(),
         endless_copy,
+        whole_line: false,
     };
     let mut blocks = Blocks::new();
     let mut head = Head {
@@ -589,6 +602,7 @@ fn line(text: &str, start: usize) -> Piece {
         reach: start + length + 1,
         delimiter: None,
         endless_copy: false,
+        whole_line: true,
     }
 }
 
@@ -1020,6 +1034,45 @@ pub(crate) mod tests {
         let pieces = split(text, None);
         let bodies: Vec<_> = pieces.iter().map(|p| &text[p.body.clone()]).collect();
         assert_eq!(bodies, ["get a", "", "set b 'c;d'", "keys *"]);
+    }
+
+    #[test]
+    fn a_line_that_starts_with_a_hash_is_a_comment() {
+        let text = "# flushdb\n  #\nget a # not one\n\t# x";
+        let found: Vec<_> = split(text, None)
+            .into_iter()
+            .filter(|piece| !piece.is_empty())
+            .map(|piece| &text[piece.body])
+            .collect();
+        assert_eq!(found, ["get a # not one"]);
+    }
+
+    /// Running the line at the cursor must never run another one.
+    #[test]
+    fn where_lines_are_commands_only_the_line_at_the_position_is_meant() {
+        for (text, expected) in [
+            ("|flushdb\n  get b", Some("flushdb")),
+            ("flushdb|\n  get b", Some("flushdb")),
+            ("flushdb\n|  get b", Some("get b")),
+            ("flushdb\n  get b|", Some("get b")),
+            ("flushdb\n|", None),
+            ("flushdb\n|\nget b", None),
+            ("flushdb\n|# get b", None),
+            ("flushdb\n# get b|", None),
+            ("flushdb\n# get b|\n", None),
+            ("flushdb\n   |", None),
+            ("flushdb\r\n|\r\n", None),
+            ("|", None),
+        ] {
+            let offset = text.find('|').unwrap();
+            let text = text.replacen('|', "", 1);
+            let pieces = split(&text, None);
+            let found = piece_at(&text, &pieces, offset).map(|at| &text[pieces[at].body.clone()]);
+            assert_eq!(found, expected, "{text:?} at {offset}");
+            let document = crate::Document::new(text.clone(), None);
+            let found = document.statement_at(offset).map(|p| &text[p.body.clone()]);
+            assert_eq!(found, expected, "as a document: {text:?} at {offset}");
+        }
     }
 
     #[test]
