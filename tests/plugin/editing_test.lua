@@ -1000,6 +1000,8 @@ return {
     function()
       people()
       local editor = rows_of(PEOPLE)
+      -- However slowly this computer gives the keys on.
+      editor:lua([[require('querent.util').PAUSE = 60000000000]])
       -- On one value, `c` alone only says what to press, whatever comes behind it.
       for _, word in ipairs({ 'done', 'open', 'delete', 'shipped', '15' }) do
         editor:keys('gg0<Tab>')
@@ -1008,7 +1010,8 @@ return {
         equal(changes(editor), 0, word)
         equal(editor:lua([[return vim.api.nvim_get_mode().mode]]), 'n', word)
         editor:lua([[require('querent.util').clear_message()]])
-        vim.wait(400)
+        editor:keys('<Esc>')
+        vim.wait(100)
       end
       editor:types('ccwest')
       editor:keys('<CR>')
@@ -1033,6 +1036,18 @@ return {
           editor:sees_no('not saved')
         end
       end
+      -- All at once, the keys behind the first one are waiting when it takes the selection.
+      for _, case in ipairs({ { 'gndd', '1 changed, 1 deleted' }, { 'yjdd', '1 deleted' }, { 'dj', '2 deleted' } }) do
+        editor:keys('gg0<Tab>')
+        editor:sees('row 1 · name')
+        editor:keys('Vj' .. case[1])
+        editor:sees(case[2])
+        editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+        editor:keys(':e!<CR>')
+        editor:sees('Take back all changes')
+        editor:answers('y')
+        editor:sees_no('not saved')
+      end
       -- Other keys with two letters wait for the second one as long as it takes, and take no other.
       editor:keys('y')
       vim.wait(1200)
@@ -1042,7 +1057,8 @@ return {
       editor:types('dr')
       editor:sees('dd deletes the row')
       equal(changes(editor), 0)
-      vim.wait(400)
+      editor:keys('<Esc>')
+      vim.wait(100)
       editor:keys('2dd')
       editor:sees('2 deleted')
       equal(rows(), BEFORE)

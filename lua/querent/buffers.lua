@@ -548,7 +548,7 @@ function M.run_selection(buffer)
   local places = vim.fn.getregionpos(from, to, options)
   local texts = vim.fn.getregion(from, to, options)
   local to_the_end = mode == '\22' and vim.fn.winsaveview().curswant == vim.v.maxcol
-  util.end_selection()
+  util.leave_selection()
   if #places == 0 then
     return
   end

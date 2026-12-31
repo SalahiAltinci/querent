@@ -294,9 +294,9 @@ function M.quoted(text)
   return lines
 end
 
---- Ends the selection. Not with `nvim_feedkeys` and `x`, which would also run the keys that somebody
---- has typed meanwhile, before whatever comes next has begun.
-function M.end_selection()
+--- Leaves the selection at once. Not with `nvim_feedkeys` and its `x`: that also runs all the keys
+--- that are waiting already, before whoever has called this has looked at the text.
+function M.leave_selection()
   vim.cmd.normal({ vim.keycode('<Esc>'), bang = true })
 end
 
@@ -313,7 +313,7 @@ function M.one_pasted_line(text)
 end
 
 --- As long as somebody types on without a break, in nanoseconds.
-local PAUSE = 300000000
+M.PAUSE = 300000000
 
 --- Ignores what somebody types on, after a key that would have begun a text and couldn't. In a table
 --- these letters are keys that do something else.
@@ -325,7 +325,7 @@ function M.swallow()
       return
     end
     local now = vim.uv.hrtime()
-    local is_over = now - last > PAUSE or typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>')
+    local is_over = now - last > M.PAUSE or typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>')
     last = now
     if is_over then
       vim.on_key(nil, watching)
