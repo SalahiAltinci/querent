@@ -16,8 +16,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, Output, Profile, Purpose, Session, Summary,
-    TransactionState,
+    Access, Cancel, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Output, Profile,
+    Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use rusqlite::{Connection, InterruptHandle, hooks::AuthAction};
@@ -30,7 +30,7 @@ use crate::{
     catalog,
     connect::{self, Files},
     error::{from_sqlite, internal},
-    run,
+    load, run,
 };
 
 /// The stack of the thread that runs SQLite, which calls itself once per level of what it
@@ -130,6 +130,8 @@ pub struct Guard {
     pub schema_changed: AtomicBool,
     /// The statement creates or changes a table.
     pub table_changed: AtomicBool,
+    /// See `Session::for_files`.
+    pub for_files: AtomicBool,
     /// For agents, the shadow tables of virtual tables.
     pub shadows: OnceLock<HashSet<String>>,
 }
@@ -449,6 +451,40 @@ impl Session for SqliteSession {
             })
         })
         .await
+    }
+
+    async fn for_files(&mut self) -> Result<(), Error> {
+        self.call(|worker| {
+            worker.guard.for_files.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+        let (target, rows) = (target.clone(), rows.to_vec());
+        let mut failed = None;
+        let (tell, told) = oneshot::channel();
+        let result = self
+            .call(move |worker| {
+                worker.limited(None, |worker| {
+                    load::load(&worker.connection, &worker.control, &target, &rows).map_err(
+                        |LoadError { error, row, .. }| {
+                            let _ = tell.send(row);
+                            *error
+                        },
+                    )
+                })
+            })
+            .await;
+        if result.is_err() {
+            failed = told.await.ok().flatten();
+        }
+        result.map_err(|error| LoadError {
+            error: Box::new(error),
+            row: failed,
+            column: None,
+        })
     }
 
     async fn close(mut self: Box<Self>) {

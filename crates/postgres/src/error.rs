@@ -20,6 +20,9 @@ pub struct Report {
     hint: Option<String>,
     /// In characters, counted from 1.
     position: Option<usize>,
+    /// Where it has happened, in words, such as `COPY orders, line 3, column id: "x"`.
+    pub context: String,
+    pub column: Option<String>,
     /// The function in the source code of the server.
     routine: String,
 }
@@ -40,6 +43,8 @@ impl Report {
                 b'D' => report.detail = Some(text),
                 b'H' => report.hint = Some(text),
                 b'P' => report.position = text.parse().ok(),
+                b'W' => report.context = text,
+                b'c' => report.column = Some(text),
                 b'R' => report.routine = text,
                 _ => {}
             }

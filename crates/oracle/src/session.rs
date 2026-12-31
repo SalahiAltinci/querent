@@ -14,8 +14,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Cell, Error, ErrorKind, Limits, Output, Purpose, Session, Summary,
-    TransactionState,
+    Access, Cancel, Cell, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Output,
+    Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{
@@ -30,7 +30,7 @@ use crate::{
     connect::Connected,
     definition,
     error::{CANCELLED, CHANGED_JUST_NOW, line_start, not_run, notice},
-    rights,
+    load, rights,
     server::{Server, Whose},
     statement::{self, Ran},
     wire::Canceler,
@@ -621,6 +621,22 @@ impl Session for OracleSession {
         if !was_open && self.server.in_transaction {
             self.server.rollback().await;
         }
+        self.busy = false;
+        result
+    }
+
+    async fn for_files(&mut self) -> Result<(), Error> {
+        self.busy = true;
+        let result = self.server.command(Whose::Caller, load::FOR_FILES).await;
+        self.busy = false;
+        result
+    }
+
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+        self.busy = true;
+        self.canceler.begin();
+        let result = load::load(&mut self.server, target, rows).await;
+        self.canceler.end();
         self.busy = false;
         result
     }

@@ -17,8 +17,8 @@ use std::{pin::pin, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, Notice, Output, Purpose, Session, Summary,
-    TransactionState,
+    Access, Cancel, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice, Output,
+    Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{
@@ -32,6 +32,7 @@ use crate::{
     connect::Canceler,
     definition,
     error::{CANCELLED, not_run},
+    load,
     names::{LOCK_READ_ONLY, POWERS},
     statement::{self, Ending},
     wire::{TextRow, Wire, notice},
@@ -526,6 +527,20 @@ impl Session for PostgresSession {
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
         self.busy = true;
         let result = self.describe_one(object).await;
+        self.busy = false;
+        result
+    }
+
+    async fn for_files(&mut self) -> Result<(), Error> {
+        self.busy = true;
+        let result = self.wire.simple(&load::FOR_FILES).await;
+        self.busy = false;
+        result.map(|_| ())
+    }
+
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+        self.busy = true;
+        let result = load::load(&mut self.wire, target, rows).await;
         self.busy = false;
         result
     }

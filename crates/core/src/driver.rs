@@ -7,7 +7,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::{Column, DatabaseKind, Error, Profile, Row, catalog::Catalog, catalog::ObjectPath};
+use crate::{
+    Column, DatabaseKind, Error, ErrorKind, LoadError, LoadRow, LoadTarget, Profile, Row,
+    catalog::Catalog, catalog::ObjectPath,
+};
 
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -62,6 +65,23 @@ pub trait Session: Send {
     /// SQL that would create the object again.
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error>;
 
+    /// Changes the settings of the session for the way between a table and a file, for good. From
+    /// then on `run` writes each value so that `load` can make the same value of it, whatever the
+    /// settings were: dates in the ISO form, and numbers with all their digits. A text that isn't
+    /// valid makes the statement fail, instead of a warning.
+    async fn for_files(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Writes rows into a table, in the transaction that is open and after `for_files`. Returns how
+    /// many the database has taken, which can be fewer when a trigger refuses some. A value that
+    /// the database would change on its way is an error wherever the database tells.
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+        let _ = (target, rows);
+        let message = "Querent can't import rows into this kind of database";
+        Err(Error::new(ErrorKind::Unsupported, message).into())
+    }
+
     /// Rolls back an open transaction and disconnects. The engine waits a few seconds at most,
     /// so dropping a session must have the same effect in the end.
     async fn close(self: Box<Self>);
@@ -70,8 +90,8 @@ pub trait Session: Send {
 #[async_trait]
 pub trait Cancel: Send + Sync {
     /// Asks the database to stop what the session is running, and returns when the request is
-    /// on its way. `run`, `catalog` or `definition` then ends with [`ErrorKind::Cancelled`],
-    /// unless it was faster.
+    /// on its way. `run`, `load`, `catalog` or `definition` then ends with
+    /// [`ErrorKind::Cancelled`], unless it was faster.
     ///
     /// The request can come too early, before the statement has reached the database. The
     /// engine therefore repeats it until the call ends. It never starts another call on the

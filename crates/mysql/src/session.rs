@@ -18,8 +18,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Error, ErrorKind, Limits, Notice, Output, Purpose, Session, Summary,
-    TransactionState,
+    Access, Cancel, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice, Output,
+    Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
 };
 use tokio::{
@@ -33,7 +33,7 @@ use crate::{
     connect::Canceler,
     definition,
     error::{INTERRUPTED, TOO_LONG, cancelled, not_run},
-    grants,
+    grants, load,
     statement::{self, Ran},
     wire::{IN_READ_ONLY_TRANSACTION, IN_TRANSACTION, INIT_DB, PING, RESET_CONNECTION, Wire},
     words::{first_word, only_reads},
@@ -66,6 +66,10 @@ pub struct MysqlSession {
     notices: Vec<Notice>,
     /// The server has stopped saying when the character set changes.
     untracked: bool,
+    /// See `Session::for_files`.
+    for_files: bool,
+    /// The server refuses values that it would have to change.
+    strict: bool,
 }
 
 impl MysqlSession {
@@ -98,6 +102,8 @@ impl MysqlSession {
             busy: false,
             notices,
             untracked: false,
+            for_files: false,
+            strict: false,
         })
     }
 
@@ -352,7 +358,7 @@ impl MysqlSession {
         if ran.stopped {
             self.refresh_status().await;
         }
-        self.tell(&ran, output).await;
+        self.tell(&ran, output).await?;
         // A statement that is interrupted can end like any other, with a wrong result.
         if self.canceler.asked.load(Ordering::SeqCst) && !ran.stopped {
             if !limits.may_write {
@@ -382,7 +388,7 @@ impl MysqlSession {
         }
     }
 
-    async fn tell(&mut self, ran: &Ran, output: &mpsc::Sender<Output>) {
+    async fn tell(&mut self, ran: &Ran, output: &mpsc::Sender<Output>) -> Result<(), Error> {
         if ran.warnings > 0 && !ran.stopped && !self.wire.lost {
             let show = format!("show warnings limit {WARNINGS}");
             for row in self.wire.query(&show).await.unwrap_or_default() {
@@ -397,6 +403,13 @@ impl MysqlSession {
                 let _ = output.send(Output::Notice(warning)).await;
             }
         }
+        if ran.garbled && self.for_files {
+            return Err(Error::new(
+                ErrorKind::Statement,
+                "some texts aren't valid UTF-8, so a file can't have them as they are",
+            )
+            .hint("`hex(column)` gives the bytes"));
+        }
         if ran.garbled {
             let garbled = "some characters are not UTF-8 and are shown as \u{fffd}";
             let _ = output
@@ -410,6 +423,7 @@ impl MysqlSession {
             );
             let _ = output.send(Output::Notice(notice("WARNING", &more))).await;
         }
+        Ok(())
     }
 
     /// Texts are read and written as UTF-8 here. After `set names latin1` the server would take
@@ -672,6 +686,31 @@ impl Session for MysqlSession {
         }
         self.busy = false;
         result.map_err(|error| self.by_us(error))
+    }
+
+    async fn for_files(&mut self) -> Result<(), Error> {
+        self.settle().await?;
+        self.busy = true;
+        let result = self.wire.execute(load::FOR_FILES).await;
+        self.busy = false;
+        self.for_files = true;
+        result.map(|_| ())
+    }
+
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        if !self.strict {
+            self.wire.execute(load::STRICT).await?;
+            self.strict = true;
+        }
+        let result = load::load(&mut self.wire, &self.canceler, target, rows).await;
+        if result.is_err() {
+            self.refresh_status().await;
+        }
+        self.busy = false;
+        result
     }
 
     async fn close(mut self: Box<Self>) {
