@@ -117,6 +117,29 @@ return {
     end,
   },
   {
+    'the cursor stays on its statement when another connection was chosen or not',
+    function()
+      local editor = world.with('shop', 'select 1 as one; select 2 as two; select 3 as three;\n')
+      local function column()
+        return editor:lua([[return vim.api.nvim_get_mode().mode .. vim.api.nvim_win_get_cursor(0)[2] ]])
+      end
+      editor:keys('17|l')
+      equal(column(), 'n17')
+      for _, key in ipairs({ '<Esc>', '<C-c>', '<Esc>', '<CR>' }) do
+        editor:keys('gs')
+        editor:sees('Connection for')
+        editor:keys(key)
+        editor:sees_no('Connection for')
+        editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+        equal(column(), 'n17', key)
+      end
+      -- Also without waiting for the window to close.
+      editor:keys('gs<Esc><CR>')
+      editor:sees('two')
+      equal(column(), 'n17')
+    end,
+  },
+  {
     'a file of another type remembers its connection',
     function()
       local notes = world.file('notes.txt', 'select 6 as six;\n')
