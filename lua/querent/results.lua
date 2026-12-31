@@ -206,7 +206,7 @@ local function draw(tab, index)
     return
   end
   if grid.fit(tab.grid, rows) then
-    tab.version = tab.version + 1
+    tab.layout = tab.layout + 1
     util.set_lines(tab.buffer, 1, 2, { grid.header(tab.grid) })
     for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
       stick(window)
@@ -218,7 +218,7 @@ local function draw(tab, index)
     lines[number], tab.marks[first + number] = grid.line(tab.grid, row)
   end
   util.set_lines(tab.buffer, TOP + first, TOP + first + #rows, lines)
-  tab.drawn[index] = tab.version
+  tab.drawn[index] = tab.layout
 end
 
 --- Forgets the chunks that are farthest away from `index`.
@@ -286,7 +286,7 @@ function visible(tab)
     local from, to = math.floor((first - 1) / CHUNK) + 1, math.floor((math.max(last, 1) - 1) / CHUNK) + 1
     for index = from, to do
       if tab.chunks[index] then
-        if tab.drawn[index] ~= tab.version then
+        if tab.drawn[index] ~= tab.layout then
           draw(tab, index)
         end
       elseif not tab.loading[index] then
@@ -322,7 +322,7 @@ local function complete(tab)
           load(tab, index)
           again = true
         end
-        if tab.chunks[index] and tab.drawn[index] ~= tab.version then
+        if tab.chunks[index] and tab.drawn[index] ~= tab.layout then
           draw(tab, index)
           again = true
           async.sleep(1)
@@ -515,7 +515,7 @@ local function put(window, tab)
   if rows and tab.count > 0 and vim.api.nvim_win_get_cursor(window)[1] <= TOP then
     vim.api.nvim_win_set_cursor(window, { TOP + 1, 1 })
   end
-  stick(window)
+  show_info(tab)
   visible(tab)
 end
 
@@ -629,6 +629,9 @@ local function add(tab, buffer)
   vim.keymap.set('n', 'G', function()
     M.go_to_row(tab, vim.v.count > 0 and vim.v.count or tab.count)
   end, { buffer = tab.buffer, desc = 'Go to a row' })
+  vim.keymap.set('n', 'gg', function()
+    M.go_to_row(tab, math.max(1, vim.v.count))
+  end, { buffer = tab.buffer, desc = 'Go to the first row' })
   for letter in ('iIaAoOdDcCsSrRP'):gmatch('.') do
     vim.keymap.set('n', letter, function()
       util.say('rows can\'t be changed here yet')
@@ -712,7 +715,7 @@ function M.add(order, statement, answer, options)
   tab.id = answer.result
   tab.count, tab.truncated = answer.rowCount, answer.truncated
   tab.grid = grid.new(answer.columns, room)
-  tab.version, tab.chunks, tab.drawn, tab.loading, tab.marks = 0, {}, {}, {}, {}
+  tab.layout, tab.chunks, tab.drawn, tab.loading, tab.marks = 0, {}, {}, {}, {}
   if #answer.rows == math.min(CHUNK, tab.count) then
     tab.chunks[1] = answer.rows
     grid.fit(tab.grid, answer.rows)

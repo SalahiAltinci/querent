@@ -70,4 +70,52 @@ return {
       end
     end,
   },
+  {
+    'every color can be read in every scheme that comes with Neovim',
+    function()
+      local colors = require('querent.colors')
+      local before = { vim.g.colors_name or 'default', vim.o.background }
+      local groups = {
+        QuerentTitle = colors.TEXT,
+        QuerentDim = colors.LESS,
+        QuerentNull = colors.LESS,
+        QuerentKey = colors.TEXT,
+        QuerentError = colors.TEXT,
+        QuerentWarning = colors.TEXT,
+        QuerentOutcome = colors.TEXT,
+        QuerentTransaction = colors.TEXT,
+        QuerentProduction = colors.TEXT,
+        QuerentBar = colors.TEXT,
+        QuerentBarDim = colors.LESS,
+        QuerentConnection = colors.TEXT,
+      }
+      for _, name in ipairs({ '', 'Production', 'Error', 'Open' }) do
+        groups['QuerentTab' .. name] = colors.TEXT
+        groups['QuerentTab' .. name .. 'Current'] = colors.TEXT
+      end
+      groups.QuerentTabDim, groups.QuerentTabDimCurrent = colors.LESS, colors.LESS
+      for _, scheme in ipairs(vim.fn.getcompletion('', 'color')) do
+        for _, background in ipairs({ 'dark', 'light' }) do
+          vim.o.background = background
+          vim.cmd.colorscheme(scheme)
+          colors.set()
+          local normal = vim.api.nvim_get_hl(0, { name = 'Normal', link = false })
+          local back = normal.bg or (vim.o.background == 'light' and 0xffffff or 0x000000)
+          for group, least in pairs(groups) do
+            local its = vim.api.nvim_get_hl(0, { name = group, link = false })
+            local contrast = colors.contrast(its.fg, its.bg or back)
+            assert(
+              contrast >= least,
+              ('%s on %s: %s has only %.1f'):format(scheme, background, group, contrast)
+            )
+          end
+          local current = vim.api.nvim_get_hl(0, { name = 'QuerentTabCurrent' }).bg
+          local other = vim.api.nvim_get_hl(0, { name = 'QuerentTab' }).bg
+          assert(colors.contrast(current, other) >= 1.2, scheme .. ': the current tab looks like the others')
+        end
+      end
+      vim.o.background = before[2]
+      vim.cmd.colorscheme(before[1])
+    end,
+  },
 }

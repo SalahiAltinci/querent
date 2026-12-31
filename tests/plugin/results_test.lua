@@ -35,7 +35,7 @@ return {
       editor:keys('$')
       editor:sees('10000')
       editor:sees('last')
-      editor:keys('gg')
+      editor:keys('gg0')
       editor:sees('     1 │ xxx')
     end,
   },
@@ -117,6 +117,8 @@ return {
       editor:keys('1gb')
       editor:sees(' n1  ')
       editor:keys('x')
+      editor:sees('you keep this result')
+      editor:keys('px')
       editor:sees_no('• select 1')
     end,
   },
@@ -138,6 +140,169 @@ return {
         id
       )
       editor:until_true('return _G.answer == require("querent.client").NOT_FOUND')
+    end,
+  },
+  {
+    'a deleted result leaves the file working',
+    function()
+      for _, how in ipairs({ 'bwipeout', 'bdelete' }) do
+        local editor = world.with('shop', 'begin;\nselect 5 as five;\n')
+        editor:keys('<CR>')
+        editor:sees('transaction open')
+        editor:keys('<C-w>j')
+        editor:command(how)
+        editor:until_true([[return #require('querent.session').all[1].tabs == 0]])
+        editor:command('Querent rollback')
+        editor:sees('the changes are undone')
+        editor:keys('2G<CR>')
+        editor:sees(' five')
+        editor:keys('<C-w>j')
+        editor:command(how)
+        editor:until_true([[return #require('querent.session').all[1].tabs == 0]])
+        editor:command('Querent results')
+        editor:sees('nothing has run here yet')
+        equal(editor:lua([[return vim.fn.execute('messages'):find('stack traceback') == nil]]), true)
+        world.close_all()
+      end
+    end,
+  },
+  {
+    'the same statement takes the place of its last tab unless that is kept',
+    function()
+      local editor = world.with('shop', 'select 1 as one;\nselect 2 as two;\n')
+      local function titles()
+        editor:is_done()
+        return editor:lua([[return vim.tbl_map(function(tab) return tab.title end, require('querent.buffers').current_session().tabs)]])
+      end
+      for _, line in ipairs({ 1, 2, 1, 1 }) do
+        editor:keys(line .. 'G<CR>')
+        editor:sees(line == 1 and ' one ' or ' two ')
+        titles()
+      end
+      equal(titles(), { 'select 1 as one', 'select 2 as two' })
+      editor:keys('<C-w>j')
+      editor:keys('p')
+      editor:sees('• select 1')
+      editor:keys('<C-w>k')
+      editor:keys('1G<CR>')
+      editor:sees('3 select 1 as one')
+      equal(titles(), { 'select 1 as one', 'select 2 as two', 'select 1 as one' })
+    end,
+  },
+  {
+    'a cut value says so when it is copied',
+    function()
+      local editor = rows_of('select repeat(\'x\', 1000001) as wide, 1 as one;\n')
+      editor:keys('yc')
+      editor:sees('the first 1,000,000 characters copied')
+      editor:command('Querent copy csv')
+      editor:sees('1 value was longer than 1,000,000 characters and lost the end')
+    end,
+  },
+  {
+    'words of the database have a margin',
+    function()
+      local editor = world.with('shop', 'do $$ begin raise notice E\'hi\\n The transaction has failed.\'; end $$;\n')
+      editor:keys('<CR>')
+      editor:sees(' │ NOTICE: hi')
+      editor:sees(' │  The transaction has failed.')
+    end,
+  },
+  {
+    'a selection is copied as rows or as text of one value',
+    function()
+      local editor = rows_of('select id, name from customers order by id;\n')
+      local function copied(keys, wanted)
+        editor:lua('_G.copied = nil')
+        editor:keys(keys)
+        editor:until_true('return _G.copied ~= nil')
+        equal(editor:lua('return _G.copied'), wanted, keys)
+      end
+      copied('ggVjy', '1,Ada\n2,Grace\n')
+      copied('gg<Tab>vly', 'Ad')
+      copied('ggvjy', '1,Ada\n2,Grace\n')
+    end,
+  },
+  {
+    'only rows of one table can be copied as insert',
+    function()
+      local editor = world.with('shop', 'select a.id, b.name from customers a join customers b on a.id = b.id + 1;\nselect id from customers;\n')
+      editor:keys('<CR>')
+      editor:sees('2 rows')
+      editor:keys('<C-w>j')
+      editor:keys('Y')
+      editor:sees('All 2 rows as JSON')
+      equal(editor:screen():find('insert statements', 1, true), nil)
+      editor:keys('<Esc>')
+      editor:sees_no('All 2 rows as JSON')
+      editor:command('Querent copy insert')
+      editor:sees('don\'t come from one table')
+      editor:keys('<C-w>k')
+      editor:keys('2G<CR>')
+      editor:sees('3 rows')
+      editor:keys('<C-w>j')
+      editor:keys('Y')
+      editor:sees('All 3 rows as insert statements')
+    end,
+  },
+  {
+    'a jump finds its row also while the rows arrive and more rows keep the place',
+    function()
+      local editor = rows_of('select g from generate_series(1, 500000) g;\n')
+      editor:keys('4000G')
+      editor:sees('row 4,000 ')
+      editor:keys('M')
+      editor:sees('500,000 rows')
+      editor:sees('row 4,000 ')
+      editor:lua([[
+        local results = require('querent.results')
+        local tab = require('querent.buffers').current_session().current
+        -- As if only the first rows were here yet.
+        tab.lines = 1000
+        results.go_to_row(tab, 450000)
+        _G.early = { vim.api.nvim_win_get_cursor(0)[1], tab.wanted }
+        tab.lines = 500000
+        results.go_to_row(tab, tab.wanted)
+      ]])
+      equal(editor:lua('return _G.early'), { 1002, 450000 })
+      editor:sees('row 450,000 ')
+      editor:keys('/499999<CR>')
+      editor:sees('finds only rows that you have seen')
+    end,
+  },
+  {
+    'a result of another file does not come over the one that is on the screen',
+    function()
+      local editor = world.with('shop', 'select pg_sleep(1), 1 as late;\n')
+      editor:keys('<CR>')
+      editor:sees('running')
+      editor:command('edit ' .. world.file('quick.sql', 'select 2 as quick;\n'))
+      editor:command('Querent connect live')
+      editor:sees('quick.sql !live')
+      editor:keys('<CR>')
+      editor:sees(' quick')
+      editor:sees('1 row · ')
+      vim.wait(1100)
+      equal(editor:result().connection, 'live')
+      equal(editor:screen():find(' late ', 1, true), nil)
+      editor:command('Querent previous')
+      editor:sees(' late')
+    end,
+  },
+  {
+    'keys that change text say that rows can not be changed yet',
+    function()
+      local editor = rows_of('select 1 as one;\n')
+      editor:keys('dd')
+      editor:sees('rows can\'t be changed here yet')
+    end,
+  },
+  {
+    'a write on a read-only connection names the setting',
+    function()
+      local editor = world.with('reports', 'update customers set name = name where id = 1;\n')
+      editor:keys('<CR>')
+      editor:sees('`reports` is set to read-only')
     end,
   },
 }

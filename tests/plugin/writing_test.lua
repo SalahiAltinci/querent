@@ -17,22 +17,98 @@ return {
       editor:keys('iselect * from cust')
       editor:sees('customers')
       editor:sees('table')
-      editor:keys('<Tab><CR>')
+      editor:keys('<CR>')
       editor:sees('from customers')
       editor:keys(' c join orders o on ')
       editor:sees('o.customer_id = c.id')
-      editor:keys('<Tab><CR>')
+      editor:keys('<Tab>')
       editor:until_true([[return vim.api.nvim_get_current_line() == 'select * from customers c join orders o on o.customer_id = c.id']])
     end,
   },
   {
-    'enter is a new line when nothing is chosen',
+    'enter is a new line when the word is complete or none has begun',
     function()
       local editor = write()
-      editor:keys('iselect * from cust')
-      editor:sees('customers')
+      editor:keys('iselect * from customers')
+      editor:until_true('return vim.fn.pumvisible() == 1')
+      editor:keys('<CR>where ')
+      editor:until_true([[return vim.api.nvim_buf_get_lines(0, 0, 2, false)[1] == 'select * from customers']])
+      editor:until_true('return vim.fn.pumvisible() == 1')
       editor:keys('<CR>x')
-      editor:until_true([[return vim.api.nvim_buf_get_lines(0, 0, 2, false)[1] == 'select * from cust']])
+      editor:until_true([[return vim.api.nvim_buf_get_lines(0, 1, 2, false)[1] == 'where ']])
+    end,
+  },
+  {
+    'columns appear right behind a dot',
+    function()
+      local editor = write()
+      editor:keys('iselect * from orders o where o.')
+      editor:sees('customer_id')
+      editor:keys('<Esc>cc')
+      editor:keys('select * from orders where orders.')
+      editor:sees('customer_id')
+      editor:keys('<Esc>cc')
+      editor:keys('select * from public.')
+      editor:sees('customers')
+    end,
+  },
+  {
+    'a long condition near the edge of the screen is there in full',
+    function()
+      local editor = write({ width = 80 })
+      editor:keys('iselect * from customers customer_of_order join orders order_line on ')
+      editor:sees('order_line.customer_id = customer_of_order.id')
+    end,
+  },
+  {
+    'the engine follows the text also after it has ended and come back',
+    function()
+      local editor = write()
+      for _, edits in ipairs({ true, false }) do
+        editor:keys('ccselect 1;<Esc>')
+        editor:keys('<CR>')
+        editor:sees('1 row')
+        editor:is_done()
+        world.querent('stop')
+        editor:until_true([[return not require('querent.client').is_running()]])
+        if edits then
+          -- Without a language server, Neovim stops looking at the buffer with the first change.
+          editor:keys('ccselect 2;<Esc>')
+        end
+        editor:keys('<CR>')
+        editor:until_true([[return require('querent.client').is_running()]])
+        editor:is_done()
+        editor:keys('Oselect a.b<Esc>jccselect * from orders o where o.')
+        editor:sees('customer_id')
+        editor:keys('<Esc>:%d<CR>')
+      end
+    end,
+  },
+  {
+    'two problems in a line are counted and a failed statement is said once',
+    function()
+      local editor = write()
+      editor:keys('iselect nmae, town from customers;<Esc>')
+      editor:sees('nmae')
+      editor:sees('(and 1 more)')
+      editor:keys('<CR>')
+      editor:sees('■ column "nmae" does not exist')
+      editor:until_true([[return vim.fn.screenstring(vim.fn.win_screenpos(0)[1] + 1, 1) == 's']])
+    end,
+  },
+  {
+    'cancelling works while writing too',
+    function()
+      local editor = write()
+      editor:keys('iselect pg_sleep(60);<Esc><CR>')
+      editor:sees('running')
+      editor:keys('Go')
+      editor:sees('-- INSERT --')
+      editor:keys('<C-c>')
+      editor:sees('cancelled')
+      editor:sees('-- INSERT --')
+      editor:keys('<C-c>')
+      editor:sees_no('-- INSERT --')
     end,
   },
   {

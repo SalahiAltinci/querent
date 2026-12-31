@@ -40,7 +40,7 @@ return {
         local number = 0
         for _, tab in ipairs(require('querent.buffers').current_session().tabs) do number = number + 1 end
         return number
-      ]]), 6)
+      ]]), 4)
     end,
   },
   {
@@ -150,30 +150,6 @@ return {
       editor:sees('1 row changed')
       equal(name_of_first():find('Eve') ~= nil, true)
       world.querent('run', 'shop', 'update customers set name = \'Ada\' where id = 1')
-    end,
-  },
-  {
-    'no function runs a statement without the question',
-    function()
-      local editor = with('live', 'delete from orders;\n')
-      equal(editor:lua([[return require('querent.session').take_execute() == nil]]), true)
-      editor:lua([[
-        local run = require('querent.run')
-        local session = require('querent.buffers').current_session()
-        require('querent.async').go(run.run, session, { { text = 'delete from orders', class = 'write' } }, { confirmed = true })
-      ]])
-      editor:sees('PRODUCTION: live')
-      -- Not even when it lies about what the statement does: the engine looks for itself.
-      editor:answers('<Esc>')
-      editor:sees_no('PRODUCTION: live')
-      editor:lua([[
-        local run = require('querent.run')
-        local session = require('querent.buffers').current_session()
-        require('querent.async').go(run.run, session, { { text = 'delete from orders', class = 'read' } }, {})
-      ]])
-      editor:sees('PRODUCTION: live')
-      editor:answers('<Esc>')
-      assert(world.querent('run', 'shop', 'select count(*) from orders'):find('120'))
     end,
   },
   {

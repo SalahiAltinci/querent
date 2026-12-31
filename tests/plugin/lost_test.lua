@@ -1,0 +1,203 @@
+--- Transactions and sessions that end without the user, and secrets.
+local world = require('world')
+local equal = world.equal
+
+return {
+  {
+    'the end of the engine says that the changes are undone',
+    function()
+      world.fill()
+      local editor = world.with('shop', 'begin;\ndelete from t where id > 0;\ncommit;\n', { width = 130 })
+      editor:keys('Vj<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      world.querent('stop')
+      editor:sees('the engine has ended, and with it the open transaction')
+      editor:sees('transaction lost')
+      editor:sees('The transaction was lost with its connection. The database has undone its changes.')
+      editor:sees('and undone again')
+      -- A commit that would commit nothing must not look like one.
+      editor:keys('<Esc>3G<CR>')
+      editor:sees('there is no open transaction any more')
+      editor:sees_no('transaction lost')
+      equal(world.count(), 10)
+    end,
+  },
+  {
+    'a change after a lost transaction asks first',
+    function()
+      world.fill()
+      local editor = world.with('shop', 'begin;\ndelete from t where id = 1;\nselect 1;\n')
+      editor:keys('<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      world.disconnect_all()
+      editor:keys('3G<CR>')
+      editor:sees('The open transaction is lost')
+      editor:keys('2G<CR>')
+      editor:sees('What runs now is kept at once')
+      editor:answers('<CR>')
+      equal(world.count(), 10)
+      editor:keys('2G<CR>')
+      editor:sees('What runs now is kept at once')
+      editor:answers('y')
+      editor:sees('1 row changed')
+      equal(world.count(), 9)
+    end,
+  },
+  {
+    'a write that loses its connection is not sent again',
+    function()
+      world.fill()
+      local editor = world.with('shop', 'insert into t values (11);\nselect count(*) from t;\n')
+      editor:keys('<CR>')
+      editor:sees('1 row changed')
+      editor:is_done()
+      world.disconnect_all()
+      editor:keys('<CR>')
+      editor:sees('failed')
+      editor:is_done()
+      equal(world.count(), 11)
+      -- A read is, and says so.
+      editor:keys('2G<CR>')
+      editor:sees('connected again, in a new session')
+    end,
+  },
+  {
+    'an error in a new session says that it is new',
+    function()
+      world.querent('run', 'shop', 'create schema if not exists apart')
+      world.querent('run', 'shop', 'create table if not exists apart.invoices (id int)')
+      local editor = world.with('shop', 'set search_path = apart;\nselect * from invoices;\n')
+      editor:keys('g<CR>')
+      editor:sees('0 rows')
+      editor:is_done()
+      world.disconnect_all()
+      editor:keys('2G<CR>')
+      editor:sees('relation "invoices" does not exist')
+      editor:sees('connected again, in a new session')
+    end,
+  },
+  {
+    'a deleted buffer without a name asks about its transaction',
+    function()
+      world.fill()
+      local editor = world.editor()
+      editor:command('Querent connect shop')
+      editor:sees('no name shop')
+      editor:keys('ibegin; delete from t where id = 1;<Esc>g<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      editor:command('bdelete!')
+      editor:sees('has an open transaction on shop')
+      editor:answers('<CR>')
+      editor:sees('stays open, without a file')
+      editor:command('qa')
+      editor:sees('Leave Neovim')
+      editor:answers('c')
+      assert(editor:has_ended())
+      equal(world.count(), 9)
+    end,
+  },
+  {
+    'renaming a connection asks about a transaction that was left behind',
+    function()
+      world.fill()
+      world.add_connection('old1')
+      local editor, name = world.with('old1', 'begin;\ndelete from t where id = 1;\n')
+      editor:keys('g<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      editor:command('bdelete')
+      editor:sees('still has an open transaction')
+      editor:command('Querent rename old1 new1')
+      editor:sees('has an open transaction on old1')
+      editor:answers('c')
+      editor:until_true([[
+        for _, connection in ipairs(require('querent.connections').list or {}) do
+          if connection.name == 'new1' then return true end
+        end
+      ]])
+      equal(world.count(), 9)
+      editor:command('edit ' .. world.folder .. '/files/' .. name)
+      editor:sees('sql new1')
+    end,
+  },
+  {
+    'no password gets into a register or a file',
+    function()
+      local folder = world.folder .. '/k'
+      for _, name in ipairs({ 's', 'c', 'x' }) do
+        vim.fn.mkdir(folder .. '/' .. name, 'p', tonumber('700', 8))
+      end
+      vim.system({ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', 'secret42', '-C', 'test', '-f', folder .. '/key' }):wait()
+      local env = {
+        QUERENT_STATE_DIR = folder .. '/s',
+        QUERENT_CONFIG_DIR = folder .. '/c',
+        QUERENT_SSH_KEY = folder .. '/key',
+        QUERENT_DEMO = '',
+      }
+      for _, name in ipairs({ 'CONFIG', 'STATE', 'DATA', 'CACHE' }) do
+        env['XDG_' .. name .. '_HOME'] = folder .. '/x'
+      end
+      world.stop_later(env)
+      local editor = world.editor({ env = env, keeps = true })
+      editor:keys('qq')
+      editor:sees('recording @q')
+      editor:command('Querent unlock')
+      editor:sees('Passphrase')
+      editor:sees('Open the SSH key')
+      -- Nor can one begin here.
+      editor:keys('<C-\\><C-n>')
+      editor:sees_no('-- TERMINAL --')
+      editor:keys('qwi')
+      editor:sees('-- TERMINAL --')
+      editor:keys('secret42<CR>')
+      editor:sees_no('Passphrase')
+      equal(editor:lua([[return { vim.fn.reg_recording(), vim.fn.getreg('q'), vim.fn.getreg('w') }]]), { '', '', '' })
+      editor:keys('qa')
+      editor:sees('recording @a')
+      editor:command('Querent add hidden')
+      for _, step in ipairs({
+        { 'Database (', 'postgres' },
+        { 'Host', '127.0.0.1' },
+        { 'Port', '54329' },
+        { 'Name of the database', 'querent' },
+        { 'User', 'querent' },
+        { 'Password', 'secret77' },
+        { 'TLS', '' },
+        { 'Your own access', '' },
+        { 'AI agents see', '' },
+        { 'Another user', '' },
+        { 'Production', '' },
+      }) do
+        editor:sees(step[1])
+        editor:keys(step[2] .. '<CR>')
+      end
+      editor:sees('Enter closes this')
+      editor:keys('<CR>')
+      editor:command('qa')
+      assert(editor:has_ended())
+      local shada = vim.fn.glob(folder .. '/x/nvim/shada/*.shada', true, true)
+      equal(#shada, 1)
+      local found = vim.system({ 'grep', '-rlaE', 'secret42|secret77', folder }, { text = true }):wait()
+      equal(found.stdout, '')
+    end,
+  },
+  {
+    'a second q after hiding a window records nothing',
+    function()
+      local editor = world.with('shop', 'select 1;\n')
+      editor:keys('<CR>')
+      editor:sees('1 row')
+      editor:keys('<C-w>j')
+      editor:keys('qqa')
+      vim.wait(200)
+      equal(editor:lua('return vim.fn.reg_recording()'), '')
+      editor:keys('<Esc>')
+      vim.wait(700)
+      editor:keys('qa')
+      editor:sees('recording @a')
+    end,
+  },
+}

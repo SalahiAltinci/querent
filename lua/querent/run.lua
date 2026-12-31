@@ -22,8 +22,12 @@ local function may_write(statement)
   return statement.class ~= 'read' and statement.class ~= 'transaction'
 end
 
+--- Grows for a buffer whenever its marks are cleared.
+local ages = {}
+
 --- Takes away what earlier statements have left in the text.
 function M.clear(buffer)
+  ages[buffer] = (ages[buffer] or 0) + 1
   vim.api.nvim_buf_clear_namespace(buffer, marks, 0, -1)
   problems.set(buffer, nil)
 end
@@ -124,6 +128,25 @@ end
 --- How long the highlight stays at least, so that one sees it.
 local SHORTEST = 150
 
+--- Says at the end of a statement what became of it, when its highlight was there long enough.
+--- Nothing waits for that, and nothing comes if something else has begun in the buffer meanwhile.
+local function mark_end(buffer, statement, text, group)
+  if not buffer then
+    return
+  end
+  local rest = SHORTEST - (vim.uv.hrtime() - statement.began) / 1000000
+  if rest <= 0 or statement.is_one_of_many then
+    mark(buffer, statement, text, group)
+    return
+  end
+  local age = ages[buffer]
+  vim.defer_fn(function()
+    if ages[buffer] == age then
+      mark(buffer, statement, text, group)
+    end
+  end, math.ceil(rest))
+end
+
 local function outcome(answer)
   local parts = {}
   if answer.columns then
@@ -153,9 +176,9 @@ local function show_error(order, statement, err, options)
       local line, column = place(statement, data.position)
       err.line, err.column = line, column
       problems.set(buffer, { line = line, column = column, message = util.one_line(err.message) })
-      mark(buffer, statement, '', 'QuerentError')
+      mark_end(buffer, statement, '', 'QuerentError')
     else
-      mark(buffer, statement, cancelled and 'cancelled' or 'failed', 'QuerentError')
+      mark_end(buffer, statement, cancelled and 'cancelled' or 'failed', 'QuerentError')
     end
   end
   results.add_error(order, statement, err, options)
@@ -294,7 +317,7 @@ local function run_all(order, statements, agreed, options)
     if why then
       return give_up(why, #statements - number + 1)
     end
-    local began = vim.uv.hrtime()
+    statement.began, statement.is_one_of_many = vim.uv.hrtime(), #statements > 1
     if buffer then
       mark(buffer, statement)
     end
@@ -302,10 +325,6 @@ local function run_all(order, statements, agreed, options)
       confirmed = agreed[statement],
       max_rows = options.max_rows,
     })
-    local rest = SHORTEST - (vim.uv.hrtime() - began) / 1000000
-    if buffer and rest > 0 and #statements == 1 then
-      async.sleep(math.ceil(rest))
-    end
     local about = {
       of = #statements > 1 and { number, #statements } or nil,
       buffer = buffer,
@@ -329,9 +348,7 @@ local function run_all(order, statements, agreed, options)
       show_error(order, statement, err, about)
       return false
     end
-    if buffer then
-      mark(buffer, statement, outcome(answer), 'QuerentOutcome')
-    end
+    mark_end(buffer, statement, outcome(answer), 'QuerentOutcome')
     totals.affected = totals.affected + (answer.affected or 0)
     totals.elapsed = totals.elapsed + answer.elapsedMs
     if answer.columns then

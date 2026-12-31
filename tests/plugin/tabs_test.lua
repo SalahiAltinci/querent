@@ -60,15 +60,9 @@ return {
     function()
       local editor = with_files(3, { before = 'vim.o.mouse = "a"' })
       editor:sees('3 tab3.sql shop ×')
-      local function click(text, more)
-        local at = bar(editor):find(text, 1, true)
-        local column = vim.api.nvim_strwidth(bar(editor):sub(1, at - 1)) + 1 + (more or 0)
-        vim.rpcrequest(editor.channel, 'nvim_input_mouse', 'left', 'press', '', 0, 0, column)
-        vim.rpcrequest(editor.channel, 'nvim_input_mouse', 'left', 'release', '', 0, 0, column)
-      end
-      click('tab1.sql')
+      editor:click('tab1.sql')
       editor:sees('1 tab1.sql shop ×')
-      click('×', -1)
+      editor:click('×')
       editor:sees_no('tab1.sql')
       editor:sees('1 tab2.sql shop ×')
     end,

@@ -71,16 +71,17 @@ in a small terminal window. The password goes there and never through Neovim.
 4. FILES AND CONSOLES                                        *querent-files*
 
 Every file with SQL can have a connection. The bar at the top of its window
-shows which one. `gs` or `:Querent connect` opens the list of all connections,
-in which the current one has a `●`. A file without a connection asks for one
-when you run something.
+shows which one, or says that there is none yet. `gs`, a click on the name or
+`:Querent connect` opens the list of all connections, in which the current one
+has a `●`. A file without a connection asks for one when you run something.
 
 Querent remembers the connection of each file, in
 `stdpath('state')/querent/files.json`. It writes nothing into the file itself.
 
                                                            *querent-console*
 A console is a file for a connection in which you write whatever you like. It
-saves itself, and is still there after a restart. The files are in
+saves itself, and is still there after a restart. `gs` in a console opens the
+console of the other connection. The files are in
 `stdpath('data')/querent/consoles`. Renaming a connection renames its console,
 and deleting a connection keeps it.
 
@@ -96,13 +97,16 @@ and the tab of this window is always there.
     gX          closes this one
 
 A click goes to a tab, a click on `×` or with the middle button closes it.
+`:quit` closes the tab too when there are others, see `quit_closes_tab` in
+|querent-options|; `:quitall` leaves Neovim. A tab with an open transaction
+has a `Tx`.
 Neovim's own tab pages, |tabpage|, stay as they are.
 
 ==============================================================================
 5. RUNNING STATEMENTS                                          *querent-run*
 
-`Enter` runs the statement under the cursor. In a selection it runs the
-statements that are selected, and `g Enter` runs the whole file. Several
+`Enter` runs the statement under the cursor. In a selection it runs exactly
+what is selected, also in a block, and `g Enter` runs the whole file. Several
 statements run one after the other and stop at the first error.
 
 The end of the statement says how many rows there are and how long it took.
@@ -113,13 +117,23 @@ An error appears at its place in the SQL, and below in full. `Enter` there
 goes to the place.
 
 Each file has a session of its own in the database, so `begin`, temporary
-tables and `set` last from one statement to the next.
+tables and `set` last from one statement to the next. When that session was
+lost, or somebody has changed the connection, the first result in the new one
+says so.
+
+What runs is the text at the moment when you press the key, on the connection
+that the bar shows then. If the file gets another connection meanwhile, what
+hasn't run yet doesn't run any more.
+
+An `update` or `delete` without a `where` changes every row, so it asks first
+on every connection. The option `ask_without_where` turns that off, except for
+production databases.
 
 ==============================================================================
 6. RESULTS                                                 *querent-results*
 
 Every run adds a tab to the window below the SQL. Its name comes from the
-statement. Querent holds the last 10 for each file, and those that you keep
+statement. The same statement again takes the place of its last tab. Querent holds the last 10 for each file, and those that you keep
 with `p`, up to 9, which have a `•`. A run without rows, such as an `update` or
 an error, gives its tab to the next one.
 
@@ -130,12 +144,21 @@ value in full, and formats JSON.
 
 A statement gets at most 5,000 rows, see `max_rows` in |querent-options|, and
 the first line says when there are more. `M` runs the statement again and gets
-as many as the engine has room for: a million, or 64 MB.
+as many as the engine has room for: a million, or 64 MB. A number before `G`
+is that of a row.
+
+What the database itself says, in errors and messages, has a line `│` at the
+left. Everything else is from Querent.
 
     yc          copies the value under the cursor
     yy          copies the row as CSV
     Y           asks what to copy: all rows or this one, as CSV, JSON or
                 insert statements. In a selection it copies these rows
+    y           in a selection copies these rows as CSV, or the marked text
+                of one value
+
+Insert statements need rows of a single table. For those of a join there are
+only the other two.
 
 What you copy goes to where `p` finds it and to the clipboard, or to the
 register that you name before, as in `"ayy`.
@@ -151,10 +174,15 @@ by a statement or with `:Querent commit` and `:Querent rollback`. After an
 error PostgreSQL accepts nothing more until you roll back, and the bar says
 `transaction failed`.
 
+If the connection to the database or the engine ends, the transaction is lost:
+the database undoes its changes. The bar says `transaction lost`, and before
+the next change you are asked whether it should run without one.
+
 Leaving Neovim, closing the tab, and choosing another connection ask first
 what should become of an open transaction. `:qa!` doesn't ask, and the
 database then undoes the changes. `:bdelete` can't be stopped: it keeps the
-transaction, and opening the file again brings it back.
+transaction, and opening the file again brings it back. For a buffer without a
+name there is a question.
 
 ==============================================================================
 8. PRODUCTION DATABASES                                 *querent-production*
@@ -162,15 +190,23 @@ transaction, and opening the file again brings it back.
 A connection can be marked as production when you add or change it. The bar of
 its files is red then and says `PRODUCTION`. Each statement that may change
 something asks first, with the name of the connection and the whole statement.
-`y` runs it, `Enter` and `Esc` don't. For a whole file there is one question,
-which lists all such statements.
+`y` runs it, `Enter`, `Esc`, `n` and `q` don't. A key counts only after a
+moment without any, so what you were still typing answers nothing. For a whole
+file there is one question, which lists all such statements.
+
+While the SSH key is locked, nobody can read which connections are production.
+Querent remembers it from the last time, and says `maybe production` for one
+that it doesn't know yet.
 
 ==============================================================================
 9. COMPLETION                                           *querent-completion*
 
 While you type, a list offers tables, columns, conditions for joins, and more.
-`Tab` and `Shift-Tab` go through it, `Enter` takes the chosen one. Neovim's
-|ins-completion-menu| explains the other keys. `K` shows how the table or
+The first one is chosen from the start. `Tab` and `Enter` take the chosen one,
+and the arrows go through the list. `Enter` is a new line when the word is
+complete already, or when none has begun: behind a space only the condition of
+a join is chosen by itself. Neovim's |ins-completion-menu| explains the other
+keys. `K` shows how the table or
 column under the cursor is built. Names that don't exist have a mark.
 
 If you have a plugin for completion that asks language servers, such as
@@ -179,6 +215,10 @@ Querent's own list stays away.
 
 ==============================================================================
 10. THE SSH KEY                                                *querent-key*
+
+A macro that you are recording ends when a window asks for a password, and its
+register is emptied: it would hold the password, and Neovim writes registers
+to a file.
 
 The files with the connections are encrypted for your SSH key. If it has a
 passphrase, a small terminal window asks for it when it is needed, and what
@@ -258,6 +298,7 @@ your files a mapping of yours always wins, also a global one;
     previous_cell    `<S-Tab>`   previous column
     copy_cell        `yc`        copy the value
     copy_row         `yy`        copy the row as CSV
+    copy_selection   `y`         in a selection: copy the rows, or the text
     copy             `Y`         copy rows, also those of a selection
     more             `M`         get more rows
     messages         `m`         show what the database has said
@@ -265,13 +306,15 @@ your files a mapping of yours always wins, also a global one;
     previous         `H`         previous tab
     tabs             `gb`        list of tabs; `3gb` goes to the third
     keep             `p`         keep this tab, or don't any more
-    close            `x` `gX`    close this tab
+    close            `x` `gX`    close this tab, unless you keep it
     cancel           `<C-c>`     cancel what runs
     hide             `q`         hide the window
     help             `g?`        show the keys
 
   In the list of connections: `keys.sidebar` ~
-    open             `<CR>`      open or close, also with a double click
+    open             `<CR>`      open or close, or show the SQL of a function
+    expand           `<Right>` `l`    open
+    collapse         `<Left>` `h`     close, or go to what it is in
     console          `c`         write SQL for this connection
     use              `u`         use it for the file next to the list
     rows             `r`         first rows of a table
@@ -300,6 +343,11 @@ Everything works without this. To change something: >lua
       hints = true,
       -- Offer completion while typing.
       completion = true,
+      -- Ask before an `update` or `delete` without a `where`. Production
+      -- databases ask before each change, whatever this says.
+      ask_without_where = true,
+      -- `:quit` in a file closes its tab when there are others.
+      quit_closes_tab = true,
       -- Other keys. A list gives several, `false` none.
       keys = {
         sql = { run = '<leader>r', next = false },
@@ -312,7 +360,8 @@ Everything works without this. To change something: >lua
 14. COLORS                                                  *querent-colors*
 
 The colors come from your color scheme, except for the red of a production
-database. To change one, set the group after the color scheme.
+database. Those that couldn't be read on their background are made lighter or
+darker. To change one, set the group after the color scheme.
 
     QuerentProduction         the name of a production database
     QuerentConnection         the name of another one

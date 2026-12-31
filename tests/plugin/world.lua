@@ -20,17 +20,86 @@ function M.querent(...)
   return sh({ program, ... })
 end
 
-function M.add_connection(name, more)
-  local lines = {
+--- - `more`: other lines for its file
+--- - `port`, `database`: instead of the usual ones
+local function profile(options)
+  return table.concat({
     'kind = "postgres"',
     'host = "127.0.0.1"',
-    'port = 54329',
-    ('database = "%s"'):format(M.database),
+    ('port = %d'):format(options.port or 54329),
+    ('database = "%s"'):format(options.database or M.database),
     'user = "querent"',
     'password = "querent"',
-    more or '',
-  }
-  sh({ program, 'connection', 'add', name, '--stdin' }, table.concat(lines, '\n'))
+    options.more or '',
+  }, '\n')
+end
+
+function M.add_connection(name, more, options)
+  options = vim.tbl_extend('force', { more = more }, options or {})
+  sh({ program, 'connection', 'add', name, '--stdin' }, profile(options))
+end
+
+--- As if somebody had used `querent connection edit` in a terminal.
+function M.edit_connection(name, more, options)
+  options = vim.tbl_extend('force', { more = more }, options or {})
+  sh({ program, 'connection', 'edit', name, '--stdin', '--yes' }, profile(options))
+end
+
+local databases = {}
+
+--- Another database, whose name ends with `tail`.
+function M.other_database(tail)
+  local name = M.database .. tail
+  if not databases[name] then
+    databases[name] = true
+    M.querent('run', 'test-postgres', 'create database ' .. name)
+  end
+  return name
+end
+
+--- A port that leads to the database, but only after some time.
+function M.slow_port(delay)
+  local server = assert(vim.uv.new_tcp())
+  assert(server:bind('127.0.0.1', 0))
+  server:listen(16, function()
+    local client, database = vim.uv.new_tcp(), vim.uv.new_tcp()
+    server:accept(client)
+    local timer = vim.uv.new_timer()
+    timer:start(delay, 0, function()
+      timer:close()
+      database:connect('127.0.0.1', 54329, function()
+        for from, to in pairs({ [client] = database, [database] = client }) do
+          from:read_start(function(_, data)
+            if data then
+              to:write(data)
+            elseif not to:is_closing() then
+              to:close()
+            end
+          end)
+        end
+      end)
+    end)
+  end)
+  return server:getsockname().port
+end
+
+--- A table `t` with the rows 1 to 10.
+function M.fill()
+  M.querent('run', 'shop', 'drop table if exists t')
+  M.querent('run', 'shop', 'create table t as select generate_series(1, 10) as id')
+end
+
+function M.count()
+  return tonumber(M.querent('run', 'shop', 'select count(*) from t'):match('%d+'))
+end
+
+--- Ends all sessions of the database, as a server or a firewall can.
+function M.disconnect_all()
+  M.querent(
+    'run',
+    'test-postgres',
+    ('select pg_terminate_backend(pid) from pg_stat_activity where datname = \'%s\''):format(M.database)
+  )
 end
 
 local TABLES = [[
@@ -96,7 +165,10 @@ function M.tear_down()
     vim.system({ program, 'stop' }, { env = env }):wait()
   end
   if M.database then
-    pcall(M.querent, 'run', 'test-postgres', ('drop database if exists %s with (force)'):format(M.database))
+    databases[M.database] = true
+  end
+  for name in pairs(databases) do
+    pcall(M.querent, 'run', 'test-postgres', ('drop database if exists %s with (force)'):format(name))
   end
   pcall(M.querent, 'stop')
   vim.fn.delete(M.folder, 'rf')
@@ -120,8 +192,8 @@ end
 local Editor = {}
 Editor.__index = Editor
 
---- Starts a Neovim. Options: `file`, `width`, `height`, `env`, `before` as Lua that runs first, `setup` with
---- options of the plugin.
+--- Starts a Neovim. Options: `file`, `width`, `height`, `env`, `before` as Lua that runs first,
+--- `setup` with options of the plugin, and `keeps` for one that writes its shada file.
 function M.editor(options)
   options = options or {}
   local number = #open + 1
@@ -145,7 +217,10 @@ function M.editor(options)
       require('querent').setup(%s)
     ]]):format(M.root, options.before or '', vim.inspect(setup))
   )
-  local command = { vim.v.progpath, '--clean', '--listen', socket, '-u', init }
+  local command = { vim.v.progpath, '--listen', socket, '-u', init }
+  if not options.keeps then
+    table.insert(command, 2, '--clean')
+  end
   table.insert(command, options.file)
   local buffer = vim.api.nvim_create_buf(false, true)
   local self = setmetatable({ buffer = buffer }, Editor)
@@ -219,6 +294,41 @@ function Editor:command(command)
   self:keys('<Esc>:' .. command .. '<CR>')
 end
 
+--- What the current result says, and where it is from.
+function Editor:result()
+  return self:lua([[
+    local tab = require('querent.buffers').current_session().current
+    return tab and {
+      connection = tab.connection,
+      sql = tab.sql,
+      kind = tab.kind,
+      row = tab.chunks and tab.chunks[1] and tab.chunks[1][1],
+    }
+  ]])
+end
+
+--- Waits until the session has nothing to do.
+function Editor:is_done()
+  self:until_true([[return require('querent.buffers').current_session().order == nil]])
+end
+
+--- Clicks on a text, `more` columns behind its beginning.
+function Editor:click(text, more, count)
+  for row, line in ipairs(self:lines()) do
+    local at = line:find(text, 1, true)
+    if at then
+      local column = vim.api.nvim_strwidth(line:sub(1, at - 1)) + (more or 0)
+      for _ = 1, count or 1 do
+        for _, action in ipairs({ 'press', 'release' }) do
+          vim.rpcrequest(self.channel, 'nvim_input_mouse', 'left', action, '', 0, row - 1, column)
+        end
+      end
+      return
+    end
+  end
+  error(('there is no `%s` to click on'):format(text), 2)
+end
+
 function Editor:has_ended()
   return vim.wait(PATIENCE, function()
     return self.ended == true
@@ -238,6 +348,19 @@ function M.screens()
     table.insert(texts, ('--- screen %d%s\n%s'):format(index, editor.ended and ' (ended)' or '', editor:screen()))
   end
   return table.concat(texts, '\n')
+end
+
+local names = 0
+
+--- A Neovim with a file that has a connection. Returns the name of the file too.
+function M.with(connection, text, options)
+  names = names + 1
+  local name = ('sql%d.sql'):format(names)
+  local editor = M.editor(vim.tbl_extend('keep', options or {}, { file = M.file(name, text) }))
+  editor:command('Querent connect ' .. connection)
+  editor:until_true('return vim.b.querent == ...', connection)
+  editor:sees(name)
+  return editor, name
 end
 
 function M.close_all()
