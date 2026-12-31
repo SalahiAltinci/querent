@@ -240,4 +240,24 @@ return {
       editor:until_true([[return vim.api.nvim_get_current_line() == 'select * from customers cross join']])
     end,
   },
+  {
+    'an old answer does not take the list away',
+    function()
+      local editor = write()
+      editor:keys('iselect * from cust')
+      editor:sees('customers')
+      editor:lua([[
+        _G.answers = {}
+        local its = vim.lsp.get_clients({ name = 'querent' })[1]
+        for index = 1, 3 do
+          local params = vim.lsp.util.make_position_params(0, its.offset_encoding)
+          params.context = { triggerKind = 1 }
+          its:request('textDocument/completion', params, function() table.insert(_G.answers, index) end, 0)
+        end
+      ]])
+      editor:until_true('return #_G.answers > 0')
+      vim.wait(200)
+      equal(editor:lua('return _G.answers'), { 3 })
+    end,
+  },
 }

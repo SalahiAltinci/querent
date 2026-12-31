@@ -110,6 +110,35 @@ local function tell_about_agent()
   end)
 end
 
+local lists = 0
+
+local function text_before_cursor()
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  return vim.api.nvim_get_current_line():sub(1, cursor[2]), cursor[1], vim.api.nvim_get_current_buf()
+end
+
+--- Neovim shows the answer that comes last, also when it is an old one, and an empty one closes a
+--- list that is there. So only the answer to the last question gets through, and only while the
+--- text still goes on from where it was.
+local function only_latest(callback)
+  lists = lists + 1
+  local mine, before, row, buffer = lists, text_before_cursor()
+  return function(...)
+    if mine ~= lists then
+      return
+    end
+    local now, row_now, buffer_now = text_before_cursor()
+    if
+      buffer == buffer_now
+      and row == row_now
+      and vim.startswith(now, before)
+      and now:sub(#before + 1):find('^[%w_]*$')
+    then
+      callback(...)
+    end
+  end
+end
+
 --- How often an engine that is just ending may be in the way of a new one.
 local ATTEMPTS = 5
 
@@ -132,6 +161,10 @@ local function start(attempt)
       local function request(method, params, callback, ...)
         if method == 'querent/run' and type(params) == 'table' then
           params = vim.tbl_extend('force', params, { confirmed = take_agreement(params) })
+        end
+        if method == 'textDocument/completion' and type(params) == 'table' and params.context then
+          -- For the list. The plugin's own question whether something is chosen has no context.
+          callback = only_latest(callback)
         end
         if method ~= 'initialize' then
           return rpc.request(method, params, callback, ...)

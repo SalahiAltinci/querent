@@ -245,7 +245,10 @@ function M.enable(buffer, client)
         callback = function()
           -- With the first letter it can become clear what fits. Neovim would only look at the
           -- entries that it has.
-          if is_open and not client:is_stopped() then
+          -- Not when it has just appeared: a second list would take the place of the first, and
+          -- forget what somebody has chosen in between.
+          if is_open and asked ~= here() and not client:is_stopped() then
+            asked = here()
             vim.lsp.completion.get()
           end
         end,

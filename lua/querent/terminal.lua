@@ -116,6 +116,13 @@ function M.run(command, options)
         vim.schedule(finish)
       end,
     })
+    -- The questions of the program use these keys. Many people map Esc in every terminal to leave
+    -- its mode, which would keep it from the program. `Ctrl-\ Ctrl-N` does that here.
+    if vim.api.nvim_buf_is_valid(buffer) then
+      for _, key in ipairs({ '<Esc>', '<Up>', '<Down>', '<Left>', '<Right>' }) do
+        vim.keymap.set('t', key, key, { buffer = buffer, nowait = true })
+      end
+    end
     -- None can begin while this is open. The key does nothing here outside of the terminal mode.
     vim.keymap.set('n', 'q', '<Nop>', { buffer = buffer, nowait = true })
     local watch = vim.api.nvim_create_autocmd('RecordingEnter', {

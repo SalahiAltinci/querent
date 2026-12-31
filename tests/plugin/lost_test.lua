@@ -277,4 +277,37 @@ return {
       editor:sees('row 1 · five')
     end,
   },
+  {
+    'esc and the arrows reach the program in the terminal window',
+    function()
+      local editor = world.editor({
+        before = [[
+          vim.keymap.set('t', '<Esc>', '<C-\\><C-n>')
+          vim.keymap.set('t', '<Esc><Esc>', '<C-\\><C-n>')
+          vim.keymap.set('t', '<Up>', '<C-\\><C-n>')
+        ]],
+      })
+      editor:lua([[
+        require('querent.async').go(function()
+          -- Shows what it gets, letter by letter, and ends after five.
+          _G.worked = require('querent.terminal').run(
+            { 'sh', '-c', 'stty raw -echo; echo ready; dd bs=1 count=5 2>/dev/null | od -An -tx1' },
+            { title = 'Keys' }
+          )
+          _G.ended = true
+        end)
+      ]])
+      editor:sees('ready')
+      editor:keys('<Esc>')
+      vim.wait(100)
+      equal(editor:lua('return vim.api.nvim_get_mode().mode'), 't')
+      editor:keys('<Up>q')
+      editor:sees('1b  1b  5b  41  71')
+      editor:sees('Enter closes this')
+      -- Only now it closes the window.
+      editor:keys('<Esc>')
+      editor:until_true('return _G.ended')
+      equal(editor:lua('return _G.worked'), true)
+    end,
+  },
 }
