@@ -67,7 +67,7 @@ pub type Check = BoxFuture<'static, Result<(), RpcError>>;
 
 enum Job {
     Run {
-        params: RunParams,
+        params: Box<RunParams>,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
@@ -131,7 +131,7 @@ impl Session {
         let (answer, receiver) = oneshot::channel();
         let lost = lost(&self.connection);
         let sent = self.jobs.send(Job::Run {
-            params,
+            params: Box::new(params),
             limits,
             cancel,
             room,

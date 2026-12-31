@@ -101,10 +101,10 @@ Requests, all with camelCase fields:
 | `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
 | `querent/unlock` | `passphrase` | |
 | `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
-| `querent/open` | `connection` | `session` |
+| `querent/open` | `connection` | `session`, and the `version` of the connection file: a text that changes when somebody edits it |
 | `querent/testAgentLogin` | `connection` | `exists`: whether agents have a login of their own. If so, it has worked. Only for the user. |
 | `querent/close` | `session` | |
-| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?` | see below |
+| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?`, `connection?`, `version?` | see below |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
 | `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
 | `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. At most 16 MB, more is an error. |
@@ -115,10 +115,12 @@ Requests, all with camelCase fields:
 | `querent/definition` | `connection`, `object` | `sql` |
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/statementAt` | `uri`, `position` | `range`, `text` and `class` (`read`, `write`, `schema`, `transaction` or `unknown`) of the statement at a position in a buffer, or null |
-| `querent/statements` | `uri`, `range?` | All statements of a buffer, each as in `querent/statementAt`. A `range` is split as if there was nothing around it. |
+| `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where`; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
 | `querent/shutdown` | | |
 
 `querent/run` returns `result`, `columns`, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
+
+With `connection` and `version`, `querent/run` runs the statement only if the session belongs to this connection, was opened with this version of its file, and the file still has it. Otherwise the error is `-32006` and nothing has run. An editor sends both with every statement, see "Neovim plugin".
 
 A message has at most 64 MB. A client may have 1,000 requests without an answer, or 128 MB of them, and gets `-32600` for more. The engine prepares at most about 64 MB of answers that a client hasn't read, and waits with the others, also with the next statement of the session. It goes on reading all the while, so that `$/cancelRequest` works. A client that lets even the refusals pile up loses its connection.
 
@@ -128,7 +130,7 @@ Requests of one client run side by side, so completion works while a statement r
 
 While the SSH key is locked, requests that need a connection file fail with `-32002`. `querent unlock` asks for the passphrase in the terminal and sends `querent/unlock`, the only message that ever carries a secret. Other terminal commands do the same and then try again. The plugin opens `querent unlock` in a small terminal window, because a passphrase typed into Neovim itself could end up in the log of its language server client. Agents can't unlock; their tools say that the user has to.
 
-Error codes, next to the standard ones: `-32001` database error, with the `core` error as data. For `querent/run`, the data also has `transaction`, and `notices` if there were any. `-32002` locked. `-32003` refused by a rule. `-32004` needs confirmation. `-32005` no such connection, session or result, also for a session that has lost its connection. `-32800` cancelled.
+Error codes, next to the standard ones: `-32001` database error, with the `core` error as data. For `querent/run`, the data also has `transaction`, and `notices` if there were any. `-32002` locked. `-32003` refused by a rule. `-32004` needs confirmation. `-32005` no such connection, session or result, also for a session that has lost its connection. `-32006` the session isn't the one that the client means, see above. `-32800` cancelled.
 
 A cell is `null`, a string, or `{"cut": "first part", "length": 123456}` when it was longer than the cell limit (`maxCell`, default 10,000 characters). `length` counts characters too. With `showCell`, all answers with rows are cut at that length, but the engine keeps the values up to `maxCell` for `querent/cell` and `querent/export`. So an editor can keep whole values without reading megabytes for a table on its screen.
 

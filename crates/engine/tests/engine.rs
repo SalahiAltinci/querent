@@ -930,3 +930,57 @@ async fn a_tree_gets_names_first_and_details_when_it_asks() {
     let error = rpc(relation("nope").await).database_error().unwrap();
     assert_eq!(error.kind, ErrorKind::NotFound);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_runs_only_in_the_connection_that_its_client_means() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let ask = || async {
+        let params = StatementsParams {
+            connection: "other".to_owned(),
+            text: "delete from orders".to_owned(),
+            position: None,
+            range: None,
+        };
+        let request = client.request::<Statements>(params).unwrap();
+        request.await.unwrap()
+    };
+    let open = || async {
+        let connection = "other".to_owned();
+        let request = client.request::<Open>(OpenParams { connection }).unwrap();
+        request.await.unwrap()
+    };
+    let run = |session: u64, connection: &str, version| {
+        let params = RunParams {
+            connection: Some(connection.to_owned()),
+            version: Some(version),
+            ..RunParams::new(session, "select 1")
+        };
+        client.request::<Run>(params).unwrap()
+    };
+    let (session, order) = (open().await, ask().await);
+    assert_eq!(session.version, order.version);
+    assert!(order.statements[0].every_row);
+    run(session.session, "other", order.version).await.unwrap();
+    let error = rpc(run(session.session, "demo", order.version).await);
+    assert_eq!(error.code, code::OUTDATED);
+    assert!(error.message.contains("belongs to `other`"), "{error}");
+
+    // The file says something else now. The old session stays, but not for new statements.
+    let changed = Profile {
+        host: Some("elsewhere.example.com".to_owned()),
+        production: true,
+        ..engine.store.profiles["other"].clone()
+    };
+    engine.store.change("other", Some(changed));
+    let error = rpc(run(session.session, "other", order.version).await);
+    assert_eq!(error.code, code::OUTDATED);
+    let now = ask().await;
+    assert!(now.rules.production && now.version != order.version);
+    let error = rpc(run(session.session, "other", now.version).await);
+    assert_eq!(error.code, code::OUTDATED);
+    let commit = RunParams::new(session.session, "commit");
+    client.request::<Run>(commit).unwrap().await.unwrap();
+    let again = open().await;
+    run(again.session, "other", now.version).await.unwrap();
+}

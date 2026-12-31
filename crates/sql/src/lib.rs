@@ -16,6 +16,7 @@ mod parse;
 mod resolve;
 mod split;
 mod token;
+mod unlimited;
 mod words;
 mod write;
 
@@ -28,4 +29,5 @@ pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
 pub use querent_core::StatementClass;
 pub use split::{Piece, piece_at, split};
+pub use unlimited::changes_every_row;
 pub use write::{Insert, select_all};

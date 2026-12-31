@@ -24,8 +24,9 @@ use querent_protocol::{
     methods::{
         CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
         DefinitionResult, Empty, Export, GetCatalog, GetCell, GetRelation, InitializationOptions,
-        Open, OpenResult, Outline, RelationResult, Release, Rows, Run, Shutdown, Status,
-        StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        Open, OpenResult, Outline, RelationResult, Release, Rows, Run, RunParams, Shutdown,
+        Statements, StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult,
+        Unlock,
     },
 };
 use querent_sql::{Dialect, select_all};
@@ -54,7 +55,7 @@ use crate::{
     export::export,
     host::{Host, rules},
     internal,
-    language::{Answer, Language},
+    language::{Answer, Language, statements},
     policy::{self, Need, Role},
     results::StoredResult,
     room::{Room, Taken},
@@ -492,12 +493,32 @@ impl Client {
                     Ok(Empty {})
                 })
             }
+            Statements::NAME => {
+                let params = read::<Statements>(params)?;
+                let encoding = self.hello.get().ok_or_else(crashed)?.language.encoding();
+                work(async move {
+                    let engine = &client.engine;
+                    let profile = engine.profile(role, &params.connection, Need::Rows).await?;
+                    let version = engine.catalogs.version(&profile);
+                    let split = move || statements(params, encoding, profile.kind);
+                    let rules = rules(&profile);
+                    let statements = tokio::task::spawn_blocking(split)
+                        .await
+                        .map_err(|_| crashed())?;
+                    Ok(StatementsResult {
+                        statements,
+                        rules,
+                        version,
+                    })
+                })
+            }
             Run::NAME => {
                 let params = read::<Run>(params)?;
                 let session = lock(&self.sessions)
                     .get(&params.session)
                     .cloned()
                     .ok_or_else(|| no_session(params.session))?;
+                check_order(&session, &params)?;
                 policy::check_run(
                     role,
                     &session.connection,
@@ -510,7 +531,12 @@ impl Client {
                 // happens there.
                 let room = self.room.clone();
                 let cancel = cancel.clone();
-                let check = client.check_again(role, params.session, &session).boxed();
+                let check = {
+                    let user_too = params.version.is_some();
+                    client
+                        .check_again(role, params.session, &session, user_too)
+                        .boxed()
+                };
                 let answer = session.run(params, limits, cancel, room, check);
                 Box::pin(async move {
                     let (result, room) = answer.await;
@@ -531,7 +557,7 @@ impl Client {
                 let params = read::<Rows>(params)?;
                 let (id, session, result) = self.result(params.result)?;
                 Box::pin(async move {
-                    if let Err(error) = client.check_again(role, id, &session).await {
+                    if let Err(error) = client.check_again(role, id, &session, false).await {
                         return Err(error).into();
                     }
                     let page = result.page(params.offset, params.limit);
@@ -793,17 +819,19 @@ impl Client {
     }
 
     /// An agent keeps a session only as long as nobody has changed the connection, so that the
-    /// user can take away a permission at once.
+    /// user can take away a permission at once. For a user who has named a version, only the
+    /// statement doesn't run, because the session can have a transaction open.
     fn check_again(
         self: &Arc<Self>,
         role: Role,
         id: u64,
         session: &Session,
+        user_too: bool,
     ) -> impl Future<Output = Result<(), RpcError>> + Send + use<> {
         let client = Arc::clone(self);
         let (name, version) = (session.connection.clone(), session.version);
         async move {
-            if role == Role::User {
+            if role == Role::User && !user_too {
                 return Ok(());
             }
             let engine = &client.engine;
@@ -812,6 +840,9 @@ impl Client {
                 if engine.catalogs.version(&profile) == version {
                     return Ok(());
                 }
+                if role == Role::User {
+                    return Err(outdated(&name));
+                }
                 Err(RpcError::new(
                     code::NOT_FOUND,
                     format!(
@@ -819,7 +850,7 @@ impl Client {
                     ),
                 ))
             });
-            if checked.is_err() {
+            if checked.is_err() && role == Role::Agent {
                 lock(&client.sessions).remove(&id);
             }
             checked
@@ -893,10 +924,11 @@ impl Client {
             engine.catalogs.mark_reachable(&connection, Purpose::Agent);
         }
         let session = engine.next_id();
-        let known = (rules(&profile), engine.catalogs.version(&profile));
+        let version = engine.catalogs.version(&profile);
+        let known = (rules(&profile), version);
         let started = Session::start(engine, session, connection, known, database, place);
         lock(&self.sessions).insert(session, Arc::new(started));
-        Ok(OpenResult { session })
+        Ok(OpenResult { session, version })
     }
 
     /// Only for the user, who sees the real error.
@@ -957,6 +989,34 @@ impl Client {
             Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
         }
     }
+}
+
+/// Whether the session is the one that the client means.
+fn check_order(session: &Session, params: &RunParams) -> Result<(), RpcError> {
+    if let Some(wanted) = &params.connection
+        && *wanted != session.connection
+    {
+        return Err(RpcError::new(
+            code::OUTDATED,
+            format!(
+                "this session belongs to `{}` and not to `{wanted}`, so nothing was run",
+                session.connection
+            ),
+        ));
+    }
+    match params.version {
+        Some(version) if version != session.version => Err(outdated(&session.connection)),
+        _ => Ok(()),
+    }
+}
+
+fn outdated(connection: &str) -> RpcError {
+    RpcError::new(
+        code::OUTDATED,
+        format!(
+            "`{connection}` has been changed since this session was opened, so nothing was run"
+        ),
+    )
 }
 
 /// The names in a catalog, or in one of its schemas.

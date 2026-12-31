@@ -17,12 +17,12 @@ use querent_protocol::{
     Method, RpcError, code,
     methods::{
         Attach, AttachParams, Empty, Position, Range, StatementAt, StatementAtParams,
-        StatementAtResult, Statements, StatementsParams,
+        StatementAtResult, StatementsParams,
     },
 };
 use querent_sql::{
-    Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind, check,
-    classify, complete, hover, touched,
+    Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind,
+    changes_every_row, check, classify, complete, hover, touched,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{
@@ -230,6 +230,11 @@ impl Language {
         (Self { inner }, offered)
     }
 
+    /// How this client counts the characters of a line.
+    pub fn encoding(&self) -> Encoding {
+        self.inner.encoding
+    }
+
     /// Called in the order in which the messages arrive, and nothing else from this client is
     /// read meanwhile. So change the document here, and leave slow work to [`Host::spawn`].
     pub fn notification(&self, method: &str, params: Option<&RawValue>) {
@@ -280,11 +285,6 @@ impl Language {
                 });
                 let inner = Arc::clone(inner);
                 Box::pin(async move { inner.statement_at(snapshot?).await })
-            }
-            Statements::NAME => {
-                let part = read(params).and_then(|params| inner.part(&params));
-                let inner = Arc::clone(inner);
-                Box::pin(async move { inner.statements(part?).await })
             }
             "textDocument/completion" => {
                 let snapshot = read(params).and_then(|params| inner.snapshot(&params));
@@ -382,14 +382,6 @@ struct Whole {
 }
 
 type StatementAtAnswer = Option<StatementAtResult>;
-
-/// A copy of a document or of a part of it, to look for all statements.
-struct Part {
-    connection: Option<String>,
-    text: String,
-    /// Where it begins in the document.
-    start: Position,
-}
 
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -703,61 +695,6 @@ impl Inner {
             self.encoding,
             kind,
         ))
-    }
-
-    fn part(&self, params: &StatementsParams) -> Result<Part, RpcError> {
-        let state = self.state();
-        let document = &state.document(&params.uri)?.document;
-        let (start, range) = match params.range {
-            Some(range) => {
-                let start = offset(document, range.start, self.encoding);
-                let end = offset(document, range.end, self.encoding);
-                (start, start..end.max(start))
-            }
-            None => (0, 0..document.text().len()),
-        };
-        Ok(Part {
-            connection: state.attached.get(&params.uri).cloned(),
-            text: document.text()[range].to_owned(),
-            start: position(document.position(start, self.encoding)),
-        })
-    }
-
-    async fn statements(self: Arc<Self>, part: Part) -> Answer {
-        let kind = match &part.connection {
-            Some(connection) => self.learn_kind(connection).await?,
-            None => WITHOUT_CONNECTION,
-        };
-        let document = Document::new(part.text, Dialect::of(kind));
-        let place = |at| {
-            let Position { line, character } = position(document.position(at, self.encoding));
-            Position {
-                line: part.start.line + line,
-                // Only the first line of the part can begin in the middle of one.
-                character: if line == 0 {
-                    part.start.character + character
-                } else {
-                    character
-                },
-            }
-        };
-        let statements = document
-            .pieces()
-            .iter()
-            .filter(|numbered| !numbered.piece.is_empty())
-            .map(|numbered| {
-                let body = numbered.piece.body.clone();
-                let text = &document.text()[body.clone()];
-                StatementAtResult {
-                    range: Range {
-                        start: place(body.start),
-                        end: place(body.end),
-                    },
-                    text: text.to_owned(),
-                    class: classify(text, kind),
-                }
-            });
-        raw(&statements.collect::<Vec<_>>())
     }
 
     async fn completion(self: Arc<Self>, snapshot: Snapshot) -> Answer {
@@ -1189,7 +1126,58 @@ fn statement_at(
         },
         text: text.to_owned(),
         class: classify(text, kind),
+        every_row: changes_every_row(text, kind),
     })
+}
+
+/// The statements of a text that a client has sent, or a part of it.
+pub fn statements(
+    params: StatementsParams,
+    encoding: Encoding,
+    kind: DatabaseKind,
+) -> Vec<StatementAtResult> {
+    let whole = Document::new(params.text, Dialect::of(kind));
+    if let Some(at) = params.position {
+        return statement_at(&whole, at, encoding, kind)
+            .into_iter()
+            .collect();
+    }
+    let (start, document) = match params.range {
+        None => (Position::default(), whole),
+        Some(range) => {
+            let start = offset(&whole, range.start, encoding);
+            let end = offset(&whole, range.end, encoding).max(start);
+            let part = whole.text()[start..end].to_owned();
+            let start = position(whole.position(start, encoding));
+            (start, Document::new(part, Dialect::of(kind)))
+        }
+    };
+    let place = |at| {
+        let Position { line, character } = position(document.position(at, encoding));
+        Position {
+            line: start.line + line,
+            // Only the first line of the part can begin in the middle of one.
+            character: if line == 0 {
+                start.character + character
+            } else {
+                character
+            },
+        }
+    };
+    let pieces = document.pieces().iter().map(|numbered| &numbered.piece);
+    let statements = pieces.filter(|piece| !piece.is_empty()).map(|piece| {
+        let text = &document.text()[piece.body.clone()];
+        StatementAtResult {
+            range: Range {
+                start: place(piece.body.start),
+                end: place(piece.body.end),
+            },
+            text: text.to_owned(),
+            class: classify(text, kind),
+            every_row: changes_every_row(text, kind),
+        }
+    });
+    statements.collect()
 }
 
 fn offset(document: &Document, at: Position, encoding: Encoding) -> usize {

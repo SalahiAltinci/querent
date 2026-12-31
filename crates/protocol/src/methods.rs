@@ -53,8 +53,9 @@ methods! {
     Attach = "querent/attach", AttachParams => Empty;
     /// `None` when there is no statement at the position.
     StatementAt = "querent/statementAt", StatementAtParams => Option<StatementAtResult>;
-    /// All statements of a buffer or of a part of it, in their order.
-    Statements = "querent/statements", StatementsParams => Vec<StatementAtResult>;
+    /// The statements of a text, or the one at a position, and the connection as it is now. What
+    /// comes back goes into `querent/run`, so that nothing else can run than what the user saw.
+    Statements = "querent/statements", StatementsParams => StatementsResult;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
@@ -162,6 +163,29 @@ pub struct OpenParams {
 #[serde(rename_all = "camelCase")]
 pub struct OpenResult {
     pub session: u64,
+    /// Changes when somebody edits the connection. See [`RunParams::version`].
+    #[serde(default)]
+    pub version: ProfileVersion,
+}
+
+/// Which state of a connection file something belongs to. Only good for comparing, and only until
+/// the engine ends. A hash that says nothing about what is in the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct ProfileVersion(pub u64);
+
+/// As a text, because a number of this size loses its last digits in Lua and JavaScript.
+impl From<ProfileVersion> for String {
+    fn from(version: ProfileVersion) -> Self {
+        format!("{:016x}", version.0)
+    }
+}
+
+/// Anything else than a version of the engine is one that no connection has.
+impl From<String> for ProfileVersion {
+    fn from(text: String) -> Self {
+        Self(u64::from_str_radix(&text, 16).unwrap_or_default())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +220,14 @@ pub struct RunParams {
     /// The user has agreed to this statement on a production database.
     #[serde(default)]
     pub confirmed: bool,
+    /// The connection that the user believes to use. If the session has another one, nothing runs
+    /// and the error is `code::OUTDATED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// The version of that connection. Nothing runs if the session has another one, or if the file
+    /// has changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<ProfileVersion>,
 }
 
 impl RunParams {
@@ -207,6 +239,8 @@ impl RunParams {
             max_cell: None,
             show_cell: None,
             confirmed: false,
+            connection: None,
+            version: None,
         }
     }
 }
@@ -364,7 +398,7 @@ pub struct AttachParams {
 
 /// As in the Language Server Protocol: both count from 0, and the units of `character` depend on
 /// the position encoding agreed on in `initialize`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub line: u32,
     pub character: u32,
@@ -386,10 +420,24 @@ pub struct StatementAtParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatementsParams {
-    pub uri: String,
-    /// Only the text in here, as if there was nothing else. Without it, the whole buffer.
+    pub connection: String,
+    pub text: String,
+    /// Only the statement at this position, found as in `querent/statementAt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Position>,
+    /// Only the text in here, as if there was nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<Range>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementsResult {
+    /// In their order. Empty when there is none.
+    pub statements: Vec<StatementAtResult>,
+    /// As the connection file is at this moment.
+    pub rules: ConnectionRules,
+    pub version: ProfileVersion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +447,9 @@ pub struct StatementAtResult {
     /// What to send to `querent/run`: without the semicolon and the comments around it.
     pub text: String,
     pub class: StatementClass,
+    /// It has an `update` or `delete` without a `where`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_row: bool,
 }
 
 #[cfg(test)]
