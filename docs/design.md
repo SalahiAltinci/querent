@@ -74,7 +74,7 @@ Host, user and password always travel together. No code path combines a password
 - `QUERENT_SOCKET` points clients at another socket and turns off starting an engine. Forwarding over SSH uses this.
 - These variables hold absolute paths, because the engine runs in another folder than its clients.
 - Everybody shares one engine, whoever has started it, and an agent often has another environment than the user. So:
-  - A client starts the engine with `HOME`, `QUERENT_DEMO` and its state folder, config folder and key, and nothing else. In particular, `SSL_CERT_FILE` has no effect on it. Whoever needs other certificates sets `ca-file`, and what a later task needs, such as `SSH_AUTH_SOCK`, has to be added on purpose.
+  - A client starts the engine with `HOME`, `QUERENT_DEMO` and its state folder, config folder and key, and nothing else. In particular, `SSL_CERT_FILE` has no effect on it. Whoever needs other certificates sets `ca-file`, and what something else needs has to be added on purpose. The ssh-agent is no part of this: clients name it when they connect, see "SSH tunnels".
   - A client says which config folder and key it would use. If the engine uses others, the answer to `initialize` is an error that names both and what to do. `querent lsp` asks this before it starts to copy, because the editor doesn't know the paths.
   - The engine keeps the sandbox of whoever has started it, and nothing can take that away. At its start it looks whether it can see the processes above itself. If not, it would take everybody for an agent, and says so in the log and in `querent status`. If an agent has started it, `querent status` says that too, and so does the hint of the user's error when a server can't be reached.
   - `querent stop` always works for a person: when the engine refuses because it takes them for an agent, the program ends it with a signal. Before that, it looks at itself, and makes sure that the process at the other end of the socket is called `querent engine` and that the lock of the state folder is taken. It never does this behind `QUERENT_SOCKET`.
@@ -87,11 +87,45 @@ Host, user and password always travel together. No code path combines a password
 - The engine exits after 30 minutes without clients.
 - When the engine is stopped, its sessions get 10 seconds to roll back. The connection that has sent `querent/shutdown` ends last, when the next engine can start. `querent stop` waits for that, and a client that starts an engine waits up to 30 seconds for the one before to end.
 
+## SSH tunnels
+
+A profile with `ssh` reaches its database through that machine. The engine starts the `ssh` of the system for that and doesn't speak SSH itself. What the user has set up in `~/.ssh/config` (names, jump hosts, hardware keys, certificates) then works as it does in their terminal, and security updates come with the system. The other way, the crate `russh`, would leave the list of known servers, the ways to sign in and the configuration to us. It would also be the only part of Querent that talks to a stranger on the network before a server has shown who it is.
+
+**One `ssh` per server**
+
+- Connections with the same `ssh` values share one. It ends 60 seconds after its last session, and with the engine. Two names in `~/.ssh/config` for the same server count as two.
+- It has a folder `ssh/<4 letters>` in the state folder, mode 0700, with a configuration, a log of at most 10 MB, and a Unix socket for each database (`f0`, `f1`). The driver gets such a socket as `tunnel_socket`. A port on 127.0.0.1 would be open to every user of the computer.
+- The engine adds these sockets over the control socket of `ssh` (`PROTOCOL.mux` in OpenSSH), so no host of a database appears in a command line. It deletes the control socket as soon as it is connected, because every program of the user could otherwise run commands on the server through it.
+- `ssh` asks after 5 seconds of silence whether the server is still there, and gives up after three times without an answer. The configuration of the user can change that. When `ssh` has ended, its sessions are lost and say so with the last words of `ssh`. The next connection starts a new one, also when the old one turns out to be dead only then.
+- A small shell next to each `ssh` waits until the engine is gone and then ends `ssh` and deletes the folder. That also works when the engine is killed. If both are killed, the next engine cleans up.
+
+**Nothing is asked in the dark, and nothing is trusted silently**
+
+- `ssh` runs without a terminal, in a session of its own, with `BatchMode`, and never opens a window.
+- The rules of the engine come before the user's configuration, so they win: `StrictHostKeyChecking yes`, no forwarding of ports, agents or X11, no `LocalCommand`, no use of keys that only DNS vouches for. They hold for the servers of `ProxyJump` too. They don't hold for an `ssh` that a `ProxyCommand` of the user starts; that one follows the user's configuration alone.
+- The configuration of the user can name programs, such as `ProxyCommand` and `Match exec`, and `ssh` runs them. `ssh` refuses such a file when others can write to it, but doesn't look when another file includes it, as here. So the engine asks `ssh` about it separately first.
+- `querent connection login <name>` is the way on when a server is unknown, or wants a password, a code or the passphrase of a key. It runs `ssh` in the user's terminal, so Querent never sees what is typed. Then the engine takes over that `ssh`, and keeps it for 30 minutes after its last use. It isn't possible through `QUERENT_SOCKET`, because an engine elsewhere would say which program runs here.
+- A changed key is an error with no way around it in Querent. The user has to remove the old key with `ssh-keygen -R`.
+- After the server has refused the user, completion and agents get that answer for ten minutes, because some servers block an address after a few attempts. When the user asks for a session, it is tried again at once.
+- Errors tell apart whether the SSH server or the database behind it is the problem.
+
+**What `ssh` gets**
+
+- `HOME`, a fixed `PATH`, and the ssh-agent. Clients name the socket of theirs when they connect. The engine believes only clients that count as the user, takes the newest one that belongs to the user and answers, and tells agents nothing about it. The cost: if so far only agents have used an engine, it knows no ssh-agent. Any `querent` command of the user changes that.
+- `host` and `user` of `ssh` can't begin with a hyphen and have only letters that mean nothing to `ssh` or a shell, and `--` stands before the host.
+- `person`, the program for tests, never uses `~/.ssh`. It reads `config`, `known_hosts` and `key` in the folder `ssh` of its config folder, and an ssh-agent only if its socket is in there.
+
+**What remains**
+
+- Programs of the same user, and root, can connect to `f0` and reach the port of the database. They still need a login for it. They could also run `ssh` themselves.
+- The administrator of the SSH server sees which hosts and ports are used and when, and can send the connection to another machine. The password and the rows are safe from them only with `tls = "verify-full"` (or `verify-ca`), because the encryption of SSH ends at that server. The default, `prefer`, accepts any certificate and also none. Then a notice says that the last part of the way isn't encrypted, unless `host` is the SSH server itself.
+- Somebody on the way sees that there is a connection and how much it carries. They can't take the place of the server as long as its key was right the first time.
+
 ## Protocol
 
 JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
 
-A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle", and `sshAuthSock` is the socket of its ssh-agent, see "SSH tunnels"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
 
 Requests, all with camelCase fields:
 
@@ -102,6 +136,8 @@ Requests, all with camelCase fields:
 | `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
 | `querent/open` | `connection` | `session` |
 | `querent/testAgentLogin` | `connection` | `exists`: whether agents have a login of their own. If so, it has worked. Only for the user. |
+| `querent/sshLogin` | `connection` | `server`, and `command` with `login`, `program`, `arguments` and `folder`: what to run in a terminal to sign in at the SSH server. `command` is null when the tunnel is open already. Only for the user, on the machine of the engine. |
+| `querent/sshLoginDone` | `login` | The command has ended well, and the engine takes over. Only for the user. |
 | `querent/close` | `session` | |
 | `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `confirmed?` | see below |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
@@ -319,4 +355,5 @@ So the recognition is a help against accidents, not a wall. What protects even w
 ## Testing
 
 - The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker. An engine that runs with `QUERENT_DEMO=1` has the connection `demo`. With `QUERENT_DEMO=test` it also has `test-postgres`, and later one for each of the other test databases.
+- An SSH server runs in Docker at 127.0.0.1:22229. Behind it, `localhost:5432` is the PostgreSQL below. Its user `querent` gets in with any key, `typed` with the password `querent`, and `closed` may not forward ports. Tests give `ssh` only files of their own, and one of them checks with `ssh -G` that nothing of the user's is left.
 - Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, Redis 63799, Oracle 15219. The user, password and database are all `querent`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.

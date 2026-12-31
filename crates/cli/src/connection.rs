@@ -18,8 +18,8 @@ use querent_core::{Profile, ProfileStore, StoreError, paths};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
-        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, Status,
-        TestAgentLogin,
+        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, SshLogin,
+        SshLoginDone, SshLoginDoneParams, SshLoginResult, Status, TestAgentLogin,
     },
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
@@ -29,7 +29,7 @@ use crate::{
     client::{self, block_on},
     hidden::Hidden,
     memory,
-    run::describe,
+    run::{describe, set_apart},
     terminal::{self, note, out, printable, printable_lines, quoted},
 };
 
@@ -94,12 +94,15 @@ enum Command {
     },
     /// Connect to the database and disconnect again, also with the login for AI agents
     Test { name: String },
+    /// Sign in at the SSH server of a connection, if it is new or wants a password, a passphrase or
+    /// a code. The connection to it then stays open for as long as it is used
+    Login { name: String },
 }
 
 pub fn run(args: Args) -> Result<(), Failure> {
     // These work on the files, where no rule holds back an agent. The others ask the engine.
     let own_work = match args.command {
-        Command::List | Command::Test { .. } => None,
+        Command::List | Command::Test { .. } | Command::Login { .. } => None,
         Command::Add { .. } => Some("add"),
         Command::Edit { .. } => Some("edit"),
         Command::Show { .. } => Some("show"),
@@ -124,6 +127,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
         Command::Share { name, key, yes } => share(&vault, &name, &key, yes),
         Command::Unshare { name, key } => unshare(&vault, &name, &key),
         Command::Test { name } => test(name),
+        Command::Login { name } => login(name),
     }
 }
 
@@ -472,6 +476,55 @@ fn test(name: String) -> Result<(), Failure> {
         if caller::sign().is_none() {
             test_agent_login(&client, name).await?;
         }
+        Ok(())
+    })?
+}
+
+/// `ssh` asks its questions itself, so no password goes through Querent.
+fn login(name: String) -> Result<(), Failure> {
+    caller::refuse_agents("connection login")?;
+    if !terminal::can_ask() {
+        return Err("run this in a terminal, ssh may have to ask you something".into());
+    }
+    // The engine says what to run, and that must not be one on another machine.
+    if paths::foreign_socket()?.is_some() {
+        return Err(
+            "run this on the machine where the engine runs. With `QUERENT_SOCKET`, that \
+                    is another one"
+                .into(),
+        );
+    }
+    block_on(async {
+        let client = client::connect().await?;
+        let params = OpenParams { connection: name };
+        let SshLoginResult { server, command } =
+            client::request::<SshLogin>(&client, params).await?;
+        let Some(command) = command else {
+            out!("The connection to the SSH server `{server}` is open already.")?;
+            return Ok(());
+        };
+        // It goes on in the background once it is connected.
+        let status = std::process::Command::new(&command.program)
+            .args(&command.arguments)
+            .current_dir(&command.folder)
+            .status()?;
+        if !status.success() {
+            let log = std::fs::read(command.folder.join("log")).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            return Err(format!(
+                "there is no connection to the SSH server `{server}`. ssh says:\n{}",
+                set_apart(log.trim())
+            )
+            .into());
+        }
+        let done = SshLoginDoneParams {
+            login: command.login,
+        };
+        client.request::<SshLoginDone>(done)?.await?;
+        out!(
+            "Connected to the SSH server `{server}`. The connection stays open while a database is \
+             in use, and 30 minutes longer."
+        )?;
         Ok(())
     })?
 }

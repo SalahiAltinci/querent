@@ -142,6 +142,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     for (question, answer) in [
         ("Database", "x"),
         ("one of", ""),
+        ("SSH server", ""),
         ("Host [localhost]:", "postgres://app:oops@db/shop"),
         ("not a URL", "db.example.com"),
         ("Port [5432]:", "0"),
@@ -198,6 +199,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     for (question, answer) in [
         ("Is all of this right?", "y"),
         ("Database", ""),
+        ("SSH server", ""),
         ("Host [db.example.com]:", "db2.example.com"),
         ("Port [5433]:", "-"),
         ("Name of the database [shop]:", ""),
@@ -643,6 +645,7 @@ fn edit(home: &Home, name: &str, answers: &[(&str, &str)]) -> String {
     let mut terminal = home.terminal(&["connection", "edit", name]);
     for question in [
         "Database (",
+        "SSH server",
         "Host",
         "Port",
         "Name of the database",
@@ -829,6 +832,7 @@ fn keys_that_are_no_text_do_not_end_up_in_a_value() {
     let mut terminal = home.terminal(&["connection", "add", "shop"]);
     for (question, answer) in [
         ("Database", ""),
+        ("SSH server", ""),
         ("Host", "d\u{1b}[Db"),
         ("arrow key. Please type it again", "db"),
         ("Port", ""),
@@ -949,6 +953,7 @@ fn a_url_as_host_is_not_shown_and_has_to_be_corrected() {
     assert!(error.contains("not a URL"), "{error}");
     let mut terminal = home.terminal(&["connection", "edit", "shop"]);
     terminal.answer("Database (", "");
+    terminal.answer("SSH server", "");
     terminal.answer("Host [not shown", "");
     terminal.answer("not a URL", "db.example.com");
     terminal.wait_for("Port");

@@ -116,3 +116,59 @@ services:
       interval: 5s
       timeout: 10s
       retries: 60
+
+  ssh:
+    # An SSH server in front of the PostgreSQL above, which it also knows as `localhost:5432`, the
+    # only name in the certificate. It is for forwarding only and runs no commands.
+    build:
+      dockerfile_inline: |
+        FROM alpine:3
+        RUN apk add --no-cache openssh-server socat
+        RUN for user in querent typed closed; do \
+              adduser -D "$$user" && echo "$$user:querent" | chpasswd; \
+            done
+        RUN printf '#!/bin/sh\necho "$$1 $$2"\n' > /usr/local/bin/any-key \
+              && chmod 755 /usr/local/bin/any-key
+    image: querent-ssh
+    pull_policy: build
+    profiles: [ssh]
+    configs:
+      - source: sshd
+        target: /etc/ssh/sshd_config
+        mode: 0600
+    command:
+      - sh
+      - -ec
+      - |
+        ssh-keygen -A >/dev/null
+        socat TCP-LISTEN:5432,bind=127.0.0.1,fork,reuseaddr TCP:postgres:5432 &
+        exec /usr/sbin/sshd -D -e
+    ports: ["127.0.0.1:22229:22"]
+    healthcheck:
+      test: [CMD, nc, -z, 127.0.0.1, "22"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+configs:
+  sshd:
+    content: |
+      # Every key opens it: the tests make their own, and there is nothing to protect.
+      AuthorizedKeysFile none
+      AuthorizedKeysCommand /usr/local/bin/any-key %t %k
+      AuthorizedKeysCommandUser nobody
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      ForceCommand /bin/false
+      AllowTcpForwarding local
+      AllowStreamLocalForwarding no
+      # Many tests at once.
+      MaxStartups 200
+      PerSourcePenalties no
+      # Has to type the password `querent`.
+      Match User typed
+        PubkeyAuthentication no
+        PasswordAuthentication yes
+      # May sign in, but not go on to a database.
+      Match User closed
+        AllowTcpForwarding no

@@ -119,6 +119,7 @@ pub fn summary(profile: &Profile) -> String {
     let login = profile.agent_login.as_ref();
     let lines = [
         line("kind", Some(profile.kind.as_str())),
+        host_line("ssh.host", profile.ssh.as_ref().map(|ssh| &*ssh.host)),
         host_line("host", profile.host.as_deref()),
         line("database", profile.database.as_deref()),
         line("user", profile.user.as_deref()),

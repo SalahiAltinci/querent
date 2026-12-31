@@ -180,7 +180,7 @@ fn add_details(text: &mut String, detail: &Option<String>, hint: &Option<String>
 
 /// Puts a margin in front of each line. What a database says can come from anybody, and must not
 /// look like a line of Querent's own, for example one that asks to run something with `--yes`.
-fn set_apart(text: &str) -> String {
+pub fn set_apart(text: &str) -> String {
     let lines: Vec<String> = text.split('\n').map(|line| margin("") + line).collect();
     lines.join("\n")
 }
@@ -209,6 +209,7 @@ pub fn describe(error: ClientError, sql: &str) -> Failure {
 fn error_text(error: &Error, sql: &str) -> String {
     let heading = match error.kind {
         ErrorKind::Unreachable
+        | ErrorKind::Tunnel
         | ErrorKind::Authentication
         | ErrorKind::Tls
         | ErrorKind::NoDatabase

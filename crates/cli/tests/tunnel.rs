@@ -1,0 +1,453 @@
+//! Databases behind the SSH server of `scripts/test-db.sh`. Its `localhost:5432` is the test
+//! database, and no port of that is open under this name anywhere else.
+//!
+//! `ssh` reads only the folder `config/ssh` of each test, see `Files` in the engine.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{
+    fs,
+    io::Write,
+    net::TcpListener,
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+    sync::OnceLock,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use common::{CTRL_C, Terminal};
+use tempfile::TempDir;
+
+const PORT: u16 = 22229;
+
+struct Home(TempDir);
+
+impl Home {
+    fn new() -> Self {
+        // SAFETY: this only changes a number of the process, to the same value in every test.
+        unsafe { libc::umask(0o022) };
+        // The path of a control socket is short.
+        let home = Self(tempfile::Builder::new().tempdir_in("/tmp").unwrap());
+        fs::create_dir_all(home.path("config/ssh")).unwrap();
+        for key in ["key", "config/ssh/key"] {
+            let made = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+                .arg(home.path(key))
+                .status();
+            assert!(made.unwrap().success());
+        }
+        fs::write(home.path("config/ssh/known_hosts"), server_keys()).unwrap();
+        home
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(common::person());
+        command
+            .args(arguments)
+            .env("QUERENT_STATE_DIR", self.path("state"))
+            .env("QUERENT_CONFIG_DIR", self.path("config"))
+            .env("QUERENT_SSH_KEY", self.path("key"))
+            .env_remove("QUERENT_SOCKET")
+            .env_remove("QUERENT_DEMO")
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("SSH_ASKPASS")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command(arguments).output().unwrap()
+    }
+
+    /// `ssh` holds the values for the SSH server.
+    fn add(&self, name: &str, database: &str, ssh: &str) {
+        let toml = format!(
+            "kind = \"postgres\"\nuser = \"querent\"\npassword = \"querent\"\n{database}\n[ssh]\n{ssh}"
+        );
+        let mut program = self
+            .command(&["connection", "add", name, "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = program.stdin.take().unwrap();
+        input.write_all(toml.as_bytes()).unwrap();
+        drop(input);
+        let output = program.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+
+    fn select(&self, name: &str, sql: &str) -> String {
+        good(&self.run(&["run", name, sql]))
+    }
+
+    /// The process ids of all `ssh` that this engine has started.
+    fn tunnels(&self) -> Vec<i32> {
+        let folders = fs::read_dir(self.path("state/ssh")).unwrap().flatten();
+        folders
+            .filter_map(|folder| fs::read_to_string(folder.path().join("pid")).ok())
+            .map(|text| text.parse().unwrap())
+            .collect()
+    }
+
+    fn engine(&self) -> i32 {
+        let status = good(&self.run(&["status"]));
+        let mut lines = status.lines();
+        let line = lines.find_map(|line| line.strip_prefix("process"));
+        line.unwrap().trim().parse().unwrap()
+    }
+
+    fn assert_nothing_is_left(&self, tunnels: &[i32]) {
+        wait_until("ssh ends", || {
+            !tunnels.iter().any(|process| is_alive(*process))
+        });
+        let folder = self.path("state/ssh");
+        wait_until("the folder is empty", || {
+            fs::read_dir(&folder).unwrap().next().is_none()
+        });
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.run(&["stop"]);
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn good(output: &Output) -> String {
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    text(&output.stdout)
+}
+
+fn bad(output: &Output) -> String {
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    text(&output.stderr)
+}
+
+fn is_alive(process: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { libc::kill(process, 0) == 0 }
+}
+
+fn kill(process: i32) {
+    // SAFETY: the callers pass a process that belongs to the test.
+    assert_eq!(unsafe { libc::kill(process, libc::SIGKILL) }, 0);
+}
+
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "waited too long: {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// The keys of the test server, as lines for `known_hosts`. Trusting it without a look is fine
+/// here, because there is nothing to protect.
+fn server_keys() -> &'static str {
+    static KEYS: OnceLock<String> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let scanned = Command::new("ssh-keyscan")
+            .args(["-p", &PORT.to_string(), "127.0.0.1"])
+            .output()
+            .unwrap();
+        let keys = text(&scanned.stdout);
+        assert!(keys.contains("ssh-ed25519"), "run scripts/test-db.sh up");
+        keys
+    })
+}
+
+fn server(user: &str) -> String {
+    format!("host = \"127.0.0.1\"\nport = {PORT}\nuser = \"{user}\"")
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn sessions_share_a_tunnel_and_certificates_are_checked_against_the_database() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    let certificate = home.select("shop", "select pg_read_file('/tls/ca.pem')");
+    let certificate = certificate.lines().nth(1).unwrap().replace("\\n", "\n");
+    fs::write(home.path("ca.pem"), certificate).unwrap();
+    let verify = |host: &str| {
+        let file = home.path("ca.pem");
+        format!(
+            "host = \"{host}\"\ntls = \"verify-full\"\nca-file = \"{}\"",
+            file.display()
+        )
+    };
+    home.add("safe", &verify("localhost"), &server("querent"));
+    let ssl = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
+    assert_eq!(home.select("safe", ssl), "ssl\nt\n");
+    // The same database under a name that isn't in its certificate.
+    home.add("wrong", &verify("postgres"), &server("querent"));
+    let error = bad(&home.run(&["connection", "test", "wrong"]));
+    assert!(
+        error.contains("postgres") && !error.contains("SSH"),
+        "{error}"
+    );
+
+    let count = "300000";
+    let many = format!("select i, repeat('x', 100) from generate_series(1, {count}) i");
+    let running = |sql: &str| {
+        let mut command = home.command(&["run", "shop", sql, "--max-rows", count]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let both = [running(&many), running(&many)];
+    for program in both {
+        let rows = good(&program.wait_with_output().unwrap());
+        assert_eq!(rows.lines().count(), 300_001);
+    }
+    assert_eq!(home.tunnels().len(), 1);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn ctrl_c_cancels_a_statement_behind_a_tunnel() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    home.select("shop", "select 1");
+    let started = Instant::now();
+    let mut terminal = Terminal::start(home.command(&["run", "shop", "select pg_sleep(50)"]));
+    sleep(Duration::from_secs(1));
+    terminal.press(CTRL_C);
+    let (_, seen) = terminal.end();
+    assert!(seen.contains("the statement was cancelled"), "{seen}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_broken_tunnel_is_reported_and_the_next_connection_makes_a_new_one() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    home.select("shop", "select 1");
+    let old = home.tunnels();
+    let mut waiting = home.command(&["run", "shop", "select pg_sleep(50)"]);
+    let waiting = waiting.stderr(Stdio::piped()).spawn().unwrap();
+    sleep(Duration::from_millis(500));
+    kill(old[0]);
+    let error = bad(&waiting.wait_with_output().unwrap());
+    let expected = "the connection to the SSH server `127.0.0.1` has ended";
+    assert!(error.contains(expected), "{error}");
+    home.select("shop", "select 1");
+    let new = home.tunnels();
+    assert!(new.len() == 1 && new != old);
+    good(&home.run(&["stop"]));
+    home.assert_nothing_is_left(&new);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_killed_engine_leaves_no_ssh_behind() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    home.select("shop", "select 1");
+    let tunnels = home.tunnels();
+    assert_eq!(tunnels.len(), 1);
+    kill(home.engine());
+    home.assert_nothing_is_left(&tunnels);
+    // The next engine works as usual.
+    home.select("shop", "select 1");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn each_part_of_the_way_has_its_own_error() {
+    let home = Home::new();
+    // Accepts connections and says nothing.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = silent.local_addr().unwrap().port();
+    let near = "host = \"localhost\"";
+    let closed = "host = \"localhost\"\nport = 1";
+    let unknown = format!("host = \"localhost\"\nport = {PORT}\nuser = \"querent\"");
+    let nobody = "host = \"127.0.0.1\"\nport = 1".to_owned();
+    let silent = format!("host = \"127.0.0.1\"\nport = {silent}");
+    for (name, database, ssh, expected) in [
+        ("unknown", near, unknown, "isn't known yet"),
+        ("user", near, server("somebody"), "didn't let you in"),
+        (
+            "password",
+            near,
+            server("typed"),
+            "querent connection login",
+        ),
+        ("nobody", near, nobody, "no connection to the SSH server"),
+        ("silent", near, silent, "no connection to the SSH server"),
+        ("closed", closed, server("querent"), "Connection refused"),
+        ("forbidden", near, server("closed"), "AllowTcpForwarding"),
+    ] {
+        home.add(name, database, &ssh);
+        let error = bad(&home.run(&["connection", "test", name]));
+        assert!(error.contains(expected), "{name}: {error}");
+        let is_behind = error.contains("works, but it can't reach the database");
+        assert_eq!(is_behind, matches!(name, "closed" | "forbidden"), "{error}");
+    }
+
+    home.add("shop", near, &server("querent"));
+    let other = fs::read_to_string(home.path("key.pub")).unwrap();
+    let changed = format!("[127.0.0.1]:{PORT} {other}");
+    fs::write(home.path("config/ssh/known_hosts"), changed).unwrap();
+    // Even if the user has told ssh to accept everything.
+    fs::write(home.path("config/ssh/config"), "StrictHostKeyChecking no\n").unwrap();
+    good(&home.run(&["stop"]));
+    let error = bad(&home.run(&["connection", "test", "shop"]));
+    assert!(error.contains("another key than before"), "{error}");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_new_server_that_wants_a_password_is_reached_with_a_login_at_a_terminal() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("typed"));
+    fs::write(home.path("config/ssh/known_hosts"), "").unwrap();
+    let error = bad(&home.run(&["connection", "test", "shop"]));
+    assert!(error.contains("isn't known yet"), "{error}");
+    let login = || Terminal::start(home.command(&["connection", "login", "shop"]));
+
+    // An engine elsewhere must not say what runs here.
+    let mut elsewhere = home.command(&["connection", "login", "shop"]);
+    elsewhere.env("QUERENT_SOCKET", home.path("state/engine.sock"));
+    let (status, seen) = Terminal::start(elsewhere).end();
+    assert!(
+        !status.success() && seen.contains("QUERENT_SOCKET"),
+        "{seen}"
+    );
+
+    // Leaving in the middle leaves nothing behind.
+    let mut terminal = login();
+    terminal.wait_for("(yes/no");
+    terminal.press(CTRL_C);
+    terminal.end();
+    home.assert_nothing_is_left(&[]);
+
+    let mut terminal = login();
+    terminal.answer("(yes/no", "yes");
+    terminal.answer("password: ", "querent");
+    let (status, seen) = terminal.end();
+    assert!(
+        status.success() && seen.contains("Connected to the SSH"),
+        "{seen}"
+    );
+    assert!(seen.contains("SHA256:"), "{seen}");
+    // The terminal is gone by now.
+    home.select("shop", "select 1");
+    let (_, seen) = login().end();
+    assert!(seen.contains("is open already"), "{seen}");
+    let tunnels = home.tunnels();
+    assert_eq!(tunnels.len(), 1);
+    kill(home.engine());
+    home.assert_nothing_is_left(&tunnels);
+
+    let mut terminal = login();
+    for _ in 0..3 {
+        terminal.answer("password: ", "wrong");
+    }
+    let (status, seen) = terminal.end();
+    assert!(
+        !status.success() && seen.contains("Permission denied"),
+        "{seen}"
+    );
+    home.assert_nothing_is_left(&[]);
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn names_and_jump_hosts_come_from_the_configuration_of_ssh() {
+    let home = Home::new();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = taken.local_addr().unwrap();
+    // The inner server is the same one, seen from itself.
+    let config = format!(
+        "Host outer\nHostName 127.0.0.1\nPort {PORT}\nUser querent\n\
+         Host inner\nHostName 127.0.0.1\nPort 22\nUser querent\nHostKeyAlias inner\n\
+         ProxyJump outer\nLocalForward {taken} localhost:1\nExitOnForwardFailure yes\n"
+    );
+    fs::write(home.path("config/ssh/config"), config).unwrap();
+    home.add("shop", "host = \"localhost\"", "host = \"inner\"");
+    let known = server_keys();
+    let write = |keys: &str| fs::write(home.path("config/ssh/known_hosts"), keys).unwrap();
+    let inner = known.replace(&format!("[127.0.0.1]:{PORT}"), "inner");
+
+    // Neither of the two may be unknown.
+    for keys in [known, &inner] {
+        write(keys);
+        let error = bad(&home.run(&["connection", "test", "shop"]));
+        assert!(
+            error.contains("one on the way to it, isn't known"),
+            "{error}"
+        );
+    }
+    write(&format!("{known}{inner}"));
+    assert_eq!(home.select("shop", "select 1 as one"), "one\n1\n");
+    let tunnels = home.tunnels();
+    kill(home.engine());
+    home.assert_nothing_is_left(&tunnels);
+}
+
+/// Newer versions of `ssh-agent` delete old sockets in `~/.ssh/agent` when they start. `-U` turns
+/// that off, and the older ones, which don't know it, don't do it. Another home is there in case
+/// that ever changes.
+fn start_agent(home: &Home) -> Child {
+    let socket = home.path("config/ssh/agent");
+    for more in [&["-U"][..], &[]] {
+        let mut agent = Command::new("ssh-agent")
+            .args(more)
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket)
+            .env("HOME", home.0.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while agent.try_wait().unwrap().is_none() {
+            if socket.exists() {
+                return agent;
+            }
+            sleep(Duration::from_millis(10));
+        }
+    }
+    panic!("ssh-agent did not start");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn an_agent_for_ssh_is_found_although_another_client_has_started_the_engine() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    let key = home.path("config/ssh/key");
+    let socket = home.path("config/ssh/agent");
+    let mut agent = start_agent(&home);
+    let added = Command::new("ssh-add")
+        .arg(&key)
+        .env("SSH_AUTH_SOCK", &socket)
+        .stderr(Stdio::null())
+        .status();
+    assert!(added.unwrap().success());
+    // Only the agent has it now.
+    fs::remove_file(&key).unwrap();
+    let config = "IdentityAgent SSH_AUTH_SOCK\nIdentitiesOnly no\n";
+    fs::write(home.path("config/ssh/config"), config).unwrap();
+
+    let error = bad(&home.run(&["connection", "test", "shop"]));
+    assert!(error.contains("ssh-add"), "{error}");
+    let mut with_agent = home.command(&["connection", "test", "shop"]);
+    good(&with_agent.env("SSH_AUTH_SOCK", &socket).output().unwrap());
+    kill(home.tunnels()[0]);
+    home.select("shop", "select 1");
+    agent.kill().unwrap();
+    agent.wait().unwrap();
+}

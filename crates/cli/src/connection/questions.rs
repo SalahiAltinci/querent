@@ -1,6 +1,6 @@
 //! Asks for the values of a connection, one after the other.
 
-use querent_core::{Access, AgentAccess, DatabaseKind, Login, Profile, Secret, TlsMode};
+use querent_core::{Access, AgentAccess, DatabaseKind, Login, Profile, Secret, SshTunnel, TlsMode};
 
 use querent_vault::check_host;
 
@@ -98,7 +98,13 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
 }
 
 fn ask_server(new: &mut Profile) -> Result<(), Failure> {
-    new.host = ask_text("Host", new.host.as_deref(), Needed::Yes, check_host)?;
+    ask_ssh(new)?;
+    let label = if new.ssh.is_some() {
+        "Host, as the SSH server sees it"
+    } else {
+        "Host"
+    };
+    new.host = ask_text(label, new.host.as_deref(), Needed::Yes, check_host)?;
     new.port = ask_port(new.port, new.kind.default_port())?;
     let database = new.database.as_deref();
     new.database = ask_text("Name of the database", database, Needed::No, anything)?;
@@ -112,6 +118,48 @@ fn ask_server(new: &mut Profile) -> Result<(), Failure> {
         let label = "File with certificates to trust, instead of those of the system";
         new.ca_file = ask_path(label, old.as_deref(), Needed::No)?.map(Into::into);
     }
+    Ok(())
+}
+
+fn ask_ssh(new: &mut Profile) -> Result<(), Failure> {
+    let old = new.ssh.take();
+    let label = "SSH server to go through, if any";
+    let is_server = |host: &str| {
+        SshTunnel {
+            host: host.to_owned(),
+            port: None,
+            user: None,
+        }
+        .check()
+    };
+    let old_host = old.as_ref().map(|ssh| &*ssh.host);
+    let Some(host) = ask_text(label, old_host, Needed::No, is_server)? else {
+        return Ok(());
+    };
+    // They belong to the old server.
+    let old = old.filter(|old| old.host == host);
+    let mut ssh = SshTunnel {
+        host,
+        port: None,
+        user: None,
+    };
+    let port = old.as_ref().and_then(|ssh| ssh.port);
+    let shown = port.map(|port| port.to_string());
+    let label = "SSH port, if not the usual one";
+    let port = ask_text(label, shown.as_deref(), Needed::No, is_port)?;
+    ssh.port = port.and_then(|port| port.parse().ok());
+    let user = old.as_ref().and_then(|ssh| ssh.user.as_deref());
+    let is_user = |user: &str| {
+        SshTunnel {
+            user: Some(user.to_owned()),
+            ..ssh.clone()
+        }
+        .check()
+    };
+    let label = "SSH user, if not the usual one";
+    let user = ask_text(label, user, Needed::No, is_user)?;
+    ssh.user = user;
+    new.ssh = Some(ssh);
     Ok(())
 }
 
@@ -200,14 +248,17 @@ fn ask_path(label: &str, old: Option<&str>, needed: Needed) -> Result<Option<Str
 
 fn ask_port(old: Option<u16>, usual: Option<u16>) -> Result<Option<u16>, Failure> {
     let shown = old.or(usual).map(|port| port.to_string());
-    let is_port = |answer: &str| match answer.parse::<u16>() {
-        Ok(1..) => Ok(()),
-        _ => Err("a port is a number from 1 to 65535".to_owned()),
-    };
     let answer = ask_text("Port", shown.as_deref(), Needed::No, is_port)?;
     let port = answer.and_then(|answer| answer.parse().ok());
     // Not in the file unless it was before or is different.
     Ok(port.filter(|_| old.is_some() || port != usual))
+}
+
+fn is_port(answer: &str) -> Result<(), String> {
+    match answer.parse::<u16>() {
+        Ok(1..) => Ok(()),
+        _ => Err("a port is a number from 1 to 65535".to_owned()),
+    }
 }
 
 fn choose<T: Copy + PartialEq>(
@@ -254,6 +305,16 @@ pub fn check(profile: &Profile) -> Result<(), String> {
     check_unasked(profile)?;
     if let Some(host) = &profile.host {
         check_host(host)?;
+        if profile.ssh.is_some() && host.starts_with('/') {
+            return Err(
+                "a Unix socket can't be reached through SSH. For a database on the SSH server \
+                 itself, `host` is `localhost`"
+                    .to_owned(),
+            );
+        }
+    }
+    if let Some(ssh) = &profile.ssh {
+        ssh.check()?;
     }
     if profile
         .ca_file

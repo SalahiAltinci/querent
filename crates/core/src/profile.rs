@@ -59,7 +59,7 @@ pub struct Login {
 }
 
 /// A machine to go through on the way to the database.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SshTunnel {
     pub host: String,
@@ -109,6 +109,41 @@ pub enum AgentAccess {
     #[default]
     Schema,
     Rows,
+}
+
+impl SshTunnel {
+    /// These values become arguments of `ssh`, and through the user's configuration also parts of
+    /// a shell command, so they hold nothing that means something there.
+    pub fn check(&self) -> Result<(), String> {
+        let is_plain = |text: &str, more: &[char]| {
+            text.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || more.contains(&c))
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c) || more.contains(&c))
+        };
+        if !is_plain(&self.host, &[':']) {
+            return Err(
+                "`ssh.host` must be a host name, an address, or a name from `~/.ssh/config`. The \
+                 user and the port have their own places"
+                    .to_owned(),
+            );
+        }
+        if self.port == Some(0) {
+            return Err("`ssh.port` is a number from 1 to 65535".to_owned());
+        }
+        if self
+            .user
+            .as_ref()
+            .is_some_and(|user| !is_plain(user, &['@', '+']))
+        {
+            return Err(
+                "`ssh.user` has a character that Querent doesn't pass on to ssh. `User` in \
+                 `~/.ssh/config` takes any"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl DatabaseKind {
@@ -395,6 +430,52 @@ sslpassword = "hunter4"
     fn a_misspelled_key_is_an_error() {
         let error = toml::from_str::<Profile>("kind = \"demo\"\nproducton = true").unwrap_err();
         assert!(error.to_string().contains("producton"), "{error}");
+    }
+
+    #[test]
+    fn an_ssh_server_can_be_no_option_and_no_command() {
+        let check = |host: &str, user: Option<&str>| {
+            let user = user.map(ToOwned::to_owned);
+            let host = host.to_owned();
+            SshTunnel {
+                host,
+                port: None,
+                user,
+            }
+            .check()
+        };
+        for host in [
+            "jump",
+            "jump.example.com",
+            "192.0.2.1",
+            "2001:db8::1",
+            "::1",
+            "a_b-c",
+        ] {
+            assert_eq!(check(host, Some("me.x-y_z")), Ok(()), "{host}");
+        }
+        for bad in [
+            "",
+            "-oProxyCommand=x",
+            "-l",
+            "a b",
+            "a@b",
+            "a;b",
+            "$(x)",
+            "`x`",
+            "a/b",
+            "a\nb",
+            "%h",
+            "a'b",
+            "a\\b",
+            "[::1]",
+            "ä",
+        ] {
+            assert!(check(bad, None).is_err(), "{bad}");
+            if !bad.contains('@') {
+                assert!(check("jump", Some(bad)).is_err(), "{bad}");
+            }
+        }
     }
 
     #[test]

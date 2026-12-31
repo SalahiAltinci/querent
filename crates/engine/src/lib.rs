@@ -16,6 +16,7 @@ mod session;
 mod signins;
 mod startup;
 mod temporary;
+mod tunnel;
 
 use std::{
     path::PathBuf,
@@ -46,6 +47,7 @@ use self::{
     policy::{Need, Role},
     signins::SignIns,
     startup::Listening,
+    tunnel::{Eager, Explained, Tunneled, Tunnels},
 };
 
 pub use origin::Origin;
@@ -105,6 +107,7 @@ struct Engine {
     drivers: Vec<Arc<dyn Driver>>,
     catalogs: Catalogs,
     sign_ins: SignIns,
+    tunnels: Tunnels,
     files: Option<Files>,
     look: Look,
     /// Who has started this engine, if that limits it.
@@ -138,6 +141,12 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
     let mut engine = Engine::new(options.store, options.drivers, |_| None);
+    let ssh_files = match (&options.files, options.trust_clients) {
+        (_, false) => tunnel::Files::OfUser,
+        (Some(files), true) => tunnel::Files::Only(files.config_dir.join("ssh")),
+        (None, true) => tunnel::Files::None,
+    };
+    engine.tunnels = Tunnels::new(&options.state_dir, ssh_files);
     engine.files = options.files;
     if !options.trust_clients {
         engine.look = caller::sign_of;
@@ -196,6 +205,7 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     if timeout(GOODBYE, goodbye).await.is_err() {
         warn!("some sessions did not end in time");
     }
+    engine.tunnels.close().await;
     // Gives back the lock first: whoever learns about the end may start the next engine.
     drop(listening);
     let mut farewell = engine
@@ -229,6 +239,7 @@ impl Engine {
             drivers,
             catalogs: Catalogs::default(),
             sign_ins: SignIns::default(),
+            tunnels: Tunnels::none(),
             files: None,
             look,
             origin: Origin::Fine,
@@ -299,11 +310,12 @@ impl Engine {
             .map_err(|_| internal("reading the connection files failed"))
     }
 
-    /// Only for [`Engine::sign_in`].
+    /// Only for `signins.rs`.
     async fn connect(
         &self,
         profile: &Profile,
         purpose: Purpose,
+        eager: Eager,
     ) -> Result<Box<dyn Session>, Error> {
         let kind = profile.kind;
         let driver = self.drivers.iter().find(|driver| driver.kind() == kind);
@@ -313,14 +325,37 @@ impl Engine {
                 format!("this version of Querent can't connect to {kind} databases yet"),
             ));
         };
-        // Leaving the tunnel out silently would send the password somewhere else.
-        if profile.ssh.is_some() {
+        let Some(ssh) = &profile.ssh else {
+            return driver.connect(profile, purpose).await;
+        };
+        // From here on, connecting without the tunnel would send the password somewhere else.
+        let port = profile.port.or(kind.default_port());
+        let (Some(host), Some(port)) = (&profile.host, port) else {
             return Err(Error::new(
-                ErrorKind::Unsupported,
-                "this version of Querent can't connect through SSH yet",
+                ErrorKind::Profile,
+                "a connection through SSH needs the `host` of the database, as the SSH server \
+                 sees it",
             ));
+        };
+        loop {
+            let reached = self.tunnels.reach(ssh, host, port, eager).await?;
+            let through = Profile {
+                tunnel_socket: Some(reached.socket.clone()),
+                ..profile.clone()
+            };
+            let error = match driver.connect(&through, purpose).await {
+                Ok(session) => return Ok(Box::new(Tunneled::new(session, reached.lease))),
+                Err(error) => error,
+            };
+            match reached.explain(error).await {
+                Explained::Database(error) => return Err(error),
+                // Its network was gone, and nobody had noticed.
+                Explained::Broken {
+                    is_reused: true, ..
+                } => {}
+                Explained::Broken { error, .. } => return Err(error),
+            }
         }
-        driver.connect(profile, purpose).await
     }
 }
 

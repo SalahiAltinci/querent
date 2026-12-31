@@ -109,6 +109,9 @@ impl Connector {
         if !self.foreign {
             options.config_dir = paths::config_dir().ok();
             options.ssh_key = paths::ssh_key().ok();
+            options.ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute());
         }
         // An engine that is just being stopped may still accept a client and then hang up.
         let mut attempts = 3;
