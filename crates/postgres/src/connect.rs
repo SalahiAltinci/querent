@@ -21,6 +21,7 @@ use postgres_protocol::{
 use querent_core::{
     Cancel, DatabaseKind, Error, ErrorKind, Notice, Profile, Purpose, Secret, TlsMode,
 };
+use querent_tls as tls;
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -31,7 +32,6 @@ use tokio_rustls::TlsConnector;
 
 use crate::{
     error::Report,
-    tls,
     wire::{Stream, Wire, unsendable},
 };
 

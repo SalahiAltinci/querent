@@ -1,7 +1,7 @@
-//! What the TLS modes mean, which is the same as `sslmode` in `psql`.
+//! What the TLS modes of a profile mean, for every driver: the same as `sslmode` in `psql`.
 //!
-//! `rustls` itself is stricter than OpenSSL, and refuses certificates that many servers of
-//! PostgreSQL have. So this module checks some of them itself: a self-signed one that is
+//! `rustls` itself is stricter than OpenSSL, and refuses certificates that many database
+//! servers have. So this module checks some of them itself: a self-signed one that is
 //! trusted by name, one of version 1, and one with the host only in its common name.
 
 use std::{net::IpAddr, path::Path, sync::Arc};
