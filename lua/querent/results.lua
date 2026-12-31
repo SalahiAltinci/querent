@@ -900,7 +900,7 @@ local function add(tab, buffer, instead)
       end,
       x = function()
         local from, to = vim.fn.line('v'), vim.fn.line('.')
-        vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'nx', false)
+        util.leave_selection()
         M.copy(nil, math.min(from, to), math.max(from, to))
       end,
     },
@@ -2001,7 +2001,7 @@ function M.copy_selection()
   local mode = vim.fn.mode()
   local from, to = vim.fn.getpos('v'), vim.fn.getpos('.')
   local text = vim.fn.getregion(from, to, { type = mode })
-  vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'nx', false)
+  util.leave_selection()
   if not tab then
     return
   elseif tab.kind ~= 'rows' or (mode == 'v' and #text == 1 and not text[1]:find('│', 1, true)) then

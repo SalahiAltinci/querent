@@ -361,6 +361,12 @@ function M.day(time, now)
     or ('%d %s'):format(date.day, MONTHS[date.month])
 end
 
+--- Leaves the selection at once. Not with `nvim_feedkeys` and its `x`: that also runs all the keys
+--- that are waiting already, before whoever has called this has looked at the text.
+function M.leave_selection()
+  vim.cmd.normal({ vim.keycode('<Esc>'), bang = true })
+end
+
 --- For a window that closes with `q`: another `q` right after it would begin to record a macro in
 --- the file behind, and whatever is typed from then on ends up in a register.
 function M.swallow_q()

@@ -195,6 +195,22 @@ return {
     end,
   },
   {
+    'keys that wait behind enter do not change what a selection runs',
+    function()
+      local lines = { 'select 1 as one;', 'select 2 as two;', 'select 3 as three;', 'select 4 as four;' }
+      for _, keys in ipairs({ 'ggVj<CR>', 'ggvj$<CR>', 'gg<C-v>j$<CR>' }) do
+        local editor = world.with('shop', table.concat(lines, '\n') .. '\n')
+        -- All at once, as when Neovim was busy for a moment. The last ones delete the first line.
+        editor:keys(keys .. 'ggdd')
+        editor:sees(' two ')
+        editor:is_done()
+        equal(editor:result().sql, 'select 2 as two', keys)
+        equal(editor:lua('return vim.api.nvim_buf_get_lines(0, 0, -1, false)'), vim.list_slice(lines, 2), keys)
+        world.close_all()
+      end
+    end,
+  },
+  {
     'only the end of a selection is a part of it',
     function()
       local editor = world.with('shop', 'select \'é\' as "ä"; select 2 as two;\n')
