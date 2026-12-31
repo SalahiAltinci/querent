@@ -512,7 +512,7 @@ The engine is a language server for editors: buffers with incremental changes, c
 
 MySQL and SQLite name the column of an expression without an alias after its text, so `a+1` becomes `a + 1` there too.
 
-**In the editor**, a selection or `gq` formats every statement that has a line in it, as a whole: half a statement has no layout of its own. Neovim sets `formatexpr` when the language server attaches, so `gq` works in SQL files with a connection; `gw` is Neovim's own and doesn't ask. `gq` leaves the cursor where Vim leaves it, `vim.lsp.buf.format()` keeps it on its word, because the answer changes only what is between tokens. The protocol has no place for the width and the case of keywords, so `lua/querent/format.lua` adds `textWidth` and `keywordCase` to the options of the request.
+**In the editor**, a selection or `gq` formats every statement that has a line in it, as a whole: half a statement has no layout of its own. Neovim sets `formatexpr` when the language server attaches, so `gq` works in SQL files with a connection; `gw` is Neovim's own and doesn't ask. `gq` leaves the cursor where Vim leaves it, `vim.lsp.buf.format()` keeps it on its word, because the answer changes only what is between tokens. The protocol has no place for the width and the case of keywords, so `lua/querent/format.lua` adds `textWidth` and `keywordCase` to the options of the request. Formatting raised `requests`: an older engine offers none, and `gq` would then silently wrap SQL like prose.
 
 ## Rules for agents
 
