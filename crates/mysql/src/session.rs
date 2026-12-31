@@ -520,6 +520,19 @@ fn refuse_unless_it_reads(text: &str) -> Result<(), Error> {
     if only_reads(text) {
         return Ok(());
     }
+    // The usual case, for which the hint below makes no sense.
+    const CHANGES: [&str; 14] = [
+        "insert", "update", "delete", "replace", "load", "create", "alter", "drop", "truncate",
+        "rename", "grant", "revoke", "call", "lock",
+    ];
+    if let Some(word) = first_word(text).filter(|word| CHANGES.contains(&&**word)) {
+        let what = match &*word {
+            "call" => "a procedure can change something",
+            _ => "it changes something",
+        };
+        let message = format!("only reading is allowed here, and `{word}` can't run: {what}");
+        return Err(Error::new(ErrorKind::ReadOnly, message));
+    }
     Err(Error::new(
         ErrorKind::ReadOnly,
         "only reading is allowed here, and a statement like this one could write or change the \
