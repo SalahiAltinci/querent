@@ -7,6 +7,8 @@
 mod address;
 mod changes;
 mod console;
+mod datagrip;
+mod import;
 mod login;
 mod questions;
 mod shown;
@@ -53,6 +55,11 @@ enum Command {
         /// Read the connection as TOML from stdin instead, for scripts
         #[arg(long)]
         stdin: bool,
+    },
+    /// Take over the connections of another program
+    Import {
+        #[command(subcommand)]
+        from: From,
     },
     /// Change a connection, starting from its present values
     Edit {
@@ -103,6 +110,16 @@ enum Command {
     Login { name: String },
 }
 
+#[derive(clap::Subcommand)]
+enum From {
+    /// Take over the data sources of DataGrip or IntelliJ, asking for their passwords. Without a
+    /// path it says where to find them
+    Datagrip {
+        /// The folder of a project, or of the settings of DataGrip itself, or both
+        paths: Vec<PathBuf>,
+    },
+}
+
 pub fn run(args: Args) -> Result<(), Failure> {
     // A person reads the errors, perhaps in the small window of an editor.
     command(args).map_err(|error| match console::width() {
@@ -126,6 +143,7 @@ fn command(args: Args) -> Result<(), Failure> {
     let own_work = match args.command {
         Command::List | Command::Test { .. } | Command::Login { .. } => None,
         Command::Add { .. } => Some("add"),
+        Command::Import { .. } => Some("import"),
         Command::Edit { .. } => Some("edit"),
         Command::Show { .. } => Some("show"),
         Command::Rename { .. } => Some("rename"),
@@ -141,6 +159,9 @@ fn command(args: Args) -> Result<(), Failure> {
     match args.command {
         Command::List => list(),
         Command::Add { name, stdin } => add(&vault, &name, stdin),
+        Command::Import {
+            from: From::Datagrip { paths },
+        } => import::datagrip(&vault, &paths),
         Command::Edit { name, stdin, yes } if stdin => replace(&vault, &name, yes),
         Command::Edit { name, .. } => edit(&vault, &name),
         Command::Show { name } => show(&vault, &name),

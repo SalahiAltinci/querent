@@ -39,6 +39,8 @@ proptest = "1.12"
 # Only for the hashes of MySQL's passwords. It is what rustls uses underneath.
 ring = "0.17"
 rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
+# For the files of DataGrip. It reads no DTD unless asked, so no entity grows in memory.
+roxmltree = "0.21"
 rpassword = "8"
 # "bundled" builds SQLite from source, so no library has to be installed.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "column_decltype", "column_metadata", "hooks", "limits"] }

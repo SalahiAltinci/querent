@@ -162,9 +162,11 @@ fn window(text: &[char], cursor: usize, room: usize) -> (String, usize) {
     if width(text) <= room {
         return (shown(text), width(&text[cursor..]));
     }
-    // As much in front of the cursor as fits, then as much behind it.
+    // As much in front of the cursor as fits, then as much behind it. One column of the room is
+    // for the `…` of what follows, if something does.
+    let before = room - usize::from(cursor < text.len());
     let mut start = cursor;
-    while start > 0 && width(&text[start - 1..cursor]) + 1 < room {
+    while start > 0 && width(&text[start - 1..cursor]) < before {
         start -= 1;
     }
     let mut end = cursor;
@@ -497,5 +499,61 @@ impl Console {
             b"3~" => Key::Delete,
             _ => Key::Other,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn lines_break_between_words_and_margins_stay() {
+        assert_eq!(wrap("one two three", 7), "one two\nthree");
+        assert_eq!(wrap("  one two three", 9), "  one two\n  three");
+        assert_eq!(
+            wrap("see /a/long/path/to/it now", 10),
+            "see /a/\nlong/path/\nto/it now"
+        );
+        // What a database says keeps its margin on every row, also within a word.
+        assert_eq!(
+            wrap("   2 | abc defghijklmnop", 12),
+            "   2 | abc\n     | defgh\n     | ijklm\n     | nop"
+        );
+    }
+
+    #[test]
+    fn a_long_answer_is_shown_around_the_cursor() {
+        let text: Vec<char> = "abcdefghij".chars().collect();
+        assert_eq!(window(&text, 10, 20), ("abcdefghij".to_owned(), 0));
+        assert_eq!(window(&text, 10, 5), ("…ghij".to_owned(), 0));
+        assert_eq!(window(&text, 0, 5), ("abcd…".to_owned(), 5));
+        assert_eq!(window(&text, 6, 5), ("…def…".to_owned(), 1));
+    }
+
+    proptest! {
+        #[test]
+        fn a_window_never_is_wider_than_its_room(
+            text in "[a-z 漢é]{0,40}", cursor in 0usize..45, room in 8usize..30,
+        ) {
+            let text: Vec<char> = text.chars().collect();
+            let cursor = cursor.min(text.len());
+            let (part, behind) = window(&text, cursor, room);
+            prop_assert!(part.width() <= room, "{part}");
+            prop_assert!(behind <= part.width());
+        }
+
+        /// Also the text of a hostile database, which must never begin a row without the margin.
+        #[test]
+        fn wrapped_lines_fit_and_keep_their_margin(
+            text in "[a-z/. 漢é]{0,80}", width in 10usize..60,
+        ) {
+            let line = format!("     | {text}");
+            for row in wrap(&line, width).split('\n') {
+                prop_assert!(row.width() <= width.max(line.width().min(width)), "{row}");
+                prop_assert!(row.starts_with("     | "), "{row}");
+            }
+        }
     }
 }

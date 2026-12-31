@@ -237,9 +237,12 @@ fn server(kind: DatabaseKind, rest: &str, is_jdbc: bool) -> Result<Address, Stri
     };
     // An `@` further on would be the end of a password that broke the address apart. What is in
     // front of it must not be shown as a port or a database.
+    // Only the two parameters that are about signing in have a place for one.
     let strays = |item: &str| {
-        item.split_once('=')
-            .is_none_or(|(name, _)| name.contains('@'))
+        let name = item
+            .split_once('=')
+            .map(|(name, _)| name.to_ascii_lowercase());
+        !matches!(name.as_deref(), Some("user" | "password"))
     };
     if path.contains('@')
         || fragment.contains('@')
@@ -390,10 +393,11 @@ fn oracle_jdbc(rest: &str) -> Result<Address, String> {
                 .to_owned(),
         );
     };
-    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // At the last `@`, because a password can have a `?`.
     let Some((login, place)) = rest.rsplit_once('@') else {
         return Err("an address of Oracle has an `@` in front of the host".to_owned());
     };
+    let (place, query) = place.split_once('?').unwrap_or((place, ""));
     let mut address = Address {
         kind: Some(DatabaseKind::Oracle),
         ..Address::default()
@@ -500,6 +504,8 @@ fn sqlite(rest: &str) -> Result<Address, String> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     /// `kind host port database user password tls`, `-` for what an address doesn't say.
@@ -662,6 +668,8 @@ mod tests {
             "postgres://app:12?hunter@db/shop",
             "postgres://app:hunter@db:hunter/shop",
             "jdbc:oracle:thin:app/hunter@(DESCRIPTION=x)",
+            "jdbc:oracle:thin:app/hunter?x@(DESCRIPTION=x)",
+            "postgres://app:1?hunter=2@db/shop",
             "mysql://db/shop?password=hunter%00",
         ] {
             let problem = read(text);
@@ -687,6 +695,46 @@ mod tests {
             ]
         );
         assert_eq!(address.tls, None);
+    }
+
+    proptest! {
+        #[test]
+        fn no_text_makes_the_parser_fail_badly(text in "(jdbc:)?(oracle:thin:|sqlite:|postgres://|mysql://|redis://)?[ -~é€🙂\\t]{0,60}") {
+            let _ = parse(&text);
+            let _ = mask(&text);
+            let _ = is_address(&text);
+        }
+
+        /// Whatever a password is made of, no part of it is shown as something else.
+        #[test]
+        fn no_part_of_a_password_is_taken_for_another_value(
+            before in "[a-z/?#@:%&=.]{0,6}",
+            after in "[a-z/?#@:%&=.]{0,6}",
+        ) {
+            // A canary in the middle of it.
+            let password = format!("{before}Zq9{after}");
+            // With these, a password reads like a port and a parameter for the user.
+            prop_assume!(!password.to_ascii_lowercase().contains("user="));
+            prop_assume!(!password.to_ascii_lowercase().contains("password="));
+            for text in [
+                format!("postgres://app:{password}@db.example.com/shop"),
+                format!("jdbc:oracle:thin:app/{password}@//db.example.com/shop"),
+            ] {
+                match parse(&text) {
+                    Ok(address) => {
+                        let shown = [address.host, address.database, address.user, address.sid];
+                        let shown = shown.into_iter().flatten().chain(address.ignored);
+                        for value in shown {
+                            prop_assert!(!value.contains("Zq9"), "{text}: {value}");
+                        }
+                    }
+                    Err(problem) => prop_assert!(!problem.contains("Zq9"), "{text}: {problem}"),
+                }
+                if let Some(masked) = mask(&text) {
+                    prop_assert!(!masked.contains("Zq9"), "{text}: {masked}");
+                }
+            }
+        }
     }
 
     #[test]

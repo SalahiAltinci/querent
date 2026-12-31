@@ -80,6 +80,20 @@ Host, user and password always travel together. No code path combines a password
 - Passwords from the file don't move to a machine behind another SSH server. Those typed in the same run do.
 - The connection is saved after the last answer. Then `add` and `edit` offer to test it through the engine, and after a test that fails to change the answers.
 
+## Taking over connections from DataGrip
+
+`querent connection import datagrip <folder>...` reads a project (`.idea/dataSources.xml` with `dataSources.local.xml`, `sshConfigs.xml`, `databaseColors.xml` and the colors in `workspace.xml`) or the settings folder of the program (`options/` and `projects/*/`). Several folders pool their SSH servers, because a project often has its servers in the settings. Without a path it says where the folders usually are and reads nothing. What is where in these files was learned from the importers of dbento and DBeaver; see `connection/datagrip.rs`.
+
+- It takes over the name, kind, host, port, database, user, TLS mode, SSH server and "read-only". A red color, or a name or host with `prod`, `production`, `prd` or `live`, asks whether it is production. `agents` is `schema`, as always, and nothing that exists is overwritten.
+- Passwords are not in these files but in the Keychain or a KeePass file, and Querent never opens either. It asks for each one. `=` is the one before, Enter leaves it for later, `-` is none. A password that a file does have, for example in an address, is not taken.
+- The files can come from anywhere, so they are a claim of a stranger:
+  - Only the named folders are read, no link that leads out of them, no file over 8 MB, and XML without a DTD. Errors name the file and line, never a text.
+  - Nothing that a file says leads anywhere the person hasn't seen: hosts, users, SSH servers and the TLS mode are on the screen before the question for the password. Parameters of the driver, also those that name files and classes, are left out and named. A file with certificates and one with a certificate for signing in are named, never used.
+  - Only what a connection needs is taken: no option except the SID of Oracle, and the SSH server must pass the same check as a typed one, so that nothing becomes an argument of `ssh`. A host with letters outside of ASCII, which can look like others, or a path of a socket is refused.
+  - A source that goes through SSH never becomes a direct connection, also when its SSH server isn't found.
+  - The path of a SQLite file is shown without links, as it is stored.
+- What Querent can't do is listed with the reason: other databases, connect descriptors and names of `tnsnames.ora` for Oracle, several hosts, a proxy before SSH.
+
 ## Engine lifecycle
 
 - State folder: `$QUERENT_STATE_DIR`, else `$XDG_STATE_HOME/querent`, else `~/.local/state/querent`, mode 0700. It holds `engine.sock` (0600), a lock file and the log.
