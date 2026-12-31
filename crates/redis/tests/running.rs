@@ -53,6 +53,17 @@ async fn every_shape_of_answer_becomes_a_table() {
         let scanned = run(s, &format!("sscan {p}:set 0")).await;
         assert_eq!(scanned.texts(), [["m"]]);
         assert_eq!(scanned.notices[0].message, "the scan is complete");
+        let keys = run(s, &format!("scan 0 match {p}:* count 10000")).await;
+        assert_eq!(keys.names(), ["key", "type"]);
+        let mut found = keys.texts();
+        found.sort_unstable();
+        let set = format!("{p}:set");
+        assert!(found.contains(&vec![set.as_str(), "set"]), "{found:?}");
+        assert!(found.iter().all(|row| row.len() == 2), "{found:?}");
+        // The answers to all the questions were read.
+        assert_eq!(value(s, "ping").await, "PONG");
+        let none = run(s, &format!("scan 0 match {p}none* count 10")).await;
+        assert!(none.rows.is_empty() && none.names() == ["key", "type"]);
         let fields = run(s, &format!("hscan {p}:h 0")).await;
         assert_eq!(fields.texts(), [["a", "1"], ["b", "2"]]);
         run(s, &format!("xadd {p}:x 1-1 f v")).await;

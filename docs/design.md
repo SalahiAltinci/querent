@@ -147,7 +147,7 @@ Why everybody behind a relay is an agent, for good: the engine sees `ssh` at the
 
 JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
 
-A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle", and `sshAuthSock` is the socket of its ssh-agent, see "SSH tunnels"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "...", "requests": 1}`. `requests` grows with every new request or field, so a client can tell an engine that is too old from its version alone; add to it with each change of this table. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle", and `sshAuthSock` is the socket of its ssh-agent, see "SSH tunnels"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "...", "requests": 1}`. `requests` grows with every new request or field, so a client can tell an engine that is too old from its version alone; raise it with each change of this table; a test in `crates/protocol` reminds of it. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
 
 Requests, all with camelCase fields:
 
@@ -162,6 +162,7 @@ Requests, all with camelCase fields:
 | `querent/sshLoginDone` | `login` | The command has ended well, and the engine takes over. Only for the user. |
 | `querent/close` | `session` | |
 | `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?`, `connection?`, `version?` | see below |
+| `querent/endTransaction` | `session`, `how` (`commit` or `rollback`) | As `querent/run`. The engine sends the statement that the database has for it: Redis knows `exec` and `discard`. |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
 | `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
 | `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. `insert` needs a `table`, see below. At most 16 MB, more is an error. |
@@ -170,9 +171,10 @@ Requests, all with camelCase fields:
 | `querent/outline` | `connection`, `refresh?`, `schema?` | The catalog with only the names of tables and views, for a tree. Without `schema`, the database's own schemas come empty. |
 | `querent/relation` | `connection`, `schema`, `name` | `relation` as in the catalog, and `select`: a statement that reads all of it |
 | `querent/definition` | `connection`, `object` | `sql` |
+| `querent/readKey` | `key`, `type` | `text`: the Redis command that reads this key |
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/statementAt` | `uri`, `position` | `range`, `text` and `class` (`read`, `write`, `schema`, `transaction` or `unknown`) of the statement at a position in a buffer, or null |
-| `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where`; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
+| `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where` or there is a `truncate`, and with `step` (`begin`, `commit` or `rollback`) when it does that to the transaction; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
 | `querent/shutdown` | | |
 
 `querent/run` returns `result`, `columns`, `table` when each row is a row of one table or a part of it, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.

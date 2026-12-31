@@ -1,16 +1,21 @@
 //! Makes a table of an answer, row by row while it is read.
 
 use querent_core::{Cell, Column, Error, Limits, Notice, Output, Row, ValueKind, text};
-use tokio::{io::BufReader, sync::mpsc, sync::watch};
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    sync::{mpsc, watch},
+};
 
 use crate::{
     agents::upper,
     connect::Stream,
-    error::{protocol, server},
+    error::{lost, protocol, server},
     resp::{self, Budget, Head, Text, Value},
 };
 
 const BATCH_ROWS: usize = 500;
+/// How many types are asked for at once.
+const TYPES: usize = 500;
 const BATCH_BYTES: usize = 512 * 1024;
 /// What is kept of an answer that comes as lines of text, such as `info`.
 const LINES: usize = 1 << 20;
@@ -25,6 +30,8 @@ pub enum Shape {
     Pairs(&'static str, &'static str),
     /// A cursor, then a list.
     Scan(Option<(&'static str, &'static str)>),
+    /// The same with the names of keys, which get their types next to them.
+    Keys,
 }
 
 pub fn shape(arguments: &[Vec<u8>]) -> Shape {
@@ -42,7 +49,8 @@ pub fn shape(arguments: &[Vec<u8>]) -> Shape {
         "HRANDFIELD" if has("WITHVALUES") => Shape::Pairs(FIELD.0, FIELD.1),
         "ZPOPMIN" | "ZPOPMAX" => Shape::Pairs(MEMBER.0, MEMBER.1),
         _ if name.starts_with('Z') && has("WITHSCORES") => Shape::Pairs(MEMBER.0, MEMBER.1),
-        "SCAN" | "SSCAN" => Shape::Scan(None),
+        "SCAN" => Shape::Keys,
+        "SSCAN" => Shape::Scan(None),
         "HSCAN" if !has("NOVALUES") => Shape::Scan(Some(FIELD)),
         "HSCAN" => Shape::Scan(None),
         "ZSCAN" => Shape::Scan(Some(MEMBER)),
@@ -330,6 +338,46 @@ impl<'a> Table<'a> {
         Ok(())
     }
 
+    /// The names of `count` keys follow. Asks for the type of each, which `scan` doesn't tell.
+    async fn keys(&mut self, count: usize) -> Result<(), Error> {
+        let mut keys = Vec::new();
+        for at in 0..count {
+            if !self.takes_more() || keys.len() >= self.limits.rows {
+                self.truncated = true;
+                resp::skip(self.reader, count - at).await?;
+                break;
+            }
+            keys.push(self.next().await?);
+        }
+        self.columns(vec![column("key", None), column("type", None)])
+            .await;
+        for part in keys.chunks(TYPES) {
+            if !self.takes_more() {
+                self.truncated = true;
+                break;
+            }
+            let mut questions = Vec::new();
+            for key in part {
+                questions.extend(match key {
+                    Value::Text(key) if !key.is_cut() => resp::encode(&[&b"TYPE"[..], &key.bytes]),
+                    // There is no key with half a name, and each needs an answer.
+                    _ => resp::encode(&[&b"TYPE"[..], b""]),
+                });
+            }
+            self.reader.write_all(&questions).await.map_err(lost)?;
+            self.reader.flush().await.map_err(lost)?;
+            for key in part {
+                let kind = match self.next().await? {
+                    // The key has just gone, or the login may not ask.
+                    Value::Status(kind) if kind != "none" => Value::Status(kind),
+                    _ => Value::Null,
+                };
+                self.row(&[key, &kind]).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Two columns. `count` elements follow, which are pairs, or else come one after the other.
     async fn pairs(&mut self, count: usize, names: (&str, &str)) -> Result<(), Error> {
         let mut at = 0;
@@ -381,14 +429,15 @@ impl<'a> Table<'a> {
                 return Err(server(&message));
             }
             Head::Array(count) => match shape {
-                Shape::Scan(names) if count == 2 => {
+                Shape::Scan(_) | Shape::Keys if count == 2 => {
                     let cursor = self.next().await?;
                     let Head::Array(items) = resp::head(self.reader).await? else {
                         return Err(protocol("a scan without a list"));
                     };
-                    match names {
-                        Some(names) => self.pairs(items, names).await?,
-                        None => self.list(items).await?,
+                    match shape {
+                        Shape::Scan(Some(names)) => self.pairs(items, names).await?,
+                        Shape::Keys => self.keys(items).await?,
+                        _ => self.list(items).await?,
                     }
                     let cursor = cursor.as_str().unwrap_or_default().to_owned();
                     let message = if cursor == "0" {

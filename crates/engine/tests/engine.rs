@@ -13,7 +13,7 @@ use std::{
 
 use common::{Recorder, TestEngine, TestStore, open, rpc, run, usual_store};
 use querent_core::{
-    AgentAccess, Cell, ErrorKind, Profile, TransactionState, catalog::ObjectKind,
+    AgentAccess, Cell, ErrorKind, Profile, TransactionEnd, TransactionState, catalog::ObjectKind,
     catalog::ObjectPath, demo,
 };
 use querent_engine::Outcome;
@@ -1001,4 +1001,23 @@ async fn a_statement_runs_only_in_the_connection_that_its_client_means() {
     client.request::<Run>(commit).unwrap().await.unwrap();
     let again = open().await;
     run(again.session, "other", now.version).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_ends_as_the_user_has_chosen() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "demo").await.unwrap();
+    for how in [TransactionEnd::Commit, TransactionEnd::Rollback] {
+        run(&client, session, "begin").await.unwrap();
+        let params = EndTransactionParams { session, how };
+        let request = client.request::<EndTransaction>(params).unwrap();
+        assert_eq!(request.await.unwrap().transaction, TransactionState::Idle);
+    }
+    let agent = engine.client(ClientKind::Agent).await;
+    let session = open(&agent, "demo").await.unwrap();
+    let how = TransactionEnd::Commit;
+    let params = EndTransactionParams { session, how };
+    let error = rpc(agent.request::<EndTransaction>(params).unwrap().await);
+    assert_eq!(error.code, code::REFUSED);
 }

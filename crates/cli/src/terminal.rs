@@ -110,6 +110,27 @@ pub fn is_asking_for_secret() -> bool {
     }
 }
 
+/// How many columns the terminal has.
+pub fn columns() -> usize {
+    let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+    // SAFETY: the pointer is valid for writing, and all zeros are a valid size.
+    let columns = unsafe {
+        libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, size.as_mut_ptr());
+        size.assume_init().ws_col
+    };
+    match columns {
+        0 => 80,
+        columns => usize::from(columns),
+    }
+}
+
+/// Without a line break at the end, for a text that moves the cursor itself.
+pub fn write_as_is(text: &str) {
+    let mut error = io::stderr().lock();
+    let _ = error.write_all(text.as_bytes());
+    let _ = error.flush();
+}
+
 /// A text of somebody else in quotes, so that it can't pose as a part of the sentence.
 pub fn quoted(text: &str) -> String {
     let text = text.replace('\\', "\\\\").replace('"', "\\\"");

@@ -48,6 +48,9 @@ pub struct Completions {
     pub replace: Range<usize>,
     /// There are more than fit in the list.
     pub incomplete: bool,
+    /// Whoever presses Enter here means the first item. Not where a new name can stand, such as an
+    /// alias, or where no word has begun: there Enter is a new line.
+    pub chosen: bool,
 }
 
 /// More than this nobody reads. Typing another letter finds the rest.
@@ -80,11 +83,11 @@ pub fn complete(text: &str, cursor: usize, dialect: Dialect, index: Option<&Inde
         .iter()
         .take_while(|token| token.kind != Kind::Cursor)
         .map(|token| (*token, text[token.start..token.end].to_lowercase()))
-        .collect();
+        .collect::<Vec<_>>();
     let parsed = parse(text, tokens, dialect);
     let mut finder = Finder {
         text,
-        before,
+        before: before.clone(),
         typed,
         wanted: lower(typed.trim_start_matches(['"', '`', '['])),
         quoted: around.quoted,
@@ -104,11 +107,46 @@ pub fn complete(text: &str, cursor: usize, dialect: Dialect, index: Option<&Inde
     found.sort_by_key(|found| found.rank);
     let incomplete = found.len() > MOST;
     found.truncate(MOST);
+    let place = parsed.place.as_ref();
+    let is_begun = !typed.is_empty() || place.is_some_and(|place| !place.path.is_empty());
+    let chosen = found.first().is_some_and(|first| {
+        // The condition of a join is all that anybody wants behind `on`.
+        first.item.kind == ItemKind::Condition
+            || is_begun && !place.is_some_and(|place| takes_new_name(place, &before, dialect))
+    });
     Completions {
         items: found.into_iter().map(|found| found.item).collect(),
         replace: around.typed,
         incomplete,
+        chosen,
     }
+}
+
+/// Whether somebody can write a name of their own at this place, which no list knows: an alias
+/// behind a table or a value, when there is none yet.
+fn takes_new_name(place: &Place, before: &[(Token, String)], dialect: Dialect) -> bool {
+    let is_place = matches!(
+        place.kind,
+        PlaceKind::AfterRelation
+            | PlaceKind::AfterJoin
+            | PlaceKind::AfterValue(Clause::Select | Clause::Returning)
+    );
+    if !is_place {
+        return false;
+    }
+    let name = |(token, word): &(Token, String)| match token.kind {
+        Kind::Word => !dialect.is_reserved(word),
+        kind => kind == Kind::Quoted,
+    };
+    let [.., value, last] = before else {
+        return true;
+    };
+    let is_value = name(value)
+        || value.0.is(b')')
+        || matches!(value.0.kind, Kind::Number | Kind::String)
+        || ["as", "end", "null", "true", "false"].contains(&value.1.as_str());
+    // `customers c`, so the name is there already.
+    !(name(last) && is_value)
 }
 
 struct Found {

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
     Access, AgentAccess, Cell, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
-    TransactionState,
+    TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -38,6 +38,9 @@ methods! {
     Open = "querent/open", OpenParams => OpenResult;
     Close = "querent/close", CloseParams => Empty;
     Run = "querent/run", RunParams => RunResult;
+    /// Ends the open transaction with whatever statement the database has for that. Choosing it is
+    /// the user's agreement, so it needs no other.
+    EndTransaction = "querent/endTransaction", EndTransactionParams => RunResult;
     Rows = "querent/rows", RowsParams => RowsResult;
     /// One whole value, for a client that asked for short ones with `show_cell`.
     GetCell = "querent/cell", CellParams => CellResult;
@@ -50,6 +53,8 @@ methods! {
     Outline = "querent/outline", OutlineParams => Catalog;
     GetRelation = "querent/relation", RelationParams => RelationResult;
     Definition = "querent/definition", DefinitionParams => DefinitionResult;
+    /// The Redis command that reads the value of a key.
+    ReadKey = "querent/readKey", ReadKeyParams => ReadKeyResult;
     Attach = "querent/attach", AttachParams => Empty;
     /// `None` when there is no statement at the position.
     StatementAt = "querent/statementAt", StatementAtParams => Option<StatementAtResult>;
@@ -314,6 +319,28 @@ pub struct RunResult {
     pub transaction: TransactionState,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndTransactionParams {
+    pub session: u64,
+    pub how: TransactionEnd,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadKeyParams {
+    pub key: String,
+    /// As `scan` shows it: `string`, `hash` and so on.
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadKeyResult {
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableName {
     pub schema: String,
@@ -501,9 +528,12 @@ pub struct StatementAtResult {
     /// What to send to `querent/run`: without the semicolon and the comments around it.
     pub text: String,
     pub class: StatementClass,
-    /// It has an `update` or `delete` without a `where`.
+    /// It has a `truncate`, or an `update` or `delete` without a `where`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub every_row: bool,
+    /// What it does to the transaction as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<TransactionStep>,
 }
 
 #[cfg(test)]
@@ -520,5 +550,28 @@ mod tests {
             serde_json::to_string(&params).unwrap(),
             r#"{"passphrase":"hunter2"}"#
         );
+    }
+
+    /// The types that these are made of live in `core`, and a change there isn't noticed.
+    #[test]
+    fn a_change_of_the_requests_raises_their_number() {
+        let source = include_str!("methods.rs");
+        let (requests, _) = source.split_once("#[cfg(test)]").unwrap();
+        let lines = requests.lines().map(str::trim);
+        let lines = lines.filter(|line| !line.is_empty() && !line.starts_with("//"));
+        let hash = lines
+            .flat_map(str::bytes)
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        assert_eq!(
+            (crate::REQUESTS, format!("{hash:016x}").as_str()),
+            (2, "c8fff3eb12daa325"),
+            "the requests or their fields have changed. If `main` had the ones from before, raise \
+             REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
+             pair on the left into this test"
+        );
+        let plugin = include_str!("../../../lua/querent/client.lua");
+        assert!(plugin.contains(&format!("M.REQUESTS = {}\n", crate::REQUESTS)));
     }
 }

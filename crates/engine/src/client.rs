@@ -23,13 +23,14 @@ use querent_protocol::{
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
         CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
-        DefinitionResult, Empty, Export, GetCatalog, GetCell, GetRelation, InitializationOptions,
-        Open, OpenResult, Outline, RelationResult, Release, Rows, Run, RunParams, Shutdown,
-        SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status,
-        StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        DefinitionResult, Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation,
+        InitializationOptions, Open, OpenResult, Outline, ReadKey, ReadKeyResult, RelationResult,
+        Release, Rows, Run, RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone,
+        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TestAgentLogin,
+        TestAgentLoginResult, Unlock,
     },
 };
-use querent_sql::{Dialect, select_all};
+use querent_sql::{Dialect, ending, redis::read_key, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value, json,
@@ -397,7 +398,7 @@ impl Client {
             Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
             Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
-        let waits_for_database = method == Run::NAME;
+        let waits_for_database = [Run::NAME, EndTransaction::NAME].contains(&method);
         let ends_engine = method == Shutdown::NAME;
         let client = Arc::clone(self);
         self.tasks.spawn(async move {
@@ -530,46 +531,26 @@ impl Client {
                     })
                 })
             }
-            Run::NAME => {
-                let params = read::<Run>(params)?;
-                let session = lock(&self.sessions)
+            Run::NAME => client.run(role, read::<Run>(params)?, cancel)?,
+            EndTransaction::NAME => {
+                let params = read::<EndTransaction>(params)?;
+                let kind = lock(&self.sessions)
                     .get(&params.session)
-                    .cloned()
+                    .map(|session| session.rules.kind)
                     .ok_or_else(|| no_session(params.session))?;
-                check_order(&session, &params)?;
-                policy::check_run(
-                    role,
-                    &session.connection,
-                    &session.rules,
-                    &params.sql,
-                    params.confirmed,
-                )?;
-                let limits = limits(role, &session.rules, &params);
-                // It has to be in the queue before the next message is read, so the last check
-                // happens there.
-                let room = self.room.clone();
-                let cancel = cancel.clone();
-                let check = {
-                    let user_too = params.version.is_some();
-                    client
-                        .check_again(role, params.session, &session, user_too)
-                        .boxed()
+                let run = RunParams {
+                    confirmed: true,
+                    ..RunParams::new(params.session, ending(kind, params.how))
                 };
-                let answer = session.run(params, limits, cancel, room, check);
-                Box::pin(async move {
-                    let (result, room) = answer.await;
-                    let answer = result.and_then(|mut result| {
-                        let json = raw(&result)?;
-                        if json.get().len() <= MAX_ANSWER {
-                            return Ok(json);
-                        }
-                        // The statement has run, and the client has to know. It can still ask
-                        // for the rows on their own.
-                        result.rows.clear();
-                        raw(&result)
-                    });
-                    Reply { answer, room }
-                })
+                client.run(role, run, cancel)?
+            }
+            ReadKey::NAME => {
+                let params = read::<ReadKey>(params)?;
+                let text = read_key(&params.key, &params.type_name).ok_or_else(|| {
+                    let message = format!("nobody knows how to read a `{}`", params.type_name);
+                    RpcError::new(code::INVALID_PARAMS, message)
+                })?;
+                ready(&ReadKeyResult { text })
             }
             Rows::NAME => {
                 let params = read::<Rows>(params)?;
@@ -718,6 +699,54 @@ impl Client {
                 }
             }
         })
+    }
+
+    /// Puts a statement in the queue of its session, before the next message is read.
+    fn run(
+        self: &Arc<Self>,
+        role: Role,
+        params: RunParams,
+        cancel: &CancellationToken,
+    ) -> Result<Work, RpcError> {
+        let client = Arc::clone(self);
+        let session = lock(&self.sessions)
+            .get(&params.session)
+            .cloned()
+            .ok_or_else(|| no_session(params.session))?;
+        check_order(&session, &params)?;
+        policy::check_run(
+            role,
+            &session.connection,
+            &session.rules,
+            &params.sql,
+            params.confirmed,
+        )?;
+        let limits = limits(role, &session.rules, &params);
+        // It has to be in the queue before the next message is read, so the last check
+        // happens there.
+        let room = self.room.clone();
+        let cancel = cancel.clone();
+        let check = {
+            let user_too = params.version.is_some();
+            client
+                .check_again(role, params.session, &session, user_too)
+                .boxed()
+        };
+        let answer = session.run(params, limits, cancel, room, check);
+        Ok(Box::pin(async move {
+            let (result, room) = answer.await;
+            let answer = result.and_then(|mut result| {
+                let json = raw(&result)?;
+                if json.get().len() <= MAX_ANSWER {
+                    return Ok(json);
+                }
+                // The statement has run, and the client has to know. It can still ask
+                // for the rows on their own.
+                result.rows.clear();
+                raw(&result)
+            });
+            Reply { answer, room }
+        }))
     }
 
     /// A result that the engine still has, with its session.

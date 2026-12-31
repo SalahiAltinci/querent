@@ -351,6 +351,26 @@ fn a_broken_tunnel_is_reported_and_the_next_connection_makes_a_new_one() {
     home.assert_nothing_is_left(&new);
 }
 
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_password_that_was_wrong_once_is_no_reason_for_the_end_of_the_tunnel() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("typed"));
+    let mut terminal = Terminal::start(home.command(&["connection", "login", "shop"]));
+    terminal.answer("password: ", "wrong");
+    terminal.wait_for("ssh: Permission denied, please try again.");
+    terminal.answer("password: ", "querent");
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    let mut waiting = home.command(&["run", "shop", "select pg_sleep(50)"]);
+    let waiting = waiting.stderr(Stdio::piped()).spawn().unwrap();
+    sleep(Duration::from_millis(700));
+    kill(home.tunnels()[0]);
+    let error = bad(&waiting.wait_with_output().unwrap());
+    assert!(error.contains("has ended"), "{error}");
+    assert!(!error.contains("Permission denied"), "{error}");
+}
+
 /// The network between here and the SSH server.
 struct Network {
     port: u16,

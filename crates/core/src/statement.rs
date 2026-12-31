@@ -19,6 +19,23 @@ pub enum StatementClass {
     Unknown,
 }
 
+/// What a statement does to the transaction as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransactionStep {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+/// How a user wants an open transaction to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransactionEnd {
+    Commit,
+    Rollback,
+}
+
 impl StatementClass {
     pub fn may_write(self) -> bool {
         !matches!(self, Self::Read | Self::Transaction)

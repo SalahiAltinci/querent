@@ -22,7 +22,7 @@ use querent_protocol::{
 };
 use querent_sql::{
     Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind,
-    changes_every_row, check, classify, complete, hover, touched,
+    changes_every_row, check, classify, complete, hover, touched, transaction_step,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{
@@ -704,16 +704,22 @@ impl Inner {
             items,
             replace,
             incomplete,
+            chosen,
         } = match Dialect::of(known.kind.unwrap_or(WITHOUT_CONNECTION)) {
             Some(dialect) => complete(&snapshot.text, snapshot.offset, dialect, index),
             None => querent_sql::redis::complete(&snapshot.text, snapshot.offset),
         };
         let range = self.range(&snapshot, replace);
-        let items: Vec<Value> = items
+        let mut items: Vec<Value> = items
             .iter()
             .enumerate()
             .map(|(order, item)| self.item(order, item, range))
             .collect();
+        if let Some(first) = items.first_mut().filter(|_| chosen) {
+            first["preselect"] = json!(true);
+        }
+        // Where no word has begun, the first letter can change what fits and what is chosen.
+        let incomplete = incomplete || !chosen && range.start == range.end;
         // The catalog may be there when the next letter comes.
         let waiting = snapshot.connection.is_some()
             && index.is_none()
@@ -1130,6 +1136,7 @@ fn statement_at(
         text: text.to_owned(),
         class: classify(text, kind),
         every_row: changes_every_row(text, kind),
+        step: transaction_step(text, kind),
     })
 }
 
@@ -1178,6 +1185,7 @@ pub fn statements(
             text: text.to_owned(),
             class: classify(text, kind),
             every_row: changes_every_row(text, kind),
+            step: transaction_step(text, kind),
         }
     });
     statements.collect()

@@ -9,7 +9,7 @@ local M = {}
 
 local PROTOCOL = 1
 --- The number of the requests that this plugin needs, `REQUESTS` in crates/protocol.
-M.REQUESTS = 1
+M.REQUESTS = 2
 
 --- Codes of errors, see "Protocol" in docs/design.md.
 M.DATABASE = -32001

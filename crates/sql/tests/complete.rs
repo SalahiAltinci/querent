@@ -30,6 +30,60 @@ fn expect(cases: &[(&str, &[&str])], dialect: Dialect, index: &Index) {
 }
 
 #[test]
+fn nothing_is_chosen_where_a_new_name_can_stand() {
+    let shop = common::shop();
+    let mut wrong = Vec::new();
+    for (marked, chosen) in [
+        // Only what exists already fits, or a keyword.
+        ("select * from ord|", true),
+        ("select * from archive.|", true),
+        ("select * from orders o where o.|", true),
+        ("select * from orders where sta|", true),
+        ("select * from orders order by i|", true),
+        ("select na| from customers", true),
+        ("sel|", true),
+        ("select * from orders o jo|", true),
+        ("select * from orders as o wh|", true),
+        ("select id number fr|", true),
+        ("select count(*) as n fr|", true),
+        ("select * from orders where id = 1 an|", true),
+        ("update orders set st|", true),
+        // The condition is there without a letter.
+        ("select * from orders o join customers c on |", true),
+        // An alias.
+        ("select * from customers c|", false),
+        ("select * from orders o|", false),
+        ("select * from customers u|", false),
+        ("select * from archive.orders o|", false),
+        ("select * from orders o join customers c|", false),
+        ("select * from (select 1) o|", false),
+        ("select name n|", false),
+        ("select name n, id i|", false),
+        ("select count(*) c|", false),
+        ("select 1 o|", false),
+        ("update orders o|", false),
+        ("delete from orders o|", false),
+        // No word has begun.
+        ("select * from |", false),
+        ("select * from orders |", false),
+        ("select * from orders where |", false),
+        ("|", false),
+    ] {
+        let found = at_cursor(marked, Dialect::Postgres, Some(&shop));
+        if found.chosen != chosen {
+            let items: Vec<_> = found
+                .items
+                .iter()
+                .take(3)
+                .map(|item| &item.insert)
+                .collect();
+            wrong.push(format!("{marked}: {items:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn the_best_comes_first() {
     let shop = common::shop();
     let cases: &[(&str, &[&str])] = &[
