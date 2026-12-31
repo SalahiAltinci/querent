@@ -46,6 +46,9 @@ const PLUGIN_AUTH: u32 = 0x8_0000;
 const CONNECT_ATTRS: u32 = 0x10_0000;
 const LENENC_AUTH: u32 = 0x20_0000;
 const DEPRECATE_EOF: u32 = 0x100_0000;
+/// MariaDB says so in place of `LONG_PASSWORD`, and then has capabilities of its own.
+/// With this one, the description of a column says what type it is meant to be.
+const EXTENDED_METADATA: u32 = 8;
 /// The server then says when an answer comes with a change of the session.
 const SESSION_TRACK: u32 = 0x80_0000;
 
@@ -348,6 +351,8 @@ struct Greeting {
     capabilities: u32,
     nonce: Vec<u8>,
     plugin: String,
+    /// MariaDB can tell the names of types such as `uuid`.
+    extended: bool,
 }
 
 fn greeting(wire: &mut Wire, packet: &[u8]) -> Result<Greeting, Error> {
@@ -369,15 +374,24 @@ fn greeting(wire: &mut Wire, packet: &[u8]) -> Result<Greeting, Error> {
         reader.u16()?;
         let capabilities = low | u32::from(reader.u16()?) << 16;
         let length = usize::from(reader.u8()?);
-        reader.bytes(10)?;
+        reader.bytes(6)?;
+        let mariadb = reader.u32()?;
+        let extended = capabilities & LONG_PASSWORD == 0 && mariadb & EXTENDED_METADATA != 0;
         let second = reader.bytes(length.saturating_sub(8).max(13))?;
         nonce.extend_from_slice(second.strip_suffix(&[0]).unwrap_or(second));
         let plugin = reader.rest();
         let plugin = plugin.split(|&b| b == 0).next().unwrap_or_default();
         let plugin = String::from_utf8_lossy(plugin).into_owned();
-        Some((version, connection_id, capabilities, nonce, plugin))
+        Some((
+            version,
+            connection_id,
+            capabilities,
+            nonce,
+            plugin,
+            extended,
+        ))
     })();
-    let Some((version, connection_id, capabilities, nonce, plugin)) = parsed else {
+    let Some((version, connection_id, capabilities, nonce, plugin, extended)) = parsed else {
         return Err(Error::new(
             ErrorKind::Unreachable,
             "what answers here doesn't speak the protocol of MySQL",
@@ -399,6 +413,7 @@ fn greeting(wire: &mut Wire, packet: &[u8]) -> Result<Greeting, Error> {
         capabilities,
         nonce,
         plugin,
+        extended,
     })
 }
 
@@ -442,15 +457,25 @@ async fn sign_in(
     if login.database.is_some() {
         capabilities |= CONNECT_WITH_DB;
     }
+    wire.extended = greeting.extended;
+    if greeting.extended {
+        capabilities &= !LONG_PASSWORD;
+    }
+    let extended = if greeting.extended {
+        EXTENDED_METADATA
+    } else {
+        0
+    };
 
     let mut encrypted = false;
     let mut safe = matches!(address, Address::Unix(_));
     if let Some(tls) = tls {
         if greeting.capabilities & SSL != 0 {
             capabilities |= SSL;
-            wire.write(&header(capabilities)).await?;
+            wire.write(&header(capabilities, extended)).await?;
             let sequence = wire.sequence();
             let (mariadb, version, id) = (wire.mariadb, wire.version.clone(), wire.connection_id);
+            let extends = wire.extended;
             let stream = tls
                 .connector
                 .connect(tls.name.clone(), wire.into_stream())
@@ -458,6 +483,7 @@ async fn sign_in(
                 .map_err(|error| querent_tls::handshake_error(&error, &tls.host))?;
             wire = Wire::new(Box::new(stream));
             (wire.mariadb, wire.version, wire.connection_id) = (mariadb, version, id);
+            wire.extended = extends;
             wire.set_sequence(sequence);
             safe = true;
             encrypted = true;
@@ -475,7 +501,7 @@ async fn sign_in(
         plugin = NATIVE.to_owned();
     }
     let password = login.password.as_ref().map_or("", Secret::expose);
-    let mut response = header(capabilities);
+    let mut response = header(capabilities, extended);
     response.extend_from_slice(login.user.as_bytes());
     response.push(0);
     let proof = proof(&plugin, password, &greeting.nonce);
@@ -507,12 +533,13 @@ fn unreachable(mut error: Error) -> Error {
 }
 
 /// The beginning of the answer to the greeting, which is also the request for TLS.
-fn header(capabilities: u32) -> Vec<u8> {
+fn header(capabilities: u32, mariadb: u32) -> Vec<u8> {
     let mut header = Vec::new();
     header.extend_from_slice(&capabilities.to_le_bytes());
     header.extend_from_slice(&MAX_PACKET.to_le_bytes());
     header.push(UTF8MB4);
-    header.extend_from_slice(&[0; 23]);
+    header.extend_from_slice(&[0; 19]);
+    header.extend_from_slice(&mariadb.to_le_bytes());
     header
 }
 

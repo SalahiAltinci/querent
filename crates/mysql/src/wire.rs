@@ -47,6 +47,8 @@ pub struct Wire {
     /// See `MOST_OF_A_QUERY`. Smaller in tests.
     most_of_a_query: usize,
     pub mariadb: bool,
+    /// The description of a column has the part of MariaDB about its type.
+    pub extended: bool,
     /// As in `8.4.1`, without what MariaDB puts around it.
     pub version: String,
     pub connection_id: u32,
@@ -90,6 +92,7 @@ impl Wire {
             largest: SMALL,
             most_of_a_query: MOST_OF_A_QUERY,
             mariadb: false,
+            extended: false,
             version: String::new(),
             connection_id: 0,
         }

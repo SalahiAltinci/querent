@@ -210,7 +210,7 @@ async fn every_type_is_written_as_the_client_of_the_server_writes_it() {
                 "varchar(20) character set latin1" | "varchar(20) character set utf16" => {
                     "varchar(20)"
                 }
-                "point" | "polygon" => "geometry",
+                "point" | "polygon" if !mariadb => "geometry",
                 // MariaDB keeps JSON as text.
                 "json" if mariadb => "longtext",
                 kind if kind.starts_with("enum") => "enum",
@@ -819,4 +819,24 @@ async fn statements_and_values_of_16_mb_arrive_whole() {
             "{length}"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn types_of_mariadb_have_their_names() {
+    in_database(async |s, _| {
+        if value(s, "select version() like '%MariaDB%'").await != "1" {
+            return;
+        }
+        run(s, "create table t (a uuid, b inet4, c inet6, d int)").await;
+        let (_, ran) = run(s, "select * from t").await;
+        let names: Vec<String> = ran
+            .columns
+            .unwrap()
+            .into_iter()
+            .map(|c| c.type_name)
+            .collect();
+        assert_eq!(names, ["uuid", "inet4", "inet6", "int"]);
+    })
+    .await;
 }

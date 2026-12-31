@@ -101,7 +101,7 @@ async fn columns(wire: &mut Wire, first: &[u8]) -> Result<Vec<Field>, Error> {
     let mut fields = Vec::new();
     for _ in 0..count {
         let packet = wire.read_small().await?;
-        fields.push(field(&packet).ok_or_else(|| wire.garbage())?);
+        fields.push(field(&packet, wire.extended).ok_or_else(|| wire.garbage())?);
     }
     Ok(fields)
 }

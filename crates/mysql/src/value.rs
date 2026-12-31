@@ -21,7 +21,20 @@ pub struct Field {
     pub hex: bool,
 }
 
-pub fn field(packet: &[u8]) -> Option<Field> {
+/// The name of a type that MariaDB stores as another one, such as `uuid`.
+fn type_of_its_own(extended: &[u8]) -> Option<String> {
+    let mut reader = Reader::new(extended);
+    loop {
+        let what = reader.u8()?;
+        let value = reader.string()?;
+        // The other is a format, such as `json`, which the type already says.
+        if what == 0 {
+            return Some(String::from_utf8_lossy(value).into_owned());
+        }
+    }
+}
+
+pub fn field(packet: &[u8], extended: bool) -> Option<Field> {
     let mut reader = Reader::new(packet);
     let mut text = || Some(String::from_utf8_lossy(reader.string()?).into_owned());
     let _catalog = text()?;
@@ -30,6 +43,11 @@ pub fn field(packet: &[u8]) -> Option<Field> {
     let table = text()?;
     let name = text()?;
     let column = text()?;
+    let own_type = if extended {
+        type_of_its_own(reader.string()?)
+    } else {
+        None
+    };
     reader.number()?;
     let charset = reader.u16()?;
     let length = reader.u32()?;
@@ -54,7 +72,7 @@ pub fn field(packet: &[u8]) -> Option<Field> {
     Some(Field {
         column: Column {
             name,
-            type_name: type_name(kind, flags, length, decimals, bytes),
+            type_name: own_type.unwrap_or_else(|| type_name(kind, flags, length, decimals, bytes)),
             kind: value_kind,
             source,
         },
