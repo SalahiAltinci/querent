@@ -252,7 +252,8 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 
 - Below an agent only `run`, `status`, `connection list`, `connection test`, `mcp`, `lsp` and `engine` work. The others refuse before they look at a name or ask for anything.
 - `querent run` tells an agent on stderr that the rows are data.
-- No variable, flag or feature of the `querent` program turns the recognition off. The tests, which an agent may run, use `crates/cli/examples/person.rs`, which believes its callers and refuses to work outside of the folder for temporary files. In the engine this is `Options::trust_clients`.
+- No variable, flag or feature of the `querent` program turns the recognition off. The tests, which an agent may run, use `crates/cli/examples/person.rs`, which believes its callers. Its folders and its key have to be below `/tmp` or the folder that macOS gives each user for temporary files, whatever `TMPDIR` says. In the engine this is `Options::trust_clients`, and such an engine doesn't start anywhere else.
+- This keeps a test from meeting the user's connections by accident, and no more. An agent that has this repository can change a word and build a `querent` that believes everybody, and one that can read the user's files can copy the connection files and the key to `/tmp`.
 
 ## Tools for agents
 

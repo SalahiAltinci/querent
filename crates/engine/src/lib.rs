@@ -14,6 +14,7 @@ mod room;
 mod session;
 mod signins;
 mod startup;
+mod temporary;
 
 use std::{
     path::PathBuf,
@@ -45,6 +46,7 @@ use self::{
 };
 
 pub use startup::StartError;
+pub use temporary::is_temporary;
 
 pub const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
 
@@ -67,7 +69,8 @@ pub struct Options {
     /// the terminal but its place. This is for the whole process.
     pub log: bool,
     /// Believe clients who say that they aren't an agent, without looking at their process. Only
-    /// for tests, which an agent may run. No setting of the `querent` program leads here.
+    /// for tests, which an agent may run. No setting of the `querent` program leads here, and
+    /// such an engine only starts in a folder for temporary files.
     pub trust_clients: bool,
 }
 
@@ -100,6 +103,9 @@ struct Engine {
 
 /// Runs until somebody stops the engine or nobody has used it for a while.
 pub async fn run(options: Options) -> Result<Outcome, StartError> {
+    if options.trust_clients && !is_temporary(&options.state_dir) {
+        return Err(StartError::Trusting(options.state_dir));
+    }
     let Some(mut listening) = Listening::start(&options.state_dir)? else {
         return Ok(Outcome::AlreadyRunning);
     };

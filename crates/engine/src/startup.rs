@@ -20,6 +20,12 @@ pub enum StartError {
     File { path: PathBuf, error: io::Error },
     #[error("`{}` belongs to another user, so passwords would not be safe there", .0.display())]
     ForeignFolder(PathBuf),
+    #[error(
+        "an engine that believes its clients is only for tests, and `{}` is not in a folder for \
+         temporary files",
+        .0.display()
+    )]
+    Trusting(PathBuf),
     #[error("cannot listen for signals: {0}")]
     Signal(io::Error),
 }

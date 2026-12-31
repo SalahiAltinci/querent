@@ -383,6 +383,27 @@ fn an_editor_talks_to_the_engine_through_lsp() {
 }
 
 #[test]
+fn the_program_that_believes_its_callers_only_works_among_temporary_files() {
+    let home = Home::new();
+    for name in [
+        "QUERENT_STATE_DIR",
+        "QUERENT_CONFIG_DIR",
+        "QUERENT_SSH_KEY",
+        "QUERENT_SOCKET",
+    ] {
+        let output = home
+            .command(&["connection", "list"])
+            .env(name, "/usr/querent")
+            .env("TMPDIR", "/")
+            .output()
+            .unwrap();
+        let error = text(&output.stderr);
+        assert!(error.starts_with(name), "{error}");
+        assert!(error.contains("folder for temporary files"), "{error}");
+    }
+}
+
+#[test]
 fn problems_with_the_socket_are_explained() {
     let home = Home::new();
     let long = Path::new("/tmp").join("a".repeat(200));

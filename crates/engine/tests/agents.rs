@@ -3,7 +3,10 @@
 
 mod common;
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use common::{Recorder, TestEngine, TestStore, open, rpc, run, usual_store};
 use querent_core::{
@@ -11,6 +14,7 @@ use querent_core::{
     catalog::{ObjectKind, ObjectPath},
     demo,
 };
+use querent_engine::{Options, StartError};
 use querent_protocol::{Client, ClientKind, RpcError, code, methods::*};
 use tokio::time::{Instant, sleep};
 
@@ -248,6 +252,23 @@ async fn an_agent_cannot_stop_the_engine_or_open_the_key() {
     let user = engine.client(ClientKind::Editor).await;
     let status = user.request::<Status>(Empty {}).unwrap().await.unwrap();
     assert_eq!(status.agent, None);
+}
+
+/// `/usr` isn't writable either, but the engine must not even try.
+#[tokio::test]
+async fn an_engine_that_believes_its_clients_only_starts_among_temporary_files() {
+    for folder in ["/usr/querent", env!("CARGO_MANIFEST_DIR")] {
+        let options = Options {
+            state_dir: folder.into(),
+            store: Arc::new(usual_store()),
+            drivers: Vec::new(),
+            idle_exit: Duration::ZERO,
+            log: false,
+            trust_clients: true,
+        };
+        let error = querent_engine::run(options).await.unwrap_err();
+        assert!(matches!(error, StartError::Trusting(_)), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
