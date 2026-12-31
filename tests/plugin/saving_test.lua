@@ -793,4 +793,136 @@ return {
       equal(names(), 'same same same')
     end,
   },
+  {
+    'a selection ends when its rows change and a key pressed before keeps them',
+    function()
+      sql("create or replace function waits() returns trigger language plpgsql as 'begin perform pg_advisory_xact_lock_shared(80); return coalesce(new, old); end'")
+      local holder = world.with('shop', 'select pg_advisory_lock(80);\nselect pg_advisory_unlock(80);\n')
+      local DELETED = { above = 1, inside = 4, below = 6 }
+      local SELECT = { up = '5GVkk', down = '3GVjj' }
+
+      --- A result with six rows, whose row `gone` is just being deleted while 3 to 5 are selected.
+      local function during_a_save(gone, direction)
+        sql('drop table if exists picked')
+        sql("create table picked as select g as id, 'n' || g as name from generate_series(1, 6) g")
+        sql('alter table picked add primary key (id)')
+        sql('create trigger waits before delete on picked for each row execute function waits()')
+        local editor = world.with('shop', 'select * from picked order by id;\n', { width = 110 })
+        editor:keys('<CR>')
+        editor:sees('row 1 ')
+        editor:keys('<C-w>j')
+        editor:sees('i change')
+        -- However busy the computer is.
+        editor:lua([[
+          local util = require('querent.util')
+          local hold = util.hold
+          util.hold = function(is_done) return hold(is_done, 60000) end
+          util.PAUSE = 60000000000
+        ]])
+        editor:keys('<Tab>yc' .. DELETED[gone] .. 'Gdd')
+        editor:sees('1 deleted')
+        holder:keys('1G<CR>')
+        holder:sees('pg_advisory_lock ')
+        holder:is_done()
+        save(editor)
+        editor:sees('saving…')
+        editor:keys(SELECT[direction])
+        editor:until_true([[return vim.api.nvim_get_mode().mode == 'V' and vim.fn.line('v') ~= vim.fn.line('.')]])
+        return editor
+      end
+      local function let_go(editor)
+        holder:keys('2G<CR>')
+        holder:sees('pg_advisory_unlock ')
+        holder:is_done()
+        editor:sees_no('saving…')
+        editor:is_done()
+      end
+      --- What the changes are, by the ids of the rows.
+      local function marked(editor)
+        return editor:lua([[
+          local results = require('querent.results')
+          local tab = require('querent.buffers').current_session().current
+          local found = {}
+          for row in pairs(tab.edits and tab.edits.deleted or {}) do
+            table.insert(found, results.cells(tab, row)[1] .. ' goes')
+          end
+          for row, its in pairs(tab.edits and tab.edits.cells or {}) do
+            local value = its[2]
+            table.insert(found, results.cells(tab, row)[1] .. '=' .. (value == vim.NIL and 'null' or tostring(value)) .. (its[1] and '!' or ''))
+          end
+          table.sort(found)
+          return found
+        ]])
+      end
+
+      -- The rows change first. Whatever comes right behind does nothing.
+      for gone in pairs(DELETED) do
+        for direction in pairs(SELECT) do
+          local what = gone .. ' ' .. direction
+          local editor = during_a_save(gone, direction)
+          let_go(editor)
+          editor:sees('please select again')
+          editor:sees('1 row saved')
+          equal(editor:lua([[return vim.api.nvim_get_mode().mode]]), 'n', what)
+          editor:lua([[_G.copied = 'nothing']])
+          for _, keys in ipairs({ 'd', 'cgone', 's', 'p', 'gn', 'y' }) do
+            editor:keys(keys)
+          end
+          vim.wait(200)
+          equal(marked(editor), {}, what)
+          equal(editor:lua([[return { vim.api.nvim_get_mode().mode, _G.copied }]]), { 'n', 'nothing' }, what)
+          -- And a new selection is one again.
+          editor:keys('<Esc>')
+          vim.wait(200)
+          editor:keys('ggVjd')
+          editor:sees('2 deleted')
+          equal(#marked(editor), 2, what)
+          world.close_all(holder)
+        end
+      end
+
+      -- The key comes first. It keeps its rows, or does nothing when one of them is gone.
+      local up = false
+      for keys, wanted in pairs({ d = ' goes', ['cnew<CR>'] = '=new', ['snew<CR>'] = '=new', p = '=n1', gn = '=null' }) do
+        for gone in pairs(DELETED) do
+          up = not up
+          local what = keys .. ' ' .. gone .. (up and ' up' or ' down')
+          local editor = during_a_save(gone, up and 'up' or 'down')
+          editor:keys(keys)
+          vim.wait(200)
+          let_go(editor)
+          if gone == 'inside' then
+            editor:sees('did nothing')
+            equal(marked(editor), {}, what)
+          else
+            editor:sees('not saved')
+            equal(marked(editor), { '3' .. wanted, '4' .. wanted, '5' .. wanted }, what)
+          end
+          world.close_all(holder)
+        end
+      end
+      -- Copying waits for nothing.
+      local editor = during_a_save('above', 'up')
+      editor:keys('y')
+      editor:sees('3 rows as CSV')
+      equal(editor:lua('return _G.copied'), '3,n3\n4,n4\n5,n5\n')
+      let_go(editor)
+
+      -- The same for rows that a new run replaces, and for a refusal.
+      people()
+      editor = open()
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      editor:lua([[
+        vim.api.nvim_input('jVj')
+      ]])
+      editor:until_true([[return vim.api.nvim_get_mode().mode == 'V']])
+      editor:lua([[
+        local tab = require('querent.buffers').current_session().current
+        require('querent.results').draw_changes(tab)
+      ]])
+      editor:sees('please select again')
+      equal(editor:lua([[return vim.api.nvim_get_mode().mode]]), 'n')
+    end,
+  },
 }

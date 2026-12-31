@@ -145,10 +145,15 @@ local sequences = {}
 local function read_sequence(first, list, explain)
   local util = require('querent.util')
   local typed = first
+  local mode = vim.fn.mode()
   util.clear_message()
   while true do
     local ok, key = pcall(vim.fn.getcharstr, -1, { cursor = 'keep' })
-    if not ok or key == vim.keycode('<Esc>') or key == vim.keycode('<C-c>') then
+    if vim.fn.mode() ~= mode then
+      -- The rows have changed, and the selection that this was for has ended.
+      util.swallow()
+      return
+    elseif not ok or key == vim.keycode('<Esc>') or key == vim.keycode('<C-c>') then
       return
     elseif key:byte() == 0x80 then
       -- The mouse, or an arrow. In front of what was typed behind it.

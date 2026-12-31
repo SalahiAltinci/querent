@@ -290,6 +290,8 @@ Details ~
   meanwhile, the new rows come in the next tab.
 - A key that you press during a save waits for its end and then finds its own
   row again. If that isn't certain, it does nothing and says so.
+- A selection ends when its rows change, for example after a save. Querent says
+  so and ignores what you type right behind it. Then select again.
 - If the connection has ended before a save, Querent opens it again. It asks
   once more if you had set something in the old session, such as a time zone,
   or if a value, such as a time without its zone, depends on such a setting.

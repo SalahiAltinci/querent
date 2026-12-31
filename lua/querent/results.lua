@@ -527,6 +527,8 @@ end
 
 --- Draws all rows with changes, after one has changed.
 function M.draw_changes(tab)
+  -- Every key ends the selection itself before it changes something. This comes from elsewhere.
+  M.end_selection(tab)
   local chunks = {}
   for _, state in ipairs({ tab.edits or {}, tab.drawn_edits or {} }) do
     for _, rows in ipairs({ state.cells or {}, state.deleted or {} }) do
@@ -626,6 +628,43 @@ function set_cursor(window, tab, row, column, letters)
   end
 end
 
+local SELECT_AGAIN = 'the rows have changed, please select again'
+
+--- Whether a selection has just ended, and nobody has said so yet.
+local has_ended = false
+
+--- Ends the selection in the rows of a tab, because they are about to change. A selection belongs to the
+--- rows that were there when it was made: Neovim would only move the end with the cursor, and between
+--- both ends other rows can have come and gone. What somebody types right behind it was meant for the
+--- selection, so it does nothing.
+local function end_selection(tab)
+  local mode = vim.api.nvim_get_mode().mode
+  if vim.api.nvim_get_current_buf() ~= tab.buffer or not mode:find('^[vVsS\22\19]') then
+    return
+  end
+  util.leave_selection()
+  util.swallow()
+  has_ended = true
+  vim.schedule(function()
+    -- Unless `with_selection` has said it together with something else.
+    if has_ended then
+      has_ended = false
+      util.say(SELECT_AGAIN)
+    end
+  end)
+end
+
+M.end_selection = end_selection
+
+--- A message about what has changed the rows, and that a selection has ended with it.
+function M.with_selection(text)
+  if has_ended then
+    has_ended = false
+    return text:gsub('%.$', '') .. '. ' .. util.sentence(SELECT_AGAIN)
+  end
+  return text
+end
+
 --- Writes lines of rows, from `first` to `last`, and keeps each cursor in there in its column.
 function keep_columns(tab, first, last, write)
   local places = {}
@@ -633,12 +672,17 @@ function keep_columns(tab, first, last, write)
     local row = vim.api.nvim_win_get_cursor(window)[1] - TOP
     if row >= math.max(1, first) and row <= last then
       places[window] = place_in(window, tab)
+      places[window].widths = widths_of(tab, row)
     end
   end
   write()
   for window, place in pairs(places) do
     -- A new row can be gone.
     local row = math.min(place.row, height(tab))
+    if place.widths and place.widths ~= widths_of(tab, row) and not vim.api.nvim_get_mode().mode:find('^V') then
+      -- The letters that were selected are in another place now.
+      end_selection(tab)
+    end
     if row >= 1 then
       set_cursor(window, tab, row, place.column, place.letters)
       arrange(window, tab)
@@ -926,6 +970,10 @@ end
 
 --- Shows a tab in the window, if there is one.
 local function put(window, tab)
+  local old = by_buffer[vim.api.nvim_win_get_buf(window)]
+  if old and old ~= tab and window == vim.api.nvim_get_current_win() then
+    M.end_selection(old)
+  end
   tab.session.current = tab
   shown_last[window] = tab.buffer
   vim.api.nvim_win_set_buf(window, tab.buffer)
@@ -1565,6 +1613,7 @@ function M.refill(tab, answer, is_saved, forget)
   if forget then
     forget()
   end
+  end_selection(tab)
   tab.renewed_from = { id = tab.id, is_saved = is_saved }
   tab.id, tab.is_outdated = answer.result, nil
   fill(tab, answer)
