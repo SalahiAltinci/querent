@@ -483,7 +483,8 @@ async fn an_engine_that_is_stopped_waits_for_the_window() {
     scene.window().await;
     let other = scene.engine.client(ClientKind::Cli).await;
     other.request::<Shutdown>(Empty {}).unwrap().await.unwrap();
-    sleep(Duration::from_secs(1)).await;
+    // Sessions only get 10 seconds to say goodbye.
+    sleep(Duration::from_secs(11)).await;
     assert!(scene.has_window() && !scene.engine.task.is_finished());
     scene.answer_window("yes").await;
     let Scene { engine, .. } = scene;
@@ -605,7 +606,7 @@ async fn an_error_shows_no_rows_to_an_agent_that_may_not_see_them() {
 }
 
 async fn refusal(answer: Pending<RequestChange>) -> RpcError {
-    rpc(answer.await)
+    rpc(in_time("a refusal", answer).await)
 }
 
 #[tokio::test(flavor = "multi_thread")]

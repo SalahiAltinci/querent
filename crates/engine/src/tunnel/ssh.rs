@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use querent_core::{Error, ErrorKind, SshTunnel};
+use querent_core::{Error, ErrorKind, SshTunnel, resolved};
 use querent_protocol::check_socket_path;
 use tokio::{
     process::{Child, Command},
@@ -164,7 +164,8 @@ impl Files {
     pub fn may_use_agent(&self, socket: &Path) -> bool {
         let is_allowed = match self {
             Self::OfUser => true,
-            Self::Only(folder) => socket.starts_with(folder),
+            // Without links on both sides: one in there can lead to the agent of the user.
+            Self::Only(folder) => resolved(socket).starts_with(resolved(folder)),
             Self::None => false,
         };
         // SAFETY: `geteuid` has no preconditions.
