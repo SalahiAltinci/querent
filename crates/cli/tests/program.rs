@@ -5,7 +5,7 @@ mod common;
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread::sleep,
@@ -437,7 +437,11 @@ fn an_engine_with_other_settings_is_noticed() {
     // Another way to write the same folder is fine.
     let link = home.0.path().join("link");
     std::os::unix::fs::symlink(home.0.path(), &link).unwrap();
-    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    // On some systems others could write into a new folder, and `querent` refuses such a one.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(home.0.path().join("config"))
+        .unwrap();
     let mut command = home.command(&["connection", "list"]);
     let output = command
         .env("QUERENT_CONFIG_DIR", link.join("config"))
