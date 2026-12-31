@@ -4,13 +4,17 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use common::{
-    DEVELOPER, Proxy, admin, as_user, connect, fail, in_schema, run, run_with, value, with_user,
+    DEVELOPER, Proxy, SOON, admin, as_user, connect, fail, in_schema, run, run_with, until_running,
+    value, with_user,
 };
 use querent_core::{
-    Cell, ErrorKind, Limits, Output, Profile, Purpose, Session, TransactionState, ValueKind,
+    Cell, ErrorKind, Limits, Output, Profile, Purpose, TransactionState, ValueKind,
 };
 use tokio::{sync::mpsc, time::sleep};
 
@@ -24,14 +28,6 @@ fn read(rows: usize) -> Limits {
         may_write: false,
         ..Limits::default()
     }
-}
-
-/// What other sessions with this user are doing.
-async fn is_running(admin: &mut dyn Session, user: &str) -> bool {
-    let sql = format!(
-        "select count(*) from v$session where username = upper('{user}') and status = 'ACTIVE'"
-    );
-    value(admin, &sql).await != "0"
 }
 
 #[tokio::test]
@@ -341,15 +337,13 @@ async fn a_small_part_of_a_million_rows_is_there_at_once() {
     let proxy = Proxy::start().await;
     let mut session = connect(&proxy.profile(), Purpose::User).await;
     let sql = "select level a, rpad('x', 100, 'x') b from dual connect by level <= 1000000";
-    let started = Instant::now();
+    let before = proxy.received.load(Ordering::SeqCst);
     let (result, ran) = run_with(&mut *session, sql, read(50)).await;
     assert!(result.unwrap().truncated);
     assert_eq!(ran.rows.len(), 50);
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
+    // Of 100 MB.
+    let received = proxy.received.load(Ordering::SeqCst) - before;
+    assert!(received < 100_000, "{received} bytes");
     assert_eq!(value(&mut *session, "select 1 from dual").await, "1");
     session.close().await;
 }
@@ -447,16 +441,15 @@ async fn a_cancelled_statement_ends_on_the_server_too() {
             // Catches the error, but not this one.
             "begin loop begin loop null; end loop; exception when others then null; end; end loop; end;",
         ] {
-            let started = Instant::now();
             let cancel = async {
-                sleep(Duration::from_secs(1)).await;
-                assert!(is_running(admin, &login.user).await, "{sql}");
+                until_running(admin, &login.user, true).await;
                 canceler.cancel().await.unwrap();
+                Instant::now()
             };
-            let (error, ()) = tokio::join!(fail(&mut *session, sql), cancel);
+            let (error, cancelled) = tokio::join!(fail(&mut *session, sql), cancel);
             assert_eq!(error.kind, ErrorKind::Cancelled, "{sql}");
-            assert!(started.elapsed() < Duration::from_secs(5), "{sql}");
-            assert!(!is_running(admin, &login.user).await, "{sql}");
+            assert!(cancelled.elapsed() < SOON, "{sql}");
+            until_running(admin, &login.user, false).await;
             assert!(!session.is_lost());
             assert_eq!(value(&mut *session, "select 1 from dual").await, "1");
         }
@@ -510,7 +503,7 @@ async fn a_statement_that_takes_too_long_is_ended_by_the_driver() {
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Timeout);
     assert!(error.message.contains("0.5 seconds"), "{error}");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < SOON);
     assert_eq!(value(&mut *session, "select 1 from dual").await, "1");
     session.close().await;
 }
@@ -538,16 +531,12 @@ async fn a_dropped_session_does_not_leave_its_statement_running() {
         let mut session = connect(&as_user(login.clone()), Purpose::User).await;
         let sql = "begin loop null; end loop; end;";
         let (sender, _receiver) = mpsc::channel(1);
-        let run = session.run(sql, Limits::default(), sender);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), run)
-                .await
-                .is_err()
-        );
-        assert!(is_running(admin, &login.user).await);
+        tokio::select! {
+            result = session.run(sql, Limits::default(), sender) => panic!("{result:?}"),
+            () = until_running(admin, &login.user, true) => {}
+        }
         drop(session);
-        sleep(Duration::from_secs(1)).await;
-        assert!(!is_running(admin, &login.user).await);
+        until_running(admin, &login.user, false).await;
     })
     .await;
 }
@@ -555,7 +544,14 @@ async fn a_dropped_session_does_not_leave_its_statement_running() {
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn long_values_are_cut_without_loading_them() {
-    in_schema(async |session, _| {
+    with_user(DEVELOPER, "", async |_, login| {
+        let proxy = Proxy::start().await;
+        let profile = Profile {
+            port: Some(proxy.port),
+            ..as_user(login)
+        };
+        let mut session = connect(&profile, Purpose::User).await;
+        let session = &mut *session;
         run(
             session,
             "create table t (id number, c clob, b blob, n nclob, l long)",
@@ -576,8 +572,11 @@ async fn long_values_are_cut_without_loading_them() {
             cell: 5,
             ..Limits::default()
         };
-        let started = Instant::now();
+        let before = proxy.received.load(Ordering::SeqCst);
         let (_, ran) = run_with(session, "select * from t order by id", limits).await;
+        // Of 24 MB.
+        let received = proxy.received.load(Ordering::SeqCst) - before;
+        assert!(received < 100_000, "{received} bytes");
         let cut = |start: &str, length| Cell::Cut {
             start: start.to_owned(),
             length,
@@ -602,7 +601,6 @@ async fn long_values_are_cut_without_loading_them() {
             ran.rows[2],
             [text("3"), text(""), text(""), Cell::Null, text("l")]
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
         // All of it, if somebody wants that.
         let limits = Limits {
             cell: 20_000_000,
@@ -727,7 +725,7 @@ async fn a_session_whose_schema_is_gone_goes_on() {
 async fn at_the_limit_nobody_waits_for_a_slow_row_that_is_not_wanted() {
     in_schema(async |session, _| {
         let slow = "create function slow(n number) return number is
-            till number := dbms_utility.get_time + 2000;
+            till number := dbms_utility.get_time + 30000;
         begin
             while n > 10 and dbms_utility.get_time < till loop null; end loop;
             return n;
@@ -744,7 +742,7 @@ async fn at_the_limit_nobody_waits_for_a_slow_row_that_is_not_wanted() {
             let (result, ran) = run_with(session, sql, read(limit)).await;
             assert!(result.unwrap().truncated);
             assert_eq!(ran.rows.len(), limit);
-            assert!(started.elapsed() < Duration::from_secs(5), "{sql}");
+            assert!(started.elapsed() < SOON, "{sql}");
             assert_eq!(value(session, "select 1 from dual").await, "1");
         }
     })
@@ -754,19 +752,26 @@ async fn at_the_limit_nobody_waits_for_a_slow_row_that_is_not_wanted() {
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_cancelled_block_says_that_its_commits_stay() {
-    in_schema(async |session, _| {
-        run(session, "create table t (a number)").await;
+    with_user(DEVELOPER, "", async |admin, login| {
+        let mut session = connect(&as_user(login.clone()), Purpose::User).await;
+        run(&mut *session, "create table t (a number)").await;
         let sql = "begin insert into t values (1); commit; insert into t values (2); \
                    loop null; end loop; end;";
         let canceler = session.canceler();
+        let saved = format!("select count(*) from {}.t", login.user);
         let cancel = async {
-            sleep(Duration::from_millis(500)).await;
+            let started = Instant::now();
+            while value(admin, &saved).await == "0" {
+                assert!(started.elapsed() < SOON);
+                sleep(Duration::from_millis(50)).await;
+            }
             canceler.cancel().await.unwrap();
         };
-        let (error, ()) = tokio::join!(fail(session, sql), cancel);
+        let (error, ()) = tokio::join!(fail(&mut *session, sql), cancel);
         assert_eq!(error.kind, ErrorKind::Cancelled);
         assert!(error.hint.unwrap().contains("had committed"));
-        assert_eq!(value(session, "select sum(a) from t").await, "1");
+        assert_eq!(value(&mut *session, "select sum(a) from t").await, "1");
+        session.close().await;
     })
     .await;
 }
@@ -814,15 +819,12 @@ async fn a_statement_ends_when_its_connection_breaks() {
         };
         let mut session = connect(&profile, Purpose::User).await;
         let cut = async {
-            sleep(Duration::from_secs(1)).await;
-            assert!(is_running(admin, &login.user).await);
+            until_running(admin, &login.user, true).await;
             proxy.cut();
-            sleep(Duration::from_secs(5)).await;
-            is_running(admin, &login.user).await
+            until_running(admin, &login.user, false).await;
         };
-        let (error, goes_on) = tokio::join!(fail(&mut *session, LONG), cut);
+        let (error, ()) = tokio::join!(fail(&mut *session, LONG), cut);
         assert_eq!(error.kind, ErrorKind::Lost);
-        assert!(!goes_on);
     })
     .await;
 }

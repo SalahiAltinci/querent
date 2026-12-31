@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    DEVELOPER, agent_as, as_user, connect, fail, profile, run, run_with, value, with_agent,
-    with_user,
+    DEVELOPER, agent_as, as_user, connect, drop_user, fail, profile, run, run_with, value,
+    with_agent, with_user,
 };
 use querent_core::{
     Access, Error, ErrorKind, Limits, Login, Profile, Purpose, Session, TransactionState,
@@ -327,8 +327,7 @@ async fn the_example_in_the_refusal_works() {
         let sql = format!("select count(*) from {schema}.t");
         let result = run_with(&mut *session, &sql, Limits::default()).await;
         session.close().await;
-        sleep(Duration::from_millis(500)).await;
-        run(admin, &format!("drop user {agent}")).await;
+        drop_user(&agent).await;
         assert_eq!(result.1.texts(), [["1"]]);
     })
     .await;
