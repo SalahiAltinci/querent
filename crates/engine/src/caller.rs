@@ -9,15 +9,20 @@ use std::fmt;
 use crate::process::{self, Process};
 
 /// The names of the programs, without `.exe`, which some packages use on every system.
-const AGENTS: [&str; 10] = [
+const AGENTS: [&str; 15] = [
     "aider",
+    "amp",
+    "auggie",
     "claude",
+    "cline",
     "codex",
     "copilot",
     "crush",
     "cursor-agent",
+    "droid",
     "gemini",
     "goose",
+    "kilocode",
     "opencode",
     "qwen",
 ];
@@ -25,27 +30,36 @@ const AGENTS: [&str; 10] = [
 /// Parts of the path of a program or script, for agents whose file has a common name. Claude Code
 /// calls its file `2.1.358` on Linux, and Cursor starts `cursor-agent/versions/.../node index.js`
 /// under the name `agent`.
-const PLACES: [(&str, &str); 8] = [
+const PLACES: [(&str, &str); 12] = [
+    ("/@ampcode/cli", "amp"),
+    ("/@augmentcode/auggie/", "auggie"),
     ("/claude/versions/", "claude"),
     ("/@anthropic-ai/claude-code", "claude"),
+    ("/@cline/cli", "cline"),
     ("/@openai/codex", "codex"),
     ("/@github/copilot", "copilot"),
     ("/cursor-agent/", "cursor-agent"),
     ("/@google/gemini-cli/", "gemini"),
+    ("/@kilocode/cli", "kilocode"),
     ("/opencode-ai/", "opencode"),
     ("/@qwen-code/qwen-code/", "qwen"),
 ];
 
 /// Variables that agents set for the commands they run. All of these are in the documentation, the
-/// change log or the source of the agent, except `CURSOR_AGENT`, which its developers confirm in
-/// their forum.
-const VARIABLES: [(&str, &str); 13] = [
+/// change log or the source of the agent, with two exceptions: the developers of Cursor confirm
+/// `CURSOR_AGENT` in their forum, and `AMP_CURRENT_THREAD_ID` is in the program of Amp, whose
+/// source isn't public. `COPILOT_AGENT` and `CLINE_ACTIVE` are in the terminals that the agent of
+/// VS Code and the Cline extension open for themselves, not in those of the user.
+const VARIABLES: [(&str, &str); 16] = [
+    ("AMP_CURRENT_THREAD_ID", "amp"),
     (CLAUDECODE, "claude"),
     ("CLAUDE_CODE_CHILD_SESSION", "claude"),
+    ("CLINE_ACTIVE", "cline"),
     ("CODEX_CI", "codex"),
     ("CODEX_SANDBOX", "codex"),
     ("CODEX_SANDBOX_NETWORK_DISABLED", "codex"),
     ("CODEX_THREAD_ID", "codex"),
+    ("COPILOT_AGENT", "copilot"),
     ("COPILOT_AGENT_SESSION_ID", "copilot"),
     ("COPILOT_CLI", "copilot"),
     ("CURSOR_AGENT", "cursor-agent"),
@@ -64,9 +78,13 @@ const EDITOR_TERMINALS: [(&str, &str); 2] = [
     ("TERMINAL_EMULATOR", "JetBrains-JediTerm"),
 ];
 
-/// These names are so general that somebody else may use them. They count only with the name of a
-/// known agent, such as `goose` or `claude-code_2-1-358_agent`.
-const GENERAL_VARIABLES: [&str; 2] = ["AGENT", "AI_AGENT"];
+/// This name is so general that somebody else may use it. It counts only with the name of a known
+/// agent, such as `goose`.
+const AGENT: &str = "AGENT";
+/// Several agents have agreed on this one, with their name as the value, so it counts with any.
+const AI_AGENT: &str = "AI_AGENT";
+/// For an agent that isn't on the list.
+const SOME_AGENT: &str = "an AI agent";
 
 /// Programs that pass on what somebody else sends, usually from another machine.
 const RELAYS: [&str; 8] = [
@@ -176,7 +194,8 @@ impl fmt::Display for Sign {
             Self::Unreadable(process) => write!(
                 f,
                 "the system doesn't let Querent look at process {process}, which started it or a \
-                 program above it. {TERMINAL}"
+                 program above it. A sandbox can be the reason, or on Linux the option `hidepid` of \
+                 /proc. {TERMINAL}"
             ),
             Self::Unknown => write!(f, "the system doesn't tell who started it. {TERMINAL}"),
         }
@@ -222,19 +241,32 @@ pub fn own_sign() -> Option<Sign> {
 fn variables() -> impl Iterator<Item = &'static str> {
     let of_agents = VARIABLES.iter().map(|(name, _)| *name);
     let of_editors = EDITOR_TERMINALS.iter().map(|(name, _)| *name);
-    of_agents.chain(GENERAL_VARIABLES).chain(of_editors)
+    of_agents.chain([AGENT, AI_AGENT]).chain(of_editors)
 }
 
 /// The process and all that are above it. Never empty.
 fn chain(process: i32) -> Result<Vec<Process>, Sign> {
     let variables: Vec<&str> = variables().collect();
+    chain_of(
+        process,
+        |id| process::read(id, &variables),
+        process::belongs_to_another_user,
+    )
+}
+
+fn chain_of(
+    process: i32,
+    read: impl Fn(i32) -> Option<Process>,
+    belongs_to_another_user: impl Fn(i32) -> bool,
+) -> Result<Vec<Process>, Sign> {
     let mut failed = process;
+    let mut chain: Vec<Process> = Vec::new();
     // A parent can end at this moment, and then the process gets another one.
     for _ in 0..3 {
-        let mut chain: Vec<Process> = Vec::new();
+        chain.clear();
         let mut next = process;
         loop {
-            let Some(process) = process::read(next, &variables) else {
+            let Some(process) = read(next) else {
                 failed = next;
                 break;
             };
@@ -248,7 +280,24 @@ fn chain(process: i32) -> Result<Vec<Process>, Sign> {
             }
         }
     }
+    // With the option `hidepid` of /proc, Linux hides the processes of other users, and some of
+    // the same one. An agent runs as this user and stays visible, or at least what it starts.
+    let is_end = chain.last().is_some_and(|last| {
+        belongs_to_another_user(failed)
+            // sshd becomes the user too, and hides like `querent` itself.
+            || last.leads_terminal && is_login_shell(last)
+    });
+    if cfg!(target_os = "linux") && is_end && read(1).is_none() {
+        return Ok(chain);
+    }
     Err(Sign::Unreadable(failed))
+}
+
+/// Whoever signs somebody in puts a hyphen in front of the name.
+fn is_login_shell(process: &Process) -> bool {
+    let called = process.arguments.first();
+    called.is_some_and(|name| name.starts_with('-'))
+        && names(process).any(|name| SHELLS.contains(&name.as_str()))
 }
 
 /// Begins with the client. Ends with the first process of the system.
@@ -288,14 +337,14 @@ fn is_orphan(chain: &[Process]) -> bool {
     let is_shell = |process: &Process| names(process).any(|name| SHELLS.contains(&name.as_str()));
     let above = &chain[1..];
     let shells = above.iter().take_while(|process| is_shell(process)).count();
-    // Without another one, a shell is the first process of a container.
-    let Some(adopter) = above.get(shells) else {
-        return false;
-    };
     // The shell that a container starts for somebody at a terminal.
     if shells > 0 && above[shells - 1].leads_terminal {
         return false;
     }
+    let Some(adopter) = above.get(shells) else {
+        // The first process can't be read, or a shell is the first process of a container.
+        return chain[shells].parent == 1;
+    };
     // Next to the first process, systemd has one for each user that does the same.
     adopter.id == 1 || adopter.name == "systemd"
 }
@@ -391,17 +440,18 @@ fn revealing_variable(process: &Process) -> Option<(&'static str, &'static str)>
         .into_iter()
         .filter(|(name, _)| !(in_editor && *name == CLAUDECODE))
         .find(|(name, _)| value(name).is_some());
-    own.or_else(|| {
-        GENERAL_VARIABLES.into_iter().find_map(|name| {
-            let value = value(name)?.to_ascii_lowercase();
-            // As GitHub calls its agent there.
-            let value = value
-                .trim_start_matches("github")
-                .trim_start_matches(['-', '_']);
-            let agent = AGENTS.into_iter().find(|agent| value.starts_with(agent))?;
-            Some((name, agent))
-        })
-    })
+    let named = |variable: &str| {
+        let value = value(variable)?.to_ascii_lowercase();
+        // As GitHub calls its agent there.
+        let value = value
+            .trim_start_matches("github")
+            .trim_start_matches(['-', '_']);
+        // Such as `claude-code_2-1-358_agent`.
+        let name = value.split(['-', '_', ' ', '/', '@']).next()?;
+        AGENTS.into_iter().find(|agent| *agent == name)
+    };
+    own.or_else(|| Some((AGENT, named(AGENT)?)))
+        .or_else(|| value(AI_AGENT).map(|_| (AI_AGENT, named(AI_AGENT).unwrap_or(SOME_AGENT))))
 }
 
 #[cfg(test)]
@@ -525,6 +575,31 @@ mod tests {
             ("goose", "goose", "/usr/bin/goose", "goose session"),
             ("crush", "crush", "/usr/bin/crush", "crush"),
             ("qwen", "node", "/usr/bin/node", "node /usr/bin/qwen"),
+            ("amp", "amp", "/home/x/.amp/bin/amp", "amp"),
+            (
+                "auggie",
+                "node",
+                "/usr/bin/node",
+                "node /usr/lib/node_modules/@augmentcode/auggie/auggie-v2.mjs",
+            ),
+            (
+                "cline",
+                "cline",
+                "/x/@cline/cli-linux-x64/bin/cline",
+                "cline",
+            ),
+            (
+                "droid",
+                "droid",
+                "/x/@factory/cli-linux-x64/bin/droid",
+                "droid",
+            ),
+            (
+                "kilocode",
+                "kilo",
+                "/x/@kilocode/cli-linux-x64/bin/kilo",
+                "kilo",
+            ),
         ] {
             let found = agent_above(called(50, name, program, arguments));
             assert_eq!(found, Some(agent), "{arguments}");
@@ -559,12 +634,21 @@ mod tests {
             (Some("claude"), "AI_AGENT", "claude-code_2-1-358_agent"),
             (Some("copilot"), "AI_AGENT", "github-copilot-cli"),
             (Some("goose"), "AGENT", "goose"),
+            (Some("copilot"), "AI_AGENT", "github_copilot_vscode_agent"),
+            (Some("copilot"), "COPILOT_AGENT", "1"),
+            (Some("cline"), "CLINE_ACTIVE", "true"),
+            (Some("amp"), "AGENT", "amp"),
+            (Some(SOME_AGENT), "AI_AGENT", "new-agent"),
+            (Some(SOME_AGENT), "AI_AGENT", "1"),
             (Some("codex"), "CODEX_THREAD_ID", "0199-x"),
             (Some("gemini"), "GEMINI_CLI", "1"),
             // Somebody else's idea of an agent, or none at all.
             (None, "AGENT", "1"),
             (None, "AGENT", "Mulder"),
+            (None, "AGENT", "amplifier"),
             (None, "AI_AGENT", ""),
+            (None, "AI_AGENT", "0"),
+            (None, "AI_AGENT", "false"),
             (None, "GEMINI_CLI", "0"),
             (None, "SSH_AGENT_PID", "12"),
         ] {
@@ -626,6 +710,48 @@ mod tests {
             ..shell(8)
         };
         assert_eq!(judge(&[client(), in_terminal, first("tini")]), None);
+    }
+
+    /// What `hidepid` shows: numbers of the user's processes that are visible, all others hidden.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hidden_processes_of_other_users_end_the_chain() {
+        let look = |processes: &[Process], others: &[i32]| {
+            let read = |id| processes.iter().find(|process| process.id == id).cloned();
+            let chain = chain_of(90, read, |id| others.contains(&id));
+            chain.map(|chain| judge(&chain))
+        };
+        let child = |id, parent, name: &str| Process {
+            parent,
+            ..process(id, name)
+        };
+        let client = || child(90, 80, "querent");
+        let terminal = || child(80, 70, "tmux: server");
+        // `login` belongs to root.
+        assert_eq!(look(&[client(), terminal()], &[70, 1]), Ok(None));
+        // Without the option this process isn't hidden, only gone or out of reach.
+        let first = child(1, 0, "systemd");
+        let hidden = Err(Sign::Unreadable(70));
+        assert_eq!(look(&[client(), terminal(), first], &[70]), hidden);
+        assert_eq!(look(&[client(), terminal()], &[1]), hidden);
+        // The client itself has to be readable.
+        assert_eq!(look(&[], &[90, 1]), Err(Sign::Unreadable(90)));
+        // What is visible still tells.
+        let claude = look(&[client(), child(80, 70, "claude")], &[70, 1]);
+        assert!(matches!(claude, Ok(Some(Sign::Program { .. }))));
+        let orphan = look(&[client(), child(80, 1, "sh")], &[1]);
+        assert_eq!(orphan, Ok(Some(Sign::Orphan)));
+        // sshd belongs to the user after the login, and hides. An agent can hide too, but it
+        // doesn't start a login shell.
+        let shell = |called: &str, leads_terminal| Process {
+            arguments: vec![called.to_owned()],
+            leads_terminal,
+            ..child(80, 70, "bash")
+        };
+        assert_eq!(look(&[client(), shell("-bash", true)], &[1]), Ok(None));
+        for shell in [shell("bash", true), shell("-bash", false)] {
+            assert_eq!(look(&[client(), shell], &[1]), hidden);
+        }
     }
 
     #[test]

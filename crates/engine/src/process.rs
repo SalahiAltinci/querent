@@ -35,6 +35,15 @@ pub fn read(id: i32, variables: &[&str]) -> Option<Process> {
     Some(process)
 }
 
+/// Whether there is such a process, and it runs as somebody else. Only Linux tells, because on
+/// macOS a sandbox gives the same answer about processes of the same user.
+pub fn belongs_to_another_user(id: i32) -> bool {
+    // SAFETY: signal 0 only asks whether a signal could be sent.
+    let answer = unsafe { libc::kill(id, 0) };
+    let error = std::io::Error::last_os_error().raw_os_error();
+    cfg!(target_os = "linux") && answer == -1 && error == Some(libc::EPERM)
+}
+
 /// Keeps nothing else, because an environment can hold passwords.
 fn pick<'a>(environment: impl Iterator<Item = &'a [u8]>, variables: &[&str]) -> Variables {
     environment

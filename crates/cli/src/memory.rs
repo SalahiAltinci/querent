@@ -12,6 +12,8 @@ use std::{
     io,
 };
 
+use crate::Failure;
+
 #[global_allocator]
 static ALLOCATOR: Wiping<System> = Wiping(System);
 
@@ -43,9 +45,15 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Wiping<A> {
     }
 }
 
+/// Has to happen before a password or a passphrase is in memory, but not before the engine has
+/// looked at this program: on Linux with the option `hidepid` it can't after this.
+pub fn protect() -> Result<(), Failure> {
+    forbid_core_dumps().map_err(|error| format!("cannot turn off core dumps: {error}").into())
+}
+
 /// Keeps the system from writing the memory of this program to a file when it crashes. On Linux
 /// other programs of the same user can't read the memory any more either.
-pub fn forbid_core_dumps() -> io::Result<()> {
+fn forbid_core_dumps() -> io::Result<()> {
     let none = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

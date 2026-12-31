@@ -6,7 +6,7 @@ use querent_core::{demo::WithDemo, paths};
 use querent_engine::{IDLE_EXIT, Options, Outcome};
 use querent_vault::Vault;
 
-use crate::{Failure, client::block_on, drivers, terminal::note};
+use crate::{Failure, client::block_on, drivers, memory, terminal::note};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -16,6 +16,7 @@ pub struct Args {
 }
 
 pub fn run(args: Args, trust_clients: bool) -> Result<(), Failure> {
+    memory::protect()?;
     let state_dir = paths::state_dir()?;
     let vault = Vault::new(paths::config_dir()?, paths::ssh_key()?);
     let demo = std::env::var("QUERENT_DEMO").ok();

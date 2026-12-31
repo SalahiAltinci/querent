@@ -27,6 +27,7 @@ use crate::{
     Failure, caller,
     client::{self, block_on},
     hidden::Hidden,
+    memory,
     run::describe,
     terminal::{self, note, out, printable, printable_lines, quoted},
 };
@@ -108,6 +109,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
     };
     if let Some(name) = own_work {
         caller::refuse_agents(&format!("connection {name}"))?;
+        memory::protect()?;
     }
     let vault = Vault::new(paths::config_dir()?, paths::ssh_key()?);
     match args.command {

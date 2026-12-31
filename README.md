@@ -14,7 +14,7 @@ Querent is a Neovim plugin and a background program, the engine. The engine hold
 - **Passwords:** one encrypted file for each connection, which your SSH key opens. To use a connection on a server, add the key of that server to it.
 - **Databases:** PostgreSQL first, then Oracle, MySQL, SQLite and Redis.
 
-The rules for agents stop accidents, and agents that behave. They don't stop a program on your computer that sets out to hide what it is, because it could read your files anyway.
+The rules for agents stop accidents. They aren't a wall: [some ordinary work of an agent gets around them](#what-the-rules-for-agents-dont-stop), and a program on your computer that sets out to hide what it is could read your files anyway.
 
 [The design](docs/design.md) explains how all of this works, and why.
 
@@ -80,11 +80,23 @@ Agents never get a password. Errors from connecting don't tell them the host or 
 
 Give agents a database login of their own that can only read; `connection edit` asks for one. Each statement of an agent runs in a read-only transaction that is rolled back, but with your own login an agent can still end your other sessions or lock tables for up to 30 seconds. Querent refuses statements of agents with a login that is a superuser. On a connection marked as production, agents can only run what Querent recognizes as a plain read. Until the SQL language server is done, that is nothing.
 
-An agent with a shell can also start `querent` itself. Querent looks at the programs above it, and recognizes Aider, Claude Code, Codex, Copilot CLI, Crush, Cursor's agent, Gemini CLI, goose, opencode and Qwen Code. Below one of them the same rules hold, and most commands under `querent connection` don't work. If Querent takes you for an agent by mistake, for example in a terminal that an agent has opened, the message says why. A new terminal helps.
-
-This doesn't stop an agent that hides on purpose, for example behind a `tmux` that you have started, `cron` or `ssh`. If your SSH key has no passphrase, such a program can also decrypt the files without Querent.
+An agent with a shell can also start `querent` itself. Querent looks at the programs above it, and recognizes Aider, Amp, Auggie, Claude Code, Cline, Codex, Copilot CLI and the agent of VS Code, Crush, Cursor's agent, Droid, Gemini CLI, goose, Kilo Code, opencode and Qwen Code, and every agent that sets the variable `AI_AGENT`. Below one of them the same rules hold, and most commands under `querent connection` don't work. If Querent takes you for an agent by mistake, for example in a terminal that an agent has opened, the message says why. A new terminal helps.
 
 What an agent reads can contain instructions that somebody else has written into a table. Querent marks everything from a database as data, but the agent has to respect that. Think twice before you combine access to rows from strangers with tools that can do damage.
+
+### What the rules for agents don't stop
+
+Querent sees an agent only when the agent, or something that it has started, runs `querent`. In these cases it takes the agent for you, and everything works that you may do yourself:
+
+- The agent isn't on the list above and doesn't set `AI_AGENT`.
+- Something that you have started runs `querent` for the agent. That happens in ordinary work: the agent sends a command to your Neovim from its terminal (`nvim --server $NVIM --remote-expr`), opens a window in your `tmux`, uses `docker exec`, or changes a script that your file watcher or a Git hook runs.
+- The agent hides on purpose.
+
+This protects you even then:
+
+- **A passphrase on your SSH key.** Without one, every program that you run can decrypt the connection files, with or without Querent. `ssh-keygen -p -f ~/.ssh/id_ed25519` adds one. The engine keeps the key open after `querent unlock`, until it ends.
+- **`access = "read-only"`** for connections where a mistake would be bad. The database then refuses writes from everybody, also from you.
+- **A login of its own for agents that can only read.** It doesn't help against an agent that Querent doesn't recognize, but for all others the database itself is the limit.
 
 ## Development
 

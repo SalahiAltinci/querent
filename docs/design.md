@@ -239,15 +239,33 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 **How agents are recognized**
 
 - The engine looks at the process on the other end of the socket as soon as it connects, and at all processes above it. The first match decides:
-  1. The name, the program file, the name it was called by, or the script of node, bun, deno or python is one of aider, claude, codex, copilot, crush, cursor-agent, gemini, goose, opencode, qwen. Some are recognized by the folder of their program, because the file is called `node` or `2.1.358`.
-  2. It has a variable that one of these agents sets for its commands. `caller.rs` has the list. Each was found in the documentation, change log or source of the agent; for `CURSOR_AGENT` there is only the word of its developers in their forum. `AGENT` and `AI_AGENT` count only if the value names one of these agents. `CLAUDECODE` alone doesn't count in the terminal of VS Code or a JetBrains editor, because the extensions of Claude Code set it there for the user too; the agent's own commands also have `CLAUDE_CODE_CHILD_SESSION`.
+  1. The name, the program file, the name it was called by, or the script of node, bun, deno or python is one of aider, amp, auggie, claude, cline, codex, copilot, crush, cursor-agent, droid, gemini, goose, kilocode, opencode, qwen. Some are recognized by the folder of their program, because the file is called `node` or `2.1.358`.
+  2. It has a variable that one of these agents sets for its commands. `caller.rs` has the list. Each was found in the documentation, change log or source of the agent; for `CURSOR_AGENT` there is only the word of its developers in their forum, and for `AMP_CURRENT_THREAD_ID` only the program itself. Some agents live in an editor and have no program of their own: the terminals that the agent of VS Code and the Cline extension open for themselves have `COPILOT_AGENT` and `CLINE_ACTIVE`, those of the user don't. `AI_AGENT`, on which several agents have agreed, counts with any value but `0` and `false`. `AGENT` counts only if the value names one of the agents above, because others use this name too. `CLAUDECODE` alone doesn't count in the terminal of VS Code or a JetBrains editor, because the extensions of Claude Code set it there for the user too; the agent's own commands also have `CLAUDE_CODE_CHILD_SESSION`.
   3. The client itself is `ssh`, `sshd`, `socat`, `nc` or similar. The person may be at the other end, or not. This holds until task 9 finds something better. A person who works on a server through SSH is no such case: there `querent` is the client, and `sshd` is only above it.
   4. There is nothing but shells between the client and the first process of the system. Whoever started it is gone. A job of launchd or systemd looks the same.
-- When the process or one above it can't be read at all, or this takes more than 3 seconds, the client counts as an agent. A variable that can't be read is normal on both systems and means nothing.
-- `querent` looks at itself in the same way, and then says that it is an agent. On Linux nobody else can read the variables of a program that has turned off core dumps.
+- When the process or one above it can't be read at all, the client counts as an agent. A variable that can't be read is normal on both systems and means nothing.
+- On a Linux server with the option `hidepid` of `/proc`, nobody sees the processes of others, so everybody would be an agent. There, when process 1 can't be read either, a process above the client that can't be read is the end of the chain if it belongs to another user, because agents run as this one. sshd belongs to the user after the login and hides nevertheless, so the chain also ends above a login shell that leads a terminal (`-bash`). An agent whose own process hides like that is still recognized by the variables of its commands.
+- `querent` looks at itself in the same way, and then says that it is an agent. On Linux nobody else can read the variables of a program that has turned off core dumps, and with `hidepid` nothing of it. So it turns them off only after the engine has looked, and before there is a secret in its memory.
 - A refusal says what has led to it and what a person can do, and so does `querent status`.
 - An editor that an agent has started is an agent, and so is everything in a terminal or tmux server that an agent has started.
-- This stops accidents and well-behaved agents. It does not stop a program that sets out to hide, for example through a tmux server of the user, `cron`, `ssh localhost` or `docker exec`, or by reading the user's files without Querent. The README must say so.
+- An agent that isn't on the list and sets no `AI_AGENT` counts as a person.
+
+**Where this ends**
+
+Querent recognizes agents by who has started a program. Agents that behave get around that in the course of ordinary work, without any intent, whenever something else starts the program for them:
+
+- `nvim --server $NVIM --remote-expr` or `--remote-send` in the terminal of the user's Neovim, or a window or job in a tmux server that the user has started.
+- `docker exec`, `ssh localhost`, `cron`, `launchctl`, `systemd-run`.
+- A watcher, a Git hook, a test runner or a build of the user that runs what the agent has written.
+
+A program that sets out to hide has more ways. It can clear its variables and let its parent end behind something that isn't a shell, and it can read the user's files without Querent. The first could be made harder by comparing process groups and sessions, but terminals, editors and `make` do the same things for people, and a false alarm would take the user's own rights away.
+
+So the recognition is a help against accidents, not a wall. What protects even when it fails, and what the README recommends:
+
+1. An `agent-login` that can only read protects against agents that Querent recognizes. The database enforces it.
+2. A passphrase on the SSH key. Without one, every program of the user can decrypt the files.
+3. `access = "read-only"` on connections where a mistake would be bad. That holds for everybody who isn't recognized as an agent.
+4. `agents = "none"` says that agents shouldn't see a connection. It doesn't hide it from one that isn't recognized.
 
 **Commands**
 

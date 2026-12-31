@@ -10,6 +10,7 @@ use querent_protocol::{
 use crate::{
     Failure, caller,
     hidden::Hidden,
+    memory,
     terminal::{self, note},
 };
 
@@ -36,7 +37,9 @@ pub async fn connect() -> Result<Client, Failure> {
             ClientKind::Agent
         }
     };
-    Ok(connector.connect(kind).await?)
+    let client = connector.connect(kind).await?;
+    memory::protect()?;
+    Ok(client)
 }
 
 /// Sends a request that may need a connection file. If the SSH key is locked, asks for its
