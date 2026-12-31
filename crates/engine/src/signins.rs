@@ -154,7 +154,8 @@ impl Engine {
         profile: &Profile,
         purpose: Purpose,
     ) -> Result<Box<dyn Session>, Error> {
-        let session = self.connect(profile, purpose).await?;
+        let session = self.connect(profile, purpose).await;
+        let session = session.map_err(|error| self.origin.explain(error))?;
         let login = self.sign_ins.login(profile, purpose);
         self.sign_ins.entry(login).remember(None);
         Ok(session)

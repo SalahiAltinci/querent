@@ -404,6 +404,7 @@ async fn an_engine_that_believes_its_clients_only_starts_among_temporary_files()
         let options = Options {
             state_dir: folder.into(),
             store: Arc::new(usual_store()),
+            files: None,
             drivers: Vec::new(),
             idle_exit: Duration::ZERO,
             log: false,

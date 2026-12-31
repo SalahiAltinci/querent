@@ -1,5 +1,7 @@
 //! The requests that the engine knows, with the types of their parameters and results.
 
+use std::path::PathBuf;
+
 use querent_core::{
     Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, TransactionState,
     catalog::{Catalog, ObjectPath},
@@ -60,12 +62,18 @@ pub enum ClientKind {
 
 /// `initializationOptions` of the `initialize` request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct InitializationOptions {
     pub client: ClientKind,
     /// Missing means that the client uses only the Language Server Protocol.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<u32>,
+    /// Which files this client would use, so that it notices an engine that uses others because
+    /// somebody has started it with other settings. Missing for an engine on another machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_key: Option<PathBuf>,
 }
 
 /// No parameters, or nothing to say in return.
@@ -87,6 +95,9 @@ pub struct StatusResult {
     /// Why the client that asks counts as an agent, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// What a person should know about this engine, for example that it lives in a sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

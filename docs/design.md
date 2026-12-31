@@ -72,7 +72,12 @@ Host, user and password always travel together. No code path combines a password
 - State folder: `$QUERENT_STATE_DIR`, else `$XDG_STATE_HOME/querent`, else `~/.local/state/querent`, mode 0700. It holds `engine.sock` (0600), a lock file and the log.
 - Config folder: `$QUERENT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/querent`, else `~/.config/querent`.
 - `QUERENT_SOCKET` points clients at another socket and turns off starting an engine. Forwarding over SSH uses this.
-- These variables hold absolute paths, because the engine runs in another folder than its clients. An engine keeps the environment it was started with.
+- These variables hold absolute paths, because the engine runs in another folder than its clients.
+- Everybody shares one engine, whoever has started it, and an agent often has another environment than the user. So:
+  - A client starts the engine with `HOME`, `QUERENT_DEMO` and its state folder, config folder and key, and nothing else. In particular, `SSL_CERT_FILE` has no effect on it. Whoever needs other certificates sets `ca-file`, and what a later task needs, such as `SSH_AUTH_SOCK`, has to be added on purpose.
+  - A client says which config folder and key it would use. If the engine uses others, the answer to `initialize` is an error that names both and what to do. `querent lsp` asks this before it starts to copy, because the editor doesn't know the paths.
+  - The engine keeps the sandbox of whoever has started it, and nothing can take that away. At its start it looks whether it can see the processes above itself. If not, it would take everybody for an agent, and says so in the log and in `querent status`. If an agent has started it, `querent status` says that too, and so does the hint of the user's error when a server can't be reached.
+  - `querent stop` always works for a person: when the engine refuses because it takes them for an agent, the program ends it with a signal. Before that, it looks at itself, and makes sure that the process at the other end of the socket is called `querent engine` and that the lock of the state folder is taken. It never does this behind `QUERENT_SOCKET`.
 - A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides. The lock file stays when the engine ends.
 - macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
 - The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates, because some database libraries log every statement.
@@ -86,13 +91,13 @@ Host, user and password always travel together. No code path combines a password
 
 JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
 
-A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
 
 Requests, all with camelCase fields:
 
 | Method | Parameters | Result |
 |---|---|---|
-| `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, and `agent` when the client counts as one: the reason |
+| `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
 | `querent/unlock` | `passphrase` | |
 | `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
 | `querent/open` | `connection` | `session` |

@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use querent_engine::caller::{self, Sign};
+use querent_protocol::ClientKind;
 
 use crate::Failure;
 
@@ -17,6 +18,11 @@ pub fn look(trust: bool) {
 /// Why it counts as an agent, if it does.
 pub fn sign() -> Option<&'static Sign> {
     SIGN.get_or_init(caller::own_sign).as_ref()
+}
+
+/// What to tell the engine, for a program that is this if a person has started it.
+pub fn kind(person: ClientKind) -> ClientKind {
+    sign().map_or(person, |_| ClientKind::Agent)
 }
 
 /// For everything that only the user may do. Comes before anything else, so that the answer tells

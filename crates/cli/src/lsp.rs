@@ -6,13 +6,17 @@ use std::{
     thread,
 };
 
-use querent_protocol::{ConnectError, Connector};
+use querent_protocol::{ClientKind, ConnectError, Connector};
 
-use crate::{Failure, client::block_on};
+use crate::{Failure, caller, client::block_on};
 
 pub fn run() -> Result<(), Failure> {
     let socket = block_on(async {
-        let stream = Connector::from_environment()?.open().await?;
+        let connector = Connector::from_environment()?;
+        // The editor introduces itself, but it doesn't know which files Querent would use here.
+        // If the engine uses others, this says so.
+        drop(connector.connect(caller::kind(ClientKind::Editor)).await?);
+        let stream = connector.open().await?;
         stream.into_std().map_err(ConnectError::Spawn)
     })??;
     socket.set_nonblocking(false)?;

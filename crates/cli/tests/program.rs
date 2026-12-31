@@ -4,7 +4,7 @@
 mod common;
 
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -380,6 +380,80 @@ fn an_editor_talks_to_the_engine_through_lsp() {
     wait_until("the end of the session", || {
         status().contains("sessions  0\n")
     });
+}
+
+#[test]
+fn an_engine_with_other_settings_is_noticed() {
+    let home = Home::new();
+    home.run(&["run", "demo", "select 1"]);
+    let other = home.0.path().join("other");
+    for (name, old) in [("QUERENT_CONFIG_DIR", "config"), ("QUERENT_SSH_KEY", "key")] {
+        for arguments in [&["connection", "list"][..], &["lsp"], &["mcp"]] {
+            let mut command = home.command(arguments);
+            let mut program = command
+                .env(name, &other)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            if arguments == ["mcp"] {
+                let mut input = program.stdin.take().unwrap();
+                let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "0"}});
+                let call = json!({"name": "list_connections", "arguments": {}});
+                for message in [
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello}),
+                    json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}),
+                ] {
+                    writeln!(input, "{message}").unwrap();
+                }
+                let mut output = BufReader::new(program.stdout.take().unwrap());
+                let mut answer = String::new();
+                while !answer.contains("\"id\":2") {
+                    assert_ne!(output.read_line(&mut answer).unwrap(), 0, "{answer}");
+                }
+                assert!(
+                    answer.contains("querent stop") && answer.contains(name),
+                    "{answer}"
+                );
+                drop(input);
+                program.wait().unwrap();
+                continue;
+            }
+            let output = program.wait_with_output().unwrap();
+            assert!(!output.status.success());
+            let error = text(&output.stderr);
+            for part in [name, "querent stop", old, "other"] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+    }
+    // Another way to write the same folder is fine.
+    let link = home.0.path().join("link");
+    std::os::unix::fs::symlink(home.0.path(), &link).unwrap();
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    let mut command = home.command(&["connection", "list"]);
+    let output = command
+        .env("QUERENT_CONFIG_DIR", link.join("config"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // As the error says.
+    let mut stop = home.command(&["stop"]);
+    assert!(
+        stop.env("QUERENT_CONFIG_DIR", &other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut command = home.command(&["connection", "list"]);
+    assert!(
+        command
+            .env("QUERENT_CONFIG_DIR", &other)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]

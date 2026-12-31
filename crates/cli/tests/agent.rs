@@ -2,6 +2,8 @@
 //! It has to tell them apart on every system, also when an agent runs these tests.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
     fs,
     io::{Read, Write},
@@ -13,7 +15,6 @@ use std::{
 };
 
 use tempfile::TempDir;
-use tokio::net::UnixStream;
 
 const QUERENT: &str = env!("CARGO_BIN_EXE_querent");
 
@@ -76,14 +77,11 @@ impl Home {
 }
 
 impl Drop for Home {
+    /// The engines of these tests look at their clients, and may take this for an agent. A person
+    /// can end them anyway.
     fn drop(&mut self) {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let connected = UnixStream::connect(self.path("state/engine.sock"));
-        if let Ok(stream) = runtime.block_on(connected) {
-            let process = stream.peer_cred().unwrap().pid().unwrap();
-            // SAFETY: this engine runs in the folder of this test, so the test has started it.
-            unsafe { libc::kill(process, libc::SIGTERM) };
-        }
+        let mut stop = self.command(common::person());
+        let _ = stop.arg("stop").stdout(Stdio::null()).status();
     }
 }
 
@@ -235,4 +233,51 @@ fn commands_that_never_ask_the_engine_refuse_an_agent_before_they_look() {
     assert!(run(&["unlock"]).contains("`querent unlock`"));
     assert!(run(&["stop"]).contains("`querent stop`"));
     assert!(folder.join("hidden.age").exists());
+}
+
+#[test]
+fn a_person_can_end_an_engine_that_takes_everybody_for_an_agent() {
+    let home = Home::new();
+    let run = "\"$querent\" run demo 'select 1' >/dev/null 2>&1; \"$querent\" stop 2>&1; true";
+    let stop = |program: &str, script: &str| {
+        let output = home
+            .command("/bin/bash")
+            .arg0("claude")
+            .env("person", program)
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    let refused = stop("", run);
+    assert!(refused.contains("only the user can use"), "{refused}");
+    // The engine sees claude above this program too, but the program itself doesn't.
+    let status = "\"$person\" status; \"$person\" stop; \"$person\" stop; true";
+    let output = stop(common::person(), status);
+    assert!(output.contains("caller    an AI agent"), "{output}");
+    assert!(
+        output.ends_with("Stopped.\nNo engine is running.\n"),
+        "{output}"
+    );
+}
+
+/// As an agent does it that has a sandbox.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_engine_that_was_started_in_a_sandbox_says_so_and_can_be_ended() {
+    let home = Home::new();
+    let sandbox = "sandbox-exec -p '(version 1)(allow default)(deny process-info*)(allow \
+                   process-info* (target self))'";
+    let start = format!("{sandbox} \"$querent\" run demo 'select 1' >/dev/null 2>&1");
+    home.detached(EDITOR, &[], &start);
+    let output = home.detached(EDITOR, &[], "\"$querent\" status; \"$querent\" stop");
+    assert!(output.contains("caller    an AI agent"), "{output}");
+    assert!(
+        output.contains("note      this engine may not look at other processes"),
+        "{output}"
+    );
+    assert!(output.ends_with("Stopped.\n"), "{output}");
+    let output = home.detached(EDITOR, &[], STATUS);
+    assert!(!output.contains("caller"), "{output}");
+    assert!(!output.contains("note"), "{output}");
 }

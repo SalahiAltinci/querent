@@ -7,6 +7,7 @@ mod client;
 mod host;
 mod language;
 mod log;
+mod origin;
 mod policy;
 mod process;
 mod results;
@@ -47,7 +48,8 @@ use self::{
     startup::Listening,
 };
 
-pub use startup::StartError;
+pub use origin::Origin;
+pub use startup::{StartError, is_engine_of};
 pub use temporary::is_temporary;
 
 pub const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
@@ -60,6 +62,11 @@ const GOODBYE: Duration = Duration::from_secs(10);
 // A client that starts the next engine waits until this one has ended.
 const _: () = assert!(GOODBYE.as_secs() * 2 <= START_TIMEOUT.as_secs());
 
+pub struct Files {
+    pub config_dir: PathBuf,
+    pub ssh_key: PathBuf,
+}
+
 /// How many connection files agents read at the same time.
 const LOADS_OF_AGENTS: usize = 4;
 
@@ -67,6 +74,8 @@ pub struct Options {
     /// Holds the socket, the lock file and the log.
     pub state_dir: PathBuf,
     pub store: Arc<dyn ProfileStore>,
+    /// What `store` reads. Clients that would use other files are told. `None` to accept all.
+    pub files: Option<Files>,
     pub drivers: Vec<Arc<dyn Driver>>,
     /// Exit after this long without clients.
     pub idle_exit: Duration,
@@ -96,7 +105,10 @@ struct Engine {
     drivers: Vec<Arc<dyn Driver>>,
     catalogs: Catalogs,
     sign_ins: SignIns,
+    files: Option<Files>,
     look: Look,
+    /// Who has started this engine, if that limits it.
+    origin: Origin,
     loads_of_agents: Semaphore,
     language: Arc<language::Shared>,
     started: Instant,
@@ -125,13 +137,17 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     let idle_exit = options.idle_exit.min(LONGEST_IDLE);
     let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
-    let look: Look = if options.trust_clients {
-        |_| None
-    } else {
-        caller::sign_of
-    };
-    let engine = Arc::new(Engine::new(options.store, options.drivers, look));
+    let mut engine = Engine::new(options.store, options.drivers, |_| None);
+    engine.files = options.files;
+    if !options.trust_clients {
+        engine.look = caller::sign_of;
+        engine.origin = Origin::find();
+    }
     info!(pid = std::process::id(), "engine started");
+    if let Some(note) = engine.origin.note() {
+        warn!("{note}");
+    }
+    let engine = Arc::new(engine);
 
     let mut clients = JoinSet::new();
     let mut unused_since = Instant::now();
@@ -213,7 +229,9 @@ impl Engine {
             drivers,
             catalogs: Catalogs::default(),
             sign_ins: SignIns::default(),
+            files: None,
             look,
+            origin: Origin::Fine,
             loads_of_agents: Semaphore::new(LOADS_OF_AGENTS),
             language: Arc::default(),
             started: Instant::now(),

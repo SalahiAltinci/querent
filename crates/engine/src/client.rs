@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     ops::ControlFlow,
     panic::AssertUnwindSafe,
+    path::Path,
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -627,6 +628,7 @@ impl Client {
             ));
         }
         let role = self.role(Some(options.client))?;
+        self.check_files(&options)?;
         let host = Host {
             engine: Arc::clone(&self.engine),
             role,
@@ -659,6 +661,43 @@ impl Client {
         }))
     }
 
+    /// The engine keeps the settings of whoever has started it. A client with others would see
+    /// connections that it doesn't expect, or none.
+    fn check_files(&self, options: &InitializationOptions) -> Result<(), RpcError> {
+        let Some(files) = &self.engine.files else {
+            return Ok(());
+        };
+        let is_same = |one: &Path, other: &Path| {
+            let real = |path: &Path| path.canonicalize().ok();
+            one == other || real(one).is_some_and(|one| real(other) == Some(one))
+        };
+        let folder = (&options.config_dir, &files.config_dir);
+        let key = (&options.ssh_key, &files.ssh_key);
+        for ((client, engine), what, settings) in [
+            (
+                folder,
+                "the connection files in",
+                "QUERENT_CONFIG_DIR, XDG_CONFIG_HOME or HOME",
+            ),
+            (key, "the SSH key", "QUERENT_SSH_KEY or HOME"),
+        ] {
+            let Some(client) = client.as_ref().filter(|client| !is_same(client, engine)) else {
+                continue;
+            };
+            return Err(RpcError::new(
+                code::INVALID_REQUEST,
+                format!(
+                    "the running engine uses {what} `{}`, but this program is set to `{}`. That \
+                     comes from {settings}. Either change it here, or let the user run `querent \
+                     stop`: the next command starts an engine with its own settings",
+                    engine.display(),
+                    client.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     async fn status(&self, role: Role) -> Result<StatusResult, RpcError> {
         let engine = &self.engine;
         Ok(StatusResult {
@@ -676,6 +715,7 @@ impl Client {
                 (None, Some(ClientKind::Agent)) => Some("it says so itself.".to_owned()),
                 (None, _) => None,
             },
+            notes: engine.origin.note().into_iter().collect(),
         })
     }
 

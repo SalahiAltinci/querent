@@ -113,6 +113,7 @@ impl Engine {
         let task = runtime.spawn(querent_engine::run(Options {
             state_dir: folder.path().to_owned(),
             store: Arc::new(Store),
+            files: None,
             drivers: vec![Arc::new(DemoDriver), Arc::new(Stuck)],
             idle_exit: Duration::from_secs(60),
             log: false,

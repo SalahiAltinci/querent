@@ -22,7 +22,7 @@ use tokio::{
 
 use crate::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, Method, Notification, PROTOCOL, Request,
-    RequestId, Response, RpcError, VERSION, code, encode,
+    RequestId, Response, RpcError, VERSION, code, encode, methods::InitializationOptions,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +71,22 @@ impl Shared {
 impl Client {
     /// Says hello to an engine. Must be called within a tokio runtime.
     pub async fn initialize(stream: UnixStream, kind: ClientKind) -> Result<Self, ClientError> {
+        let options = InitializationOptions {
+            client: kind,
+            ..InitializationOptions::default()
+        };
+        Self::introduce(stream, options).await
+    }
+
+    /// The same, with more to say. The version of the protocol is added here.
+    pub async fn introduce(
+        stream: UnixStream,
+        options: InitializationOptions,
+    ) -> Result<Self, ClientError> {
+        let options = InitializationOptions {
+            protocol: Some(PROTOCOL),
+            ..options
+        };
         let client = Self::raw(stream);
         client
             .send::<()>(
@@ -80,7 +96,7 @@ impl Client {
                     "rootUri": null,
                     "capabilities": {},
                     "clientInfo": {"name": "querent", "version": VERSION},
-                    "initializationOptions": {"client": kind, "protocol": PROTOCOL},
+                    "initializationOptions": options,
                 }),
             )?
             .answer()

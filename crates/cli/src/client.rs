@@ -30,14 +30,10 @@ pub fn block_on<F: Future>(work: F) -> std::io::Result<F::Output> {
 /// Connects to the engine, and starts it if there is none.
 pub async fn connect() -> Result<Client, Failure> {
     let connector = Connector::from_environment()?;
-    let kind = match caller::sign() {
-        None => ClientKind::Cli,
-        Some(sign) => {
-            note!("Querent takes this program for an AI agent: {sign}");
-            ClientKind::Agent
-        }
-    };
-    let client = connector.connect(kind).await?;
+    if let Some(sign) = caller::sign() {
+        note!("Querent takes this program for an AI agent: {sign}");
+    }
+    let client = connector.connect(caller::kind(ClientKind::Cli)).await?;
     memory::protect()?;
     Ok(client)
 }

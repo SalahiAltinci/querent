@@ -194,8 +194,8 @@ impl fmt::Display for Sign {
             Self::Unreadable(process) => write!(
                 f,
                 "the system doesn't let Querent look at process {process}, which started it or a \
-                 program above it. A sandbox can be the reason, or on Linux the option `hidepid` of \
-                 /proc. {TERMINAL}"
+                 program above it. A sandbox can be the reason. If you are a person, run `querent \
+                 stop` in a new terminal, which starts without one, and try again there."
             ),
             Self::Unknown => write!(f, "the system doesn't tell who started it. {TERMINAL}"),
         }

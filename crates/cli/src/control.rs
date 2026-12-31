@@ -1,7 +1,8 @@
 //! `querent status`, `querent stop` and `querent unlock`.
 
+use querent_engine::is_engine_of;
 use querent_protocol::{
-    Client, ClientKind, ConnectError, Connector,
+    Client, ClientError, ClientKind, ConnectError, Connector, RpcError,
     methods::{Empty, Shutdown, Status},
 };
 
@@ -14,11 +15,7 @@ use crate::{
 pub fn status() -> Result<(), Failure> {
     block_on(async {
         let connector = Connector::from_environment()?.only_running();
-        let kind = match caller::sign() {
-            None => ClientKind::Cli,
-            Some(_) => ClientKind::Agent,
-        };
-        let client = connector.connect(kind).await?;
+        let client = connector.connect(caller::kind(ClientKind::Cli)).await?;
         let status = client.request::<Status>(Empty {})?.await?;
         out!("version   {}", status.version)?;
         // Agents don't learn it.
@@ -39,6 +36,9 @@ pub fn status() -> Result<(), Failure> {
         if let Some(reason) = own.or(status.agent) {
             out!("caller    an AI agent: {}", terminal::printable(&reason))?;
         }
+        for note in status.notes {
+            out!("note      {}", terminal::printable(&note))?;
+        }
         Ok(())
     })?
 }
@@ -54,14 +54,40 @@ pub fn stop() -> Result<(), Failure> {
             }
             stream => stream?,
         };
+        let process = stream.peer_cred()?.pid();
         // Without `initialize`, which an engine of another version might refuse.
         let client = Client::raw(stream);
-        client.request::<Shutdown>(Empty {})?.await?;
+        match client.request::<Shutdown>(Empty {})?.await {
+            Ok(_) => {}
+            // It takes everybody for an agent when it lives in a sandbox.
+            Err(ClientError::Rpc(error)) => end(&connector, process, &error)?,
+            Err(error) => return Err(error.into()),
+        }
         // Its sessions may take some seconds to roll back.
         client.closed().await;
         out!("Stopped.")?;
         Ok(())
     })?
+}
+
+/// Ends an engine that refuses to end. This program has made sure that the user has asked for it.
+fn end(connector: &Connector, process: Option<i32>, error: &RpcError) -> Result<(), Failure> {
+    let folder = connector.socket.parent().filter(|_| !connector.foreign);
+    let engine = folder.and_then(|folder| process.filter(|id| is_engine_of(folder, *id)));
+    let Some(engine) = engine else {
+        let process = process.map_or("unknown".to_owned(), |id| id.to_string());
+        return Err(format!(
+            "the engine refuses to stop: {error}. It may be process {process}, but Querent isn't \
+             sure, so you have to end it yourself"
+        )
+        .into());
+    };
+    // SAFETY: takes no pointers. The connection to this process is still open, so its number
+    // doesn't belong to another one by now.
+    if unsafe { libc::kill(engine, libc::SIGTERM) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 pub fn unlock() -> Result<(), Failure> {

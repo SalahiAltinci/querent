@@ -299,6 +299,7 @@ impl TestEngine {
         let options = Options {
             state_dir: folder.path().to_owned(),
             store: Arc::clone(&store) as Arc<dyn ProfileStore>,
+            files: None,
             drivers: vec![
                 Arc::new(DemoDriver),
                 Arc::clone(&recorder) as Arc<dyn Driver>,
