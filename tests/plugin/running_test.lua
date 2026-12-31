@@ -176,4 +176,46 @@ return {
       assert(world.querent('run', 'shop', 'select count(*) from orders'):find('120'))
     end,
   },
+  {
+    'after the engine has ended the text on the screen is what runs',
+    function()
+      local editor = with('shop', 'select 1 as a;\n')
+      editor:keys('<CR>')
+      editor:sees('1 row')
+      world.querent('stop')
+      editor:until_true([[return not require('querent.client').is_running()]])
+      -- An edit without a language server makes Neovim lose track of the buffer.
+      editor:keys('ccselect 2 as b;<Esc>')
+      editor:sees('select 2 as b')
+      vim.wait(300)
+      for _, text in ipairs({ 'select 2 as b', 'select 3 as c', 'select 4 as d' }) do
+        editor:keys('cc' .. text .. ';<Esc>')
+        editor:sees(text .. ';')
+        vim.wait(100)
+        editor:keys('<CR>')
+        editor:until_true(
+          [[local tab = require('querent.buffers').current_session().current return tab ~= nil and tab.sql == ...]],
+          text
+        )
+      end
+    end,
+  },
+  {
+    'a buffer that gets its name later keeps its connection and its transaction',
+    function()
+      local editor = world.editor()
+      editor:command('Querent connect shop')
+      editor:sees('no name shop')
+      editor:keys('ibegin;<Esc><CR>')
+      editor:sees('transaction open')
+      editor:command('write ' .. world.folder .. '/files/later.sql')
+      editor:sees('later.sql shop')
+      editor:sees('transaction open')
+      editor:keys('ccselect 5 as five;<Esc>')
+      vim.wait(100)
+      editor:keys('<CR>')
+      editor:sees(' five')
+      editor:sees('1 row')
+    end,
+  },
 }

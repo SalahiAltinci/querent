@@ -53,7 +53,13 @@ local function tabs(list, current, room, click, close)
       + (last < #list and #tostring(#list - last) + 3 or 0)
   end
   local first, last, used = current, current, widths[current]
-  while true do
+  if used + arrows(first, last) > room then
+    -- The name of this one is worth more than how many others there are.
+    arrows = function()
+      return 0
+    end
+  end
+  while used <= room do
     local grown = false
     if last < #list and used + widths[last + 1] + arrows(first, last + 1) <= room then
       last = last + 1
@@ -70,7 +76,7 @@ local function tabs(list, current, room, click, close)
     end
   end
   local texts = {}
-  if first > 1 then
+  if arrows(first, last) > 0 and first > 1 then
     local arrow = paint('QuerentTab', (' ‹%d '):format(first - 1))
     table.insert(texts, clickable(click, list[first - 1].number, arrow))
   end
@@ -94,7 +100,7 @@ local function tabs(list, current, room, click, close)
     end
     table.insert(texts, text)
   end
-  if last < #list then
+  if arrows(first, last) > 0 and last < #list then
     local arrow = paint('QuerentTab', (' %d› '):format(#list - last))
     table.insert(texts, clickable(click, list[last + 1].number, arrow))
   end
@@ -161,7 +167,7 @@ function M.sql()
     used = used + util.width(text)
   end
   local list, current = {}, 1
-  for index, other in ipairs(buffers.order) do
+  for index, other in ipairs(buffers.tabs()) do
     if other == buffer then
       current = index
     end

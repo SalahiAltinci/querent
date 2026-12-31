@@ -339,6 +339,7 @@ The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because 
 - Each buffer has a session of its own, so `begin`, temporary tables and `set` last. First rows from the list of connections use another session, because the one of the buffer can have a transaction open.
 - `stdpath('state')/querent/files.json` remembers the connection of each file by its path. The file itself never changes.
 - A console is an ordinary file, `stdpath('data')/querent/consoles/<connection>.sql`, that saves itself. Only the user can read it, because a statement can hold a password. It stays when the connection is deleted.
+- Before anything runs, the plugin compares each statement from the engine with the text of the buffer, and sends the text again if they differ. Neovim can lose track of a buffer that changes while the engine is gone, and the old statement would run.
 - A lost session is opened again without a word only for a statement that certainly reads, outside of a transaction. The result says so.
 
 **Production.** `run.lua` asks before statements that may write, and the engine refuses them without `confirmed`. Enter, Esc and closing the window mean no, and keys that were typed before the question was on the screen for 300 ms don't count. No Lua function takes the agreement as a parameter: `session.lua` hands its only function that can send `confirmed` to `run.lua` once, when that is loaded. So a remote expression can't agree by calling something. It can still press keys, as anybody can who controls the Neovim of the user, see "Where this ends".

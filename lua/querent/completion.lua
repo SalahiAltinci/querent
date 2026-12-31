@@ -55,6 +55,9 @@ local KINDS = {
 
 local function convert(item)
   local detail = util.one_line(item.detail or '')
+  if detail == KINDS[item.kind] then
+    detail = ''
+  end
   local short = util.shorten(detail, 40)
   return { kind = KINDS[item.kind], menu = short, info = short ~= detail and item.detail or '' }
 end
@@ -120,7 +123,7 @@ function M.enable(buffer, client)
     group = group,
     buffer = buffer,
     callback = function()
-      if ready or has_plugin() then
+      if ready or client:is_stopped() or has_plugin() then
         return
       end
       ready = true

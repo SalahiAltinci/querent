@@ -19,10 +19,17 @@ local M = {}
 --- For each buffer with a connection: its `session`, and a `problem` in a few words.
 M.state = {}
 --- The same buffers in the order of their tabs.
-M.order = {}
+local order = {}
+
+--- The tabs. Leaves out a buffer that was deleted a moment ago and isn't forgotten yet.
+function M.tabs()
+  return vim.tbl_filter(vim.api.nvim_buf_is_valid, order)
+end
 
 --- Sessions with an open transaction whose buffer is gone, by file.
 local left_behind = {}
+
+local forget
 
 local BAR = '%{%v:lua.require\'querent.bar\'.sql()%}'
 
@@ -40,7 +47,7 @@ function M.title(buffer)
     return 'console'
   end
   local name = vim.fs.basename(file)
-  for _, other in ipairs(M.order) do
+  for _, other in ipairs(M.tabs()) do
     local its = other ~= buffer and file_of(other)
     if its and vim.fs.basename(its) == name and not consoles.connection_of(its) then
       return vim.fs.basename(vim.fs.dirname(file)) .. '/' .. name
@@ -70,6 +77,48 @@ local function hide_bar(buffer)
   end
 end
 
+--- Buffers whose changes Neovim no longer sends to anybody, see `follow_again`.
+local cut_off = {}
+
+--- When a buffer changes while it has no language server, Neovim stops looking at its changes but
+--- still notes that it does. After the engine has come back, it would know only the old text. No
+--- function of Neovim corrects that note.
+local function follow_again(buffer)
+  if not cut_off[buffer] then
+    return
+  end
+  cut_off[buffer] = nil
+  local function upvalue(work, wanted)
+    for index = 1, 60 do
+      local name, value = debug.getupvalue(work, index)
+      if name == wanted or not name then
+        return value
+      end
+    end
+  end
+  local start = upvalue(vim.lsp.buf_attach_client, 'buf_attach')
+  local noted = type(start) == 'function' and upvalue(start, 'attached_buffers')
+  if type(noted) == 'table' then
+    noted[buffer] = nil
+  end
+end
+
+table.insert(client.when_gone, function()
+  for buffer in pairs(M.state) do
+    if vim.api.nvim_buf_is_loaded(buffer) then
+      vim.api.nvim_buf_attach(buffer, false, {
+        -- The same question at the same moment as in Neovim.
+        on_lines = function()
+          if #vim.lsp.get_clients({ bufnr = buffer }) == 0 then
+            cut_off[buffer] = true
+          end
+          return true
+        end,
+      })
+    end
+  end
+end)
+
 local PROBLEMS = { [client.LOCKED] = 'locked', [client.NOT_FOUND] = 'missing', [client.GONE] = 'no engine' }
 
 --- Tells the engine about the connection of a buffer, for completion and marks. Has to be called
@@ -78,11 +127,22 @@ local function attach(buffer, quiet)
   local running, problem = client.get()
   local err = problem
   if running and vim.api.nvim_buf_is_valid(buffer) and M.state[buffer] then
+    local uri = vim.uri_from_bufnr(buffer)
+    local before = M.state[buffer].uri
+    if before and before ~= uri then
+      -- Neovim misses it when a buffer gets its first name.
+      running:notify('textDocument/didClose', { textDocument = { uri = before } })
+      if vim.lsp.buf_is_attached(buffer, running.id) then
+        vim.lsp.buf_detach_client(buffer, running.id)
+      end
+    end
+    M.state[buffer].uri = uri
+    follow_again(buffer)
     vim.lsp.buf_attach_client(buffer, running.id)
     completion.enable(buffer, running)
     local _
     _, err = client.request('querent/attach', {
-      uri = vim.uri_from_bufnr(buffer),
+      uri = uri,
       connection = M.state[buffer].session.connection,
     }, { buffer = buffer, quiet = quiet })
   end
@@ -154,7 +214,7 @@ local function set(buffer, connection, quiet)
     end
     state = { session = session or sessions.new(connection, '') }
     M.state[buffer] = state
-    table.insert(M.order, buffer)
+    table.insert(order, buffer)
   elseif state.session.connection ~= connection then
     sessions.close(state.session)
     state.session.connection = connection
@@ -270,6 +330,20 @@ end
 
 -- Running
 
+--- Whether the statements are what the buffer says. Everything that runs has to be what the user
+--- sees, whatever goes wrong between Neovim and the engine.
+local function is_current(buffer, statements)
+  for _, statement in ipairs(statements) do
+    local from, to = statement.range.start, statement.range['end']
+    local ok, lines =
+      pcall(vim.api.nvim_buf_get_text, buffer, from.line, from.character, to.line, to.character, {})
+    if not ok or table.concat(lines, '\n') ~= statement.text:gsub('\r\n', '\n') then
+      return false
+    end
+  end
+  return true
+end
+
 local function ask_and_run(buffer, method, params)
   async.go(function()
     local session = session_of(buffer)
@@ -285,18 +359,30 @@ local function ask_and_run(buffer, method, params)
       return
     end
     params.uri = vim.uri_from_bufnr(buffer)
-    local found, err = client.request(method, params, { buffer = buffer })
-    if not found then
-      util.warn(client.describe(err))
-      return
+    for try = 1, 2 do
+      local found, err = client.request(method, params, { buffer = buffer })
+      if not found then
+        util.warn(client.describe(err))
+        return
+      end
+      if M.state[buffer].problem then
+        attach(buffer)
+      end
+      if method == 'querent/statementAt' then
+        found = found.range and { found } or {}
+      end
+      if is_current(buffer, found) then
+        run.run(session, found, { buffer = buffer })
+        return
+      end
+      running = client.get()
+      if try == 1 and running then
+        -- Sends the whole text again.
+        vim.lsp.buf_detach_client(buffer, running.id)
+        attach(buffer)
+      end
     end
-    if M.state[buffer].problem then
-      attach(buffer)
-    end
-    if method == 'querent/statementAt' then
-      found = found.range and { found } or {}
-    end
-    run.run(session, found, { buffer = buffer })
+    util.warn('the text has changed in the meantime, so nothing was run. Try again')
   end)
 end
 
@@ -393,7 +479,7 @@ function M.show(buffer, window)
 end
 
 local function place_of(buffer)
-  for index, other in ipairs(M.order) do
+  for index, other in ipairs(order) do
     if other == buffer then
       return index
     end
@@ -401,28 +487,30 @@ local function place_of(buffer)
 end
 
 function M.step(by)
+  local tabs = M.tabs()
   local place = place_of(vim.api.nvim_get_current_buf())
   if place then
-    M.show(M.order[(place - 1 + by) % #M.order + 1])
-  elseif #M.order > 0 then
+    M.show(tabs[(place - 1 + by) % #tabs + 1])
+  elseif #tabs > 0 then
     vim.api.nvim_set_current_win(util.main_window())
-    M.show(M.order[1])
+    M.show(tabs[1])
   end
 end
 
 --- Goes to a tab by its place, or lets the user pick one.
 function M.pick(place)
   if place > 0 then
-    if M.order[place] then
-      M.show(M.order[place])
+    local buffer = M.tabs()[place]
+    if buffer then
+      M.show(buffer)
     end
     return
   end
   local items, widest = {}, 0
-  for _, buffer in ipairs(M.order) do
+  for _, buffer in ipairs(M.tabs()) do
     widest = math.max(widest, util.width(M.title(buffer)))
   end
-  for index, buffer in ipairs(M.order) do
+  for index, buffer in ipairs(M.tabs()) do
     local name = M.state[buffer].session.connection
     local title = M.title(buffer)
     local parts = {
@@ -491,7 +579,7 @@ function M.close(buffer)
     if not place then
       return
     end
-    local other = M.order[place + 1] or M.order[place - 1]
+    local other = order[place + 1] or order[place - 1]
     for _, window in ipairs(vim.fn.win_findbuf(buffer)) do
       if not other then
         other = vim.api.nvim_create_buf(true, false)
@@ -499,19 +587,20 @@ function M.close(buffer)
       M.show(other, window)
     end
     vim.api.nvim_buf_delete(buffer, { force = true })
+    forget(buffer)
   end)
 end
 
 --- Forgets a buffer that is gone. An open transaction stays, so that nothing is lost by a
 --- `:bdelete` that nobody can stop.
-local function forget(buffer)
+function forget(buffer)
   local state = M.state[buffer]
   if not state then
     return
   end
   local place = place_of(buffer)
   if place then
-    table.remove(M.order, place)
+    table.remove(order, place)
   end
   M.state[buffer] = nil
   results.drop(state.session)
@@ -587,9 +676,12 @@ vim.api.nvim_create_autocmd('BufEnter', {
 
 vim.api.nvim_create_autocmd('BufDelete', {
   group = group,
-  callback = function(event)
-    forget(event.buf)
-  end,
+  callback = vim.schedule_wrap(function(event)
+    -- The first `:write` of a buffer without a name also claims to delete it.
+    if not vim.api.nvim_buf_is_valid(event.buf) or not vim.api.nvim_buf_is_loaded(event.buf) then
+      forget(event.buf)
+    end
+  end),
 })
 
 vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
@@ -604,12 +696,13 @@ vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
 --- After `:saveas`, or the first `:write` of a buffer without a name.
 vim.api.nvim_create_autocmd({ 'BufFilePost', 'BufWritePost' }, {
   group = group,
-  callback = function(event)
+  -- Neovim's language server client tells the engine about the new name in the same event.
+  callback = vim.schedule_wrap(function(event)
     local state = M.state[event.buf]
-    if state and state.file ~= file_of(event.buf) then
+    if state and vim.api.nvim_buf_is_valid(event.buf) and state.file ~= file_of(event.buf) then
       async.go(set, event.buf, state.session.connection, true)
     end
-  end,
+  end),
 })
 
 --- The engine ends with `querent stop`. Typing brings it back for completion.
