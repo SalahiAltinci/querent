@@ -1,12 +1,24 @@
 //! Finds out which column of which table a name in a statement means.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use crate::{
     Dialect,
     index::{Index, Lookup, RelationId},
     parse::{ColumnRef, From, Name, Output, OutputNames, Parsed, Source},
 };
+
+/// So many queries can use each other in a row, each through the one before. Every one takes a
+/// part of the stack, which ends the engine when it is used up.
+const MAX_DEPTH: usize = 50;
+
+/// So many columns of all tables and queries together are worked out for one statement. Queries
+/// that use the one before twice double the columns each time.
+const MAX_COLUMNS: usize = 200_000;
 
 /// A column that can be used in a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +73,8 @@ pub(crate) struct Resolver<'a> {
     sources: RefCell<HashMap<(usize, usize), Rc<Columns>>>,
     /// The queries that are being worked out, to notice when one needs itself.
     working: RefCell<Vec<usize>>,
+    /// How many columns may still be worked out.
+    left: Cell<usize>,
 }
 
 impl<'a> Resolver<'a> {
@@ -71,6 +85,7 @@ impl<'a> Resolver<'a> {
             dialect,
             sources: RefCell::default(),
             working: RefCell::default(),
+            left: Cell::new(MAX_COLUMNS),
         }
     }
 
@@ -129,6 +144,7 @@ impl<'a> Resolver<'a> {
             },
         };
         rename(&mut columns, &source.columns);
+        self.count(&mut columns);
         let columns = Rc::new(columns);
         self.sources
             .borrow_mut()
@@ -146,12 +162,24 @@ impl<'a> Resolver<'a> {
         columns
     }
 
+    /// Takes the columns from what is left, and drops those beyond.
+    fn count(&self, columns: &mut Columns) {
+        let left = self.left.get();
+        if columns.list.len() > left {
+            columns.list.truncate(left);
+            columns.complete = false;
+        }
+        self.left.set(left - columns.list.len());
+    }
+
     /// The columns that a query returns.
     pub fn outputs(&self, scope: usize) -> Columns {
-        if self.working.borrow().contains(&scope) {
-            // A recursive query is asked about itself.
+        let working = self.working.borrow();
+        if working.contains(&scope) || working.len() >= MAX_DEPTH {
+            // A recursive query is asked about itself, or the queries go too deep.
             return Columns::default();
         }
+        drop(working);
         self.working.borrow_mut().push(scope);
         let mut columns = Columns {
             list: Vec::new(),
@@ -187,8 +215,9 @@ impl<'a> Resolver<'a> {
                         if fits {
                             found = true;
                             let more = self.columns(scope, number);
-                            columns.complete &= more.complete;
-                            columns.list.extend(more.list.iter().cloned());
+                            let room = self.left.get().saturating_sub(columns.list.len());
+                            columns.complete &= more.complete && more.list.len() <= room;
+                            columns.list.extend(more.list.iter().take(room).cloned());
                         }
                     }
                     columns.complete &= found;
@@ -196,6 +225,7 @@ impl<'a> Resolver<'a> {
             }
         }
         self.working.borrow_mut().pop();
+        self.count(&mut columns);
         columns
     }
 

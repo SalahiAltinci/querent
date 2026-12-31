@@ -67,6 +67,121 @@ proptest! {
     }
 }
 
+/// Queries that each use the one before.
+fn chain(length: usize, outputs: &str, from: impl Fn(usize) -> String) -> String {
+    let mut text = "with t0 as (select 1 as a, 2 as b)".to_owned();
+    for at in 1..length {
+        text += &format!(", t{at} as (select {outputs} from {})", from(at - 1));
+    }
+    text
+}
+
+#[test]
+fn queries_that_double_their_columns_stay_small() {
+    let once = |before| format!("t{before} x");
+    // Up to the limit, everything is known.
+    let known = chain(45, "x.*", once) + " select nope from t44";
+    assert_eq!(check(&known, Dialect::Postgres, Some(&SHOP)).len(), 1);
+    // Beyond it, nothing is marked, because nobody has looked.
+    let long = chain(70, "x.*", once) + " select nope from t69";
+    assert_eq!(check(&long, Dialect::Postgres, Some(&SHOP)), []);
+    // Only little more than the limit: this has to fit into memory also when the limit is gone.
+    let twice = |before| format!("t{before} x, t{before} y");
+    let double = chain(18, "*", twice) + " select nope from t17";
+    let begin = std::time::Instant::now();
+    assert_eq!(check(&double, Dialect::Postgres, Some(&SHOP)), []);
+    assert!(begin.elapsed().as_secs() < 2, "{:?}", begin.elapsed());
+}
+
+/// Uses up the stack or the memory if a limit is missing, so it runs only in a virtual machine:
+/// `scripts/vm.sh run 'QUERENT_STRESS=1 cargo test -p querent-sql --test anything'`
+#[test]
+fn stress_no_nesting_is_too_deep() {
+    if std::env::var_os("QUERENT_STRESS").is_none() {
+        return;
+    }
+    let shop = &*SHOP;
+    let mut texts: Vec<String> = Vec::new();
+    for (begin, open, close) in [
+        ("select ", "(", ")"),
+        ("select ", "(select ", ")"),
+        ("select ", "f(", ")"),
+        ("select ", "case when ", " end"),
+        ("select ", "array[", "]"),
+        ("select ", "not ", ""),
+        ("select ", "- ", ""),
+        ("select ", "a.", ""),
+        ("select ", "interval ", ""),
+        ("select * from ", "(select * from ", ") x"),
+        ("select * from ", "(orders join ", " on true)"),
+        ("select * from orders ", "join orders ", "on true "),
+        ("select * from ", "lateral (select * from ", ") x"),
+        ("", "with a as (", ")"),
+        ("", "with a as (insert into orders ", ")"),
+        ("", "insert into orders with a as (insert into orders ", ")"),
+        ("", "with a as (update orders set id = (", "))"),
+        ("", "with a as (merge into orders using (", ") x on true)"),
+        ("", "explain ", ""),
+        ("", "explain (", ")"),
+        ("", "explain analyze ", ""),
+        ("", "create table a as ", ""),
+        ("", "create view a as with b as (", ")"),
+        ("", "select 1 union ", ""),
+        ("", "select 1 union (", ")"),
+        ("", "begin ", "end; "),
+        ("", "/*! ", "*/"),
+        ("", "/* ", "*/"),
+        ("", "<<a>> ", ""),
+        ("", "$$ ", ""),
+        ("", "do $a$ begin ", " end $a$; "),
+        ("create table a (b ", "int references c (", ")"),
+        ("select cast(1 as ", "a(", ")"),
+        ("select 1 over (", "partition by 1 over (", ")"),
+    ] {
+        for count in [100, 1_000, 30_000] {
+            texts.push(format!(
+                "{begin}{}1{}",
+                open.repeat(count),
+                close.repeat(count)
+            ));
+            texts.push(format!("{begin}{}", open.repeat(count)));
+        }
+    }
+    texts.push(chain(4_000, "x.*", |before| format!("t{before} x")) + " select nope from t3999");
+    texts.push(chain(200, "*", |before| format!("t{before} x, t{before} y")) + " select nope");
+    for text in texts {
+        for (dialect, kind) in [
+            (Dialect::Postgres, DatabaseKind::Postgres),
+            (Dialect::Oracle, DatabaseKind::Oracle),
+            (Dialect::Mysql, DatabaseKind::Mysql),
+            (Dialect::Sqlite, DatabaseKind::Sqlite),
+        ] {
+            let begin = std::time::Instant::now();
+            check(&text, dialect, Some(shop));
+            touched(&text, dialect);
+            classify(&text, kind);
+            let middle = (0..=text.len() / 2)
+                .rev()
+                .find(|&at| text.is_char_boundary(at));
+            for cursor in [middle.unwrap(), text.len()] {
+                complete(&text, cursor, dialect, Some(shop));
+                hover(&text, cursor, dialect, shop);
+            }
+            querent_sql::split(&text, Some(dialect));
+            let took = begin.elapsed();
+            let start: String = text.chars().take(60).collect();
+            if took.as_millis() > 300 {
+                eprintln!("{dialect:?} {}: {took:?} {start}", text.len());
+            }
+            assert!(
+                took.as_secs() < 20,
+                "{dialect:?} {}: {took:?} {start}",
+                text.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn deep_nesting_is_no_problem() {
     // Just beyond what the parser follows. Much more could use up the stack if this failed.
