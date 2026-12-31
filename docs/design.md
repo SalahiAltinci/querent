@@ -512,7 +512,18 @@ The engine is a language server for editors: buffers with incremental changes, c
 
 MySQL and SQLite name the column of an expression without an alias after its text, so `a+1` becomes `a + 1` there too.
 
-**In the editor**, a selection or `gq` formats every statement that has a line in it, as a whole: half a statement has no layout of its own. Neovim sets `formatexpr` when the language server attaches, so `gq` works in SQL files with a connection; `gw` is Neovim's own and doesn't ask. `gq` leaves the cursor where Vim leaves it, `vim.lsp.buf.format()` keeps it on its word, because the answer changes only what is between tokens. The protocol has no place for the width and the case of keywords, so `lua/querent/format.lua` adds `textWidth` and `keywordCase` to the options of the request. Formatting raised `requests`: an older engine offers none, and `gq` would then silently wrap SQL like prose.
+**In the editor** there are two ways, both in `lua/querent/format.lua`.
+
+- `g=`, `<D-M-l>`, `:Querent format` and `gq` run `querent format` with the text of the buffer and wait for it. It needs no engine, so they work in a file without a connection, where no language server is attached; `--json` gives the changes and why a statement stays, which one line then says. With a connection they pass its kind as `--dialect`. `formatexpr` is set for every SQL buffer whose user hasn't set it or `formatprg`.
+- `vim.lsp.buf.format()` asks the language server. The protocol has no place for the width and the case of keywords, so the request gets `textWidth` and `keywordCase` in its options, and the answer is applied here.
+
+Both change only what stands between tokens, so the cursor stays on its word and one `u` takes all of it back. A statement that was formatted as a whole because a line of it was selected is as it should be: half a statement has no layout of its own.
+
+- **Nothing moves under a running statement.** While the session of the buffer has an order, running or asking, nothing is formatted.
+- **What became of statements stays.** The marks of outcomes go behind the new last line of their statement, the mark of an error to the new place of its word. A change by formatting is the only one that doesn't clear them.
+- **Indentation** is what the file uses. Else what the user or an `.editorconfig` has set, else four spaces, because Neovim's own tabs of eight columns push SQL far to the right. `nvim_get_option_info2` tells who has set an option: a script of Neovim's runtime doesn't count, and a script id of 0, which is also that of a copied value, only when the value differs from the default.
+
+Formatting raised `requests`: an older engine offers none, and `vim.lsp.buf.format()` would then say only that no server can.
 
 ## Rules for agents
 

@@ -24,6 +24,11 @@ M.options = {
     sql = {
       run = '<CR>',
       run_file = 'g<CR>',
+      --- Format the statement at the cursor, or the selected ones. Also in a file without a
+      --- connection.
+      format = 'g=',
+      --- The same, also while typing: Cmd-Alt-L, where the terminal sends it.
+      format_always = '<D-M-l>',
       cancel = '<C-c>',
       connection = 'gs',
       next = 'L',

@@ -57,9 +57,49 @@ pub struct Edit {
 pub struct Formatted {
     /// In the order of the text, and apart from each other.
     pub edits: Vec<Edit>,
-    /// The statements that should have been formatted and stay as they are: with a mistake,
-    /// not understood, or too long. Kinds that have no layout don't count.
-    pub left: usize,
+    /// The statements that stay as they are, in the order of the text.
+    pub left: Vec<Left>,
+}
+
+impl Formatted {
+    /// How many statements should have been formatted and weren't. Kinds that have no layout
+    /// don't count.
+    pub fn unclear(&self) -> usize {
+        let unclear = |left: &&Left| !matches!(left.why, Why::NoLayout(_));
+        self.left.iter().filter(unclear).count()
+    }
+}
+
+/// A statement that stays as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// Where the reason is, or the statement begins.
+    pub at: usize,
+    /// It takes several lines or a long one, so somebody may expect it to change.
+    pub long: bool,
+    pub why: Why,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// With what is wrong.
+    Mistake(String),
+    /// Nothing says that a new layout would keep its meaning.
+    Unsure,
+    TooLong,
+    /// What there is no layout for.
+    NoLayout(String),
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mistake(what) => write!(out, "{what}"),
+            Self::Unsure => write!(out, "its meaning might change"),
+            Self::TooLong => write!(out, "longer than 1 MB"),
+            Self::NoLayout(what) => write!(out, "no layout for {what}"),
+        }
+    }
 }
 
 /// A longer statement is data that a program has written. It stays, because laying it out would
@@ -138,9 +178,9 @@ pub fn format(
             None => gap_text.trim_start().chars().count(),
         };
         let formatted = if delimiter {
-            Err(Stays::NoRule)
+            Err((0, Why::NoLayout("what follows `delimiter`".to_owned())))
         } else if piece.body.len() > LONGEST_STATEMENT {
-            Err(Stays::Unclear)
+            Err((0, Why::TooLong))
         } else {
             let semicolon = text[piece.body.end..].starts_with(';');
             let width = style.width - usize::from(semicolon);
@@ -175,8 +215,14 @@ pub fn format(
             Ok(new) => {
                 token_edits(text, piece.body.clone(), new, dialect, &mut result.edits);
             }
-            Err(Stays::Unclear) => result.left += 1,
-            Err(Stays::NoRule) => {}
+            Err((at, why)) => {
+                let body = &text[piece.body.clone()];
+                result.left.push(Left {
+                    at: piece.body.start + at,
+                    long: body.len() > style.width || body.contains('\n'),
+                    why: why.clone(),
+                });
+            }
         }
         expected.push(formatted.ok());
         before = Some(piece.body.end);
@@ -186,7 +232,14 @@ pub fn format(
     let new = apply(text, &result.edits);
     if !result.edits.is_empty() && !same_statements(text, &pieces, &new, dialect, &expected) {
         // Each statement was compared before, so this should never happen.
-        result.left = pieces.iter().filter(|piece| !piece.is_empty()).count();
+        let statements = pieces.iter().filter(|piece| !piece.is_empty());
+        result.left = statements
+            .map(|piece| Left {
+                at: piece.body.start,
+                long: true,
+                why: Why::Unsure,
+            })
+            .collect();
         result.edits.clear();
     }
     result
@@ -774,15 +827,7 @@ fn tree(atoms: &[Atom]) -> Option<Vec<Node>> {
     open.is_empty().then_some(nodes)
 }
 
-/// Why a statement stays as it is.
-enum Stays {
-    /// There is no layout for it: a procedure, a command, `grant` and so on.
-    NoRule,
-    /// It has a mistake, or isn't understood well enough to be changed safely.
-    Unclear,
-}
-
-/// The new text of one statement.
+/// The new text of one statement, or why there is none, with the place of the reason.
 fn statement(
     body: &str,
     dialect: Dialect,
@@ -790,38 +835,76 @@ fn statement(
     column: usize,
     style: &Style,
     newline: &str,
-) -> Result<String, Stays> {
+) -> Result<String, (usize, Why)> {
     let all = tokens(body, dialect);
-    if all.iter().any(|token| !token.closed) || !check(body, dialect, None).is_empty() {
-        return Err(Stays::Unclear);
+    let marks = check(body, dialect, None);
+    if let Some(mark) = marks.into_iter().next() {
+        return Err((mark.at.start, Why::Mistake(mark.message)));
     }
-    let foreign = all.iter().any(|token| {
-        // Templates, commands of the client, procedures and substitutions.
-        matches!(token.kind, Kind::Symbol(b'{' | b'}' | b'\\' | b';'))
-            || dialect == Dialect::Oracle && token.is(b'&')
-    });
+    if all.iter().any(|token| !token.closed) {
+        let what = "A quote or comment has no end".to_owned();
+        return Err((0, Why::Mistake(what)));
+    }
+    let no_layout = |what: &str| Err((0, Why::NoLayout(what.to_owned())));
+    for token in &all {
+        match token.kind {
+            Kind::Symbol(b'{' | b'}') => return no_layout("templates"),
+            Kind::Symbol(b'\\') => return no_layout("commands of psql"),
+            Kind::Symbol(b';') => return no_layout("procedural code"),
+            Kind::Symbol(b'&') if dialect == Dialect::Oracle => {
+                return no_layout("a statement with `&`");
+            }
+            _ => {}
+        }
+    }
     let code: Vec<Token> = all.into_iter().filter(|t| !t.is_comment()).collect();
     let pattern = code.iter().any(|token| {
         // Its patterns have rules of their own.
         body[token.start..token.end].eq_ignore_ascii_case("match_recognize")
     });
-    if foreign || pattern || is_command(body, &code, dialect) {
-        return Err(Stays::NoRule);
+    if pattern {
+        return no_layout("`match_recognize`");
     }
-    let atoms = atoms(body, dialect).ok_or(Stays::Unclear)?;
-    let nodes = tree(&atoms).ok_or(Stays::Unclear)?;
+    if is_command(body, &code, dialect) {
+        return no_layout("commands of the client");
+    }
+    let unsure = || (0, Why::Unsure);
+    let atoms = atoms(body, dialect).ok_or_else(unsure)?;
+    let nodes = tree(&atoms).ok_or_else(unsure)?;
     let layout = Layout {
         atoms: &atoms,
         dialect,
         known,
         case: style.keywords,
     };
-    let doc = layout.statement(&nodes).ok_or(Stays::NoRule)?;
+    let Some(doc) = layout.statement(&nodes) else {
+        return no_layout(&kind_of(&atoms));
+    };
     let new = print(&doc, style, column, newline);
     let case = style.keywords != KeywordCase::Keep;
     match same_tokens(body, &new, dialect, known, case) {
         true => Ok(new),
-        false => Err(Stays::Unclear),
+        false => Err(unsure()),
+    }
+}
+
+/// What to call a kind of statement: `grant`, `create function`.
+fn kind_of(atoms: &[Atom]) -> String {
+    let mut words = atoms.iter().map(|atom| &*atom.word);
+    let first = words.next().unwrap_or_default();
+    let second = match first {
+        "create" | "alter" | "drop" => words.find(|word| {
+            !matches!(
+                *word,
+                "or" | "replace" | "temp" | "temporary" | "if" | "not" | "exists" | "editionable"
+            )
+        }),
+        _ => None,
+    };
+    match second {
+        _ if first.is_empty() => "such a statement".to_owned(),
+        Some(second) if !second.is_empty() => format!("`{first} {second}`"),
+        _ => format!("`{first}`"),
     }
 }
 

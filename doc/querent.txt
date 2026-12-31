@@ -292,7 +292,8 @@ there.
 ==============================================================================
 12. KEYS                                                      *querent-keys*
 
-Keys exist only in Querent's own windows and in files with a connection. In
+Keys exist only in Querent's own windows, in files with a connection, and,
+for formatting, in every file with SQL. In
 your files a mapping of yours always wins, also a global one;
 `:checkhealth querent` lists those. The names at the left are for the option
 `keys`.
@@ -300,6 +301,8 @@ your files a mapping of yours always wins, also a global one;
   In a file with a connection: `keys.sql` ~
     run              `<CR>`      run the statement, or the selection
     run_file         `g<CR>`     run the whole file
+    format           `g=`        format the statement, or the selection
+    format_always    `<D-M-l>`   the same, also while typing
     cancel           `<C-c>`     cancel what runs
     connection       `gs`        use another connection
     next             `L`         next tab
@@ -414,25 +417,30 @@ do. Some things it can tell:
 ==============================================================================
 16. FORMATTING SQL                                          *querent-format*
 
-In a file with a connection, `gq` formats what you name: `gqq` the statement of
-this line, `gqip` a paragraph, `gggqG` the whole file, and `gq` a selection. A
-statement that has a line in it is formatted as a whole. To format the whole
-file and keep the cursor on its word: >vim
+In any file with SQL, with a connection or without:
 
-    :lua vim.lsp.buf.format()
-<
-To have a key for it, as `Cmd-Alt-L` in DataGrip: >lua
+    `g=`               format the statement under the cursor, or the selection
+    `Cmd-Alt-L`        the same, also while typing, if the terminal sends it
+    `:Querent format`  format the whole file, or the lines of a range
 
-    vim.keymap.set('n', '<leader>f', vim.lsp.buf.format)
-<
+The cursor stays at its word, and one `u` takes it back. Neovim's `gq` works
+too: `gqq`, `gqip`, `gggqG`, and `gq` in a selection. A statement is always
+formatted as a whole. A `formatexpr` or `formatprg` of yours stays for `gq`.
+
 Only blanks and line breaks change, and the case of keywords if you set the
-option `keyword_case`. Comments stay. A statement that Querent doesn't
-understand stays as it is: one with a mistake, a procedure or function, PL/SQL,
-commands of `psql` or SQL*Plus, and what follows `delimiter`. `u` takes it all
-back at once.
+option `keyword_case`. Comments stay. A statement with a mistake, a procedure
+or function, PL/SQL, commands of `psql` or SQL*Plus and what follows
+`delimiter` stay as they are, and a line at the bottom says why.
 
-The longest line is 'textwidth', or 100 when that is 0. The indentation is
-yours: 'shiftwidth' and 'expandtab'. Neovim's own `gw` doesn't ask Querent.
+A file without a connection is read as PostgreSQL, and a statement that
+another database would read differently stays: give the file its connection
+with `gs`. While a statement of the file runs, or a question about it is open,
+nothing is formatted.
+
+The longest line is 'textwidth', or 100 when that is 0. The indentation is the
+one that the file already uses. Else it is yours, if you or an `.editorconfig`
+have set 'expandtab', 'shiftwidth' or 'tabstop', and else four spaces.
+Neovim's own `gw` doesn't ask Querent.
 
 In a shell, `querent format file.sql` prints the formatted file, `-w` writes
 it, and `--dialect mysql` says for which database it is.

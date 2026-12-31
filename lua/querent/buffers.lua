@@ -233,6 +233,7 @@ local function map(buffer)
       keys.help('sql')
     end,
   }, true)
+  require('querent.format').map(buffer)
 end
 
 --- Neovim's file type for SQL has its own completion, which needs another plugin. Its keys are
@@ -842,7 +843,8 @@ vim.api.nvim_create_autocmd('BufDelete', {
 vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
   group = group,
   callback = function(event)
-    if M.state[event.buf] then
+    -- Formatting leaves every word where it was, and what became of the statements stays.
+    if M.state[event.buf] and not require('querent.format').is_formatted(event.buf) then
       run.clear(event.buf)
     end
   end,
@@ -910,6 +912,7 @@ function M.disconnect(buffer)
     end
     forget(buffer)
     offer(buffer)
+    require('querent.format').map(buffer)
   end)
 end
 

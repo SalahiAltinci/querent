@@ -119,3 +119,48 @@ fn mistakes_in_the_call_change_nothing() {
     let kept = fs::read(folder.path().join("latin.sql")).unwrap();
     assert_eq!(kept, b"select  '\xe9'");
 }
+
+#[test]
+fn a_part_can_be_chosen_by_lines() {
+    let folder = tempfile::tempdir().unwrap();
+    let input = b"select  1;\nselect  2;\nselect  3;\n";
+    let output = format(folder.path(), &["--lines", "2:2"], input);
+    assert_eq!(text(&output.stdout), "select  1;\nselect 2;\nselect  3;\n");
+    let output = format(folder.path(), &["--lines", "3:1"], input);
+    assert!(!output.status.success());
+
+    let output = format(
+        folder.path(),
+        &["--tabs", "--width", "20", "--lines", "1:1"],
+        b"select a from t where b = 1 and c = 2;",
+    );
+    assert_eq!(
+        text(&output.stdout),
+        "select a\nfrom t\nwhere b = 1\n\tand c = 2;"
+    );
+}
+
+#[test]
+fn the_plugin_learns_the_changes_and_why_something_stays() {
+    let folder = tempfile::tempdir().unwrap();
+    let answer = |arguments: &[&str], input: &str| -> serde_json::Value {
+        let output = format(folder.path(), arguments, input.as_bytes());
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let input = "select  'ä';\ngrant select on t to u;\nselect (1;\n";
+    let all = answer(&["--json"], input);
+    assert_eq!(all["edits"].as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all["left"][0]["kind"], "layout");
+    assert_eq!(all["left"][0]["long"], false);
+    assert_eq!(all["left"][0]["why"], "no layout for `grant`");
+    assert_eq!(all["left"][1]["kind"], "mistake");
+    assert_eq!(all["left"][1]["line"], 3);
+
+    // Columns count bytes, and the statement at a place is the one that would run.
+    let one = answer(&["--json", "--at", "0:13"], input);
+    assert_eq!(one["edits"][0]["range"]["start"]["character"], 6);
+    assert_eq!(one["left"], serde_json::json!([]));
+    let nothing = answer(&["--json", "--at", "0:0"], "\n\n\nselect 1;");
+    assert_eq!(nothing["nothing"], true);
+}

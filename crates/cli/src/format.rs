@@ -7,7 +7,10 @@ use std::{
     process,
 };
 
-use querent_sql::{Dialect, KeywordCase, Style, apply, format};
+use querent_sql::{
+    Dialect, Document, Encoding, Formatted, KeywordCase, Style, apply, format, piece_at, split,
+};
+use serde_json::{Value, json};
 
 use crate::{Failure, terminal::note};
 
@@ -28,9 +31,21 @@ pub struct Args {
     /// How many blanks a step of indentation has
     #[arg(long, value_name = "COUNT", default_value_t = Style::default().tab_size)]
     indent: usize,
+    /// Indent with tabs, which count as wide as `--indent`
+    #[arg(long)]
+    tabs: bool,
     /// The case of keywords
     #[arg(long, value_enum, default_value_t = Keywords::Keep)]
     keywords: Keywords,
+    /// Only the statements with a line in this range, as `10:20`, counted from 1
+    #[arg(long, value_name = "FIRST:LAST", value_parser = pair, conflicts_with = "at")]
+    lines: Option<(usize, usize)>,
+    /// Only the statement at this place: line and byte of the line, both from 0
+    #[arg(long, value_name = "LINE:COLUMN", value_parser = pair, hide = true)]
+    at: Option<(usize, usize)>,
+    /// Print the changes and what stays as it is, for the Neovim plugin
+    #[arg(long, hide = true, conflicts_with = "write")]
+    json: bool,
     /// Write the result into the file, not to stdout
     #[arg(short, long, requires = "file")]
     write: bool,
@@ -50,6 +65,13 @@ enum Keywords {
     Keep,
     Upper,
     Lower,
+}
+
+fn pair(text: &str) -> Result<(usize, usize), String> {
+    let numbers = text
+        .split_once(':')
+        .and_then(|(one, two)| Some((one.parse().ok()?, two.parse().ok()?)));
+    numbers.ok_or_else(|| "two numbers with a colon between them are wanted".to_owned())
 }
 
 pub fn run(args: Args) -> Result<(), Failure> {
@@ -85,14 +107,38 @@ pub fn run(args: Args) -> Result<(), Failure> {
     let style = Style {
         width: args.width,
         tab_size: args.indent,
-        spaces: true,
+        spaces: !args.tabs,
         keywords: match args.keywords {
             Keywords::Keep => KeywordCase::Keep,
             Keywords::Upper => KeywordCase::Upper,
             Keywords::Lower => KeywordCase::Lower,
         },
     };
-    let done = format(sql, dialect, args.dialect.is_some(), None, &style);
+    // Only to find places.
+    let places = Document::new(sql.to_owned(), None);
+    let range = match (args.lines, args.at) {
+        (Some((first, last)), _) => {
+            if first == 0 || last < first {
+                return Err("`--lines` begins at 1, and the first line comes first".into());
+            }
+            let start = places.offset(first - 1, 0, Encoding::Utf8);
+            Some(start..places.offset(last, 0, Encoding::Utf8).max(start))
+        }
+        (None, Some((line, column))) => {
+            let at = places.offset(line, column, Encoding::Utf8);
+            let pieces = split(sql, Some(dialect));
+            match piece_at(sql, &pieces, at) {
+                Some(found) => Some(pieces[found].body.clone()),
+                None if args.json => return print(&json!({"edits": [], "nothing": true})),
+                None => return Err("there is no statement at this place".into()),
+            }
+        }
+        (None, None) => None,
+    };
+    let done = format(sql, dialect, args.dialect.is_some(), range, &style);
+    if args.json {
+        return print(&report(&places, &done));
+    }
     let new = format!("{mark}{}", apply(sql, &done.edits));
     match &file {
         Some(file) if args.write => {
@@ -100,18 +146,14 @@ pub fn run(args: Args) -> Result<(), Failure> {
                 replace(file, &new).map_err(|error| format!("can't write {name}: {error}"))?;
             }
         }
-        _ => {
-            let mut out = io::stdout().lock();
-            out.write_all(new.as_bytes())?;
-            out.flush()?;
-        }
+        _ => write_out(new.as_bytes())?,
     }
-    if done.left > 0 {
+    if done.unclear() > 0 {
         let hint = match args.dialect {
             Some(_) => "",
             None => " `--dialect` may help",
         };
-        let what = match done.left {
+        let what = match done.unclear() {
             1 => "1 statement stays as it is, because it has a mistake or isn't".to_owned(),
             left => {
                 format!("{left} statements stay as they are, because they have a mistake or aren't")
@@ -120,6 +162,45 @@ pub fn run(args: Args) -> Result<(), Failure> {
         note!("{what} understood.{hint}");
     }
     Ok(())
+}
+
+fn write_out(bytes: &[u8]) -> Result<(), Failure> {
+    let mut out = io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn print(answer: &Value) -> Result<(), Failure> {
+    write_out(answer.to_string().as_bytes())
+}
+
+/// The changes as the Language Server Protocol writes them, with columns in bytes, and the
+/// statements that stay, with the line of each reason from 1.
+fn report(places: &Document, done: &Formatted) -> Value {
+    let place = |at| {
+        let (line, character) = places.position(at, Encoding::Utf8);
+        json!({"line": line, "character": character})
+    };
+    let edits = done.edits.iter().map(|edit| {
+        let range = json!({"start": place(edit.range.start), "end": place(edit.range.end)});
+        json!({"range": range, "newText": edit.text})
+    });
+    let left = done.left.iter().map(|left| {
+        let kind = match left.why {
+            querent_sql::Why::Mistake(_) => "mistake",
+            querent_sql::Why::Unsure => "unsure",
+            querent_sql::Why::TooLong => "long",
+            querent_sql::Why::NoLayout(_) => "layout",
+        };
+        json!({
+            "line": places.position(left.at, Encoding::Utf8).0 + 1,
+            "kind": kind,
+            "long": left.long,
+            "why": left.why.to_string(),
+        })
+    });
+    json!({"edits": edits.collect::<Vec<_>>(), "left": left.collect::<Vec<_>>()})
 }
 
 /// Puts a new text in place of a file, or leaves the old one: never a half. A link stays a link.

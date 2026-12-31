@@ -31,6 +31,7 @@ querent-protocol.workspace = true
 querent-vault.workspace = true
 roxmltree.workspace = true
 rpassword.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
@@ -39,7 +40,6 @@ zeroize.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 proptest.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

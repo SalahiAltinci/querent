@@ -133,7 +133,7 @@ fn valid_statements_keep_their_tokens_in_every_style() {
             check(&file, dialect, &style, true);
         }
         // Most of them are understood.
-        let left = format(&file, dialect, true, None, &Style::default()).left;
+        let left = format(&file, dialect, true, None, &Style::default()).unclear();
         assert!(
             left * 4 < statements.len(),
             "{kind}: {left} of {} stay",
@@ -385,7 +385,7 @@ fn a_statement_of_more_than_a_megabyte_is_data_and_stays() {
         "(1), ".repeat(220_000)
     );
     let done = format(&text, Dialect::Postgres, true, None, &Style::default());
-    assert_eq!(done.left, 1);
+    assert_eq!(done.unclear(), 1);
     let new = apply(&text, &done.edits);
     assert!(new.ends_with("(1);\nselect 1;"));
     assert!(new.starts_with("insert into t values (1), (1),"));
