@@ -67,8 +67,9 @@ local function ask()
         return
       end
     end
-    for _, plan in ipairs(plans) do
-      buffers.discard(plan)
+    if not buffers.discard_all(plans) then
+      stay()
+      return
     end
     -- Without `!`, so that Neovim still speaks up for files that aren't saved.
     local ok, problem = pcall(vim.cmd.qall)

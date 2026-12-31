@@ -133,7 +133,7 @@ vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
 
 Then run `:Querent build` once, which takes some minutes. With a copy of the repository instead, `vim.opt.runtimepath:prepend('/path/to/querent')` does the same.
 
-`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `c` writes a new one, `o` adds a row, `dd` deletes one, and `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
+`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
 
 ## Let an AI agent look into a database
 

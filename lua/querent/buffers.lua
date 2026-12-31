@@ -387,13 +387,40 @@ function M.carry(plan)
   return M.decide_transaction(plan) and run.end_transaction(session, plan.how)
 end
 
---- The last step, when nothing can keep the user here any more.
+--- The last step, when nothing can keep the user here any more. An answer covers only the changes
+--- that were there when it was given. Returns false, and throws nothing away, if one has others now.
 function M.discard(plan)
-  for _, its in ipairs(plan.tabs) do
-    if its.choice == 'discard' then
-      require('querent.edit').discard(its.tab)
+  return M.discard_all({ plan })
+end
+
+--- Whether that would be possible now. Says why not.
+function M.may_discard_all(plans)
+  local edit = require('querent.edit')
+  for _, plan in ipairs(plans) do
+    for _, its in ipairs(plan.tabs) do
+      if its.choice == 'discard' and not edit.may_discard(its.tab) then
+        return false
+      elseif its.choice ~= 'discard' and its.tab.unsaved > 0 and not its.tab.closed then
+        util.warn('the rows have new changes since they were saved. Try once more')
+        return false
+      end
     end
   end
+  return true
+end
+
+function M.discard_all(plans)
+  if not M.may_discard_all(plans) then
+    return false
+  end
+  for _, plan in ipairs(plans) do
+    for _, its in ipairs(plan.tabs) do
+      if its.choice == 'discard' then
+        require('querent.edit').discard(its.tab)
+      end
+    end
+  end
+  return true
 end
 
 --- All of it, where no other question can follow. Returns whether `what` may happen.
@@ -402,8 +429,7 @@ function M.settle(session, what)
   if not plan or not M.carry(plan) then
     return false
   end
-  M.discard(plan)
-  return true
+  return M.discard(plan)
 end
 
 --- Lets the user pick a connection for a buffer, or takes the one with this name. Returns whether
@@ -522,7 +548,7 @@ function M.run_selection(buffer)
   local places = vim.fn.getregionpos(from, to, options)
   local texts = vim.fn.getregion(from, to, options)
   local to_the_end = mode == '\22' and vim.fn.winsaveview().curswant == vim.v.maxcol
-  vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'nx', false)
+  util.end_selection()
   if #places == 0 then
     return
   end
@@ -715,7 +741,9 @@ function M.close(buffer)
         return
       end
     end
-    M.discard(plan)
+    if not M.discard(plan) then
+      return
+    end
     local place = place_of(buffer)
     if not place then
       return

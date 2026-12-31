@@ -300,9 +300,11 @@ impl Worker {
                     let (result, owner) = (&order.result, &replaces.1);
                     let same_session = Arc::ptr_eq(&owner.results, &self.results);
                     let same_settings = same_session && result.settings == settings;
-                    if !same_settings && !order.plan.settings.is_empty() {
+                    let is_doubtful = !same_settings && !order.any_settings;
+                    if is_doubtful && !order.plan.settings.is_empty() {
                         let problems = order.plan.settings;
-                        let refused = not_saved(problems, database.transaction());
+                        let mut refused = not_saved(problems, database.transaction());
+                        refused.needs_settings = true;
                         let _ = answer.send((Ok(refused), None));
                         continue;
                     }
@@ -434,6 +436,7 @@ impl Worker {
             notices: saved.notices,
             transaction: saved.transaction,
             lost: !saved.usable,
+            needs_settings: false,
         };
         for problem in &mut answer.problems {
             problem.error = problem.error.take().map(shortened);
@@ -629,6 +632,7 @@ fn not_saved(problems: Vec<ChangeProblem>, transaction: TransactionState) -> Sav
         notices: Vec::new(),
         transaction,
         lost: false,
+        needs_settings: false,
     }
 }
 

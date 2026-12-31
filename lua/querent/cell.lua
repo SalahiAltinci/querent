@@ -13,6 +13,7 @@ local M = {}
 
 local NAME = 'querent://value'
 local null_mark = vim.api.nvim_create_namespace('querent.cell')
+local selection = vim.api.nvim_create_namespace('querent.cell.selection')
 
 --- The window that is open. There is only one.
 local open
@@ -60,17 +61,42 @@ local function place_inline(options, width)
   }
 end
 
---- What the keys do at this moment, the most important first.
-local function ways(is_typing, makes_lines, is_large)
+--- What the keys do at this moment. How to get out counts more than how to go on, so each comes with
+--- a number, and those with the highest go first where there is no room.
+local function ways(is_typing, makes_lines, is_large, is_selected)
+  local leave, next_one = { 'Ctrl-C leaves it as it was', 2 }, { 'Tab next column', 4 }
   if not is_typing then
-    return is_large and { 'Enter or Esc takes it', 'i goes on typing', 'Ctrl-C leaves it as it was' }
-      or { 'Enter or Esc takes it', 'Up Down too', 'i goes on typing', 'Ctrl-C leaves it as it was' }
+    return is_large and { { 'Enter or Esc takes it', 1 }, { 'i goes on typing', 5 }, leave }
+      or { { 'Enter or Esc takes it', 1 }, { 'Up Down too', 3 }, { 'i goes on typing', 5 }, leave }
+  elseif is_selected then
+    return { { 'typing replaces it', 1 }, { 'End keeps it and goes on', 3 }, { 'Enter takes it', 5 }, next_one, leave }
   elseif makes_lines then
-    return { 'Enter new line', 'Esc Enter takes it', 'Tab next column', 'Ctrl-C leaves it as it was' }
+    return { { 'Enter new line', 3 }, { 'Esc Enter takes it', 1 }, next_one, leave }
   elseif is_large then
-    return { 'Enter takes it', 'Ctrl-J new line', 'Tab next column', 'Ctrl-C leaves it as it was' }
+    return { { 'Enter takes it', 1 }, { 'Ctrl-J new line', 3 }, next_one, leave }
   end
-  return { 'Enter or Esc Esc takes it', 'Tab next column', 'Ctrl-C leaves it as it was' }
+  return { { 'Enter or Esc Esc takes it', 1 }, next_one, leave }
+end
+
+--- As many of them as fit, as one text.
+function M.ways_in(list, room)
+  list = vim.list_extend({}, list)
+  while true do
+    local text = table.concat(
+      vim.tbl_map(function(way)
+        return way[1]
+      end, list),
+      ' · '
+    )
+    if #list <= 1 or util.width(text) <= room then
+      return util.shorten(text, math.max(1, room))
+    end
+    local least = 1
+    for index, way in ipairs(list) do
+      least = way[2] > list[least][2] and index or least
+    end
+    table.remove(list, least)
+  end
 end
 
 --- With all that the footer can say.
@@ -188,6 +214,8 @@ end
 --- - `at`: where typing begins: `end`, or the number of letters of the value before it
 --- - `is_empty`: begin with nothing instead of the value. Whoever types nothing then and leaves with
 ---   `Esc` leaves the value as it was
+--- - `is_selected`: the value is there as if it was selected: what is typed takes its place, and an
+---   arrow key keeps it
 --- - `large`: whatever the value is
 --- - `is_json`: gets the large window, where `Enter` makes a line
 --- - `is_document`: JSON that the database writes in its own way, so spaces and line breaks between
@@ -233,6 +261,9 @@ function M.edit(options)
   local is_helping = false
   --- What the user had made of it when the window went away by itself.
   local captured
+  local is_selected = false
+  --- Letters that take the place of the selected value, and aren't in the buffer yet.
+  local typed
 
   local function text()
     return table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), '\n')
@@ -241,6 +272,9 @@ function M.edit(options)
   --- What the user has made of it, or nothing if that is the same. `is_meant` when a key has said
   --- so, and an empty text is meant too.
   local function new_value(is_meant)
+    if not captured then
+      self.flush()
+    end
     if captured then
       return captured.value
     elseif not before or not vim.api.nvim_buf_is_valid(buffer) then
@@ -310,8 +344,12 @@ function M.edit(options)
     return is_large and (options.is_json or vim.api.nvim_buf_line_count(buffer) > 1)
   end
 
+  local function current_ways()
+    return ways(M.is_typing(), makes_lines(), is_large, is_selected)
+  end
+
   local function footer()
-    return table.concat(ways(M.is_typing(), makes_lines(), is_large), ' · ')
+    return M.ways_in(current_ways(), math.floor(vim.o.columns * 0.9) - 4)
   end
 
   local function show_ways()
@@ -320,17 +358,12 @@ function M.edit(options)
     end
     if is_large then
       local width = vim.api.nvim_win_get_width(window)
-      local list = ways(M.is_typing(), makes_lines(), true)
-      while #list > 1 and util.width(table.concat(list, ' · ')) + 4 > width do
-        -- What one can find out by trying goes first.
-        table.remove(list, #list > 2 and #list - 1 or #list)
-      end
       vim.api.nvim_win_set_config(window, {
         title = (' %s '):format(util.shorten(options.title, width - 4)),
-        footer = (' %s '):format(util.shorten(table.concat(list, ' · '), width - 4)),
+        footer = (' %s '):format(M.ways_in(current_ways(), width - 4)),
       })
     end
-    options.changed(ways(M.is_typing(), makes_lines(), is_large))
+    options.changed(current_ways())
   end
 
   local function grow(now)
@@ -365,6 +398,54 @@ function M.edit(options)
     vim.api.nvim_win_call(window, function()
       vim.fn.winrestview({ leftcol = 0 })
     end)
+  end
+
+  --- The value isn't selected any more, and what is there stays.
+  local function deselect()
+    if is_selected then
+      is_selected = false
+      vim.api.nvim_buf_clear_namespace(buffer, selection, 0, -1)
+      show_ways()
+    end
+  end
+
+  --- Takes the selected value away, for what is typed or pasted next.
+  local function empty()
+    is_selected = false
+    vim.api.nvim_buf_clear_namespace(buffer, selection, 0, -1)
+    if text() ~= '' then
+      vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { '' })
+      vim.api.nvim_win_set_cursor(window, { 1, 0 })
+      resize()
+    end
+    show_ways()
+  end
+
+  --- Puts the letters in that have been typed over the selected value.
+  function self.flush()
+    if typed and vim.api.nvim_buf_is_valid(buffer) then
+      local letters = typed
+      typed = nil
+      empty()
+      vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { letters })
+      if vim.api.nvim_win_is_valid(window) then
+        vim.api.nvim_win_set_cursor(window, { 1, #letters })
+      end
+      resize()
+      show_ways()
+    end
+  end
+
+  function self.paste(lines_of_it)
+    self.flush()
+    if is_selected then
+      empty()
+    end
+    vim.api.nvim_put(lines_of_it, 'c', false, true)
+  end
+
+  function self.is_here()
+    return not over and before ~= nil and vim.api.nvim_get_current_buf() == buffer and M.is_typing()
   end
 
   function self.fill(new)
@@ -417,6 +498,12 @@ function M.edit(options)
     if not M.is_typing() then
       vim.cmd.startinsert({ bang = column >= #lines[line] })
     end
+    if options.is_selected and shown ~= '' then
+      is_selected = true
+      for number, its in ipairs(lines) do
+        vim.api.nvim_buf_set_extmark(buffer, selection, number - 1, 0, { end_col = #its, hl_group = 'Visual' })
+      end
+    end
     show_ways()
   end
 
@@ -427,19 +514,62 @@ function M.edit(options)
   local function press(key)
     vim.api.nvim_feedkeys(vim.keycode(key), 'ni', false)
   end
+  for _, key in ipairs({ '<BS>', '<C-h>', '<Del>', '<C-u>' }) do
+    map('i', key, function()
+      self.flush()
+      if is_selected then
+        empty()
+      else
+        press(key)
+      end
+    end, 'Take letters away')
+  end
+  for _, key in ipairs({ '<Left>', '<Right>', '<Up>', '<Down>', '<Home>', '<End>', '<S-Left>', '<S-Right>', '<C-Left>', '<C-Right>', '<C-o>', '<C-w>' }) do
+    map('i', key, function()
+      self.flush()
+      deselect()
+      press(key)
+    end, 'Keep the value and go on in it')
+  end
+  -- A line that was copied as a whole comes without its end.
+  map('i', '<C-r>', function()
+    self.flush()
+    local ok, name = pcall(vim.fn.getcharstr)
+    if not ok or name == vim.keycode('<Esc>') then
+      return
+    elseif not name:find('^[%w"+*%-_.:%%#/]$') then
+      press('<C-r>' .. (name == '<' and '<lt>' or name))
+      return
+    end
+    M.paste(vim.split(vim.fn.getreg(name), '\n', { plain = true }))
+  end, 'Put in a register')
+  for key, is_behind in pairs({ p = true, P = false }) do
+    map('n', key, function()
+      local text_there = util.one_pasted_line(vim.fn.getreg(vim.v.register))
+      if text_there:find('\n$') then
+        vim.api.nvim_feedkeys('"' .. vim.v.register .. key, 'ni', false)
+      else
+        vim.api.nvim_put(vim.split(text_there, '\n', { plain = true }), 'c', is_behind, true)
+      end
+    end, 'Put in what was copied')
+  end
   for _, key in ipairs({ '<CR>', '<Esc>', 'q' }) do
     map('n', key, function()
       self.finish(nil, key == '<CR>')
     end, 'Take this value')
   end
   map('i', '<CR>', function()
-    if makes_lines() then
+    self.flush()
+    -- A selected value is as it was, and whoever goes through a row takes it like that.
+    if makes_lines() and not is_selected then
       press('<CR>')
     else
       self.finish(nil, true)
     end
   end, 'Take this value')
   map('i', '<C-j>', function()
+    self.flush()
+    deselect()
     press('<CR>')
   end, 'Begin another line')
   for key, by in pairs({ ['<Down>'] = 1, ['<Up>'] = -1, j = 1, k = -1 }) do
@@ -453,6 +583,11 @@ function M.edit(options)
   end
   for _, mode in ipairs({ 'n', 'i' }) do
     map(mode, '<C-c>', self.close, 'Leave the value as it was')
+    for _, key in ipairs(options.save_keys) do
+      map(mode, key, function()
+        self.finish('write', true)
+      end, 'Take this value and save all changes')
+    end
     map(mode, '<Tab>', function()
       self.finish({ columns = 1 }, true)
     end, 'Take this value and go to the next one')
@@ -468,10 +603,12 @@ function M.edit(options)
       lines = {
         ' Enter            Take the value. With several lines or JSON: a new line',
         ' Ctrl-J           A new line, whatever the value is',
-        ' Tab, Shift-Tab   Take it and go to the next column, or the one before',
+        ' Tab, Shift-Tab   Take it and go to the next column, or the one before.',
+        '                  What you type there replaces the value. An arrow key keeps it',
+        ' Ctrl-U           Empty the value up to the cursor',
         ' Esc              Stop typing. Esc again takes the value, and so does Enter',
         ' Up, Down         After Esc: take it and go to another row',
-        ' :w               Take it, and show all changes as SQL to save them',
+        ' Ctrl-S, :w       Take it, and show all changes as SQL to save them',
         ' Ctrl-C, :q!      Leave the value as it was',
       },
     })
@@ -492,6 +629,29 @@ function M.edit(options)
       evict(buffer)
       show_ways()
     end),
+  })
+  vim.api.nvim_create_autocmd('InsertCharPre', {
+    buffer = buffer,
+    callback = function()
+      -- The buffer can't change at this moment. So the letters wait until it can, in their order.
+      if is_selected or typed then
+        typed = (typed or '') .. vim.v.char
+        vim.v.char = ''
+        is_selected = false
+        vim.schedule(self.flush)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ 'CursorMovedI', 'InsertLeave' }, {
+    buffer = buffer,
+    callback = function(event)
+      -- With the mouse, for example. The first of these events comes from `fill`.
+      local at = is_selected and vim.api.nvim_win_get_cursor(window)
+      local last = vim.api.nvim_buf_line_count(buffer)
+      if at and (event.event == 'InsertLeave' or at[1] ~= last or at[2] < #vim.api.nvim_get_current_line()) then
+        deselect()
+      end
+    end,
   })
   vim.api.nvim_create_autocmd('BufWriteCmd', {
     buffer = buffer,
@@ -575,6 +735,20 @@ vim.api.nvim_create_autocmd('CmdlineLeave', {
     last_command = { text = vim.fn.getcmdline(), at = vim.uv.hrtime() }
   end,
 })
+
+--- Puts a text into the open value, at the cursor. A single line comes without the line break at its
+--- end. Returns whether somebody is typing in one.
+function M.paste(lines)
+  if not open or not open.is_here() then
+    return false
+  end
+  open.paste(vim.split(util.one_pasted_line(table.concat(lines, '\n')), '\n', { plain = true }))
+  return true
+end
+
+function M.takes_paste()
+  return open ~= nil and open.is_here()
+end
 
 --- Whether Neovim is just about to close a window with `:quit!`.
 function M.is_forced_quit()

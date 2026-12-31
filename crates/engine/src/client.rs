@@ -864,6 +864,7 @@ impl Client {
                 plan,
                 kind: session.rules.kind,
                 result,
+                any_settings: params.any_settings,
             };
             let check = client
                 .check_again(role, params.session, &session, true)

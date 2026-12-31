@@ -294,10 +294,22 @@ function M.quoted(text)
   return lines
 end
 
+--- Ends the selection. Not with `nvim_feedkeys` and `x`, which would also run the keys that somebody
+--- has typed meanwhile, before whatever comes next has begun.
+function M.end_selection()
+  vim.cmd.normal({ vim.keycode('<Esc>'), bang = true })
+end
+
 --- Lets the engine answer before the next key counts, so that what somebody types without waiting
 --- lands where it belongs. Neovim keeps the keys meanwhile. Returns whether `is_done` came true.
 function M.hold(is_done, milliseconds)
   return is_done() or (vim.wait(milliseconds or 2000, is_done, 5)) == true
+end
+
+--- A text without the line break at its end, if it is one line. Whoever copies a line in another
+--- program gets that break too and doesn't mean it.
+function M.one_pasted_line(text)
+  return text:match('^([^\r\n]+)\r?\n$') or text
 end
 
 --- As long as somebody types on without a break, in nanoseconds.

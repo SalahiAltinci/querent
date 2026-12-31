@@ -15,9 +15,42 @@ pub fn is_same_value(given: &Given, stored: &str) -> bool {
     }
     match given.kind {
         GivenKind::Text => false,
+        GivenKind::ShortFloat => is_short_float(typed, stored),
+        GivenKind::Time => !has_lost_fraction(typed, stored),
         GivenKind::Number => is_same(canonical_number(typed), canonical_number(stored)),
         GivenKind::Json => is_same(canonical_json(typed), canonical_json(stored)),
     }
+}
+
+/// MySQL shows `16777200` for a `float` that is 16777216. So what counts is whether a `float` holds
+/// what was typed, and whether the server shows the number that this gives.
+fn is_short_float(typed: &str, stored: &str) -> bool {
+    let Ok(number) = typed.trim().parse::<f64>() else {
+        return false;
+    };
+    let short = number as f32;
+    let is_held = f64::from(short) == number
+        || is_same(
+            canonical_number(typed),
+            canonical_number(&short.to_string()),
+        );
+    let shown = [format!("{short:.5e}"), short.to_string()];
+    is_held
+        && shown
+            .iter()
+            .any(|shown| is_same(canonical_number(shown), canonical_number(stored)))
+}
+
+/// Whether a time had more digits behind its seconds than there are now. Everything else about times
+/// has several ways to be written.
+fn has_lost_fraction(typed: &str, stored: &str) -> bool {
+    let digits = |text: &str| {
+        let fraction = text.rsplit_once('.').map_or("", |(_, rest)| rest);
+        let end = fraction.find(|c: char| !c.is_ascii_digit());
+        let fraction = &fraction[..end.unwrap_or(fraction.len())];
+        fraction.trim_end_matches('0').len()
+    };
+    digits(typed) > digits(stored)
 }
 
 fn is_same(one: Option<String>, other: Option<String>) -> bool {
@@ -74,6 +107,17 @@ mod tests {
                 r#"{"a": ["é"], "b": 1}"#,
             ),
             (GivenKind::Json, r#"{"a":1,"a":2}"#, r#"{"a": 2}"#),
+            (GivenKind::ShortFloat, "16777216", "16777200"),
+            (GivenKind::ShortFloat, "3.1415927410125732", "3.14159"),
+            (GivenKind::ShortFloat, "3.1415927", "3.14159"),
+            (GivenKind::ShortFloat, "0.1", "0.1"),
+            (GivenKind::ShortFloat, "1e20", "1e20"),
+            (GivenKind::Time, "2024-01-31 12:30", "2024-01-31 12:30:00"),
+            (
+                GivenKind::Time,
+                "2024-01-31 12:30:00.50",
+                "2024-01-31 12:30:00.5",
+            ),
         ] {
             assert!(is_same(kind, typed, stored), "{typed}");
         }
@@ -90,6 +134,13 @@ mod tests {
                 "1.2345678901234568e22",
             ),
             (GivenKind::Json, r#"["1"]"#, "[1]"),
+            (GivenKind::ShortFloat, "16777217", "16777200"),
+            (GivenKind::ShortFloat, "3.14159265358979", "3.14159"),
+            (
+                GivenKind::Time,
+                "2024-01-31 12:30:00.75",
+                "2024-01-31 12:30:01",
+            ),
         ] {
             assert!(!is_same(kind, typed, stored), "{typed}");
         }

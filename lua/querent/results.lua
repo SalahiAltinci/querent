@@ -14,6 +14,7 @@ local grid = require('querent.grid')
 local keys = require('querent.keys')
 local picker = require('querent.picker')
 local problems = require('querent.problems')
+local bound_rows = require('querent.rows')
 local sessions = require('querent.session')
 local util = require('querent.util')
 
@@ -102,13 +103,8 @@ local function info_of_editing(tab, room)
   local text = name .. ' ' .. column.type .. (its.rows > 1 and (' · in %s'):format(util.many(its.rows, 'row')) or '')
   tab.info = { { 0, #name, 'QuerentTitle' }, { #name, #text, 'QuerentInfo' } }
   tab.hints = {}
-  local ways = vim.list_extend({}, its.ways or {})
-  -- How to get out of it counts more than how to go on.
-  while #ways > 1 and util.width(text .. '    ' .. table.concat(ways, ' · ')) > room do
-    table.remove(ways, #ways > 2 and #ways - 1 or #ways)
-  end
   local start = #text
-  text = text .. '    ' .. table.concat(ways, ' · ')
+  text = text .. '    ' .. cell.ways_in(its.ways or { { '', 1 } }, room - util.width(text) - 4)
   table.insert(tab.info, { start, #text, 'QuerentKey' })
   return text
 end
@@ -195,7 +191,12 @@ local function info(tab)
     { #name, #text, tab.kind == 'error' and 'QuerentError' or 'QuerentInfo' },
   }
   tab.hints = {}
-  if config.options.hints then
+  if tab.is_saving then
+    local cancel = keys.first('results', 'cancel')
+    local start = #text
+    text = text .. '    saving…' .. (cancel and ('  %s cancels it'):format(cancel) or '')
+    table.insert(tab.info, { start, #text, 'QuerentKey' })
+  elseif config.options.hints then
     local way = way_here(tab)
     local shown = {}
     if way then
@@ -498,6 +499,71 @@ end
 local function row_at(tab, number)
   local chunk = tab.chunks[math.floor((number - 1) / CHUNK) + 1]
   return chunk and chunk[(number - 1) % CHUNK + 1]
+end
+
+M.cells = row_at
+
+--- What a window has under its cursor, for when its rows are replaced: the row, bound, and the column.
+local function hold_place(window, tab)
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local row = cursor[1] - TOP
+  if row < 1 or row > height(tab) then
+    return nil
+  end
+  local screen = vim.api.nvim_win_call(window, function()
+    return vim.fn.virtcol('.')
+  end)
+  return { new = tab.edits and tab.edits.new or {}, at = bound_rows.bind(tab, row), row = row, column = (grid.column_at(tab.grid, screen)), cursor = cursor }
+end
+
+--- Finds the rows under the cursors of all windows with a tab in a new result, so that each cursor
+--- stays on its row and not on its line. Whoever moves meanwhile is followed. Has to be called with
+--- `async.go`, and what replaces the rows has to come right after it, without another wait.
+local function find_places(tab, result)
+  local places
+  for _ = 1, 5 do
+    places = {}
+    for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
+      local place = hold_place(window, tab)
+      if place then
+        place.found = bound_rows.look_up(place.at, result)
+        places[window] = place
+      end
+    end
+    local is_still = true
+    for window, place in pairs(places) do
+      is_still = is_still
+        and vim.api.nvim_win_is_valid(window)
+        and vim.deep_equal(vim.api.nvim_win_get_cursor(window), place.cursor)
+    end
+    if is_still then
+      break
+    end
+  end
+  return places
+end
+
+--- Puts the cursor of a window back. Where the row isn't there any more, or can't be told, it stays on
+--- its line, and what somebody types at this moment does nothing: it was meant for another row.
+local function put_back(window, tab, place)
+  local row = place.found or math.max(1, math.min(place.row, height(tab)))
+  if height(tab) == 0 then
+    return
+  end
+  M.go_to_row(tab, row)
+  if row <= vim.api.nvim_buf_line_count(tab.buffer) - TOP then
+    if place.cursor and place.keeps_byte then
+      vim.api.nvim_win_set_cursor(window, { M.line_of(row), place.cursor[2] })
+      arrange(window, tab)
+    else
+      M.go_to_cell(tab, row, math.min(place.column, #tab.grid.columns), window)
+    end
+  end
+  -- Without a key nothing can be changed there, and other keys do no harm.
+  local has_key = #(place.at.positions or {}) > 0
+  if not place.found and has_key and window == vim.api.nvim_get_current_win() then
+    util.swallow()
+  end
 end
 
 -- What stays at the top
@@ -847,10 +913,10 @@ local function add(tab, buffer, instead)
     local is_same = other.sql == tab.sql and other.connection == tab.connection and not other.kept
     -- `run.lua` has asked about changes. Whatever came after that isn't lost here either. An error
     -- takes the place of nothing that somebody has typed.
-    local may_go = other.unsaved == 0 or other.may_go and tab.kind == 'rows'
+    local may_go = M.may_go(other) and (other.unsaved == 0 or tab.kind == 'rows')
     if is_same or other == instead then
-      if other.editing then
-        -- Somebody is typing a value in there.
+      if other.editing or not may_go and tab.kind == 'rows' then
+        -- Somebody is typing a value in there, or has changed something since they were asked.
         busy = index
       elseif may_go then
         place = place or index
@@ -869,11 +935,12 @@ local function add(tab, buffer, instead)
     table.insert(session.tabs, busy and math.min(busy, #session.tabs) + 1 or #session.tabs + 1, tab)
   end
   local editing = M.editing_in(session)
+  local changing = busy and session.tabs[busy] or nil
   if editing then
     if busy then
       editing.newer = tab
     end
-  else
+  elseif not changing then
     session.current = tab
   end
   --- For keys that work on the row under the cursor, or on those that are selected.
@@ -886,6 +953,28 @@ local function add(tab, buffer, instead)
         work(M.selected_rows())
       end,
     }
+  end
+  --- Selects rows as other programs do, beginning with the one under the cursor.
+  local function select_row(key)
+    return {
+      n = function()
+        vim.cmd.normal({ 'V' .. key, bang = true })
+      end,
+      x = function()
+        vim.cmd.normal({ key, bang = true })
+      end,
+    }
+  end
+  --- What keys do, for those that exist.
+  local function says(list)
+    local parts = {}
+    for _, its in ipairs(list) do
+      local key = keys.first('results', its[1])
+      if key then
+        table.insert(parts, key .. ' ' .. its[2])
+      end
+    end
+    return table.concat(parts, ', ')
   end
   local function pick_cell(by)
     return function()
@@ -900,7 +989,7 @@ local function add(tab, buffer, instead)
       end,
       x = function()
         local from, to = vim.fn.line('v'), vim.fn.line('.')
-        vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'nx', false)
+        util.end_selection()
         M.copy(nil, math.min(from, to), math.max(from, to))
       end,
     },
@@ -928,9 +1017,19 @@ local function add(tab, buffer, instead)
     append_end = function()
       edit.change({ at = 'end' })
     end,
-    replace = both(function(rows)
-      edit.change({ is_empty = true, rows = rows })
-    end),
+    replace = function()
+      edit.change({ is_empty = true })
+    end,
+    replace_rows = {
+      x = function()
+        edit.change({ is_empty = true, rows = M.selected_rows() })
+      end,
+    },
+    save = function()
+      async.go(edit.save, tab)
+    end,
+    select_down = select_row('j'),
+    select_up = select_row('k'),
     paste = both(edit.paste),
     null = both(edit.null),
     revert = both(edit.revert),
@@ -957,7 +1056,21 @@ local function add(tab, buffer, instead)
     help = function()
       keys.help('results')
     end,
+  }, false, {
+    c = function()
+      local list = keys.of('results', 'replace')
+      return ('`%s` or `cc` writes a new value'):format(keys.readable(list[1] or 'cw'))
+    end,
+    y = function()
+      return says({ { 'copy_cell', 'copies the value' }, { 'copy_row', 'the row' }, { 'copy_to_new', 'adds a row like this one' } })
+    end,
+    d = function()
+      return says({ { 'delete_row', 'deletes the row' } })
+    end,
   })
+  vim.keymap.set('n', '.', function()
+    util.say('repeating the last change is still to come. In selected rows, one change counts for all of them')
+  end, { buffer = tab.buffer, nowait = true, desc = 'Not yet' })
   -- The number in front of `G` is that of a row, and the row may still be on its way.
   vim.keymap.set('n', 'G', function()
     M.go_to_row(tab, vim.v.count > 0 and vim.v.count or height(tab))
@@ -988,6 +1101,8 @@ local function add(tab, buffer, instead)
       if not busy or tab.kind == 'error' then
         util.say(('%s: %s'):format(session.label, vim.trim(info(tab):gsub('    .*$', ''))))
       end
+    elseif changing then
+      M.say_next_tab()
     elseif buffer and here ~= buffer and (vim.b[here].querent or vim.fn.bufwinid(buffer) == -1) then
       -- The user has gone on to another file, whose results are on the screen.
       util.say(('%s: %s'):format(session.label, vim.trim(info(tab):gsub('    .*$', ''))))
@@ -1000,6 +1115,20 @@ local function add(tab, buffer, instead)
     end
     bar.redraw()
   end
+end
+
+--- Whether nothing gets lost with the rows of a tab. The user may have given up their changes, but only
+--- those that were there when they said so.
+function M.may_go(tab)
+  return tab.unsaved == 0 or tab.may_go == tab.turn
+end
+
+function M.say_next_tab()
+  local key = keys.first('results', 'next')
+  -- Later, because Neovim empties the line for messages when it leaves the insert mode.
+  vim.defer_fn(function()
+    util.say('the statement has run again. Its rows are in the next tab' .. (key and (' (%s)'):format(key) or ''))
+  end, 50)
 end
 
 --- The result of a session in which somebody types a value at this moment.
@@ -1022,23 +1151,28 @@ function M.set_editing(tab, editing)
 end
 
 --- Somebody has finished with a value, and its result had run again meanwhile. The new rows take the
---- place of the old ones, unless these have changes.
+--- place of the old ones, unless these have changes. Has to be called with `async.go`.
 function M.finish_editing(tab)
   local newer = tab.newer
   tab.newer = nil
   if not newer or newer.closed or tab.closed then
     return
   elseif tab.unsaved > 0 or tab.kept then
-    local key = keys.first('results', 'next')
-    -- Later, because Neovim empties the line for messages when it leaves the insert mode.
-    vim.defer_fn(function()
-      util.say('the statement has run again. Its rows are in the next tab' .. (key and (' (%s)'):format(key) or ''))
-    end, 50)
+    M.say_next_tab()
+    return
+  elseif newer.kind ~= 'rows' then
     return
   end
-  local place = vim.fn.bufwinid(tab.buffer) ~= -1 and M.place(true) or nil
+  local places = find_places(tab, { id = newer.id, count = newer.count, rows = newer.chunks[1] })
   local index = index_of(tab)
-  if not index then
+  if not index or tab.closed or newer.closed then
+    return
+  elseif tab.unsaved > 0 or tab.kept or tab.editing then
+    -- Somebody has begun another change meanwhile.
+    tab.newer = tab.editing and newer or nil
+    if not tab.editing then
+      M.say_next_tab()
+    end
     return
   end
   table.remove(tab.session.tabs, index)
@@ -1047,9 +1181,9 @@ function M.finish_editing(tab)
   end
   for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
     put(window, newer)
-  end
-  if place and place.row and newer.kind == 'rows' and place.row <= newer.lines then
-    M.go_to_cell(newer, place.row, math.min(place.column, #newer.grid.columns))
+    if places[window] then
+      put_back(window, newer, places[window])
+    end
   end
   release(tab)
   bar.redraw()
@@ -1146,7 +1280,16 @@ function M.add(order, statement, answer, options)
     and answer.columns[2].name == 'type'
   -- Its rows ended with its session, if the file has another connection by now.
   tab.gone = order.session.closed
+  local old = tab.kind == 'rows' and options.instead or nil
+  if tab.kind == 'rows' and not old then
+    old = M.last_of(session, statement.text)
+  end
+  local places
+  if old and not old.closed and old.kind == 'rows' then
+    places = find_places(old, { id = answer.result, count = answer.rowCount, rows = answer.rows })
+  end
   local display = add(tab, options.buffer, options.instead)
+  local is_replaced = old and old ~= tab and not vim.list_contains(session.tabs, old)
   if tab.kind == 'text' then
     local lines = { info(tab), '' }
     if session.transaction == 'open' then
@@ -1168,11 +1311,10 @@ function M.add(order, statement, answer, options)
   tab.columns, tab.room = answer.columns, room
   fill(tab, answer)
   display()
-  if options.row then
-    M.go_to_row(tab, options.row)
-  end
-  if options.column then
-    M.go_to_cell(tab, math.min(options.row, tab.lines), options.column)
+  for window, place in pairs(is_replaced and places or {}) do
+    if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == tab.buffer then
+      put_back(window, tab, place)
+    end
   end
   read_on(tab)
   edit.prepare(tab)
@@ -1251,35 +1393,44 @@ function read_on(tab)
 end
 
 --- Shows the same rows as they are now, after `querent/save`. Changes that weren't saved stay.
-function M.refill(tab, answer)
+--- `is_saved`: the changes are in these rows, and `forget` makes them no changes any more. Has to be
+--- called with `async.go`.
+function M.refill(tab, answer, is_saved, forget)
+  local places = find_places(tab, { id = answer.result, count = answer.rowCount, rows = answer.rows, is_saved = is_saved })
   if tab.closed or not vim.api.nvim_buf_is_valid(tab.buffer) then
     return
   end
-  local cursors = {}
-  for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
-    cursors[window] = vim.api.nvim_win_get_cursor(window)
+  if forget then
+    forget()
   end
+  tab.renewed_from = { id = tab.id, is_saved = is_saved }
   tab.id, tab.is_outdated = answer.result, nil
   fill(tab, answer)
   M.draw_changes(tab)
-  for window, cursor in pairs(cursors) do
-    local last = vim.api.nvim_buf_line_count(tab.buffer)
-    vim.api.nvim_win_set_cursor(window, { math.max(TOP + 1, math.min(cursor[1], last)), cursor[2] })
-    arrange(window, tab)
-    stick(window)
+  for window, place in pairs(places) do
+    if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == tab.buffer then
+      -- A new row stands at the end, also if nobody knows its key.
+      if not place.found and place.at.is_new and is_saved and not answer.incomplete then
+        place.found = tab.count - #place.new + place.at.from_end
+      elseif not place.found and place.at.is_new and not is_saved then
+        place.found = tab.count + place.at.from_end
+      end
+      place.keeps_byte = true
+      put_back(window, tab, place)
+      stick(window)
+    end
   end
   read_on(tab)
 end
 
---- Runs the statement of a tab once more, in its place.
+--- Runs the statement of a tab once more, in its place. Nobody has asked for that, so it asks nothing
+--- either: where somebody has changed something meanwhile, the rows stay as they are.
 function M.run_again(tab)
-  local place = vim.fn.bufwinid(tab.buffer) ~= -1 and M.place(true) or {}
   require('querent.run').run(tab.session, { text = tab.sql }, {
     max_rows = tab.many and MANY or nil,
     version = tab.version,
-    row = place.tab == tab and place.row or nil,
-    column = place.tab == tab and place.column or nil,
     instead = tab,
+    is_automatic = true,
   })
 end
 
@@ -1605,7 +1756,7 @@ function M.selected_rows()
     return nil
   end
   local from, to = vim.fn.line('v'), vim.fn.line('.')
-  vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'nx', false)
+  util.end_selection()
   return { math.min(from, to) - TOP, math.max(from, to) - TOP }
 end
 
@@ -1726,6 +1877,7 @@ function M.open_value()
   if not tab or row < 1 then
     return
   end
+  local at = bound_rows.bind(tab, row)
   async.go(function()
     if tab.is_keys then
       M.open_key(tab, row)
@@ -1742,7 +1894,14 @@ function M.open_value()
       kind = its.kind,
       length = length,
       edit = edit.can_change(tab, row, column) and not length and function(options)
-        edit.change(vim.tbl_extend('force', options, { large = true }))
+        -- The row that was shown, whatever is under the cursor by now.
+        local now = bound_rows.now(at)
+        if now and by_buffer[tab.buffer] == tab then
+          M.go_to_cell(tab, now, column)
+          edit.change(vim.tbl_extend('force', options, { large = true }))
+        else
+          edit.say_changed()
+        end
       end or nil,
       save = function()
         async.go(edit.save, tab)
@@ -1788,8 +1947,12 @@ end
 
 -- Copying
 
---- What was copied here last: the `text` and its `kind`, `value`, `null`, `row` or `other`.
+--- What somebody has copied last: the `text`, the `type` of its register, and its `kind`. From here that
+--- is `value`, `null`, `row` or `other`, from a file `yank`, and from another program `elsewhere`. What
+--- they have deleted isn't copied, although Neovim puts it into the same register.
 local copied
+--- What was deleted last, which some setups also put into the clipboard.
+local deleted
 
 --- Whether something can have been copied in another program since.
 local was_away = false
@@ -1799,7 +1962,7 @@ local clipboard = ''
 --- Puts a text where pasting finds it, in Neovim and in other programs.
 local function take(text, what, kind)
   local register = vim.v.register
-  copied = { text = text, kind = kind or 'other' }
+  copied = { text = text, type = 'v', kind = kind or 'other' }
   clipboard, was_away = text, false
   if register ~= '"' and register ~= '+' and register ~= '*' then
     vim.fn.setreg(register, text)
@@ -1824,15 +1987,23 @@ end
 --- register, it is what was copied last, here or elsewhere.
 function M.pasted()
   local register = vim.v.register
-  local text, kind = vim.fn.getreg('"'), vim.fn.getregtype('"')
-  if register ~= '"' then
+  local text, kind = '', 'v'
+  -- With `clipboard=unnamedplus`, this is the register without a name.
+  local is_named = register ~= '"' and not (register == '+' and vim.o.clipboard:find('unnamedplus', 1, true))
+    and not (register == '*' and vim.o.clipboard:find('unnamed', 1, true))
+  if is_named then
     text, kind = vim.fn.getreg(register), vim.fn.getregtype(register)
-  elseif was_away or text == '' or copied and text == copied.text then
-    local outside = read_clipboard()
-    if outside ~= '' and outside ~= clipboard and outside ~= text then
-      text, kind = outside, vim.fn.getregtype('+')
+  else
+    -- Register 0 has what was yanked before the plugin was there.
+    copied = copied or { text = vim.fn.getreg('0'), type = vim.fn.getregtype('0'), kind = 'before' }
+    if was_away or copied.kind ~= 'yank' then
+      local outside = read_clipboard()
+      if outside ~= '' and outside ~= clipboard and outside ~= copied.text and outside ~= deleted then
+        copied = { text = outside, type = vim.fn.getregtype('+'), kind = 'elsewhere' }
+      end
+      clipboard, was_away = outside, false
     end
-    clipboard, was_away = outside, false
+    text, kind = copied.text, copied.type
   end
   if copied and text == copied.text then
     if copied.kind == 'null' then
@@ -1852,7 +2023,8 @@ function M.pasted()
     local value = keys.first('results', 'copy_cell')
     return nil, 'nothing was copied' .. (value and ('. %s copies a value'):format(value) or '')
   end
-  -- A line that was copied in a file isn't meant to end the value with a line break.
+  -- A line that was copied as a whole isn't meant to end the value with a line break.
+  text = util.one_pasted_line(text)
   return kind == 'V' and (text:gsub('\n$', '')) or text
 end
 
@@ -1876,7 +2048,11 @@ end
 local FORMATS = { csv = 'CSV', json = 'JSON', insert = 'insert statements' }
 
 --- `offset` counts from 0.
-local function export(tab, format, offset, limit, without_header)
+local function export(tab, format, offset, limit, without_header, id)
+  if id and id ~= tab.id then
+    util.warn('the rows have been read again meanwhile, so nothing was copied. Try once more')
+    return
+  end
   if tab.gone then
     util.warn('the session of this result has ended. Run the statement again to copy its rows')
     return
@@ -1931,7 +2107,7 @@ function M.copy(format, first_line, last_line)
     export(tab, format, 0, nil)
     return
   end
-  local items = {}
+  local items, id = {}, tab.id
   local function offer(what, offset, limit)
     -- Rows of a join have no single table to go into.
     for _, name in ipairs(tab.table and { 'csv', 'json', 'insert' } or { 'csv', 'json' }) do
@@ -1939,7 +2115,7 @@ function M.copy(format, first_line, last_line)
         text = what .. ' ' .. FORMATS[name],
         parts = { { what .. ' as ' }, { FORMATS[name], 'QuerentKey' } },
         run = function()
-          export(tab, name, offset, limit)
+          export(tab, name, offset, limit, nil, id)
         end,
       })
     end
@@ -2001,7 +2177,7 @@ function M.copy_selection()
   local mode = vim.fn.mode()
   local from, to = vim.fn.getpos('v'), vim.fn.getpos('.')
   local text = vim.fn.getregion(from, to, { type = mode })
-  vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'nx', false)
+  util.end_selection()
   if not tab then
     return
   elseif tab.kind ~= 'rows' or (mode == 'v' and #text == 1 and not text[1]:find('│', 1, true)) then
@@ -2041,6 +2217,9 @@ function M.click(tab)
     [':w'] = function()
       async.go(edit.save, tab)
     end,
+    save = function()
+      async.go(edit.save, tab)
+    end,
     help = function()
       keys.help('results')
     end,
@@ -2075,18 +2254,18 @@ function M.more()
       )
     )
   else
-    local row = vim.api.nvim_win_get_cursor(window)[1] - TOP
     async.go(function()
       local choice = edit.decide(tab, 'Get more rows')
       if not choice or choice == 'save' and not edit.save(tab) or tab.closed then
         return
       end
-      -- The changes go when the rows come that take their place.
-      tab.may_go = true
+      -- The changes go when the rows come that take their place, but only those that were there when
+      -- the user gave them up.
+      tab.may_go = choice == 'discard' and tab.decided or nil
       require('querent.run').run(tab.session, { text = tab.sql }, {
         max_rows = MANY,
         version = tab.version,
-        row = row,
+        instead = tab,
       })
       tab.may_go = nil
     end)
@@ -2269,10 +2448,23 @@ vim.api.nvim_create_autocmd({ 'WinEnter', 'WinLeave' }, {
   end),
 })
 
-vim.api.nvim_create_autocmd({ 'FocusGained', 'TextYankPost' }, {
+vim.api.nvim_create_autocmd('FocusGained', {
   group = group,
-  callback = function(event)
-    was_away = event.event == 'FocusGained'
+  callback = function()
+    was_away = true
+  end,
+})
+
+vim.api.nvim_create_autocmd('TextYankPost', {
+  group = group,
+  callback = function()
+    local event = vim.v.event
+    local text = table.concat(event.regcontents, '\n') .. (event.regtype == 'V' and '\n' or '')
+    if event.operator ~= 'y' then
+      deleted = text
+    elseif event.regname == '' or event.regname == '+' or event.regname == '*' then
+      copied, was_away = { text = text, type = event.regtype, kind = 'yank' }, false
+    end
   end,
 })
 
@@ -2282,7 +2474,8 @@ local pasted = {}
 vim.paste = function(lines, phase)
   local tab = by_buffer[vim.api.nvim_get_current_buf()]
   local mode = vim.api.nvim_get_mode().mode
-  if not tab or tab.kind ~= 'rows' or not (mode == 'n' or mode:find('^[vV\22]')) then
+  local is_cell = cell.takes_paste()
+  if not is_cell and (not tab or tab.kind ~= 'rows' or not (mode == 'n' or mode:find('^[vV\22]'))) then
     return paste(lines, phase)
   end
   if phase < 2 then
@@ -2298,11 +2491,15 @@ vim.paste = function(lines, phase)
   if phase == -1 or phase == 3 then
     local text = table.concat(pasted, '\n')
     pasted = {}
-    if text:find('^[^\n]*\n$') then
-      text = text:sub(1, -2)
+    if is_cell then
+      cell.paste(vim.split(text, '\n', { plain = true }))
+      return true
     end
+    text = util.one_pasted_line(text)
+    -- The row is the one of this moment, whatever is typed before the text goes in.
+    local place = edit.place_for(M.selected_rows())
     vim.schedule(function()
-      edit.put(text, M.selected_rows())
+      edit.put(text, place)
     end)
   end
   return true

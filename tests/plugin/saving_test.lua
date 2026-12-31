@@ -286,7 +286,8 @@ return {
           editor:sees('i change')
           editor:keys("<Tab>A's \\ ü<Tab>2024-02-29<CR>j0<Tab>gnjdd")
           editor:sees('2 changed, 1 deleted')
-          editor:keys('o<Tab>New<CR>')
+          -- Beginning with the first value that the database doesn't give.
+          editor:keys('oNew<CR>')
           editor:sees('2 changed, 1 new, 1 deleted')
           save(editor)
           editor:sees('4 rows saved')
@@ -511,6 +512,8 @@ return {
         editor:sees('16777216')
         editor:answers('y')
         editor:sees('2 rows saved')
+        -- The server shows only six digits of it, which is no other number.
+        equal(editor:screen():find('something else', 1, true), nil)
         local count = world.querent('run', 'my', ('select count(*) from %s where f = 16777216'):format(t))
         assert(count:find('\n2'), count)
       end, debug.traceback)
@@ -519,6 +522,169 @@ return {
       if not ok then
         error(problem, 0)
       end
+    end,
+  },
+  {
+    'a key that is held back during a save finds its own row',
+    function()
+      -- A save waits until somebody lets it go on.
+      local function waiting()
+        people()
+        sql("create or replace function waits() returns trigger language plpgsql as 'begin perform pg_advisory_xact_lock_shared(78); return coalesce(new, old); end'")
+        sql('create trigger waits before update or delete on p for each row execute function waits()')
+        local editor = open()
+        -- However busy the computer is.
+        editor:lua([[
+          local util = require('querent.util')
+          local hold = util.hold
+          util.hold = function(is_done) return hold(is_done, 60000) end
+        ]])
+        return editor
+      end
+      for _, case in ipairs({
+        -- The row of Ada goes, and Eva comes to its place.
+        { 'jdd', '×  2 │ Eva', "id = 2" },
+        { 'jjdd', '×  3 │ Bo', "id = 3" },
+        { 'jgn', '~  2 │*<null>' },
+        { 'jAnew<CR>', '~  2 │*Evanew' },
+        { 'jVjsboth<CR>', '~  3 │*both' },
+        { 'jypXX', '+' },
+      }) do
+        local editor = waiting()
+        local holder = world.with('shop', 'select pg_advisory_lock(78);\nselect pg_advisory_unlock(78);\n')
+        holder:keys('<CR>')
+        holder:sees('1 row')
+        holder:is_done()
+        editor:keys('<Tab>dd')
+        editor:sees('1 deleted')
+        save(editor)
+        editor:sees('saving…')
+        editor:keys(case[1])
+        vim.wait(300)
+        holder:keys('j<CR>')
+        editor:sees(case[2])
+        editor:sees_no('saving…')
+        if case[3] then
+          editor:keys(':w<CR>')
+          editor:sees('where ' .. case[3])
+          editor:answers('<CR>')
+        end
+        equal(names(), 'Eva Bo')
+        world.close_all()
+      end
+    end,
+  },
+  {
+    'a change that comes while the rows are read again is not thrown away',
+    function()
+      people()
+      sql('drop table if exists many')
+      sql('create table many as select g as id, null::text as name from generate_series(1, 6000) g')
+      sql('alter table many add primary key (id)')
+      local function run_with(statement, name)
+        local holder = world.with('shop', ('begin;\nlock table %s;\nrollback;\n'):format(name))
+        local editor = world.with('shop', statement .. ';\n', { width = 120 })
+        editor:keys('<CR>')
+        editor:sees('row 1 ')
+        editor:keys('<C-w>j')
+        editor:sees('i change')
+        holder:keys('<CR>')
+        holder:sees('transaction open')
+        holder:is_done()
+        holder:keys('j<CR>')
+        holder:sees('done, ')
+        holder:is_done()
+        return editor, function()
+          holder:keys('j<CR>')
+          editor:is_done()
+        end
+      end
+      -- More rows, asked for without any change.
+      local editor, let_go = run_with('select * from many order by id', 'many')
+      editor:keys('M')
+      editor:sees('running')
+      editor:keys('jdd')
+      editor:sees('1 deleted')
+      let_go()
+      editor:sees('Its rows are in the next tab')
+      editor:sees('×    2 │')
+      editor:keys('L')
+      editor:sees('6,000 rows')
+      editor:keys('H')
+      editor:sees('1 deleted, not saved')
+      world.close_all()
+      -- And after an answer that gave up only what was there.
+      editor, let_go = run_with('select * from p order by id', 'p')
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      editor:keys('<C-w>k<CR>')
+      editor:sees('Run it again')
+      editor:answers('d')
+      editor:sees('running')
+      editor:keys('<C-w>jjdd')
+      editor:sees('1 changed, 1 deleted')
+      let_go()
+      editor:sees('Its rows are in the next tab')
+      editor:sees('1 changed, 1 deleted')
+      equal(names(), 'Ada Eva Bo')
+    end,
+  },
+  {
+    'the cursor stays on its row when the rows come again in another order',
+    function()
+      people()
+      local editor = world.with('shop', 'select p.*, 1 as one from p order by name desc;\n', { width = 110 })
+      editor:keys('<CR>')
+      editor:sees('row 1 ')
+      editor:keys('<C-w>j')
+      editor:sees('i change')
+      -- Eva becomes the last one. The statement runs again by itself, for what it computes.
+      editor:keys('<Tab>sAaron<CR>')
+      editor:sees('*Aaron')
+      save(editor)
+      editor:sees('row 3 · name')
+      editor:is_done()
+      editor:keys('dd')
+      editor:sees('×  2 │ Aaron')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      -- Whoever has changed something by then is asked nothing.
+      editor:keys('sZoe<CR>')
+      editor:sees('*Zoe')
+      editor:keys(':w<CR>')
+      editor:sees('No, go on editing')
+      editor:answers('ydd')
+      editor:sees('1 deleted')
+      editor:is_done()
+      equal(editor:screen():find('Run it again', 1, true), nil)
+      editor:sees('×  2 │ Zoe')
+      equal(names(), 'Ada Zoe Bo')
+    end,
+  },
+  {
+    'an interval asks once more when the settings can be others',
+    function()
+      sql('drop table if exists spans')
+      sql('create table spans (id int primary key, its interval)')
+      sql("insert into spans values (1, null)")
+      local editor = world.with('shop', "select * from spans;\nset intervalstyle = 'postgres';\n", { width = 110 })
+      editor:keys('<CR>')
+      editor:sees('row 1 ')
+      editor:keys('<C-w>j')
+      editor:sees('i change')
+      editor:keys('<Tab>s1 day<CR>')
+      editor:sees('*1 day')
+      editor:keys('<C-w>kj<CR>')
+      editor:sees('done')
+      editor:is_done()
+      editor:keys('<C-w>jH')
+      editor:sees('*1 day')
+      save(editor)
+      editor:sees('means what the settings of this session say')
+      equal(sql('select count(its) from spans'), '0')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      equal(sql('select its from spans'), '1 day')
     end,
   },
 }

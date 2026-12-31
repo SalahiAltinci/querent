@@ -505,6 +505,10 @@ pub struct SaveParams {
     /// The user has agreed to them. Only a production database insists on it.
     #[serde(default)]
     pub confirmed: bool,
+    /// The user has agreed although some values, such as a time without its zone, mean what the
+    /// settings of this session say, and they can be others than when the rows were read.
+    #[serde(default)]
+    pub any_settings: bool,
     /// As in [`RunParams`], but nobody can leave them out.
     pub connection: String,
     pub version: ProfileVersion,
@@ -553,6 +557,10 @@ pub struct SaveResult {
     pub transaction: TransactionState,
     /// The session has lost its connection.
     pub lost: bool,
+    /// Nothing has run, only because the settings can be others. The `problems` say where that
+    /// matters. The user can agree to it with `any_settings`.
+    #[serde(default)]
+    pub needs_settings: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,7 +714,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "297121e9fe023280"),
+            (3, "af8680a09e0c5af5"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

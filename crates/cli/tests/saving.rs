@@ -93,6 +93,25 @@ impl Home {
         }
     }
 
+    fn add(&self, name: &str, lines: &str) {
+        let path = |name: &str| self.folder.path().join(name);
+        let mut add = Command::new(common::person())
+            .args(["connection", "add", name, "--stdin"])
+            .env("QUERENT_STATE_DIR", path("s"))
+            .env("QUERENT_CONFIG_DIR", path("c"))
+            .env("QUERENT_SSH_KEY", path("key"))
+            .env_remove("QUERENT_SOCKET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = add.stdin.take().unwrap();
+        stdin.write_all(lines.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(add.wait().unwrap().success());
+    }
+
     async fn open(&self, connection: &str) -> Shop<'_> {
         let params = OpenParams {
             connection: connection.to_owned(),
@@ -189,6 +208,7 @@ impl Shop<'_> {
             changes: changes.to_vec(),
             statements: planned.statements.into_iter().map(|one| one.text).collect(),
             confirmed: false,
+            any_settings: false,
             connection: self.connection.clone(),
             version: self.version,
         };
@@ -908,6 +928,7 @@ async fn agents_cannot_change_rows() {
         changes: Vec::new(),
         statements: Vec::new(),
         confirmed: true,
+        any_settings: false,
         connection: "postgres".to_owned(),
         version: ProfileVersion::default(),
     };
@@ -1112,6 +1133,23 @@ async fn sqlite_deletes_and_changes_no_other_row() {
             assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{saved:?}");
         }
     }
+    // Also when the text is spelled in another way than the bytes are shown.
+    shop.run("update b set id = 'X''0a''' where typeof(id) = 'text'")
+        .await;
+    let small = shop.run(read).await;
+    let at = texts(&small.rows).iter().position(|row| row[0] == "X'0a'");
+    let row = at.unwrap();
+    for change in [update(row, &[(1, Some("x"))]), RowChange::Delete { row }] {
+        let problems = shop
+            .changes(small.result.unwrap(), &[change])
+            .await
+            .problems;
+        assert_eq!(problems.len(), 1);
+    }
+    let left = shop
+        .rows("select count(*) from b where name = 'same'")
+        .await;
+    assert_eq!(left, [["2"]]);
     shop.run("delete from b where typeof(id) = 'text'").await;
     let saved = shop.save(result, &[RowChange::Delete { row: 0 }]).await;
     assert_eq!(saved.outcome, SaveOutcome::Saved, "{saved:?}");
@@ -1219,7 +1257,12 @@ async fn a_date_means_the_same_in_every_session() {
         let result = shop.run(&select).await.result.unwrap();
         let saved = other.save(result, &add("1", plain)).await;
         assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
-        assert!(saved.problems[0].message.contains("time zone"));
+        assert!(saved.problems[0].message.contains("time zone") && saved.needs_settings);
+        // A day without two digits for its month ends with no zone either.
+        if kind == "mysql" {
+            let saved = other.save(result, &add("1", "2024-1-31")).await;
+            assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{saved:?}");
+        }
         assert_eq!(
             other.save(result, &add("1", whole)).await.outcome,
             SaveOutcome::Saved
@@ -1229,6 +1272,14 @@ async fn a_date_means_the_same_in_every_session() {
         shop.run(set).await;
         let saved = shop.save(result, &add("2", plain)).await;
         assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}");
+        // The user can say that it is meant like that.
+        let agreed = shop
+            .save_as(result, &add("3", plain), |params| {
+                params.any_settings = true
+            })
+            .await
+            .unwrap();
+        assert_eq!(agreed.outcome, SaveOutcome::Saved, "{kind}: {agreed:?}");
         let result = shop.run(&select).await.result.unwrap();
         let saved = shop.save(result, &add("2", plain)).await;
         assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
@@ -1393,5 +1444,203 @@ async fn a_copy_of_a_row_gets_the_digits_that_the_result_hides() {
             assert_eq!((values[0].value.as_deref(), values.len()), (None, 2));
         }
         shop.run(&format!("drop table {table}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_value_that_the_table_refuses_is_known_before_the_question() {
+    let home = Home::new().await;
+    for kind in KINDS {
+        let shop = home.open(kind).await;
+        let table = shop.table("a");
+        shop.run(&format!(
+            "create table {table} (id int primary key, \
+             status varchar(20) check (status in ('new', 'it''s')))"
+        ))
+        .await;
+        let result = shop.run(&format!("select * from {table}")).await.result;
+        let result = result.unwrap();
+        let add = |status| [insert(&[(0, Some("1")), (1, Some(status))])];
+        let problems = shop.changes(result, &add("nwe")).await.problems;
+        assert_eq!(problems.len(), 1, "{kind}");
+        assert!(
+            problems[0].message.contains("only `new`, `it's`"),
+            "{kind}: {problems:?}"
+        );
+        let saved = shop.save(result, &add("it's")).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        shop.run(&format!("drop table {table}")).await;
+        let off = match kind {
+            "mysql" => "not enforced",
+            "oracle" => "disable",
+            _ => continue,
+        };
+        shop.run(&format!(
+            "create table {table} (id int primary key, \
+             status varchar(20) check (status in ('new', 'old')) {off})"
+        ))
+        .await;
+        let result = shop.run(&format!("select * from {table}")).await.result;
+        let saved = shop.save(result.unwrap(), &add("nwe")).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        shop.run(&format!("drop table {table}")).await;
+    }
+    let shop = home.open("postgres").await;
+    let (table, name) = (shop.table("a"), shop.table("e"));
+    shop.run(&format!("create type {name} as enum ('low', 'high')"))
+        .await;
+    shop.run(&format!(
+        "create table {table} (id int primary key, level {name}, paid boolean)"
+    ))
+    .await;
+    let result = shop.run(&format!("select * from {table}")).await.result;
+    let result = result.unwrap();
+    let changes = [insert(&[(0, Some("1")), (1, Some("hihg"))])];
+    let problems = shop.changes(result, &changes).await.problems;
+    assert!(problems[0].message.contains("only `low`, `high`"));
+    let changes = [insert(&[(0, Some("1")), (2, Some("maybe"))])];
+    let problems = shop.changes(result, &changes).await.problems;
+    assert!(problems[0].message.contains("neither true nor false"));
+    let changes = [insert(&[
+        (0, Some("1")),
+        (1, Some("low")),
+        (2, Some("Yes")),
+    ])];
+    assert_eq!(
+        shop.save(result, &changes).await.outcome,
+        SaveOutcome::Saved
+    );
+    shop.run(&format!("drop table {table}")).await;
+    shop.run(&format!("drop type {name}")).await;
+}
+
+/// Only an administrator can create databases and triggers there.
+async fn as_root<'h>(home: &'h Home, kind: &'static str, port: u16) -> Shop<'h> {
+    let name = format!("{kind}-root");
+    let text = format!(
+        "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"querent\"\n\
+         user = \"root\"\npassword = \"querent\"\n"
+    );
+    home.add(&name, &text);
+    home.open(&name).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn triggers_of_mysql_are_seen_and_errors_of_them_undo_everything() {
+    let home = Home::new().await;
+    for (kind, port) in [("mysql", 33069), ("mariadb", 33079)] {
+        let shop = as_root(&home, kind, port).await;
+        let database = shop.table("db");
+        shop.run(&format!("create database {database}")).await;
+        for sql in [
+            "create table DB.t (id int primary key, name varchar(20), points int)",
+            "create table DB.log (id int auto_increment primary key, name varchar(20))",
+            "insert into DB.t values (1, 'Ada', 1), (2, 'Eva', 2), (3, 'Bo', 3)",
+            "create trigger DB.changes before update on DB.t for each row \
+             set new.points = old.points + 100",
+            "create trigger DB.logs after update on DB.t for each row \
+             insert into DB.log (name) values (new.name)",
+            "create trigger DB.refuses before delete on DB.t for each row \
+             begin if old.id = 3 then signal sqlstate '45000' set message_text = 'Bo stays'; \
+             end if; end",
+            "create trigger DB.fills before insert on DB.t for each row set new.name = upper(new.name)",
+        ] {
+            shop.run(&sql.replace("DB", &database)).await;
+        }
+        let select = format!("select * from {database}.t order by id");
+        let log = format!("select name from {database}.log");
+        let result = shop.run(&select).await.result.unwrap();
+        // What a trigger makes of a row shows afterwards.
+        let saved = shop.save(result, &[update(0, &[(1, Some("Ida"))])]).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        assert_eq!(texts(&saved.rows)[0], ["1", "Ida", "101"], "{kind}");
+        assert_eq!(shop.rows(&log).await, [["Ida"]]);
+        // An error in one undoes the others, and what they have written elsewhere.
+        let result = saved.result.unwrap();
+        let before = shop.rows(&select).await;
+        let changes = [
+            update(1, &[(1, Some("x"))]),
+            insert(&[(0, Some("9")), (1, Some("new"))]),
+            RowChange::Delete { row: 2 },
+        ];
+        let saved = shop.save(result, &changes).await;
+        assert_eq!(saved.outcome, SaveOutcome::NotSaved, "{kind}: {saved:?}");
+        let error = saved.problems[0].error.as_ref().unwrap();
+        assert!(error.message.contains("Bo stays"), "{kind}: {error}");
+        assert_eq!(shop.rows(&select).await, before, "{kind}");
+        assert_eq!(shop.rows(&log).await, [["Ida"]], "{kind}");
+        // The user hears that the database has changed what they typed.
+        let saved = shop.save(result, &changes[..2]).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        assert_eq!(
+            saved.notes,
+            ["`name` is 'NEW' now, typed was 'new'"],
+            "{kind}"
+        );
+        shop.run(&format!("drop database {database}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_same_table_name_in_two_databases_of_mysql_is_two_tables() {
+    let home = Home::new().await;
+    for (kind, port) in [("mysql", 33069), ("mariadb", 33079)] {
+        let shop = as_root(&home, kind, port).await;
+        // The second pair differs only in capitals.
+        let [a, b, c] = ["da", "db", "DB"].map(|name| shop.table(name));
+        for database in [&a, &b, &c] {
+            shop.run(&format!("create database {database}")).await;
+            shop.run(&format!(
+                "create table {database}.t (id int primary key, name varchar(20))"
+            ))
+            .await;
+            shop.run(&format!("insert into {database}.t values (1, 'x')"))
+                .await;
+        }
+        let names = async || {
+            let mut names = Vec::new();
+            for database in [&a, &b, &c] {
+                let rows = shop.rows(&format!("select name from {database}.t")).await;
+                names.push(rows[0][0].clone());
+            }
+            names
+        };
+        let set = |name| [update(0, &[(1, Some(name))])];
+        for (at, database) in [&a, &b, &c].into_iter().enumerate() {
+            let result = shop
+                .run(&format!("select * from {database}.t"))
+                .await
+                .result;
+            let saved = shop.save(result.unwrap(), &set("named")).await;
+            assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+            let mut wanted = ["x"; 3];
+            wanted[at] = "named";
+            assert_eq!(names().await, wanted, "{kind}");
+            shop.run(&format!("update {database}.t set name = 'x'"))
+                .await;
+        }
+        // Without its name, the table is that of the database in use at that time.
+        shop.run(&format!("use {b}")).await;
+        let result = shop.run("select * from t").await.result.unwrap();
+        shop.run(&format!("use {a}")).await;
+        let saved = shop.save(result, &set("used")).await;
+        assert_eq!(saved.outcome, SaveOutcome::Saved, "{kind}: {saved:?}");
+        assert_eq!(names().await, ["x", "used", "x"], "{kind}");
+        // Both at once: each value is from its own.
+        let both =
+            format!("select p.id, p.name, q.name as other from {a}.t p join {b}.t q on true");
+        let result = shop.run(&both).await.result.unwrap();
+        let origin = shop.origin(result).await;
+        let schemas = origin.columns.iter().map(|its| {
+            let source = its.source.as_ref().unwrap();
+            source.schema.clone()
+        });
+        assert_eq!(schemas.collect::<Vec<_>>(), [&a, &a, &b].map(String::clone));
+        for database in [&a, &b, &c] {
+            shop.run(&format!("drop database {database}")).await;
+        }
     }
 }

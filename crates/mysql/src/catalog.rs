@@ -310,7 +310,8 @@ async fn checks(wire: &mut Wire, relations: &mut Relations) -> Result<(), Error>
         "select constraint_schema, table_name, constraint_name, check_clause \
          from information_schema.check_constraints order by constraint_name"
     } else {
-        "select t.table_schema, t.table_name, t.constraint_name, c.check_clause \
+        "select t.table_schema, t.table_name, t.constraint_name, \
+         concat(c.check_clause, if(t.enforced = 'YES', '', ' not enforced')) \
          from information_schema.table_constraints t \
          join information_schema.check_constraints c \
          on c.constraint_schema = t.constraint_schema and c.constraint_name = t.constraint_name \

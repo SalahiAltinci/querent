@@ -15,6 +15,7 @@ use querent_core::{
 
 use crate::{
     Dialect, Index,
+    allowed::not_allowed,
     index::RelationId,
     literal::{
         Class, class, depends_on_session, is_sure_key, literal, mistake, quoted, still, twin,
@@ -89,6 +90,10 @@ pub struct Given {
 pub enum GivenKind {
     Text,
     Number,
+    /// A `float` of MySQL, which shows six digits and has more.
+    ShortFloat,
+    /// A date with a time, whose fraction of a second can lose digits.
+    Time,
     Json,
 }
 
@@ -139,7 +144,14 @@ impl Plan {
         let parts = self.key.iter().zip(values).map(|(column, value)| {
             let value = (*value)?;
             let value = literal(self.dialect, column.class, &column.type_name, Some(value)).ok()?;
-            Some(format!("{} = {value}", column.written))
+            let text = format!("{} = {value}", column.written);
+            // Such a column can also hold a text that looks like these bytes.
+            let is_blob = self.dialect == Dialect::Sqlite && column.class == Class::Bytes;
+            Some(if is_blob {
+                format!("{text} and typeof({}) = 'blob'", column.written)
+            } else {
+                text
+            })
         });
         let parts: Option<Vec<String>> = parts.collect();
         parts.map(|parts| parts.join(" and "))
@@ -304,6 +316,10 @@ pub struct Rounded {
     pub sql: Option<String>,
 }
 
+fn is_short_float(dialect: Dialect, column: &RelationColumn) -> bool {
+    dialect == Dialect::Mysql && column.type_name.to_lowercase().starts_with("float")
+}
+
 /// MySQL shows only six digits of a `float`. As a double number, it has all of them.
 pub fn rounded(index: &Index, origin: &Origin, row: &Row) -> Option<Rounded> {
     let target = origin.table.as_ref().or(origin.adds_to.as_ref())?;
@@ -316,7 +332,7 @@ pub fn rounded(index: &Index, origin: &Origin, row: &Row) -> Option<Rounded> {
     let columns: Vec<(usize, String)> = (0..origin.columns.len())
         .filter(|at| !matches!(row.get(*at), None | Some(Cell::Null)))
         .filter_map(|at| Some((at, writer.column(at)?)))
-        .filter(|(_, column)| column.type_name.to_lowercase().starts_with("float"))
+        .filter(|(_, column)| is_short_float(index.dialect, column))
         .map(|(at, column)| (at, index.dialect.written(&column.name)))
         .collect();
     if columns.is_empty() {
@@ -378,9 +394,10 @@ fn in_order(updates: Vec<Step>, moves: &Moves) -> Result<Vec<Step>, Vec<ChangePr
     if waiting.is_empty() {
         return Ok(ordered);
     }
-    let message = "this change and others trade a value that has to be unique, and the database \
-                   looks at each row as it changes. Give one of them another value and save, then \
-                   the rest";
+    let message = "this change and others trade a value that has to be unique. Querent changes one \
+                   row after the other and checks each, so that can't be done at once, also where \
+                   the constraint would wait for the commit. Give one of them another value and \
+                   save, then the rest";
     Err(waiting
         .into_keys()
         .map(|change| ChangeProblem {
@@ -552,6 +569,11 @@ impl<'a> Writer<'a> {
             value.and_then(|value| mistake(dialect, class, &column.type_name, value))
         {
             return Err((Some(at), mistake));
+        }
+        if let Some(problem) =
+            value.and_then(|value| not_allowed(self.index, self.relation, column, value))
+        {
+            return Err((Some(at), problem));
         }
         literal(dialect, class, &column.type_name, value)
             .map(|written| (column, written))
@@ -773,6 +795,8 @@ impl<'a> Writer<'a> {
                 _ if is_json => GivenKind::Json,
                 Class::Text | Class::National | Class::Large => GivenKind::Text,
                 Class::Integer | Class::Decimal | Class::Float if has_zeros => GivenKind::Text,
+                Class::Float if is_short_float(self.dialect, column) => GivenKind::ShortFloat,
+                Class::Day | Class::Moment => GivenKind::Time,
                 Class::Integer | Class::Decimal | Class::Float => GivenKind::Number,
                 _ => return None,
             };
@@ -829,9 +853,7 @@ impl<'a> Writer<'a> {
                 if depends_on_session(self.dialect, class, name, text) {
                     let message = format!(
                         "what this `{name}` means depends on the settings of the session, such as \
-                         its time zone, and they can be others than when these rows were read. \
-                         Write a time with its zone, such as `2024-01-31 12:30:00+00:00`, or run \
-                         the statement again first"
+                         its time zone, and they can be others than when these rows were read"
                     );
                     self.plan.settings.push(ChangeProblem {
                         change: number,

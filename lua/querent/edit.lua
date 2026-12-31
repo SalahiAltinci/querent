@@ -16,6 +16,7 @@ local events = require('querent.events')
 local float = require('querent.float')
 local keys = require('querent.keys')
 local grid = require('querent.grid')
+local bound_rows = require('querent.rows')
 local sessions = require('querent.session')
 local sql = require('querent.sql')
 local util = require('querent.util')
@@ -373,12 +374,17 @@ local function forgive_changed(tab, before)
 end
 
 --- Sets a column in some rows, as one step. Rows that are marked as deleted stay as they are.
---- `original`: what the database has, where the table knows only the beginning.
-local function set(tab, rows, column, value, original)
+--- `new` is the value, or a function that gives it for a row. `original`: what the database has,
+--- where the table knows only the beginning.
+local function set(tab, rows, column, new, original)
   remember(tab)
   local edits = tab.edits
   for _, row in ipairs(rows) do
     forgive(tab, row)
+    local value = new
+    if type(new) == 'function' then
+      value = new(row)
+    end
     if row > tab.count then
       edits.new[row - tab.count][column] = value
     elseif not edits.deleted[row] then
@@ -402,6 +408,61 @@ local function tell(show, text)
   vim.defer_fn(function()
     show(text)
   end, 50)
+end
+
+--- Nothing happens to a row of which nobody can tell where it is now.
+function M.say_changed()
+  util.warn('the rows have been read again meanwhile, and which one this key meant isn\'t certain. So it did nothing')
+end
+
+--- What a key is for, from the moment at which it is pressed: the result, the row and the column under
+--- the cursor, and the rows of a selection, all bound to what they are in the database. Whatever waits
+--- after that has to call `find_again` before it changes something. `selected` is the first and the last
+--- row of a selection.
+function M.place_for(selected)
+  util.clear_message()
+  local place = results().place(true)
+  if not place then
+    return nil
+  end
+  local tab = place.tab
+  if place.row then
+    place.at = bound_rows.bind(tab, place.row)
+  end
+  if selected then
+    local first, last = math.max(1, selected[1]), math.min(selected[2], tab.count + M.new_rows(tab))
+    place.selected, place.all = { first, last }, {}
+    -- More than that is refused later.
+    for row = first, math.min(last, first + MOST) do
+      table.insert(place.all, bound_rows.bind(tab, row))
+    end
+  end
+  return place
+end
+
+--- Looks where the rows of a place are now. Returns whether that is certain, after a message if not.
+local function find_again(place)
+  local tab = place.tab
+  if tab.closed or not place.at then
+    return not tab.closed
+  end
+  local before = tab.id
+  local row = bound_rows.now(place.at)
+  local all = row and place.all and bound_rows.all_now(place.all)
+  local is_certain = row ~= nil and (not place.all or all ~= nil) and tab.id == before
+  if all and #all > 0 then
+    -- They are still next to each other, or it isn't what was selected.
+    is_certain = is_certain and all[#all] - all[1] == #all - 1
+    if tab.id ~= place.at.id then
+      place.selected = { all[1], all[#all] }
+    end
+  end
+  if not is_certain then
+    M.say_changed()
+    return false
+  end
+  place.row = row
+  return true
 end
 
 --- Takes a value that was typed or pasted. `original` is what the database has in the only row, if it
@@ -470,25 +531,41 @@ end
 ---
 --- - `at`: `end`, or nothing for the letter under the cursor. `is_behind` begins behind that
 --- - `is_empty`: begin with nothing
+--- - `is_selected`: what is typed replaces the value, and an arrow key keeps it
 --- - `rows`: the first and the last one of a selection, which all get the value
 --- - `large`: in the window that shows a value in full
 function M.change(options)
-  util.clear_message()
-  local place = results().place()
-  if not place then
+  local place = M.place_for(options.rows)
+  if not place or not place.row then
     return false
   end
-  local tab, row, column = place.tab, place.row, place.column
+  local tab, column = place.tab, place.column
   if not may_begin(tab, true) then
     return false
   end
   local origin, problem = known(tab, 300)
+  if not find_again(place) then
+    util.swallow()
+    return false
+  end
+  local row = place.row
+  if tab.id ~= place.at.id then
+    -- The line and the width of the value can be others.
+    results().go_to_cell(tab, row, column)
+    local now = results().place()
+    if not now or now.tab ~= tab or now.row ~= row or now.column ~= column then
+      M.say_changed()
+      util.swallow()
+      return false
+    end
+    place.window, place.byte, place.width = now.window, now.byte, now.width
+  end
   local why = origin and cell_problem(tab, origin, row, column) or tab.gone and problem
   if why then
     refuse(why, true)
     return false
   end
-  local rows = rows_for(tab, row, options.rows)
+  local rows = rows_for(tab, row, place.selected)
   if not rows then
     util.swallow()
     return false
@@ -512,16 +589,21 @@ function M.change(options)
   local kind = tab.database
   local type_name = shown.type:lower()
   local id = tab.id
+  local bound = vim.tbl_map(function(number)
+    return bound_rows.bind(tab, number)
+  end, rows)
   local window
-  --- Whether Neovim is at this moment in the middle of taking a value for this result.
   local function take_new(new)
-    if tab.closed or tab.id ~= id then
-      -- Nothing should do this while somebody types. But if it happens, the text is still there.
+    -- Nothing reads the rows again while somebody types. But if it happens, the value goes to its own
+    -- row or nowhere, and the text is still there.
+    local now = not tab.closed and bound_rows.all_now(bound)
+    if not now then
       vim.fn.setreg('"', new)
-      util.warn('the rows have changed meanwhile, so this value was not taken. `:registers "` shows it')
+      util.warn('the rows have been read again meanwhile, so this value was not taken. `:registers "` shows it')
       return
     end
-    take(tab, rows, column, new, is_cut and original or nil)
+    row = tab.id == id and row or now[1]
+    take(tab, now, column, new, is_cut and original or nil)
   end
   local letters = place.letters
   if options.is_behind and value ~= vim.NIL and value ~= '' then
@@ -539,6 +621,8 @@ function M.change(options)
     is_document = type_name == 'jsonb' or type_name == 'json' and (kind == 'mysql' or kind == 'oracle'),
     at = options.at or letters,
     is_empty = options.is_empty,
+    is_selected = options.is_selected,
+    save_keys = keys.of('results', 'save'),
     large = options.large,
     changed = function(ways)
       results().set_editing(tab, { column = column, rows = #rows, ways = ways })
@@ -617,7 +701,7 @@ function M.go_on(tab, row, column, by)
   local is_open = false
   if origin and origin.columns[wanted] then
     results().go_to_cell(tab, row, wanted)
-    is_open = M.change({ at = 'end' })
+    is_open = M.change({ at = 'end', is_selected = true })
   end
   if not is_open and cell.is_typing() then
     cell.stop_typing(vim.api.nvim_get_current_win())
@@ -626,13 +710,15 @@ end
 
 --- Runs `work` once it is known what can be changed, for the place at which the cursor is now.
 --- `begins_text`: whoever presses this types on at once.
-local function with_origin(check, work, begins_text)
-  util.clear_message()
-  local place = results().place(true)
+local function with_origin(place, check, work, begins_text)
   if not place or not may_begin(place.tab, begins_text) then
     return
   end
   local origin, problem = known(place.tab)
+  -- A new row stands at the end, wherever the cursor is.
+  if not begins_text and not find_again(place) then
+    return
+  end
   local why = not origin and problem or origin and check(place, origin)
   if why then
     refuse(why, begins_text)
@@ -650,45 +736,111 @@ end
 
 --- `selected` is the first and the last row of a selection, here and below.
 function M.null(selected)
-  with_origin(check_cell, function(place)
-    local rows = rows_for(place.tab, place.row, selected)
+  with_origin(M.place_for(selected), check_cell, function(place)
+    local rows = rows_for(place.tab, place.row, place.selected)
     if rows then
       set(place.tab, rows, place.column, vim.NIL)
     end
   end)
 end
 
+--- Gives each row its own text, as one step.
+local function put_lines(tab, first, column, lines)
+  local its = tab.grid.columns[column]
+  local values, skipped = {}, 0
+  for index, line in ipairs(lines) do
+    local row = first + index - 1
+    if tab.edits and tab.edits.deleted[row] or line == '' and NEEDS[its.kind] then
+      skipped = skipped + 1
+    else
+      values[row] = line
+    end
+  end
+  if next(values) then
+    set(tab, vim.tbl_keys(values), column, function(row)
+      return values[row]
+    end)
+  end
+  if skipped > 0 then
+    util.warn(('%s stayed as before: marked as deleted, or without a text where a %s is needed'):format(util.many(skipped, 'row'), NEEDS[its.kind] or 'value'))
+  else
+    util.say(('%s got one line each'):format(util.many(#lines, 'row')))
+  end
+end
+
+--- What to do with several lines for several rows, when it isn't plain that each row gets one.
+local function ask_about_lines(tab, count, lines)
+  local has_columns = vim.iter(lines):any(function(line)
+    return line:find('\t', 1, true) ~= nil
+  end)
+  return wait(function(done)
+    ask({
+      title = 'Paste into ' .. util.many(count, 'row'),
+      lines = {
+        #lines ~= count and ('What was copied has %s, and %s are selected.'):format(util.many(#lines, 'line'), util.many(count, 'row'))
+          or 'What was copied has several columns, and this is one.',
+        has_columns and #lines ~= count and 'It also has several columns.' or 'Select as many rows as lines to give each row its own.',
+      },
+      choices = { { key = 'w', text = ('Put the whole text into each of the %s'):format(util.many(count, 'row')), value = true } },
+      no = 'Put in nothing',
+      danger = tab.production,
+    }, done)
+  end)
+end
+
 --- Puts a text or null into the value under the cursor, or into the same column of all selected rows.
-function M.put(value, selected)
-  with_origin(check_cell, function(place)
-    local rows = rows_for(place.tab, place.row, selected)
-    if rows and value == vim.NIL then
-      set(place.tab, rows, place.column, value)
-    elseif rows then
-      take(place.tab, rows, place.column, value)
+--- As many lines as rows go one into each, as a column of a spreadsheet does. `place` is from
+--- `place_for`.
+function M.put(value, place)
+  with_origin(place, check_cell, function()
+    local tab, column, selected = place.tab, place.column, place.selected
+    local rows = rows_for(tab, place.row, selected)
+    if not rows then
+      return
+    elseif value == vim.NIL then
+      set(tab, rows, column, value)
+      return
+    end
+    local lines = vim.split((value:gsub('\r?\n$', '')), '\r?\n')
+    local first = selected and math.max(1, selected[1]) or place.row
+    local count = selected and math.min(selected[2], tab.count + M.new_rows(tab)) - first + 1 or 1
+    if count == 1 or #lines == 1 then
+      take(tab, rows, column, value)
+    elseif #lines == count and not value:find('\t', 1, true) then
+      put_lines(tab, first, column, lines)
+    else
+      async.go(function()
+        if ask_about_lines(tab, count, lines) and may_begin(tab) and find_again(place) then
+          local now = rows_for(tab, place.row, place.selected)
+          if now then
+            take(tab, now, column, value)
+          end
+        end
+      end)
     end
   end)
 end
 
 --- Puts in what was copied.
 function M.paste(selected)
+  local place = M.place_for(selected)
   local value, why = results().pasted()
   if value == nil then
     util.clear_message()
     util.say(why)
     return
   end
-  M.put(value, selected)
+  M.put(value, place)
 end
 
 --- Takes back all changes of rows, whatever has changed since elsewhere.
 function M.revert(selected)
-  util.clear_message()
-  local place = results().place(true)
-  if not place or not may_begin(place.tab) then
+  local place = M.place_for(selected)
+  if not place or not may_begin(place.tab) or not find_again(place) then
     return
   end
   local tab = place.tab
+  selected = place.selected
   local from = selected and selected[1] or place.row or 0
   local to = selected and selected[2] or place.row or 0
   local touched = false
@@ -725,23 +877,25 @@ local function add(tab, values)
   return true
 end
 
---- The first column of a new row that somebody has to fill in, else the first that can be.
+--- The first column of a new row that somebody has to fill in, else the first that the database
+--- doesn't fill, else the first that can be.
 local function first_needed(tab, origin, values)
-  local first
+  local first, empty
   for column, its in ipairs(origin.columns) do
     if not its.problem and values[column] == nil then
       if its.unset == 'needed' then
         return column
       end
       first = first or column
+      empty = empty or its.unset ~= 'default' and column or nil
     end
   end
-  return first
+  return empty or first
 end
 
 --- A new row at the end, with its first value open.
 function M.add()
-  with_origin(function(_, origin)
+  with_origin(M.place_for(), function(_, origin)
     return add_problem(origin)
   end, function(place, origin)
     local tab = place.tab
@@ -796,7 +950,7 @@ end
 --- A new row with the values of the one under the cursor, but for what the database computes and a
 --- number that it gives.
 function M.copy()
-  with_origin(function(place, origin)
+  with_origin(M.place_for(), function(place, origin)
     if not place.row then
       return 'there is no row here to copy'
     end
@@ -834,19 +988,24 @@ end
 --- Marks rows as deleted, or takes the marks away if all of them have one. New rows just go. Without
 --- `first` and `last`, so many rows from the cursor on.
 function M.delete(first, last, count)
-  with_origin(function(place, origin)
-    if not (first or place.row) then
+  local here = not first and count and count > 1 and results().place()
+  if here then
+    first, last = here.row, here.row + count - 1
+  end
+  local place = M.place_for(first and { first, last } or nil)
+  with_origin(place, function(_, origin)
+    if not place.row then
       return 'there is no row here'
     end
     -- One that isn't in the database yet just goes.
-    if not first and place.row > place.tab.count then
+    if not place.selected and place.row > place.tab.count then
       return nil
     end
     return rows_problem(origin)
-  end, function(place)
+  end, function()
     local tab = place.tab
     local before = tab.edits
-    local from, to = first or place.row, last or place.row + (count or 1) - 1
+    local from, to = unpack(place.selected or { place.row, place.row })
     from, to = math.max(1, from), math.min(to, tab.count + M.new_rows(tab))
     if to < from then
       return
@@ -944,6 +1103,7 @@ end
 
 --- Forgets all changes, for good.
 local function clear(tab)
+  tab.turn = tab.turn + 1
   tab.edits, tab.undo, tab.redo = nil, {}, {}
   tab.problems, tab.overwrites, tab.vanished = {}, {}, {}
 end
@@ -1095,6 +1255,69 @@ local function hidden_ends(tab, row)
   return list
 end
 
+--- What the changed rows get, by column, so that one slip in many rows shows: `qty: '5' in 198 rows,
+--- '55' in 1 row`.
+local function by_column(tab, rows)
+  local texts = {}
+  for column, its in ipairs(tab.grid.columns) do
+    local count, values, order = {}, 0, {}
+    local all = 0
+    for _, row in ipairs(rows) do
+      local value = row <= tab.count and not tab.edits.deleted[row] and (tab.edits.cells[row] or {})[column]
+      if value then
+        local shown = in_quotes(value, 24)
+        if value ~= vim.NIL and util.width(util.one_line(value)) > 24 then
+          -- Two long texts can begin in the same way.
+          shown = shown .. '\0' .. value
+        end
+        all = all + 1
+        if not count[shown] then
+          count[shown], values = 0, values + 1
+          table.insert(order, shown)
+        end
+        count[shown] = count[shown] + 1
+      end
+    end
+    if all > 0 then
+      local parts = {}
+      if values > 1 and values == all and all > 3 then
+        parts = { ('%s, each another value'):format(util.many(all, 'row')) }
+      else
+        local place = {}
+        for index, shown in ipairs(order) do
+          place[shown] = index
+        end
+        table.sort(order, function(one, other)
+          if count[one] ~= count[other] then
+            return count[one] > count[other]
+          end
+          return place[one] < place[other]
+        end)
+        for index, shown in ipairs(order) do
+          if index > 5 and values > 6 then
+            table.insert(parts, ('%s others'):format(util.count(values - 5)))
+            break
+          end
+          table.insert(parts, ('%s in %s'):format(shown:gsub('%z.*$', ''), util.many(count[shown], 'row')))
+        end
+      end
+      table.insert(texts, ('%s: %s'):format(its.name, table.concat(parts, ', ')))
+    end
+  end
+  return texts
+end
+
+--- The values of a new row, each with its name, because names and values are far apart in the SQL.
+local function new_row_in_words(tab, row)
+  local its, parts = tab.edits.new[row - tab.count], {}
+  for column, about in ipairs(tab.grid.columns) do
+    if its[column] ~= nil then
+      table.insert(parts, ('%s: %s'):format(about.name, in_quotes(its[column], 40)))
+    end
+  end
+  return table.concat(parts, ' · ')
+end
+
 --- What the question shows. With `is_whole`, no value is shortened. `renewed`: the connection has
 --- ended since the user has agreed.
 local function describe(order, tab, found, rows, is_whole, renewed)
@@ -1112,7 +1335,19 @@ local function describe(order, tab, found, rows, is_whole, renewed)
   if order.rules.production then
     say('This changes the production database:', 'QuerentWarning')
   end
-  if renewed then
+  if type(renewed) == 'table' then
+    local names = {}
+    for _, problem in ipairs(renewed) do
+      local its = tab.grid.columns[(problem.column or 0) + 1]
+      names[('`%s`'):format(its.name)] = true
+    end
+    say(
+      ('Nothing was saved yet. What is written for %s means what the settings of this session say, and they can be others than when these rows were read: a time without its zone is one in the time zone of now. Look at it once more.'):format(
+        table.concat(vim.tbl_keys(names), ', ')
+      ),
+      'QuerentWarning'
+    )
+  elseif renewed then
     say(
       'The connection had ended, and nothing was saved. Now this runs in a new session: what was set in the old one, such as a time zone, is gone. Look at it once more.',
       'QuerentWarning'
@@ -1131,15 +1366,26 @@ local function describe(order, tab, found, rows, is_whole, renewed)
       'QuerentWarning'
     )
   end
+  local changed = M.count(tab)
+  if changed > 2 then
+    for _, text in ipairs(by_column(tab, rows)) do
+      say(text, 'QuerentInfo', '  ')
+    end
+  end
+  local was_one_line = false
   for _, statement in ipairs(found.statements) do
+    local begin = #lines
     table.insert(lines, '')
+    local row = rows[statement.change + 1]
+    if row > tab.count and #vim.tbl_keys(tab.edits.new[row - tab.count]) > 2 then
+      say(new_row_in_words(tab, row), 'QuerentDim', '    ')
+    end
     local its_lines, its_marks, was_shortened = sql.show(statement, is_whole)
     is_shortened = is_shortened or was_shortened
     for index, line in ipairs(its_lines) do
       table.insert(lines, line)
       marks[#lines] = its_marks[index]
     end
-    local row = rows[statement.change + 1]
     if row <= tab.count and tab.edits.deleted[row] then
       local words = row_in_words(tab, row, room - 6)
       if words ~= '' then
@@ -1156,6 +1402,13 @@ local function describe(order, tab, found, rows, is_whole, renewed)
     for _, text in ipairs(hidden_ends(tab, row)) do
       say(text, 'QuerentWarning', '    ')
     end
+    local is_one_line = #lines == begin + 2 and util.width(lines[#lines]) <= room
+    if is_one_line and was_one_line then
+      -- Many short ones are easier to compare without gaps.
+      table.remove(lines, begin + 1)
+      marks[begin + 1], marks[begin + 2] = marks[begin + 2], nil
+    end
+    was_one_line = is_one_line
   end
   table.insert(lines, '')
   for _, note in ipairs(found.notes) do
@@ -1284,14 +1537,23 @@ local function carry_out(order, tab)
     end
     session.lost = nil
     tab.is_saving, tab.is_slow = true, nil
+    results().show_info(tab)
     answer, err, renewed = save_in_engine(order, {
       result = id,
       changes = list,
       statements = vim.tbl_map(function(statement)
         return statement.text
       end, found.statements),
+      -- The question has said that the settings can be others.
+      anySettings = was_renewed ~= nil and was_renewed ~= false,
     })
-    tab.is_saving = false
+    if answer and answer.needsSettings then
+      renewed = answer.problems
+    end
+    if renewed then
+      tab.is_saving = false
+      results().show_info(tab)
+    end
   until not renewed or tab.closed
   if tab.closed then
     return false
@@ -1311,7 +1573,7 @@ local function carry_out(order, tab)
   local lost = session.lost and ' ' .. util.sentence(sessions.LOST[session.lost]) or ''
   if not is_done then
     if answer.result then
-      results().refill(tab, answer)
+      results().refill(tab, answer, false)
     end
     if #(answer.problems or {}) > 0 then
       local reason = note_problems(tab, answer.problems, rows)
@@ -1326,11 +1588,13 @@ local function carry_out(order, tab)
     end
     return false
   end
-  clear(tab)
-  tab.unsure, tab.unsaved = nil, 0
-  tab.in_transaction = answer.outcome == 'open'
-  vim.list_extend(tab.notices, answer.notices)
-  results().refill(tab, answer)
+  local function forget()
+    clear(tab)
+    tab.unsure, tab.unsaved = nil, 0
+    tab.in_transaction = answer.outcome == 'open'
+    vim.list_extend(tab.notices, answer.notices)
+  end
+  results().refill(tab, answer, true, forget)
   events.emit('sessions')
   local commit = '`:Querent commit` keeps the changes, `:Querent rollback` undoes them'
   local text = util.many(#found.statements, 'row')
@@ -1368,7 +1632,11 @@ function M.save(tab, within)
     return false
   end
   local ok, worked, again = xpcall(carry_out, debug.traceback, order, tab)
+  -- Only now: until the rows are the new ones, a change would be lost with the old ones.
   tab.is_saving = false
+  if not tab.closed then
+    results().show_info(tab)
+  end
   if not within then
     -- Whatever happens, the next statement can run.
     sessions.finish(order)
@@ -1391,6 +1659,8 @@ function M.decide(tab, what)
     return 'none'
   end
   results().bring(tab)
+  -- The answer is about the changes of this moment, and not about those that come later.
+  tab.decided = tab.turn
   return wait(function(done)
     ask({
       title = what,
@@ -1408,12 +1678,25 @@ function M.decide(tab, what)
   end)
 end
 
---- Throws the changes away, after the last question.
+--- Whether the changes are still those that the user has given up. Says so if not.
+function M.may_discard(tab)
+  if tab.closed or tab.unsaved == 0 or tab.decided == tab.turn then
+    return true
+  end
+  util.warn('the rows have other changes since the question, so nothing was thrown away. Try once more')
+  return false
+end
+
+--- Throws the changes away, after the last question. Returns whether that was possible.
 function M.discard(tab)
+  if not M.may_discard(tab) then
+    return false
+  end
   if not tab.closed and tab.unsaved > 0 then
     clear(tab)
     refresh(tab)
   end
+  return true
 end
 
 --- Both at once, where no other question can follow. Returns whether `what` may happen.
@@ -1422,7 +1705,7 @@ function M.settle(tab, what)
   if choice == 'save' then
     return M.save(tab)
   elseif choice == 'discard' then
-    M.discard(tab)
+    return M.discard(tab)
   end
   return choice ~= nil
 end
@@ -1430,6 +1713,7 @@ end
 --- What `:edit!` does in a result: takes back all changes, but keeps the rows. Has to be called with
 --- `async.go`.
 function M.take_all_back(tab)
+  local turn = tab.turn
   local is_sure = wait(function(done)
     ask({
       title = 'Take back all changes',
@@ -1439,6 +1723,10 @@ function M.take_all_back(tab)
     }, done)
   end)
   if is_sure and not tab.closed and tab.unsaved > 0 and may_begin(tab) then
+    if tab.turn ~= turn then
+      util.warn('the rows have other changes since the question, so nothing was taken back. Try once more')
+      return
+    end
     local before = tab.edits
     remember(tab)
     tab.edits = nothing()
