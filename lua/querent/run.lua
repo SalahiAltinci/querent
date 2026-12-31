@@ -100,7 +100,7 @@ end
 
 --- Marks the lines of a statement while it runs, and says at its end what became of it.
 local function mark(buffer, statement, text, group)
-  if not (buffer and vim.api.nvim_buf_is_valid(buffer)) then
+  if not (buffer and vim.api.nvim_buf_is_loaded(buffer)) then
     return
   end
   local range = statement.range

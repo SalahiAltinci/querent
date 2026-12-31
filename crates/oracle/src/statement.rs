@@ -87,6 +87,8 @@ pub async fn run(
     result
 }
 
+const TWICE: &str = "the server described the columns of one result twice";
+
 struct Running<'a> {
     server: &'a mut Server,
     limits: Limits,
@@ -207,6 +209,10 @@ impl Running<'_> {
             let message = self.next(answer).await?;
             match message {
                 Message::Columns(columns) => {
+                    // The rows before it would stand under columns that aren't theirs.
+                    if !answer.columns.is_empty() {
+                        return Err(self.server.wire.broken(TWICE));
+                    }
                     let shown = columns.iter().map(show).collect();
                     self.server.has_answered = true;
                     // If nobody listens any more, `next` notices it.

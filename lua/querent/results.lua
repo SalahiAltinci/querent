@@ -2716,8 +2716,9 @@ vim.paste = function(lines, phase)
   end
   if phase < 2 then
     pasted = {}
-    is_ignored = not is_cell and not is_held and util.swallows_paste()
+    is_ignored = false
   end
+  is_ignored = is_ignored or not is_cell and not is_held and util.swallows_paste()
   if is_ignored then
     return true
   end
