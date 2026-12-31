@@ -59,9 +59,56 @@ pub struct Shared {
     /// One index can take a lot of memory, so everybody uses the same. It goes away with the last
     /// one who does.
     indexes: Mutex<Vec<Weak<Index>>>,
-    /// When a connection's catalog was last loaded to be sure that something is missing, and
-    /// whether that worked.
-    confirmed: Mutex<HashMap<String, (Instant, bool)>>,
+    /// By connection. Whoever holds the inner lock loads the catalog to be sure that something is
+    /// missing, and the others wait for the answer.
+    confirmed: Mutex<HashMap<String, Arc<AsyncMutex<Option<Confirmed>>>>>,
+    /// What sessions have created that no other session can see, by connection and session.
+    unseen: Mutex<HashMap<(String, u64), HashSet<String>>>,
+}
+
+/// The last look at the database before something was called missing.
+#[derive(Clone, Copy)]
+struct Confirmed {
+    at: Instant,
+    worked: bool,
+}
+
+/// The tables that only one session can see, because its transaction is still open or because
+/// they are temporary. The catalog comes from another session and lacks them.
+#[derive(Default)]
+pub struct Unseen {
+    in_transaction: HashSet<String>,
+    temporary: HashSet<String>,
+}
+
+impl Unseen {
+    /// Notes a statement that has changed the schema.
+    pub fn ran(&mut self, sql: &str, kind: DatabaseKind) {
+        let Some(dialect) = Dialect::of(kind) else {
+            return;
+        };
+        let names = touched(sql, dialect);
+        let words = || sql.split_whitespace().take(20);
+        let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
+        if words().any(|word| is(word, "temporary") || is(word, "temp")) {
+            self.temporary.extend(names.iter().cloned());
+        } else if words().next().is_some_and(|word| is(word, "drop")) {
+            for name in &names {
+                self.temporary.remove(name);
+            }
+        }
+        self.in_transaction.extend(names);
+    }
+
+    /// From now on everybody sees what isn't temporary.
+    pub fn transaction_ended(&mut self) {
+        self.in_transaction.clear();
+    }
+
+    fn names(&self) -> HashSet<String> {
+        let names = self.in_transaction.union(&self.temporary);
+        names.cloned().collect()
+    }
 }
 
 /// The language server of one client.
@@ -87,19 +134,26 @@ struct State {
     documents: HashMap<String, Open>,
     /// The connection of each buffer, also of those that aren't open yet.
     attached: HashMap<String, String>,
+    /// The last connection of buffers that are closed. Editors close and open a buffer when its
+    /// file has changed on disk, and say nothing about the connection then.
+    closed: HashMap<String, String>,
     connections: HashMap<String, Known>,
+    /// The buffers for which the editor shows marks. They outlast the buffer until somebody has
+    /// taken them away.
+    marked: HashSet<String>,
+    /// Goes on over all buffers, so that a buffer that is opened again never gets the number of
+    /// an analysis from before.
+    generations: u64,
 }
 
 /// An open buffer.
 struct Open {
     document: Document,
     version: Option<i64>,
-    /// Counts the changes, so that an analysis knows when it is outdated.
+    /// Another number after each change, so that an analysis knows when it is outdated.
     generation: u64,
     /// By the numbers of the statements.
     checked: HashMap<u64, Arc<Checked>>,
-    /// The editor shows marks for this buffer.
-    marked: bool,
 }
 
 struct Checked {
@@ -113,8 +167,20 @@ struct Checked {
 struct Known {
     kind: Option<DatabaseKind>,
     index: Option<Arc<Index>>,
+    /// Counts what was heard of changes in the database.
+    changes: u64,
+    /// How many of them the index knows of.
+    seen: u64,
+    /// Held while the index is loaded. Of two loads side by side, the one with the older catalog
+    /// could end last.
+    loading: Arc<AsyncMutex<()>>,
+}
+
+impl Known {
     /// Something has changed since the index was made.
-    outdated: bool,
+    fn is_outdated(&self) -> bool {
+        self.changes != self.seen
+    }
 }
 
 pub type Answer = Result<Box<RawValue>, RpcError>;
@@ -318,19 +384,34 @@ impl Inner {
 
     fn open(self: &Arc<Self>, params: OpenParams) {
         let OpenedDocument { uri, version, text } = params.text_document;
-        {
+        let restored = {
             let mut state = self.state();
+            let last = state.closed.remove(&uri);
+            let restored = last.filter(|_| !state.attached.contains_key(&uri));
+            if let Some(connection) = &restored {
+                state.attached.insert(uri.clone(), connection.clone());
+                state.connections.entry(connection.clone()).or_default();
+            }
             let dialect = state.dialect(&uri);
             let open = Open {
                 document: Document::new(text, dialect),
                 version,
-                generation: 0,
+                generation: state.next_generation(),
                 checked: HashMap::new(),
-                marked: false,
             };
             state.documents.insert(uri.clone(), open);
+            restored
+        };
+        self.check_later(uri.clone());
+        if let Some(connection) = restored {
+            self.listen();
+            let inner = Arc::clone(self);
+            self.host.spawn(async move {
+                // Nobody has asked, so nobody waits for an error. The buffer has no connection
+                // then, as after an attempt to attach it.
+                let _ = inner.attached(AttachParams { uri, connection }).await;
+            });
         }
-        self.check_later(uri);
     }
 
     fn change(self: &Arc<Self>, params: ChangeParams) {
@@ -359,19 +440,24 @@ impl Inner {
     fn close(self: &Arc<Self>, params: CloseParams) {
         let uri = params.text_document.uri;
         let mut state = self.state();
-        let marked = state.documents.remove(&uri).is_some_and(|open| open.marked);
-        state.attached.remove(&uri);
+        state.documents.remove(&uri);
+        if let Some(connection) = state.attached.remove(&uri) {
+            state.closed.insert(uri.clone(), connection);
+        }
         state.forget_unused();
         drop(state);
-        if marked {
-            let inner = Arc::clone(self);
-            self.host.spawn(async move {
-                let _alone = inner.publishing.lock().await;
-                if !inner.state().documents.contains_key(&uri) {
-                    inner.publish(&uri, None, &[]).await;
-                }
-            });
-        }
+        let inner = Arc::clone(self);
+        self.host.spawn(async move {
+            let _alone = inner.publishing.lock().await;
+            let left = {
+                let mut state = inner.state();
+                // When it is open again, the next check takes care of them.
+                !state.documents.contains_key(&uri) && state.marked.remove(&uri)
+            };
+            if left {
+                inner.publish(&uri, None, &[]).await;
+            }
+        });
     }
 
     fn snapshot(&self, params: &PositionParams) -> Result<Snapshot, RpcError> {
@@ -418,6 +504,7 @@ impl Inner {
         let mut state = self.state();
         let AttachParams { uri, connection } = params.clone();
         state.attached.insert(uri.clone(), connection.clone());
+        state.closed.remove(&uri);
         state.connections.entry(connection).or_default();
         state.forget_unused();
         state.use_dialect(&uri);
@@ -474,34 +561,41 @@ impl Inner {
     /// they open the connection.
     async fn load(self: &Arc<Self>, connection: &str) -> Option<Arc<Index>> {
         let kind = self.learn_kind(connection).await.ok()?;
+        let loading = Arc::clone(&self.state().connections.get(connection)?.loading);
+        let _alone = loading.lock().await;
+        let (old, changes) = {
+            let state = self.state();
+            let known = state.connections.get(connection)?;
+            (known.index.clone(), known.changes)
+        };
         let catalog = self.host.catalog(connection, false).await.ok()?;
-        let known = self.state().connections.get(connection)?.index.clone();
-        if let Some(index) = known.filter(|index| Arc::ptr_eq(index.catalog(), &catalog)) {
-            let mut state = self.state();
-            let known = state.connections.get_mut(connection)?;
-            if std::mem::take(&mut known.outdated) {
-                let uris = state.uris(connection);
-                drop(state);
-                uris.into_iter().for_each(|uri| self.check_later(uri));
+        let index = match old.filter(|index| Arc::ptr_eq(index.catalog(), &catalog)) {
+            Some(index) => index,
+            None => {
+                let shared = Arc::clone(&self.shared);
+                // For a large database this takes a while.
+                let index = tokio::task::spawn_blocking(move || shared.index(catalog, kind));
+                index.await.ok()??
             }
-            return Some(index);
-        }
-        let shared = Arc::clone(&self.shared);
-        // For a large database this takes a while.
-        let index = tokio::task::spawn_blocking(move || shared.index(catalog, kind));
-        let index = index.await.ok()??;
+        };
         let mut state = self.state();
         let known = state.connections.get_mut(connection)?;
-        known.index = Some(Arc::clone(&index));
-        known.outdated = false;
-        let uris = state.uris(connection);
-        for uri in &uris {
-            if let Some(open) = state.documents.get_mut(uri) {
-                open.checked.clear();
-            }
+        // Meanwhile it can have been forgotten and attached again, or mean another database.
+        if !Arc::ptr_eq(&known.loading, &loading) || known.kind != Some(kind) {
+            return None;
         }
-        drop(state);
-        uris.into_iter().for_each(|uri| self.check_later(uri));
+        let old = known.index.replace(Arc::clone(&index));
+        let is_new = old.is_none_or(|old| !Arc::ptr_eq(&old, &index));
+        let was_outdated = known.is_outdated();
+        known.seen = changes;
+        if is_new || was_outdated {
+            let uris = state.uris(connection);
+            if is_new {
+                uris.iter().for_each(|uri| state.forget_checks(uri));
+            }
+            drop(state);
+            uris.into_iter().for_each(|uri| self.check_later(uri));
+        }
         Some(index)
     }
 
@@ -526,7 +620,7 @@ impl Inner {
                     known
                         .filter(|(name, _)| changed.as_ref().is_none_or(|changed| changed == *name))
                         .map(|(name, known)| {
-                            known.outdated = true;
+                            known.changes += 1;
                             name.clone()
                         })
                         .collect()
@@ -693,11 +787,12 @@ impl Inner {
     fn check_later(self: &Arc<Self>, uri: String) {
         let generation = {
             let mut state = self.state();
+            let generation = state.next_generation();
             let Some(open) = state.documents.get_mut(&uri) else {
                 return;
             };
-            open.generation += 1;
-            open.generation
+            open.generation = generation;
+            generation
         };
         let inner = Arc::clone(self);
         self.host.spawn(async move {
@@ -743,8 +838,9 @@ impl Inner {
         if outdated {
             // The last attempt must have failed.
             self.load(&connection).await;
-        } else if doubtful && self.shared.may_confirm(&connection) {
-            self.confirm(&connection).await;
+        } else if doubtful && self.confirm(&connection).await {
+            // Also when another client has asked the database, and this one has heard nothing.
+            self.check_later(uri.to_owned());
         }
     }
 
@@ -759,6 +855,7 @@ impl Inner {
             .cloned()
             .unwrap_or_default();
         let dialect = known.kind.and_then(Dialect::of);
+        let outdated = known.is_outdated();
         let open = state.current(uri, generation)?;
         let ids: HashSet<u64> = open
             .document
@@ -785,7 +882,7 @@ impl Inner {
             connection,
             dialect,
             index: known.index,
-            outdated: known.outdated,
+            outdated,
             statements,
         })
     }
@@ -797,15 +894,14 @@ impl Inner {
         let mut held_back = false;
         let (version, marks) = {
             let mut state = self.state();
+            let connection = state.attached.get(uri);
+            let unseen = connection.map(|name| self.shared.unseen(name));
+            let unseen = unseen.unwrap_or_default();
             let Some(open) = state.current(uri, generation) else {
                 return false;
             };
-            let touched: HashSet<&str> = open
-                .checked
-                .values()
-                .flat_map(|checked| &checked.touched)
-                .map(String::as_str)
-                .collect();
+            let touched = open.checked.values().flat_map(|checked| &checked.touched);
+            let touched: HashSet<&str> = touched.chain(&unseen).map(String::as_str).collect();
             let document = &open.document;
             let mut marks = Vec::new();
             for numbered in document.pieces() {
@@ -838,11 +934,15 @@ impl Inner {
                     }));
                 }
             }
-            if marks.is_empty() && !open.marked {
+            let version = open.version;
+            let marked = state.marked.remove(uri);
+            if marks.is_empty() && !marked {
                 return held_back;
             }
-            open.marked = !marks.is_empty();
-            (open.version, marks)
+            if !marks.is_empty() {
+                state.marked.insert(uri.to_owned());
+            }
+            (version, marks)
         };
         self.publish(uri, version, &marks).await;
         held_back
@@ -855,15 +955,26 @@ impl Inner {
             .await;
     }
 
-    /// Loads the catalog again before something is called missing.
-    async fn confirm(self: &Arc<Self>, connection: &str) {
-        let worked = self.host.catalog(connection, true).await.is_ok();
-        let now = Instant::now();
-        lock(&self.shared.confirmed).insert(connection.to_owned(), (now, worked));
+    /// Loads the catalog again before something is called missing, unless somebody has done it a
+    /// moment ago. Returns whether that worked.
+    async fn confirm(self: &Arc<Self>, connection: &str) -> bool {
+        let confirmed = self.shared.confirmed(connection);
+        // When the client goes away here, the next one takes its turn.
+        let mut last = confirmed.lock().await;
+        let worked = match last.filter(|last| last.at.elapsed() < FRESH) {
+            Some(last) => last.worked,
+            None => {
+                let at = Instant::now();
+                let worked = self.host.catalog(connection, true).await.is_ok();
+                *last = Some(Confirmed { at, worked });
+                worked
+            }
+        };
+        drop(last);
         if worked {
-            // Checks the buffers again, because the catalog is another one now.
             self.load(connection).await;
         }
+        worked
     }
 }
 
@@ -900,23 +1011,34 @@ impl Shared {
         Some(index)
     }
 
-    /// False when somebody has done it a moment ago or is doing it. Notes that the caller will.
-    fn may_confirm(&self, connection: &str) -> bool {
+    fn confirmed(&self, connection: &str) -> Arc<AsyncMutex<Option<Confirmed>>> {
         let mut confirmed = lock(&self.confirmed);
-        let recent = confirmed
-            .get(connection)
-            .is_some_and(|(at, _)| at.elapsed() < FRESH);
-        if !recent {
-            confirmed.insert(connection.to_owned(), (Instant::now(), false));
-        }
-        !recent
+        Arc::clone(confirmed.entry(connection.to_owned()).or_default())
     }
 
     fn is_confirmed(&self, connection: &str) -> bool {
-        let confirmed = lock(&self.confirmed);
-        confirmed
-            .get(connection)
-            .is_some_and(|(at, worked)| *worked && at.elapsed() < FRESH)
+        // Nobody knows yet while somebody is asking.
+        let confirmed = self.confirmed(connection);
+        let last = confirmed.try_lock().ok().and_then(|last| *last);
+        last.is_some_and(|last| last.worked && last.at.elapsed() < FRESH)
+    }
+
+    /// Notes what only this session can see. Returns whether that is news.
+    pub fn set_unseen(&self, connection: &str, session: u64, unseen: &Unseen) -> bool {
+        let names = unseen.names();
+        let mut all = lock(&self.unseen);
+        let key = (connection.to_owned(), session);
+        if names.is_empty() {
+            return all.remove(&key).is_some();
+        }
+        let old = all.insert(key, names.clone());
+        old.is_none_or(|old| old != names)
+    }
+
+    fn unseen(&self, connection: &str) -> HashSet<String> {
+        let all = lock(&self.unseen);
+        let here = all.iter().filter(|((name, _), _)| name == connection);
+        here.flat_map(|(_, names)| names).cloned().collect()
     }
 }
 
@@ -932,6 +1054,20 @@ impl State {
     fn current(&mut self, uri: &str, generation: u64) -> Option<&mut Open> {
         let open = self.documents.get_mut(uri)?;
         (open.generation == generation).then_some(open)
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generations += 1;
+        self.generations
+    }
+
+    /// Forgets what was found in a buffer, also what an analysis that still runs will find.
+    fn forget_checks(&mut self, uri: &str) {
+        let generation = self.next_generation();
+        if let Some(open) = self.documents.get_mut(uri) {
+            open.checked.clear();
+            open.generation = generation;
+        }
     }
 
     fn uris(&self, connection: &str) -> Vec<String> {
@@ -954,8 +1090,8 @@ impl State {
         let dialect = self.dialect(uri);
         if let Some(open) = self.documents.get_mut(uri) {
             open.document.set_dialect(dialect);
-            open.checked.clear();
         }
+        self.forget_checks(uri);
     }
 
     fn forget_unused(&mut self) {

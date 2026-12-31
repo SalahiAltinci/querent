@@ -3,7 +3,11 @@
 
 mod common;
 
-use std::{collections::VecDeque, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use common::{Recorder, TestEngine, open, run, usual_store};
 use querent_core::{Secret, StatementClass};
@@ -12,6 +16,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::AsyncWriteExt,
     net::unix::{OwnedReadHalf, OwnedWriteHalf},
+    sync::Semaphore,
     time::{sleep, timeout},
 };
 
@@ -98,6 +103,11 @@ impl Editor {
         let document = json!({"uri": URI, "languageId": "sql", "version": 1, "text": text});
         self.notify("textDocument/didOpen", json!({"textDocument": document}))
             .await;
+    }
+
+    async fn close(&mut self) {
+        let document = json!({"textDocument": {"uri": URI}});
+        self.notify("textDocument/didClose", document).await;
     }
 
     /// Replaces a range in one line.
@@ -255,9 +265,112 @@ async fn marks_appear_when_the_user_pauses_and_go_away_with_the_mistake() {
     // Closing the buffer takes its marks along.
     editor.change(4, 0, (7, 9), "nope").await;
     assert_eq!(messages(&editor.marks().await).len(), 1);
-    let document = json!({"textDocument": {"uri": URI}});
-    editor.notify("textDocument/didClose", document).await;
+    editor.close().await;
     assert_eq!(messages(&editor.marks().await).len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_buffer_that_is_opened_again_keeps_its_connection_but_not_its_marks() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("demo").await;
+    editor.open("select * form orders;").await;
+    assert_eq!(messages(&editor.marks().await).len(), 1);
+    // What an editor sends when the file has changed on disk.
+    editor.close().await;
+    editor.open("select o. from orders o;").await;
+    let labels = editor.labels(0, 9).await;
+    assert!(labels.contains(&"customer_id".to_owned()), "{labels:?}");
+    let marks = editor.marks().await;
+    assert_eq!(messages(&marks).len(), 0, "{marks}");
+    assert!(editor.is_quiet().await);
+    editor.close().await;
+    editor.open("select * form orders;").await;
+    assert_eq!(messages(&editor.marks().await).len(), 1);
+    // Another connection counts more than the one from before.
+    editor.close().await;
+    let answer = editor.attach("nobody").await;
+    assert_eq!(answer["error"]["code"], code::NOT_FOUND);
+    editor.open("select * form orders;").await;
+    assert_eq!(messages(&editor.marks().await).len(), 0);
+    assert!(editor.is_quiet().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_client_learns_that_a_table_is_missing() {
+    let engine = TestEngine::start();
+    let mut one = Editor::start(&engine).await;
+    let mut other = Editor::start(&engine).await;
+    one.attach("other").await;
+    other.attach("other").await;
+    one.open("select * from ordrs;").await;
+    other.open("select * from ordrs;").await;
+    assert_eq!(messages(&one.marks().await).len(), 1);
+    assert_eq!(messages(&other.marks().await).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_while_the_catalog_loads_blocks_nobody() {
+    let gate = Arc::new(Semaphore::new(1));
+    let recorder = Recorder {
+        catalogs: Some(Arc::clone(&gate)),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(usual_store(), recorder, Duration::from_secs(60));
+    let looks = || {
+        let events = engine.recorder.events().into_iter();
+        events.filter(|event| event == "catalog").count()
+    };
+    let mut leaving = Editor::start(&engine).await;
+    leaving.attach("other").await;
+    leaving.open("select * from ordrs;").await;
+    // The second look, which finds the gate closed.
+    let looked = async {
+        while looks() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), looked).await.unwrap();
+    drop(leaving);
+    sleep(Duration::from_millis(100)).await;
+    gate.add_permits(10);
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("other").await;
+    editor.open("select * from ordrs;").await;
+    assert_eq!(messages(&editor.marks().await).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_only_one_session_can_see_is_not_missing() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("demo").await;
+    editor.open("select * from parcels;").await;
+    assert_eq!(messages(&editor.marks().await).len(), 1);
+
+    // In an open transaction.
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "demo").await.unwrap();
+    run(&client, session, "begin").await.unwrap();
+    let create = "create table parcels (id int)";
+    run(&client, session, create).await.unwrap();
+    assert_eq!(messages(&editor.marks().await).len(), 0);
+    run(&client, session, "rollback").await.unwrap();
+    assert_eq!(messages(&editor.marks().await).len(), 1);
+
+    // For as long as the session lives.
+    let create = "create temporary table parcels (id int)";
+    run(&client, session, create).await.unwrap();
+    assert_eq!(messages(&editor.marks().await).len(), 0);
+    run(&client, session, "begin").await.unwrap();
+    run(&client, session, "commit").await.unwrap();
+    assert!(editor.is_quiet().await);
+    client
+        .request::<Close>(CloseParams { session })
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(messages(&editor.marks().await).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

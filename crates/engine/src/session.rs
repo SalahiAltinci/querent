@@ -29,7 +29,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::{
-    Engine, policy,
+    Engine,
+    catalogs::Change,
+    language::Unseen,
+    policy,
     results::{Collector, FIRST_ROWS, Results},
     room::{Room, Taken},
 };
@@ -181,6 +184,7 @@ impl Worker {
     async fn work(self, mut database: Box<dyn Database>, mut jobs: mpsc::UnboundedReceiver<Job>) {
         let _counted = Counted::new(&self.engine.sessions);
         let mut schema_changed = false;
+        let mut unseen = Unseen::default();
         let mut closing = None;
         let mut usable = true;
         while let Some(job) = jobs.recv().await {
@@ -217,13 +221,22 @@ impl Worker {
                     let error = failure(error, TransactionState::Idle, &[]);
                     ((Err(error), None), false)
                 });
-            schema_changed |= result.0.is_ok()
-                && querent_sql::classify(&params.sql, self.rules.kind) == StatementClass::Schema;
+            if result.0.is_ok()
+                && querent_sql::classify(&params.sql, self.rules.kind) == StatementClass::Schema
+            {
+                schema_changed = true;
+                unseen.ran(&params.sql, self.rules.kind);
+            }
             // Nobody else sees the change before the transaction ends.
-            if schema_changed && database.transaction() == TransactionState::Idle {
+            let idle = database.transaction() == TransactionState::Idle;
+            if idle {
+                unseen.transaction_ended();
+            }
+            if schema_changed && idle {
                 schema_changed = false;
                 self.engine.catalogs.mark_changed(&self.connection);
             }
+            self.tell_unseen(&unseen);
             // The client may be gone.
             let _ = answer.send(result);
             if !usable {
@@ -231,6 +244,7 @@ impl Worker {
                 break;
             }
         }
+        self.tell_unseen(&Unseen::default());
         // Whoever still waits in the queue learns that the session is gone.
         drop(jobs);
         if usable && timeout(CLOSE_TIMEOUT, database.close()).await.is_err() {
@@ -239,6 +253,15 @@ impl Worker {
         info!(session = self.session, "session closed");
         if let Some(answer) = closing {
             let _ = answer.send(());
+        }
+    }
+
+    /// Tells the language servers what no catalog can have, so that they don't call it missing.
+    fn tell_unseen(&self, unseen: &Unseen) {
+        let language = &self.engine.language;
+        if language.set_unseen(&self.connection, self.session, unseen) {
+            let change = Change::Catalog(self.connection.clone());
+            self.engine.catalogs.announce(change);
         }
     }
 
