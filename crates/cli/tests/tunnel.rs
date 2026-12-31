@@ -10,6 +10,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -578,8 +579,23 @@ fn an_agent_for_ssh_is_found_although_another_client_has_started_the_engine() {
     let config = "IdentityAgent SSH_AUTH_SOCK\nIdentitiesOnly no\n";
     fs::write(home.path("config/ssh/config"), config).unwrap();
 
-    let error = bad(&home.run(&["connection", "test", "shop"]));
-    assert!(error.contains("ssh-add"), "{error}");
+    let refused = || {
+        let error = bad(&home.run(&["connection", "test", "shop"]));
+        assert!(error.contains("ssh-add"), "{error}");
+    };
+    refused();
+    // An AI agent can't choose who signs in for the user.
+    let mut client = UnixStream::connect(home.path("state/engine.sock")).unwrap();
+    let hello = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\
+         {{\"initializationOptions\":{{\"client\":\"agent\",\"protocol\":1,\"sshAuthSock\":\"{}\"}}}}}}",
+        socket.display()
+    );
+    write!(client, "Content-Length: {}\r\n\r\n{hello}", hello.len()).unwrap();
+    let mut answer = [0; 1024];
+    let length = client.read(&mut answer).unwrap();
+    assert!(text(&answer[..length]).contains("Content-Length"));
+    refused();
     let mut with_agent = home.command(&["connection", "test", "shop"]);
     good(&with_agent.env("SSH_AUTH_SOCK", &socket).output().unwrap());
     kill(home.tunnels()[0]);

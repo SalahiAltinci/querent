@@ -65,6 +65,8 @@ pub struct Tunnels {
     files: Files,
     /// How long a tunnel stays that nobody uses.
     keep: Duration,
+    /// The same after a sign-in at a terminal.
+    keep_login: Duration,
     /// Sockets of the user's ssh-agents, as their programs have named them, the newest last.
     agents: Mutex<Vec<PathBuf>>,
     servers: Mutex<HashMap<SshTunnel, Arc<AsyncMutex<Server>>>>,
@@ -165,6 +167,7 @@ impl Tunnels {
             folder,
             files,
             keep: KEEP,
+            keep_login: KEEP_LOGIN,
             agents: Mutex::default(),
             servers: Mutex::default(),
             keepers: TaskTracker::new(),
@@ -178,6 +181,7 @@ impl Tunnels {
             folder: PathBuf::new(),
             files: Files::None,
             keep: KEEP,
+            keep_login: KEEP_LOGIN,
             agents: Mutex::default(),
             servers: Mutex::default(),
             keepers: TaskTracker::new(),
@@ -362,7 +366,7 @@ impl Tunnels {
             asked,
             known: HashMap::new(),
         };
-        let keep = if is_login { KEEP_LOGIN } else { self.keep };
+        let keep = if is_login { self.keep_login } else { self.keep };
         self.keepers.spawn(keeper.work(keep, self.end.clone()));
         tunnel
     }
@@ -675,7 +679,49 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use querent_core::{
+        DatabaseKind, Driver, Profile, ProfileStore, Purpose, Secret, Session, StoreError,
+        demo::{self, DemoDriver},
+    };
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::Engine;
+
+    async fn soon(what: &str, condition: impl Fn() -> bool) {
+        let wait = async {
+            while !condition() {
+                sleep(POLL).await;
+            }
+        };
+        let waited = timeout(Duration::from_secs(5), wait).await;
+        assert!(waited.is_ok(), "waited too long: {what}");
+    }
+
+    fn process_in(folder: &Path) -> i32 {
+        let text = std::fs::read_to_string(folder.join("pid")).unwrap();
+        text.parse().unwrap()
+    }
+
+    fn is_alive(process: i32) -> bool {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(process, 0) == 0 }
+    }
+
+    /// Signs in as the command line does. The key is enough, so nobody has to type anything.
+    async fn sign_in(login: &Login) {
+        let folder = login.folder().unwrap();
+        let signed_in = tokio::process::Command::new(&login.program)
+            .args(&login.arguments)
+            .envs(askpass(folder))
+            .env_remove("SSH_AUTH_SOCK")
+            .current_dir(folder)
+            .status();
+        assert!(signed_in.await.unwrap().success());
+    }
 
     #[tokio::test]
     #[ignore = "needs scripts/test-db.sh up"]
@@ -683,10 +729,13 @@ mod tests {
         let (home, server) = ssh::way_to_test_server().await;
         let state = home.path().join("s");
         let mut tunnels = Tunnels::new(&state, Files::Only(home.path().to_owned()));
+        assert_eq!((tunnels.keep, tunnels.keep_login), (KEEP, KEEP_LOGIN));
         tunnels.keep = Duration::from_millis(300);
         let reach = || tunnels.reach(&server, "localhost", 5432, Eager::Yes);
         let first = reach().await.unwrap();
         let folder = first.lease.0.folder.path().to_owned();
+        // Otherwise every program of the user could go on using it.
+        assert!(!first.lease.0.folder.control().exists());
         sleep(Duration::from_millis(600)).await;
         assert!(first.socket.exists(), "it is in use");
         let second = reach().await.unwrap();
@@ -697,15 +746,184 @@ mod tests {
         drop(second);
         sleep(Duration::from_millis(100)).await;
         assert!(folder.exists(), "it stays a while");
-        let ended = async {
-            while folder.exists() {
-                sleep(POLL).await;
-            }
-        };
-        timeout(Duration::from_secs(5), ended).await.unwrap();
+        soon("it ends", || !folder.exists()).await;
         // The next one is new.
         assert_ne!(reach().await.unwrap().lease.0.folder.path(), folder);
         tunnels.close().await;
         assert_eq!(std::fs::read_dir(state.join(FOLDER)).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs scripts/test-db.sh up"]
+    async fn a_tunnel_of_a_login_stays_longer_and_an_unfinished_one_ends() {
+        let (home, server) = ssh::way_to_test_server().await;
+        let files = Files::Only(home.path().to_owned());
+        let mut tunnels = Tunnels::new(&home.path().join("s"), files);
+        tunnels.keep = Duration::from_millis(100);
+        tunnels.keep_login = Duration::from_millis(1500);
+
+        let login = tunnels.begin_login(&server).await.unwrap().unwrap();
+        sign_in(&login).await;
+        let folder = login.folder().unwrap().to_owned();
+        let process = Mux::connect(&folder.join("c")).await.unwrap().process;
+        // The terminal was closed, or the command was killed.
+        drop(login);
+        soon("ssh ends", || !is_alive(process) && !folder.exists()).await;
+
+        let login = tunnels.begin_login(&server).await.unwrap().unwrap();
+        sign_in(&login).await;
+        let folder = login.folder().unwrap().to_owned();
+        tunnels.finish_login(login).await.unwrap();
+        assert!(!folder.join("c").exists());
+        drop(tunnels.reach(&server, "localhost", 5432, Eager::No).await);
+        sleep(Duration::from_millis(700)).await;
+        assert!(folder.exists(), "it stays longer than others");
+        soon("it ends", || !folder.exists()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs scripts/test-db.sh up"]
+    async fn the_next_engine_ends_what_a_killed_one_has_left() {
+        let (home, server) = ssh::way_to_test_server().await;
+        let state = home.path().join("s");
+        let files = Files::Only(home.path().to_owned());
+        drop(Tunnels::new(&state, files.clone()));
+        let folder = state.join(FOLDER);
+        let call = ssh::prepare(&folder, &files, &server, Asking::No)
+            .await
+            .unwrap();
+        let mut running = call.start(None).await.unwrap();
+        soon("ssh connects", || call.folder.control().exists()).await;
+        running.lose_watcher().await;
+        assert!(!running.has_ended());
+        let _next = Tunnels::new(&state, files);
+        assert!(!call.folder.path().exists());
+        let ended = async {
+            while !running.has_ended() {
+                sleep(POLL).await;
+            }
+        };
+        timeout(Duration::from_secs(5), ended).await.unwrap();
+    }
+
+    /// Some servers block an address after a few attempts.
+    #[tokio::test]
+    async fn one_failed_attempt_answers_everybody_who_waits_for_it() {
+        let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        std::fs::write(home.path().join("config"), "").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = SshTunnel {
+            host: "127.0.0.1".to_owned(),
+            port: Some(listener.local_addr().unwrap().port()),
+            user: None,
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let accept = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                sleep(Duration::from_millis(300)).await;
+                drop(stream);
+            }
+        });
+        let files = Files::Only(home.path().to_owned());
+        let tunnels = Tunnels::new(&home.path().join("s"), files);
+        let reach = || tunnels.reach(&server, "localhost", 5432, Eager::Yes);
+        let (one, two, three) = tokio::join!(reach(), reach(), reach());
+        assert!(one.is_err() && two.is_err() && three.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        accept.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_answers_those_who_do_not_ask_for_a_new_attempt() {
+        let failed = |is_refusal| Server {
+            tunnel: None,
+            failed: Some(Failed {
+                at: Instant::now(),
+                is_refusal,
+                is_offline: false,
+                error: Error::new(ErrorKind::Tunnel, "x"),
+            }),
+        };
+        let (refused, other) = (failed(true), failed(false));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let asks = |server: &Server, eager| server.known_failure(Instant::now(), eager).is_none();
+        assert!(!asks(&refused, Eager::No));
+        assert!(asks(&refused, Eager::Yes));
+        assert!(asks(&other, Eager::No));
+        tokio::time::advance(KEEP_REFUSAL).await;
+        assert!(asks(&refused, Eager::No));
+    }
+
+    struct NoStore;
+
+    impl ProfileStore for NoStore {
+        fn names(&self) -> Result<Vec<String>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        fn load(&self, name: &str) -> Result<Profile, StoreError> {
+            Err(StoreError::NotFound(name.to_owned()))
+        }
+
+        fn is_locked(&self) -> bool {
+            false
+        }
+
+        fn unlock(&self, _: &Secret) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    /// Its second connection finds that the tunnel has just died.
+    struct Unlucky(AtomicUsize);
+
+    #[async_trait]
+    impl Driver for Unlucky {
+        fn kind(&self) -> DatabaseKind {
+            DatabaseKind::Demo
+        }
+
+        fn knows_tunnels(&self) -> bool {
+            true
+        }
+
+        async fn connect(
+            &self,
+            profile: &Profile,
+            purpose: Purpose,
+        ) -> Result<Box<dyn Session>, Error> {
+            if self.0.fetch_add(1, Ordering::SeqCst) != 1 {
+                return DemoDriver.connect(profile, purpose).await;
+            }
+            let folder = profile.tunnel_socket.as_ref().unwrap().parent().unwrap();
+            let process = process_in(folder);
+            ssh::end_group(process, libc::SIGKILL);
+            soon("ssh ends", || !is_alive(process)).await;
+            Err(Error::new(ErrorKind::Unreachable, "nobody answers"))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs scripts/test-db.sh up"]
+    async fn a_session_gets_a_new_tunnel_when_the_old_one_breaks_under_it() {
+        let (home, server) = ssh::way_to_test_server().await;
+        let driver = Arc::new(Unlucky(AtomicUsize::new(0)));
+        let mut engine = Engine::new(Arc::new(NoStore), vec![driver.clone()], |_| None);
+        let files = Files::Only(home.path().to_owned());
+        engine.tunnels = Tunnels::new(&home.path().join("s"), files);
+        let profile = Profile {
+            host: Some("localhost".to_owned()),
+            port: Some(5432),
+            ssh: Some(server),
+            ..demo::profile()
+        };
+        for _ in 0..2 {
+            let session = engine.connect(&profile, Purpose::User, Eager::No).await;
+            session.unwrap().close().await;
+        }
+        assert_eq!(driver.0.load(Ordering::SeqCst), 3);
+        engine.tunnels.close().await;
     }
 }

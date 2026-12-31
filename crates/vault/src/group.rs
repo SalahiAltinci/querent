@@ -159,4 +159,14 @@ mod tests {
         let (group, user) = unsafe { (libc::getegid(), libc::geteuid()) };
         assert!(!is_private(group, user));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_group_of_root_is_not_private_to_anybody_else() {
+        // SAFETY: has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        assert_ne!(user, 0, "don't run the tests as root");
+        assert!(!is_private(0, user));
+        assert!(!is_private(3_999_999_999, user));
+    }
 }

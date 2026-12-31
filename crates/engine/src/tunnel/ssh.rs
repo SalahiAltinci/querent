@@ -322,9 +322,18 @@ pub async fn prepare(
     ssh: &SshTunnel,
     asking: Asking,
 ) -> Result<Call, Error> {
+    prepare_for(find_ssh()?, parent, files, ssh, asking).await
+}
+
+async fn prepare_for(
+    program: PathBuf,
+    parent: &Path,
+    files: &Files,
+    ssh: &SshTunnel,
+    asking: Asking,
+) -> Result<Call, Error> {
     ssh.check()
         .map_err(|error| Error::new(ErrorKind::Profile, error))?;
-    let program = find_ssh()?;
     let mut rules = Vec::new();
     for rule in NEWER_RULES {
         if knows(&program, rule).await {
@@ -520,6 +529,14 @@ impl Running {
     pub fn has_ended(&mut self) -> bool {
         let child = self.child.as_mut();
         child.is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    }
+
+    /// As when both the engine and the watcher are killed.
+    #[cfg(test)]
+    pub async fn lose_watcher(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.dismiss().await;
+        }
     }
 
     async fn wait(&mut self) {
@@ -924,7 +941,7 @@ mod tests {
         while !call.folder.control().exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        running.watcher.take().unwrap().dismiss().await;
+        running.lose_watcher().await;
         fs::remove_file(call.folder.path().join(PROCESS)).unwrap();
         clean_up(&parent).unwrap();
         timeout(Duration::from_secs(5), running.wait())
@@ -1026,6 +1043,21 @@ mod tests {
         let printed = format!("debug\n{complaint}\r\n");
         assert_eq!(permission_problem(&printed), Some(complaint));
         assert_eq!(permission_problem("Bad configuration option: x"), None);
+    }
+
+    /// Only the configuration of the user is checked by `ssh`, and no test may read that. So this
+    /// has a program in its place that complains as `ssh` does, when nobody gives it another one.
+    #[tokio::test]
+    async fn the_configuration_of_the_user_is_not_used_when_others_can_change_it() {
+        let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let program = home.path().join("ssh");
+        let script = "#!/bin/sh\n[ \"$1\" = -F ] || echo 'Bad owner or permissions on /x' >&2\n";
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let jump = server("jump");
+        let call = prepare_for(program, home.path(), &Files::OfUser, &jump, Asking::No).await;
+        let error = call.err().unwrap();
+        assert!(error.message.contains("others can change it"), "{error}");
     }
 
     #[test]
