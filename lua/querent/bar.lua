@@ -1,0 +1,301 @@
+--- The bar at the top of a window: the connection, the tabs, and what is going on. Neovim calls
+--- the functions here for each redraw, so they only put together what is known.
+local util = require('querent.util')
+
+local M = {}
+
+--- A `%` has a meaning in this kind of text.
+local function escape(text)
+  return (text:gsub('%%', '%%%%'))
+end
+
+local function paint(group, text)
+  return ('%%#%s#%s'):format(group, escape(text))
+end
+
+--- Makes a part that can be clicked. `name` is a function of this module.
+local function clickable(name, number, text)
+  return ('%%%d@v:lua.require\'querent.bar\'.%s@%s%%X'):format(number, name, text)
+end
+
+--- Puts tabs into `room` columns. The current one is always there, then its neighbors, as many
+--- as fit. Behind an arrow is the number of those that don't.
+---
+--- Each tab has `parts`, pairs of a text and a highlight group, `short` parts for when not all tabs
+--- fit, and the `number` for `click` and `close`, the names of functions of this module.
+local function tabs(list, current, room, click, close)
+  if #list == 0 then
+    return ''
+  end
+  local widths, all = {}, 0
+  local function measure()
+    all = 0
+    for index, tab in ipairs(list) do
+      local width = 2
+      for _, part in ipairs(tab.parts) do
+        width = width + util.width(part[1])
+      end
+      widths[index] = width + (index == current and 2 or 0)
+      all = all + widths[index]
+    end
+  end
+  measure()
+  if all > room then
+    -- Whatever can be left out makes room for more tabs.
+    for _, tab in ipairs(list) do
+      tab.parts = tab.short or tab.parts
+    end
+    measure()
+  end
+  -- Room for the arrows with their numbers.
+  local function arrows(first, last)
+    return (first > 1 and #tostring(first - 1) + 3 or 0)
+      + (last < #list and #tostring(#list - last) + 3 or 0)
+  end
+  local first, last, used = current, current, widths[current]
+  while true do
+    local grown = false
+    if last < #list and used + widths[last + 1] + arrows(first, last + 1) <= room then
+      last = last + 1
+      used = used + widths[last]
+      grown = true
+    end
+    if first > 1 and used + widths[first - 1] + arrows(first - 1, last) <= room then
+      first = first - 1
+      used = used + widths[first]
+      grown = true
+    end
+    if not grown then
+      break
+    end
+  end
+  local texts = {}
+  if first > 1 then
+    local arrow = paint('QuerentTab', (' ‹%d '):format(first - 1))
+    table.insert(texts, clickable(click, list[first - 1].number, arrow))
+  end
+  for index = first, last do
+    local tab = list[index]
+    local is_current = index == current
+    local base = is_current and 'QuerentTabCurrent' or 'QuerentTab'
+    local text = paint(base, ' ')
+    local left = room - arrows(first, last) - 4
+    for _, part in ipairs(tab.parts) do
+      -- Only a current tab that is alone can be too wide.
+      local short = util.shorten(part[1], math.max(1, left))
+      left = left - util.width(short)
+      if left >= 0 and short ~= '' then
+        text = text .. paint((part[2] or base) .. (part[2] and is_current and 'Current' or ''), short)
+      end
+    end
+    text = clickable(click, tab.number, text .. paint(base, ' '))
+    if is_current then
+      text = text .. clickable(close, tab.number, paint(base, '× '))
+    end
+    table.insert(texts, text)
+  end
+  if last < #list then
+    local arrow = paint('QuerentTab', (' %d› '):format(#list - last))
+    table.insert(texts, clickable(click, list[last + 1].number, arrow))
+  end
+  return table.concat(texts)
+end
+
+local function hint(place, name, text)
+  local config = require('querent.config')
+  local key = config.options.hints and require('querent.keys').first(place, name)
+  return key and ('%s %s '):format(key, text) or ''
+end
+
+--- What a session is doing, as pairs of a text and a group.
+local function activity(session)
+  local parts = {}
+  local running = session.running
+  if running then
+    local seconds = (vim.uv.hrtime() - running.started) / 1000000000
+    local time = seconds >= 1 and (' %d s'):format(seconds) or ''
+    local cancel = hint('sql', 'cancel', 'cancels'):gsub('%s+$', '')
+    local how = running.cancelled and 'cancelling' .. time
+      or 'running' .. time .. (seconds >= 1 and cancel ~= '' and ', ' .. cancel or '')
+    table.insert(parts, { (' %s '):format(how), 'QuerentBusy' })
+  end
+  if session.transaction == 'open' then
+    table.insert(parts, { ' transaction open ', 'QuerentTransaction' })
+  elseif session.transaction == 'failed' then
+    table.insert(parts, { ' transaction failed, roll back ', 'QuerentTransaction' })
+  end
+  return parts
+end
+
+--- For a window with SQL.
+function M.sql()
+  local buffers = require('querent.buffers')
+  local connections = require('querent.connections')
+  local window = vim.api.nvim_get_current_win()
+  local buffer = vim.api.nvim_win_get_buf(window)
+  local state = buffers.state[buffer]
+  if not state then
+    return ''
+  end
+  local width = vim.api.nvim_win_get_width(window)
+  local name = state.session.connection
+  local production = connections.is_production(name)
+  local connection = connections.get(name)
+  local parts = {}
+  if production then
+    table.insert(parts, { (' PRODUCTION %s '):format(name), 'QuerentProduction' })
+  else
+    table.insert(parts, { (' %s '):format(name), 'QuerentConnection' })
+  end
+  if state.problem then
+    table.insert(parts, { (' %s '):format(state.problem), 'QuerentTransaction' })
+  elseif connection and connection.rules and connection.rules.access == 'read-only' then
+    table.insert(parts, { ' read-only ', 'QuerentBar' })
+  end
+  vim.list_extend(parts, activity(state.session))
+  local left, used = '', 0
+  for index, part in ipairs(parts) do
+    -- The connection has to be whole. The rest leaves room for the current tab.
+    local text = index == 1 and part[1] or util.shorten(part[1], math.max(1, width - used - 16))
+    left = left .. paint(part[2], text)
+    used = used + util.width(text)
+  end
+  local list, current = {}, 1
+  for index, other in ipairs(buffers.order) do
+    if other == buffer then
+      current = index
+    end
+    local its = buffers.state[other].session.connection
+    local its_production = connections.is_production(its)
+    local number = { index .. ' ', 'QuerentTabDim' }
+    local title = buffers.title(other)
+    local changed = vim.bo[other].modified and '+' or ''
+    local connected = {
+      (its_production and ' !' or ' ') .. its,
+      its_production and 'QuerentTabProduction' or 'QuerentTabDim',
+    }
+    local short = { number, { title:gsub('%.sql$', '') .. changed } }
+    if other ~= buffer then
+      -- That of the current one is at the left already.
+      table.insert(short, connected)
+    end
+    table.insert(list, {
+      number = other,
+      parts = { number, { title .. changed }, connected },
+      short = short,
+    })
+  end
+  local keys = hint('sql', 'help', 'keys')
+  if width - used - util.width(keys) < 32 then
+    keys = ''
+  end
+  local base = production and 'QuerentBarProduction' or 'QuerentBar'
+  local room = width - used - util.width(keys) - 1
+  return left
+    .. paint(base, ' ')
+    .. tabs(list, current, room, 'click_sql', 'close_sql')
+    .. paint(base, '')
+    .. '%='
+    .. paint(production and base or 'QuerentBarDim', keys)
+end
+
+--- For the window with results.
+function M.results()
+  local results = require('querent.results')
+  local window = vim.api.nvim_get_current_win()
+  local tab = results.tab_of(vim.api.nvim_win_get_buf(window))
+  if not tab then
+    return ''
+  end
+  local width = vim.api.nvim_win_get_width(window)
+  local list, current = {}, 1
+  for index, other in ipairs(tab.session.tabs) do
+    if other == tab then
+      current = index
+    end
+    table.insert(list, {
+      number = other.number,
+      parts = {
+        { index .. ' ', 'QuerentTabDim' },
+        { (other.kept and '• ' or '') .. other.title, other.kind == 'error' and 'QuerentTabError' or nil },
+      },
+    })
+  end
+  local right = results.position(window, tab)
+  if util.width(right) > width - 40 then
+    right = ''
+  end
+  return tabs(list, current, width - util.width(right) - 1, 'click_result', 'close_result')
+    .. paint('QuerentBar', '')
+    .. '%='
+    .. paint('QuerentBarDim', right)
+end
+
+--- For the list of connections.
+function M.sidebar()
+  return paint('QuerentTitle', ' Connections')
+    .. paint('QuerentBar', '')
+    .. '%='
+    .. paint('QuerentBarDim', hint('sidebar', 'help', 'keys'))
+end
+
+function M.click_sql(buffer, _, button)
+  if button == 'm' then
+    M.close_sql(buffer)
+  else
+    require('querent.buffers').show(buffer, vim.fn.getmousepos().winid)
+  end
+end
+
+function M.close_sql(buffer)
+  require('querent.buffers').close(buffer)
+end
+
+function M.click_result(number, _, button)
+  if button == 'm' then
+    M.close_result(number)
+  else
+    require('querent.results').show_number(number)
+  end
+end
+
+function M.close_result(number)
+  require('querent.results').close_number(number)
+end
+
+--- Draws all bars again.
+function M.redraw()
+  if not pcall(vim.api.nvim__redraw, { winbar = true }) then
+    vim.cmd.redrawstatus({ bang = true })
+  end
+end
+
+local timer
+
+--- Counts the seconds while something runs.
+function M.tick()
+  local running = false
+  for _, session in ipairs(require('querent.session').all) do
+    running = running or session.running ~= nil
+  end
+  if running and not timer then
+    timer = assert(vim.uv.new_timer())
+    timer:start(1000, 500, vim.schedule_wrap(function()
+      if timer then
+        M.redraw()
+      end
+    end))
+  elseif not running and timer then
+    timer:close()
+    timer = nil
+  end
+end
+
+for _, event in ipairs({ 'connections', 'sessions' }) do
+  require('querent.events').on(event, function()
+    M.tick()
+    M.redraw()
+  end)
+end
+
+return M

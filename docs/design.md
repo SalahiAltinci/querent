@@ -29,7 +29,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
-| `nvim` | | The Neovim plugin. |
+| `lua`, `plugin`, `doc` | | The Neovim plugin, see below. Its tests are in `tests/plugin`. |
 
 `core` depends on no other crate here. Drivers, `vault` and `sql` depend only on `core`. `mcp` depends on `core` and `protocol`, never on `engine`.
 
@@ -251,7 +251,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 
 **What an agent can do**
 
-- Agents can only read. Approving writes comes with the Neovim plugin.
+- Agents can only read. Approving writes comes with task 6b.
 - On a production database they may only run what `querent-sql` classifies as `Read`. Everything else gets `-32003`, and `confirmed` changes nothing. Their transactions are rolled back anyway, but a rollback doesn't undo everything, see "PostgreSQL".
 - They may send only the requests that these tools need. Everything else is refused, and notifications of the language server are ignored.
 - Right before every statement and with every `querent/rows` the engine reads the profile again. If it has changed in any way, the session of the agent ends. So the user can take away a permission at once.
@@ -320,7 +320,44 @@ So the recognition is a help against accidents, not a wall. What protects even w
 - Nothing from a database goes into Querent's own words, and nothing is returned as structured content, which agents would see without the tags.
 - `list_connections` recommends a login of its own for agents, once per server.
 
+## Neovim plugin
+
+The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because that is where every plugin manager looks. Installing is one line, and nothing has to be set up. It has no dependencies and supports Neovim from 0.12, but is only tested with 0.13.
+
+**The program.** The option `program`, then `querent` on the `PATH`, then `target/release/querent` in the folder of the plugin, which `:Querent build` makes. If there is none, the message says so.
+
+**Windows**
+
+- The list of connections is at the left, results are below the SQL, one window each per tab page. Everything else is a floating window that goes away. Querent never touches `tabline`, `statusline` of the user's windows, or any split that it hasn't made.
+- `:Querent` is the only command, with subcommands. Keys exist only in Querent's own windows, where they win, and in SQL buffers with a connection, where a mapping of the user wins, also a global one. A buffer without a connection has neither keys nor a bar.
+- Colors come from the color scheme. The exception is the red of a production database: many schemes have a pale color for errors, and nobody should overlook this one.
+- Passphrases, passwords and everything about connection files go through `querent` in a small terminal window, never through functions of Neovim.
+
+**SQL buffers**
+
+- The bar of the window (`winbar`) shows the connection first and always whole, then what the session is doing, then all SQL buffers with a connection as tabs, in the order in which they got one. When they don't fit, the current one stays and its neighbors come next.
+- Each buffer has a session of its own, so `begin`, temporary tables and `set` last. First rows from the list of connections use another session, because the one of the buffer can have a transaction open.
+- `stdpath('state')/querent/files.json` remembers the connection of each file by its path. The file itself never changes.
+- A console is an ordinary file, `stdpath('data')/querent/consoles/<connection>.sql`, that saves itself. Only the user can read it, because a statement can hold a password. It stays when the connection is deleted.
+- A lost session is opened again without a word only for a statement that certainly reads, outside of a transaction. The result says so.
+
+**Production.** `run.lua` asks before statements that may write, and the engine refuses them without `confirmed`. Enter, Esc and closing the window mean no, and keys that were typed before the question was on the screen for 300 ms don't count. No Lua function takes the agreement as a parameter: `session.lua` hands its only function that can send `confirmed` to `run.lua` once, when that is loaded. So a remote expression can't agree by calling something. It can still press keys, as anybody can who controls the Neovim of the user, see "Where this ends".
+
+**Leaving** Neovim, closing a tab and changing the connection ask what becomes of an open transaction. Nothing can stop Neovim from leaving but a buffer with changes, so `leave.lua` makes one for a moment in `ExitPre`. `:qa!` leaves at once. `:bdelete` can't be stopped either, so the session outlives the buffer until the file is opened again.
+
+**Results**
+
+- Each run is a tab with a buffer of its own. A session holds the last 10 and up to 9 that the user keeps, one less than the engine does. A run without rows gives its tab to the next. A closed tab is released in the engine.
+- A buffer has a line for each row from the start, so scrolling and jumping work as everywhere, but only the lines around the visible ones have text. Results of up to 5,000 rows are read completely in the background, so that `/` finds everything; in larger ones it finds only what has been on the screen. Rows come in chunks of 200, and at most 100 chunks stay.
+- The names of the columns are the second line of the buffer. When it scrolls away, a small window shows it in the same place.
+- Values are cut at 300 characters in the table and at 40 columns on the screen. The engine has them in full for `querent/cell` and `querent/export`.
+
+**Completion** is Neovim's own, with one difference: it also asks after a space. When there is no list because the engine is still reading the catalog, it asks again. Next to nvim-cmp, blink.cmp, mini.completion or coq_nvim it stays off.
+
+**Modules.** `client.lua` is the only one that talks to the engine, `buffers.lua` knows which buffer has which connection, `run.lua` runs, `results.lua` shows. What waits for an answer is written as a coroutine, see `async.lua`, and nothing blocks. Modules tell each other about changes with `events.lua`.
+
 ## Testing
 
 - The demo driver is a small in-memory database with fixed tables. It can stream many rows, take its time, fail, and report notices, so the engine, protocol, plugin and agent tools can be tested without Docker. An engine that runs with `QUERENT_DEMO=1` has the connection `demo`. With `QUERENT_DEMO=test` it also has `test-postgres`, and later one for each of the other test databases.
+- The tests of the plugin run in Neovim itself. Each starts another one in a terminal, presses keys and reads the screen, with the program that trusts its callers and a clipboard of its own.
 - Real databases run in Docker, bound to 127.0.0.1: PostgreSQL 54329, MySQL 33069, Redis 63799, Oracle 15219. The user, password and database are all `querent`. PostgreSQL also accepts TLS, with a certificate for `localhost` only; `select pg_read_file('/tls/ca.pem')` returns the certificate to trust.

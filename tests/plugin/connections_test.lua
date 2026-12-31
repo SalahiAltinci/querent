@@ -1,0 +1,207 @@
+--- The list of connections, switching, and what a file remembers.
+local world = require('world')
+local equal = world.equal
+
+return {
+  {
+    'the list shows what each connection is and what is wrong with it',
+    function()
+      local broken = world.folder .. '/c/connections/broken.age'
+      local file = assert(io.open(broken, 'w'))
+      file:write('no age file')
+      file:close()
+      vim.uv.fs_chmod(broken, tonumber('600', 8))
+      local editor = world.editor({ width = 130 })
+      editor:command('Querent')
+      editor:sees('live  PRODUCTION')
+      editor:sees('reports PostgreSQL read-only')
+      editor:sees('broken can\'t be read')
+      editor:sees('not an age file')
+      vim.fn.delete(broken)
+    end,
+  },
+  {
+    'a connection opens into tables columns and keys',
+    function()
+      local editor = world.editor({ height = 45, width = 130 })
+      editor:command('Querent')
+      editor:sees('shop PostgreSQL')
+      editor:lua([[vim.fn.search('shop Post')]])
+      editor:keys('<CR>')
+      editor:sees('tables 2')
+      editor:sees('views 1')
+      editor:lua([[vim.fn.search('orders')]])
+      editor:keys('<CR>')
+      editor:sees('customer_id integer')
+      editor:lua([[vim.fn.search('keys 2')]])
+      editor:keys('<CR>')
+      editor:sees('foreign key')
+      editor:keys('d')
+      editor:sees('REFERENCES')
+      editor:keys('q')
+      editor:keys('r')
+      editor:sees('public.orders')
+      editor:sees('120 rows')
+    end,
+  },
+  {
+    'an object is found by a part of its name',
+    function()
+      local editor = world.editor({ width = 130, height = 40 })
+      editor:command('Querent find shop')
+      editor:sees('Find in shop')
+      editor:keys('twi')
+      editor:sees_no('customers  table')
+      editor:keys('<CR>')
+      editor:sees('twice(n integer)')
+      editor:until_true([[return vim.api.nvim_get_current_line():find('twice') ~= nil]])
+    end,
+  },
+  {
+    'files have different connections and remember them after a restart',
+    function()
+      local one = world.file('one.sql', 'select current_database();\n')
+      local two = world.file('two.sql', 'select 2;\n')
+      local editor = world.editor({ file = one })
+      editor:command('Querent connect shop')
+      editor:sees('one.sql shop')
+      editor:command('edit ' .. two)
+      -- Without a connection there is no bar, and running asks for one.
+      editor:sees_no('one.sql shop')
+      editor:command('Querent run')
+      editor:sees('Connection for two.sql')
+      editor:keys('live')
+      editor:sees_no('reports')
+      editor:keys('<CR>')
+      editor:sees('PRODUCTION live')
+      editor:sees('1 row')
+      editor:command('qa')
+      assert(editor:has_ended())
+      equal(io.open(one):read('*a'), 'select current_database();\n')
+      local again = world.editor({ file = two })
+      again:sees('PRODUCTION live')
+      again:command('edit ' .. one)
+      again:sees(' shop ')
+      again:keys('<CR>')
+      again:sees(world.database)
+    end,
+  },
+  {
+    'the picker marks the current connection and switches to another',
+    function()
+      local editor = world.editor({ file = world.file('switch.sql', 'select 1;\n') })
+      editor:command('Querent connect shop')
+      editor:sees('switch.sql shop')
+      editor:keys('gs')
+      editor:sees('● shop')
+      editor:keys('repo')
+      editor:sees_no('● shop')
+      editor:keys('<CR>')
+      editor:sees(' reports  read-only ')
+    end,
+  },
+  {
+    'a console keeps its text without being saved',
+    function()
+      local editor = world.editor()
+      editor:command('Querent console shop')
+      editor:sees('console shop')
+      editor:keys('iselect 42 as answer<Esc>')
+      editor:sees('select 42')
+      editor:command('qa')
+      assert(editor:has_ended())
+      local again = world.editor()
+      again:command('Querent console shop')
+      again:sees('select 42 as answer')
+      again:sees('console shop')
+      again:keys('<CR>')
+      again:sees('1 row')
+      equal(
+        again:lua([[return vim.fn.getfperm(vim.api.nvim_buf_get_name(0))]]),
+        'rw-------'
+      )
+    end,
+  },
+  {
+    'renaming a connection renames its console and what files remember',
+    function()
+      world.add_connection('before')
+      local file = world.file('renamed.sql', 'select 1;\n')
+      local editor = world.editor({ file = file })
+      editor:command('Querent connect before')
+      editor:sees('renamed.sql before')
+      editor:command('Querent console before')
+      editor:sees('console before')
+      editor:keys('iselect 7 as seven<Esc>')
+      editor:sees('select 7')
+      editor:command('Querent rename before after')
+      editor:sees('console after')
+      editor:keys('H')
+      editor:sees('renamed.sql after')
+      editor:command('qa')
+      assert(editor:has_ended())
+      local again = world.editor({ file = file })
+      again:sees('renamed.sql after')
+      again:command('Querent console after')
+      again:sees('select 7 as seven')
+      world.querent('connection', 'remove', 'after', '--yes')
+    end,
+  },
+  {
+    'a new user adds a connection and opens a key with a passphrase',
+    function()
+      local folder = world.folder .. '/new'
+      vim.fn.mkdir(folder .. '/s', 'p', tonumber('700', 8))
+      vim.fn.mkdir(folder .. '/c', 'p', tonumber('700', 8))
+      vim.system({ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', 'some words', '-C', 'test', '-f', folder .. '/key' }):wait()
+      local env = {
+        QUERENT_STATE_DIR = folder .. '/s',
+        QUERENT_CONFIG_DIR = folder .. '/c',
+        QUERENT_SSH_KEY = folder .. '/key',
+        QUERENT_DEMO = '',
+      }
+      local editor = world.editor({ env = env })
+      editor:command('Querent')
+      editor:sees('No connections yet')
+      editor:keys('<CR>')
+      editor:sees('Name of the new connection')
+      editor:keys('first<CR>')
+      for _, step in ipairs({
+        { 'Database (', 'postgres' },
+        { 'Host', '127.0.0.1' },
+        { 'Port', '54329' },
+        { 'Name of the database', world.database },
+        { 'User', 'querent' },
+        { 'Password', 'querent' },
+        { 'TLS', '' },
+        { 'Your own access', '' },
+        { 'AI agents see', '' },
+        { 'Another user', '' },
+        { 'Production', '' },
+      }) do
+        editor:sees(step[1])
+        editor:keys(step[2] .. '<CR>')
+      end
+      editor:sees('Added `first`')
+      editor:sees('Enter closes this')
+      editor:keys('<CR>')
+      editor:sees('first locked')
+      editor:keys('<CR>')
+      editor:sees('Passphrase')
+      editor:keys('some words<CR>')
+      editor:sees('tables 2')
+      equal(editor:screen():find('some words', 1, true), nil)
+      vim.system({ world.program, 'stop' }, { env = env }):wait()
+    end,
+  },
+  {
+    'without the program it says how to get it',
+    function()
+      local editor = world.editor({ width = 130, before = [[vim.env.PATH = '/usr/bin:/bin']], setup = { program = '/nowhere/querent' } })
+      editor:command('Querent')
+      editor:sees('which is not a')
+      editor:command('checkhealth querent')
+      editor:sees('/nowhere/querent')
+    end,
+  },
+}

@@ -1,0 +1,347 @@
+*querent.txt*  Databases in Neovim: connections, SQL and results
+
+                                                      *querent* *:Querent*
+==============================================================================
+CONTENTS                                                  *querent-contents*
+
+    1. Install ............................... |querent-install|
+    2. First steps ........................... |querent-first-steps|
+    3. Connections ........................... |querent-connections|
+    4. Files and consoles .................... |querent-files|
+    5. Running statements .................... |querent-run|
+    6. Results ............................... |querent-results|
+    7. Transactions .......................... |querent-transactions|
+    8. Production databases .................. |querent-production|
+    9. Completion ............................ |querent-completion|
+   10. The SSH key ........................... |querent-key|
+   11. Commands .............................. |querent-commands|
+   12. Keys .................................. |querent-keys|
+   13. Options ............................... |querent-options|
+   14. Colors ................................ |querent-colors|
+   15. When something doesn't work ........... |querent-problems|
+
+==============================================================================
+1. INSTALL                                                 *querent-install*
+
+Querent needs Neovim 0.12 or later and the program `querent`. With Neovim's
+own plugin manager, in your `init.lua`: >lua
+
+    vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
+<
+Then build the program once, which needs Rust from https://rustup.rs: >vim
+
+    :Querent build
+<
+The program stays in the folder of the plugin. Another one that is on your
+PATH comes first, and the option `program` names one directly.
+
+There is nothing to set up. `:checkhealth querent` says what is missing.
+
+==============================================================================
+2. FIRST STEPS                                         *querent-first-steps*
+
+`:Querent` shows all connections at the left. Press `a` to add one: a small
+terminal window asks for the host, the user and the password. Then `Enter` on
+the connection shows its tables, and `c` opens a file in which to write SQL
+for it. In that file, `Enter` runs the statement under the cursor, and the
+rows appear below.
+
+`g?` shows the keys of the window you are in.
+
+==============================================================================
+3. CONNECTIONS                                         *querent-connections*
+
+The window at the left lists all connections with the kind of database, and
+whether it is `PRODUCTION` or read-only. A connection whose file is broken says
+what is wrong. Below each connection are its schemas, with tables, views,
+functions, types and sequences, and below a table its columns, keys, indexes,
+checks and triggers. All of this is read when you open it.
+
+If the login may not see something, a line at the top of the connection says
+what is missing.
+
+`r` on a table shows its first rows. This uses a session of its own, never the
+one of your file. `d` shows the SQL that creates something. `/` finds a table,
+view or function by a part of its name.
+
+Adding, changing, renaming, testing and deleting run `querent connection ...`
+in a small terminal window. The password goes there and never through Neovim.
+
+==============================================================================
+4. FILES AND CONSOLES                                        *querent-files*
+
+Every file with SQL can have a connection. The bar at the top of its window
+shows which one. `gs` or `:Querent connect` opens the list of all connections,
+in which the current one has a `●`. A file without a connection asks for one
+when you run something.
+
+Querent remembers the connection of each file, in
+`stdpath('state')/querent/files.json`. It writes nothing into the file itself.
+
+                                                           *querent-console*
+A console is a file for a connection in which you write whatever you like. It
+saves itself, and is still there after a restart. The files are in
+`stdpath('data')/querent/consoles`. Renaming a connection renames its console,
+and deleting a connection keeps it.
+
+                                                              *querent-tabs*
+All open files with a connection are tabs in the bar at the top of the window:
+the number, the name, and the connection. A production database has a `!`. When
+there is no room for all of them, `‹3` and `4›` say how many are at each side,
+and the tab of this window is always there.
+
+    L, H        go to the next tab and the previous one
+    3gb         goes to the third
+    gb          shows all of them in a list
+    gX          closes this one
+
+A click goes to a tab, a click on `×` or with the middle button closes it.
+Neovim's own tab pages, |tabpage|, stay as they are.
+
+==============================================================================
+5. RUNNING STATEMENTS                                          *querent-run*
+
+`Enter` runs the statement under the cursor. In a selection it runs the
+statements that are selected, and `g Enter` runs the whole file. Several
+statements run one after the other and stop at the first error.
+
+The end of the statement says how many rows there are and how long it took.
+While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
+can go on writing.
+
+An error appears at its place in the SQL, and below in full. `Enter` there
+goes to the place.
+
+Each file has a session of its own in the database, so `begin`, temporary
+tables and `set` last from one statement to the next.
+
+==============================================================================
+6. RESULTS                                                 *querent-results*
+
+Every run adds a tab to the window below the SQL. Its name comes from the
+statement. Querent holds the last 10 for each file, and those that you keep
+with `p`, up to 9, which have a `•`. A run without rows, such as an `update` or
+an error, gives its tab to the next one.
+
+The names of the columns stay at the top while you scroll. Numbers are at the
+right of their column. A null is `<null>` in another color, so it differs from
+an empty text and from the word null. A line break is `↵`. `Enter` shows a
+value in full, and formats JSON.
+
+A statement gets at most 5,000 rows, see `max_rows` in |querent-options|, and
+the first line says when there are more. `M` runs the statement again and gets
+as many as the engine has room for: a million, or 64 MB.
+
+    yc          copies the value under the cursor
+    yy          copies the row as CSV
+    Y           asks what to copy: all rows or this one, as CSV, JSON or
+                insert statements. In a selection it copies these rows
+
+What you copy goes to where `p` finds it and to the clipboard, or to the
+register that you name before, as in `"ayy`.
+
+Searching with `/` finds everything in results of up to 5,000 rows. In larger
+ones it finds only rows that have been on the screen.
+
+==============================================================================
+7. TRANSACTIONS                                       *querent-transactions*
+
+After `begin`, the bar shows `transaction open` until you commit or roll back,
+by a statement or with `:Querent commit` and `:Querent rollback`. After an
+error PostgreSQL accepts nothing more until you roll back, and the bar says
+`transaction failed`.
+
+Leaving Neovim, closing the tab, and choosing another connection ask first
+what should become of an open transaction. `:qa!` doesn't ask, and the
+database then undoes the changes. `:bdelete` can't be stopped: it keeps the
+transaction, and opening the file again brings it back.
+
+==============================================================================
+8. PRODUCTION DATABASES                                 *querent-production*
+
+A connection can be marked as production when you add or change it. The bar of
+its files is red then and says `PRODUCTION`. Each statement that may change
+something asks first, with the name of the connection and the whole statement.
+`y` runs it, `Enter` and `Esc` don't. For a whole file there is one question,
+which lists all such statements.
+
+==============================================================================
+9. COMPLETION                                           *querent-completion*
+
+While you type, a list offers tables, columns, conditions for joins, and more.
+`Tab` and `Shift-Tab` go through it, `Enter` takes the chosen one. Neovim's
+|ins-completion-menu| explains the other keys. `K` shows how the table or
+column under the cursor is built. Names that don't exist have a mark.
+
+If you have a plugin for completion that asks language servers, such as
+nvim-cmp, blink.cmp, mini.completion or coq_nvim, it does this instead and
+Querent's own list stays away.
+
+==============================================================================
+10. THE SSH KEY                                                *querent-key*
+
+The files with the connections are encrypted for your SSH key. If it has a
+passphrase, a small terminal window asks for it when it is needed, and what
+you wanted to do goes on afterwards. The engine keeps the key open until it
+ends, for all Neovims, shells and agents.
+
+==============================================================================
+11. COMMANDS                                              *querent-commands*
+
+`:Querent` alone shows or hides the connections. `Tab` completes what may
+follow.
+
+  Connections ~
+    :Querent add [name]              add one
+    :Querent edit [name]             change one
+    :Querent rename [name] [new]     give it another name
+    :Querent test [name]             test it
+    :Querent remove [name]           delete it
+    :Querent unlock                  open the SSH key
+    :Querent find [name]             find a table, view or function
+    :Querent refresh                 ask the database again for its tables
+    :Querent sidebar                 the same as `:Querent`
+
+  Files ~
+    :Querent connect [name]          use this connection for this file
+    :Querent disconnect              use none any more
+    :Querent console [name]          open the console of a connection
+    :Querent next                    go to the next tab
+    :Querent previous                go to the previous one
+    :Querent tabs                    pick one from a list
+    :Querent close                   close this one
+
+  Running ~
+    :Querent run                     run the statement under the cursor
+    :{range}Querent run              run the statements in these lines
+    :Querent file                    run the whole file
+    :Querent cancel                  cancel what runs
+    :Querent commit                  keep the changes of the transaction
+    :Querent rollback                undo them
+
+  Results ~
+    :Querent results                 show the window again
+    :Querent copy [what]             `cell`, `row`, `csv`, `json` or `insert`
+    :Querent more                    get more rows
+    :Querent messages                show what the database has said
+    :Querent keep                    keep this tab
+
+  Other ~
+    :Querent keys                    show the keys of this window
+    :Querent build                   build the program
+
+`next`, `previous`, `tabs` and `close` mean the results when the cursor is
+there.
+
+==============================================================================
+12. KEYS                                                      *querent-keys*
+
+Keys exist only in Querent's own windows and in files with a connection. In
+your files a mapping of yours always wins, also a global one;
+`:checkhealth querent` lists those. The names at the left are for the option
+`keys`.
+
+  In a file with a connection: `keys.sql` ~
+    run              `<CR>`      run the statement, or the selection
+    run_file         `g<CR>`     run the whole file
+    cancel           `<C-c>`     cancel what runs
+    connection       `gs`        use another connection
+    next             `L`         next tab
+    previous         `H`         previous tab
+    tabs             `gb`        list of tabs; `3gb` goes to the third
+    close            `gX`        close this tab
+    help             `g?`        show the keys
+
+  In the results: `keys.results` ~
+    open             `<CR>`      show the whole value, or go to the error
+    next_cell        `<Tab>`     next column
+    previous_cell    `<S-Tab>`   previous column
+    copy_cell        `yc`        copy the value
+    copy_row         `yy`        copy the row as CSV
+    copy             `Y`         copy rows, also those of a selection
+    more             `M`         get more rows
+    messages         `m`         show what the database has said
+    next             `L`         next tab
+    previous         `H`         previous tab
+    tabs             `gb`        list of tabs; `3gb` goes to the third
+    keep             `p`         keep this tab, or don't any more
+    close            `x` `gX`    close this tab
+    cancel           `<C-c>`     cancel what runs
+    hide             `q`         hide the window
+    help             `g?`        show the keys
+
+  In the list of connections: `keys.sidebar` ~
+    open             `<CR>`      open or close, also with a double click
+    console          `c`         write SQL for this connection
+    use              `u`         use it for the file next to the list
+    rows             `r`         first rows of a table
+    definition       `d`         the SQL that creates something
+    search           `/`         find by name
+    refresh          `R`         ask the database again
+    add              `a`         add a connection
+    edit             `e`         change it
+    rename           `n`         give it another name
+    test             `t`         test it
+    remove           `D`         delete it
+    hide             `q`         hide the window
+    help             `g?`        show the keys
+
+==============================================================================
+13. OPTIONS                                                *querent-options*
+
+Everything works without this. To change something: >lua
+
+    require('querent').setup({
+      -- The program, if it is neither on the PATH nor in the plugin's folder.
+      program = nil,
+      -- How many rows a statement gets at most.
+      max_rows = 5000,
+      -- Show the most important keys in Querent's windows.
+      hints = true,
+      -- Offer completion while typing.
+      completion = true,
+      -- Other keys. A list gives several, `false` none.
+      keys = {
+        sql = { run = '<leader>r', next = false },
+        results = { close = 'x' },
+        sidebar = {},
+      },
+    })
+<
+==============================================================================
+14. COLORS                                                  *querent-colors*
+
+The colors come from your color scheme, except for the red of a production
+database. To change one, set the group after the color scheme.
+
+    QuerentProduction         the name of a production database
+    QuerentConnection         the name of another one
+    QuerentTransaction        an open or failed transaction
+    QuerentBusy               a statement that runs
+    QuerentTab                a tab, and QuerentTabCurrent the current one
+    QuerentHeader             names of columns
+    QuerentNull               a null
+    QuerentRunning            the statement that runs, in the SQL
+    QuerentOutcome            what became of it
+    QuerentError              an error
+
+==============================================================================
+15. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
+
+`:checkhealth querent` looks for the program and the engine, and says what to
+do. Some things it can tell:
+
+  The engine takes this Neovim for an AI agent ~
+    That happens to a Neovim that an agent has started, directly or in a
+    terminal of its own. It then sees what agents may see and can't change
+    anything. Start Neovim in your own terminal.
+
+  The program is older than the plugin ~
+    `:Querent build` builds it again. Then run `querent stop` in a terminal, so
+    that the next command starts the new one.
+
+  A key does something else ~
+    `g?` shows which keys Querent has in this window. Those that a mapping of
+    yours has taken are missing there.
+
+ vim:tw=78:ts=8:noet:ft=help:norl:
