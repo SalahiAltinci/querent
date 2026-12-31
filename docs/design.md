@@ -519,6 +519,7 @@ How values are written:
 | booleans | `true`, `false`; MySQL and SQLite have 1 and 0 | the same | `true`, `false` |
 | JSON | as a text | as a text | as it is, in JSONL with blanks for its line breaks; SQLite as a text |
 
+- `--format insert` writes statements with 500 rows each, or one in Oracle, where several need version 23. The values don't lean on settings: dates in Oracle carry their form, and a file of MySQL with a `timestamp` begins with `set time_zone = '+00:00'`. Computed columns are left out. The rows of a statement need `--table`. Lines for Oracle stay short, because SQL*Plus cuts longer ones; it also needs `set define off` when a text has an `&`, and a `blob` over 2,000 bytes doesn't fit into a statement.
 - Bytes are what the database shows, except in Oracle, which gets a `0x` in front. Then every form can be told from a number.
 - `timestamp` of MySQL has `+00:00` behind it. Without a zone, the file would mean another moment on another server, and one hour of each year would mean two.
 - MySQL shows six digits of a `float`. An export of a table reads `x + 0e0` instead and writes the shortest number that is the same. For a statement a note says which columns are rounded.

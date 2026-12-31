@@ -2,6 +2,7 @@
 
 use querent_core::{Cell, Column, DatabaseKind, Row, ValueKind};
 use querent_engine::export::{csv_value, json_names, json_value, quoted};
+use querent_sql::fit::Field;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
@@ -13,6 +14,20 @@ pub enum Format {
     Json,
     /// An object on each line
     Jsonl,
+    /// Statements that insert the rows
+    Insert,
+}
+
+/// Rows of one statement. More would only be slower to read for people.
+const INSERTED_AT_ONCE: u64 = 500;
+
+/// What the statements need for `Format::Insert`.
+pub struct Inserts {
+    /// Up to `values`.
+    pub start: String,
+    pub fields: Vec<Field>,
+    /// Oracle takes several rows only since version 23.
+    pub one_by_one: bool,
 }
 
 impl Format {
@@ -24,6 +39,7 @@ impl Format {
             "tsv" => Self::Tsv,
             "json" => Self::Json,
             "jsonl" | "ndjson" => Self::Jsonl,
+            "sql" => Self::Insert,
             _ => return None,
         })
     }
@@ -63,6 +79,7 @@ pub struct Writer {
     options: Options,
     columns: Vec<Shown>,
     names: Vec<String>,
+    inserts: Option<Inserts>,
     /// Goes to the file, and is empty again after that.
     pub text: String,
     pub rows: u64,
@@ -79,11 +96,13 @@ impl Writer {
         database: DatabaseKind,
         columns: &[Column],
         singles: &[usize],
+        inserts: Option<Inserts>,
     ) -> Self {
         let json_names = json_names(columns);
         let shown = columns.iter().zip(json_names).enumerate();
         let mut writer = Self {
             options,
+            inserts,
             names: columns.iter().map(|column| column.name.clone()).collect(),
             columns: shown
                 .map(|(at, (column, json_name))| Shown {
@@ -142,11 +161,18 @@ impl Writer {
                 }
                 self.text.push('\n');
             }
+            Format::Insert => {
+                let fields = self.inserts.iter().flat_map(|inserts| &inserts.fields);
+                if fields.into_iter().any(Field::needs_utc) {
+                    self.text.push_str("set time_zone = '+00:00';\n");
+                }
+            }
             Format::Csv | Format::Tsv | Format::Jsonl => {}
         }
     }
 
-    pub fn write(&mut self, rows: &[Row]) {
+    /// The error is for people: a value that this format has no place for.
+    pub fn write(&mut self, rows: &[Row]) -> Result<(), String> {
         for row in rows {
             match self.options.format {
                 Format::Csv | Format::Tsv => self.line(row),
@@ -166,12 +192,55 @@ impl Writer {
                     }
                     self.text.push('\n');
                 }
+                Format::Insert => self.insert(row)?,
             }
             self.rows += 1;
         }
+        Ok(())
+    }
+
+    fn insert(&mut self, row: &Row) -> Result<(), String> {
+        let Some(inserts) = &self.inserts else {
+            return Ok(());
+        };
+        let (at_once, values) = if inserts.one_by_one {
+            (1, " values ")
+        } else {
+            (INSERTED_AT_ONCE, " values\n")
+        };
+        let is_first = self.rows.is_multiple_of(at_once);
+        if self.rows > 0 {
+            self.text.push_str(if is_first { ";\n" } else { ",\n" });
+        }
+        if is_first {
+            self.text.push_str(&inserts.start);
+            self.text.push_str(values);
+        }
+        self.text.push('(');
+        for (index, (cell, column)) in row.iter().zip(&self.columns).enumerate() {
+            if index > 0 {
+                self.text.push_str(", ");
+                // SQL*Plus takes no longer lines than 2,499 characters.
+                let line = self.text.rfind('\n').map_or(0, |at| at + 1);
+                if inserts.one_by_one && self.text.len() - line > 1000 {
+                    self.text.push('\n');
+                }
+            }
+            let value = cell.as_str();
+            let changed = value.and_then(|value| change(value, column.change));
+            let literal = inserts.fields[index].literal(changed.as_deref().or(value));
+            self.text.push_str(&literal.map_err(|problem| {
+                format!("row {}, `{}`: {problem}", self.rows + 1, self.names[index])
+            })?);
+        }
+        self.text.push(')');
+        Ok(())
     }
 
     pub fn end(&mut self) {
+        if self.options.format == Format::Insert && self.rows > 0 {
+            self.text.push_str(";\n");
+        }
         if self.options.format == Format::Json {
             self.text
                 .push_str(if self.rows == 0 { "]\n" } else { "\n]\n" });
@@ -279,6 +348,8 @@ fn tab_value(text: &mut String, value: &str) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
+
     use super::*;
 
     fn column(name: &str, kind: ValueKind) -> Column {
@@ -300,8 +371,8 @@ mod tests {
         columns: &[Column],
         rows: &[Row],
     ) -> String {
-        let mut writer = Writer::new(options, database, columns, &[]);
-        writer.write(rows);
+        let mut writer = Writer::new(options, database, columns, &[], None);
+        writer.write(rows).unwrap();
         writer.end();
         writer.text
     }
@@ -401,8 +472,8 @@ mod tests {
                 no_formulas,
                 ..options(Format::Csv)
             };
-            let mut writer = Writer::new(options, DatabaseKind::Mysql, &columns, &[]);
-            writer.write(&rows);
+            let mut writer = Writer::new(options, DatabaseKind::Mysql, &columns, &[], None);
+            writer.write(&rows).unwrap();
             assert_eq!(writer.text, expected);
             assert_eq!(writer.formulas, 2);
         }

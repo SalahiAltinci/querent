@@ -96,7 +96,7 @@ impl Rows {
         match format {
             Format::Csv | Format::Tsv => rows.read_header()?,
             // Any object can have a name that the ones before don't have.
-            Format::Json | Format::Jsonl => {
+            Format::Json | Format::Jsonl | Format::Insert => {
                 while let Some((_, pairs)) = rows.object()? {
                     for (name, _) in pairs {
                         if !rows.places.contains_key(&name) {
@@ -272,7 +272,7 @@ impl Rows {
                 }
                 .into())
             }
-            Format::Json | Format::Jsonl => {
+            Format::Json | Format::Jsonl | Format::Insert => {
                 let Some((line, pairs)) = self.object()? else {
                     return Ok(None);
                 };
@@ -631,6 +631,9 @@ fn tabs(text: &str, is_over: bool) -> Found {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
 
+    use proptest::prelude::*;
+    use querent_core::{Cell, Column, Row, ValueKind};
+
     use super::*;
 
     fn form() -> Form {
@@ -853,5 +856,69 @@ mod tests {
         let text = "a,b,c\nNULL,\"NULL\",\n0000-00-00,x,\"\"\n";
         let found = read_with(text.as_bytes(), Format::Csv, None, form).unwrap();
         assert_eq!(found[1..], rows(&[(2, "∅|NULL|"), (3, "∅|x|")])[..]);
+    }
+
+    proptest! {
+        /// What the export writes comes back as it was, whatever is in it.
+        #[test]
+        fn any_text_survives_every_format(
+            rows in prop::collection::vec(prop::collection::vec(prop::option::of(
+                "[a\"',;\\\\\\t\r\n=ü\u{1f600} N{}\\[\\]]{0,8}"), 2), 1..6),
+        ) {
+            let columns = ["a", "b\"\n"].map(|name| Column {
+                name: name.to_owned(),
+                type_name: "text".to_owned(),
+                kind: ValueKind::Text,
+                source: None,
+            });
+            let cells: Vec<Row> = rows
+                .iter()
+                .map(|row| row.iter().map(|value| match value {
+                    None => Cell::Null,
+                    Some(text) => Cell::Text(text.clone()),
+                }).collect())
+                .collect();
+            for format in [Format::Csv, Format::Tsv, Format::Json, Format::Jsonl] {
+                let text = crate::export::written(format, &columns, &cells);
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path().join("x");
+                std::fs::write(&path, text).unwrap();
+                let form = Form { separator: Some(','), ..form() };
+                let mut read = Rows::open(&path, format, None, form).unwrap();
+                for row in &rows {
+                    let found = read.next().unwrap().unwrap().values;
+                    let found: Vec<Option<String>> = found.into_iter().map(|value| match value {
+                        Value::Null => None,
+                        Value::Text(text) | Value::Json(text) => Some(text),
+                    }).collect();
+                    prop_assert_eq!(&found, row);
+                }
+                prop_assert!(read.next().unwrap().is_none());
+            }
+        }
+
+        /// Files can come from anywhere. PROPTEST_CASES makes it many of them, in the virtual machine.
+        #[test]
+        fn no_file_crashes_the_reader(
+            bytes in prop::collection::vec(prop_oneof![
+                any::<u8>(), prop::sample::select(b"\"\\,;\t\r\n[]{}:null0 sep=".to_vec())], 0..200),
+        ) {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("x");
+            std::fs::write(&path, &bytes).unwrap();
+            for format in [Format::Csv, Format::Tsv, Format::Json, Format::Jsonl] {
+                for encoding in [None, Some(encoding_rs::WINDOWS_1252), Some(encoding_rs::UTF_16LE)] {
+                    let Ok(mut rows) = Rows::open(&path, format, encoding, form()) else {
+                        continue;
+                    };
+                    for _ in 0..=bytes.len() {
+                        match rows.next() {
+                            Ok(Some(row)) => prop_assert_eq!(row.values.len(), rows.names.len()),
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
     }
 }

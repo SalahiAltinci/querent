@@ -140,6 +140,22 @@ fn postgresql_gets_only_what_it_keeps_as_it_is() {
             ("money", "$1,234.50", Some("$1,234.50")),
             ("money", "1,50", None),
             ("integer[]", "{1,2}", Some("{1,2}")),
+            ("date[]", "{2024-01-31,NULL}", Some("{2024-01-31,NULL}")),
+            ("date[]", "{01/02/03}", None),
+            ("time with time zone", "12:30:05+02", Some("12:30:05+02")),
+            ("time with time zone", "12:30:05", None),
+            (
+                "tstzrange",
+                "[\"2024-01-01 00:00:00+00\",)",
+                Some("[\"2024-01-01 00:00:00+00\",)"),
+            ),
+            ("tstzrange", "[\"2024-01-01 00:00:00\",)", None),
+            ("tsrange", "empty", Some("empty")),
+            (
+                "timestamp(3) with time zone[]",
+                "{\"2024-01-01 00:00:00\"}",
+                None,
+            ),
         ],
     );
 }
@@ -408,5 +424,44 @@ fn a_new_column_gets_the_narrowest_type_that_changes_nothing() {
         assert_eq!(guess(values, Dialect::Mysql), mysql, "{values:?}");
         assert_eq!(guess(values, Dialect::Oracle), oracle, "{values:?}");
         assert_eq!(guess(values, Dialect::Sqlite), sqlite, "{values:?}");
+    }
+}
+
+proptest::proptest! {
+    /// Whatever comes out for a number or a date is one that means the same.
+    #[test]
+    fn no_value_crashes_or_becomes_another(value in "[-+0-9.,eE:/TZ '\\\\xXB]{0,24}|.{0,12}") {
+        let readings = [
+            Reading::default(),
+            Reading { decimal_comma: true, dates: Some(DayOrder::DayFirst), zone: Some(-3600), round: true },
+        ];
+        let types = [
+            (Dialect::Postgres, &["integer", "numeric", "numeric(5,2)", "real", "double precision",
+                "date", "timestamp with time zone", "time without time zone", "bytea", "money"][..]),
+            (Dialect::Mysql, &["bigint unsigned", "decimal(5,2)", "float", "timestamp(3)", "time",
+                "bit(9)", "enum('a','b')", "year"]),
+            (Dialect::Sqlite, &["integer", "numeric(5,2)", "string", "datetime", "blob", ""]),
+            (Dialect::Oracle, &["NUMBER", "NUMBER(5,-2)", "FLOAT(20)", "DATE", "RAW(3)",
+                "TIMESTAMP(3) WITH TIME ZONE", "BINARY_FLOAT"]),
+        ];
+        for (dialect, types) in types {
+            for type_name in types {
+                let field = field(dialect, type_name);
+                for reading in &readings {
+                    let Ok(fitted) = field.fit(Given::Text(&value), reading) else {
+                        continue;
+                    };
+                    let _ = field.literal(fitted.text.as_deref());
+                    // What fits is a value that fits again and stays the same.
+                    if let Some(text) = &fitted.text
+                        && dialect != Dialect::Mysql
+                    {
+                        let again = field.fit(Given::Text(text), &Reading { decimal_comma: false, ..*reading });
+                        let again = again.unwrap().text;
+                        proptest::prop_assert_eq!(again.as_deref(), Some(&**text), "{} {}", type_name, value);
+                    }
+                }
+            }
+        }
     }
 }

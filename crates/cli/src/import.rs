@@ -149,6 +149,13 @@ pub fn run(args: Args) -> Result<(), Failure> {
     let format = format.ok_or(
         "the name of the file doesn't say what it is. Add --format csv, tsv, json or jsonl",
     )?;
+    if format == Format::Insert {
+        return Err(
+            "an import doesn't read SQL. Run it with the program of the database, or \
+                    `querent run` for a single statement"
+                .into(),
+        );
+    }
     let is_text = matches!(format, Format::Csv | Format::Tsv);
     for (is_given, option, fits, formats) in [
         (
@@ -368,6 +375,7 @@ fn plan_known(
         notes: notes
             .into_iter()
             .chain(note_numbers(&targets, dialect))
+            .chain(note_parents(relation, &targets, dialect))
             .collect(),
         targets,
         left_out,
@@ -426,6 +434,18 @@ fn check_missing(relation: &Relation, targets: &[Target]) -> Result<Vec<String>,
         ));
     }
     Ok(notes)
+}
+
+/// SQLite has foreign keys, and looks after them only when it is told to.
+fn note_parents(relation: &Relation, targets: &[Target], dialect: Dialect) -> Option<String> {
+    let mut columns = relation.foreign_keys.iter().flat_map(|key| &key.columns);
+    let column = columns.find(|name| targets.iter().any(|target| target.column.name == **name));
+    let column = column.filter(|_| dialect == Dialect::Sqlite)?;
+    Some(format!(
+        "SQLite doesn't look whether the rows exist that `{}` points to, unless the connection has \
+         `foreign-keys = \"true\"`.",
+        printable(column)
+    ))
 }
 
 /// Two of these databases go on counting where they were.
@@ -599,7 +619,8 @@ fn fit_row(
             }
             Err(misfit) => {
                 problem(target, misfit);
-                None
+                // Only to be looked at. With a problem, nothing goes to the database.
+                value.given().map(|given| format!("✗ {}", given.text()))
             }
         });
     }
@@ -680,7 +701,8 @@ fn show(args: &Args, format: Format, rows: &Rows, plan: &Plan, look: &Look) {
         },
         Format::Tsv => "TSV".to_owned(),
         Format::Json => "JSON".to_owned(),
-        Format::Jsonl => "JSONL".to_owned(),
+        // `run` has refused the last one.
+        Format::Jsonl | Format::Insert => "JSONL".to_owned(),
     };
     note_wrapped(&format!(
         "{} on `{}`, from {} ({kind}, {}, {})\n",

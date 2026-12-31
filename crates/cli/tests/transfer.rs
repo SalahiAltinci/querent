@@ -320,6 +320,33 @@ fn every_type_of_postgresql_survives_the_way_into_a_file_and_back() {
 }
 
 #[test]
+fn a_file_with_statements_makes_the_same_rows_again() {
+    let home = home();
+    let columns = "(id integer primary key, n numeric(10,2), t text, b blob, x, r real)";
+    sql(&home, SQLITE, &format!("create table one {columns}"));
+    sql(&home, SQLITE, &format!("create table two {columns}"));
+    sql(
+        &home,
+        SQLITE,
+        "insert into one values (1, 1.5, 'it''s\n\\', x'0aff', 'x', 0.1), \
+         (2, null, '', x'', 5, 1e300), (3, -5, '5', null, x'00', 9e999)",
+    );
+    let said = good(&home.run(&["export", SQLITE, "one", "--table", "two", "-o", "o.sql"]));
+    assert!(said.contains("3 rows"), "{said}");
+    let file = fs::read_to_string(home.path("o.sql")).unwrap();
+    good(&home.run_with(&["run", SQLITE, "-"], &file));
+    let kinds = "select id, n, typeof(n), t, hex(b), x, typeof(x), r from";
+    assert_eq!(
+        sql(&home, SQLITE, &format!("{kinds} one")),
+        sql(&home, SQLITE, &format!("{kinds} two"))
+    );
+    let said = bad(&home.run(&["export", SQLITE, "select 1", "--format", "insert"]));
+    assert!(said.contains("Add --table"), "{said}");
+    let said = bad(&home.run(&["import", SQLITE, "two", "o.sql"]));
+    assert!(said.contains("doesn't read SQL"), "{said}");
+}
+
+#[test]
 #[ignore = "needs scripts/test-db.sh up"]
 fn every_type_of_mysql_survives_the_way_into_a_file_and_back() {
     let home = home();

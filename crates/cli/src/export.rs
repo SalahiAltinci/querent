@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use querent_core::{Column, DatabaseKind, Row, catalog::Relation};
+use querent_core::{
+    Column, DatabaseKind, Row,
+    catalog::{Catalog, Identity, Relation, RelationColumn},
+};
 use querent_protocol::{
     Client, ClientError,
     methods::{
@@ -18,7 +21,9 @@ use querent_protocol::{
         OpenParams, Read as ReadRows, ReadParams,
     },
 };
-use querent_sql::{Dialect, find_table, is_table_name, written_name, written_table};
+use querent_sql::{
+    Dialect, find_table, fit::Field, is_table_name, new_table, written_name, written_table,
+};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
@@ -28,7 +33,7 @@ use tokio::{
 pub use self::format::Format;
 use self::{
     file::NewFile,
-    format::{Options, Writer},
+    format::{Inserts, Options, Writer},
 };
 use crate::{
     Failure, caller,
@@ -73,6 +78,9 @@ pub struct Args {
     /// Between the values of CSV: one character, or `tab`
     #[arg(long, value_name = "CHARACTER", value_parser = separator)]
     separator: Option<char>,
+    /// Where --format insert puts the rows of a statement. A table is its own target
+    #[arg(long, value_name = "TABLE")]
+    table: Option<String>,
     /// Leave out the line with the names of the columns
     #[arg(long)]
     no_header: bool,
@@ -130,6 +138,12 @@ fn options(args: &Args) -> Result<Options, Failure> {
         (args.no_header, "--no-header", is_text, "CSV and TSV"),
         (args.no_formulas, "--no-formulas", is_text, "CSV and TSV"),
         (args.bom, "--bom", is_text, "CSV and TSV"),
+        (
+            args.table.is_some(),
+            "--table",
+            format == Format::Insert,
+            "--format insert",
+        ),
     ] {
         if is_given && !fits {
             return Err(format!("{option} is only for {formats}").into());
@@ -152,6 +166,8 @@ struct Order {
     /// How many rows the database believes to have.
     estimate: Option<u64>,
     is_table: bool,
+    inserts: Option<Inserts>,
+    notes: Vec<String>,
 }
 
 async fn export(
@@ -164,7 +180,7 @@ async fn export(
     let connection = args.connection.clone();
     let opened = client::request::<Open>(&client, OpenParams { connection }).await?;
     let rules = rules(&client, &args.connection).await?;
-    let order = order(&client, &args.connection, rules.kind, &what).await?;
+    let mut order = order(&client, &args, rules.kind, &what, options.format).await?;
     let mut stop = Stop::new()?;
     let params = ReadParams {
         session: opened.session,
@@ -181,7 +197,11 @@ async fn export(
         }
     };
     let read = read.map_err(|error| failed(error, &order.sql))?;
-    let writer = Writer::new(options, rules.kind, &read.columns, &order.singles);
+    if options.format == Format::Insert && order.inserts.is_none() {
+        order.inserts = Some(into_table(&args, rules.kind, &read.columns)?);
+    }
+    let inserts = order.inserts.take();
+    let writer = Writer::new(options, rules.kind, &read.columns, &order.singles, inserts);
     if !order.is_table && rules.kind == DatabaseKind::Mysql {
         note_rounded(&read.columns);
     }
@@ -270,6 +290,9 @@ async fn export(
         );
     }
     print_notices(&notices);
+    for text in &order.notes {
+        note_wrapped(text);
+    }
     remarks(&writer, options);
     Ok(())
 }
@@ -336,15 +359,18 @@ pub(crate) async fn rules(client: &Client, connection: &str) -> Result<Connectio
 /// Turns the name of a table into a statement that reads all of it.
 async fn order(
     client: &Client,
-    connection: &str,
+    args: &Args,
     kind: DatabaseKind,
     what: &str,
+    format: Format,
 ) -> Result<Order, Failure> {
     let statement = || Order {
         sql: what.to_owned(),
         singles: Vec::new(),
         estimate: None,
         is_table: false,
+        inserts: None,
+        notes: Vec::new(),
     };
     let Some(dialect) = Dialect::of(kind).filter(|_| is_table_name(what)) else {
         return Ok(statement());
@@ -352,15 +378,23 @@ async fn order(
     let mut refresh = false;
     loop {
         let params = CatalogParams {
-            connection: connection.to_owned(),
+            connection: args.connection.clone(),
             refresh,
         };
         let catalog = client::request::<GetCatalog>(client, params).await?;
         match find_table(&catalog, what, dialect) {
             Ok((schema, relation)) => {
-                let (columns, singles) = columns(relation, dialect);
                 let table = written_table(schema, &relation.name, dialect);
+                let (mut relation, mut notes) = (relation.clone(), Vec::new());
+                let mut inserts = None;
+                if format == Format::Insert {
+                    leave_out_computed(&mut relation, dialect, &mut notes);
+                    inserts = Some(into_itself(args, &catalog, &relation, &table, dialect)?);
+                }
+                let (columns, singles) = columns(&relation, dialect, inserts.is_some());
                 return Ok(Order {
+                    inserts,
+                    notes,
                     sql: format!("select {columns} from {table}"),
                     singles,
                     estimate: relation.row_estimate.filter(|rows| *rows > 0),
@@ -376,13 +410,97 @@ async fn order(
     }
 }
 
+/// Nobody can insert these.
+fn leave_out_computed(relation: &mut Relation, dialect: Dialect, notes: &mut Vec<String>) {
+    relation.columns.retain(|column| {
+        let is_numbered = column.identity == Some(Identity::Always) && dialect == Dialect::Oracle;
+        let is_left_out = column.generated.is_some() || is_numbered;
+        if is_left_out {
+            notes.push(format!(
+                "{} is left out, because the database fills it itself.",
+                terminal::quoted(&column.name)
+            ));
+        }
+        !is_left_out
+    });
+}
+
+fn into_itself(
+    args: &Args,
+    catalog: &Catalog,
+    relation: &Relation,
+    table: &str,
+    dialect: Dialect,
+) -> Result<Inserts, Failure> {
+    let table = match &args.table {
+        Some(other) => target(other, dialect)?,
+        None => table.to_owned(),
+    };
+    let columns = relation.columns.iter();
+    let mut inserts = inserts(
+        catalog,
+        &table,
+        columns.map(|column| (&*column.name, &*column.type_name)),
+        dialect,
+    )?;
+    let is_numbered = |column: &RelationColumn| column.identity == Some(Identity::Always);
+    if dialect == Dialect::Postgres && relation.columns.iter().any(is_numbered) {
+        inserts.start += " overriding system value";
+    }
+    Ok(inserts)
+}
+
+/// For the rows of a statement, whose columns have the types that the database tells.
+fn into_table(args: &Args, kind: DatabaseKind, columns: &[Column]) -> Result<Inserts, Failure> {
+    let table = args.table.as_deref().ok_or(
+        "--format insert needs to know where the rows of a statement go. Add --table with a name",
+    )?;
+    let dialect = Dialect::of(kind).ok_or("this database has no `insert`")?;
+    inserts(
+        &Catalog::default(),
+        &target(table, dialect)?,
+        columns
+            .iter()
+            .map(|column| (&*column.name, &*column.type_name)),
+        dialect,
+    )
+}
+
+fn target(name: &str, dialect: Dialect) -> Result<String, Failure> {
+    let (schema, table) = new_table(name, dialect)
+        .ok_or_else(|| format!("{} is no name for a table", terminal::quoted(name)))?;
+    Ok(written_table(&schema, &table, dialect))
+}
+
+fn inserts<'a>(
+    catalog: &Catalog,
+    table: &str,
+    columns: impl Iterator<Item = (&'a str, &'a str)>,
+    dialect: Dialect,
+) -> Result<Inserts, Failure> {
+    let (mut names, mut fields) = (Vec::new(), Vec::new());
+    for (name, type_name) in columns {
+        let field = Field::new(catalog, dialect, type_name)
+            .map_err(|_| format!("a `{type_name}` can't be written as SQL. Leave out `{name}`"))?;
+        fields.push(field);
+        names.push(written_name(name, dialect));
+    }
+    Ok(Inserts {
+        start: format!("insert into {table} ({})", names.join(", ")),
+        fields,
+        one_by_one: dialect == Dialect::Oracle,
+    })
+}
+
+/// What stands behind `select`. With `by_name`, no other column can come along.
+///
 /// MySQL shows only six digits of a `float`. As a double number, it has all of them.
-fn columns(relation: &Relation, dialect: Dialect) -> (String, Vec<usize>) {
+fn columns(relation: &Relation, dialect: Dialect, by_name: bool) -> (String, Vec<usize>) {
     let is_single = |type_name: &str| {
         dialect == Dialect::Mysql && type_name.to_ascii_lowercase().starts_with("float")
     };
     let columns = &relation.columns;
-    if !columns.iter().any(|column| is_single(&column.type_name)) {
+    if !by_name && !columns.iter().any(|column| is_single(&column.type_name)) {
         return ("*".to_owned(), Vec::new());
     }
     let mut singles = Vec::new();
@@ -433,7 +551,7 @@ fn write(
         Ok(())
     };
     while let Some(rows) = inbox.blocking_recv() {
-        writer.write(&rows);
+        writer.write(&rows).map_err(io::Error::other)?;
         put(&mut writer, &mut file)?;
     }
     writer.end();
@@ -560,4 +678,21 @@ pub(crate) fn seconds(time: Duration) -> String {
         seconds @ 10..60 => format!("{seconds} s"),
         seconds => format!("{}:{:02} minutes", seconds / 60, seconds % 60),
     }
+}
+
+/// The text of a file with these rows, for the tests of whoever reads one.
+#[cfg(test)]
+pub(crate) fn written(format: Format, columns: &[Column], rows: &[Row]) -> String {
+    let options = Options {
+        format,
+        separator: ',',
+        header: true,
+        byte_order_mark: false,
+        no_formulas: false,
+    };
+    let mut writer = Writer::new(options, DatabaseKind::Postgres, columns, &[], None);
+    // Only statements have values that they can't hold.
+    let _ = writer.write(rows);
+    writer.end();
+    writer.text
 }

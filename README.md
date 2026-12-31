@@ -113,6 +113,21 @@ querent run shop "select 1"
 
 Querent never asks for your passphrase there, so unlock on your own computer. The administrator of the server can use that socket too, for as long as you are connected. Delete `querent.sock` there before you connect again, because `ssh` doesn't. Choose a folder that only you can write to: whoever puts a socket there first sees your SQL and can answer with rows of their own. The engine still ends after 30 minutes without clients, and nobody can start it from the server.
 
+## Tables into files and back
+
+```sh
+querent export shop orders -o orders.csv
+querent export shop "select * from orders where total > 100" -o large.jsonl
+querent import shop orders orders.csv
+querent import shop new_table orders.csv --create
+```
+
+- The formats are `csv`, `tsv`, `json` and `jsonl`, and for an export also `insert` (`.sql`). A table can have any size: the rows go straight through.
+- An import shows first what goes where, which values don't fit, and how many rows there are. Then it asks. All rows go in, or none.
+- Nothing is guessed. A file from Excel may need `--decimal-comma`, `--dates day-first` or `--encoding windows-1252`, and the message says so.
+- For Excel, export with `--bom`, and with `--separator ';'` where it expects a semicolon. A text that begins with `=` is a formula to a spreadsheet; `--no-formulas` prevents that.
+- `querent export --help` and `querent import --help` have the rest. AI agents can use neither.
+
 ## Linux
 
 Building needs Rust and a C compiler (`apt install gcc libc6-dev`), and SSH tunnels need `ssh` (`apt install openssh-client`). A normal build runs only on distributions that are as new as the one it was built on. This one has everything inside and runs on older ones too:

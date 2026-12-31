@@ -8,6 +8,7 @@
 //! results of the same database, except that a `timestamp` of MySQL is in UTC and without a zone.
 
 mod guess;
+mod literal;
 mod number;
 mod time;
 
@@ -178,6 +179,12 @@ enum Shape {
     Json,
     /// In this session, a comma in an amount can be a point or stand between thousands.
     Money,
+    /// A list or a range of dates or times, or a time of a day with its zone.
+    Moments {
+        has_zone: bool,
+        /// Without a day.
+        is_clock: bool,
+    },
     /// The database looks at it, and refuses what it can't read.
     Any,
 }
@@ -386,6 +393,10 @@ impl Field {
                         shortened(value)
                     ))
                 }
+            }
+            Shape::Moments { has_zone, is_clock } => {
+                self.moments(value, *has_zone, *is_clock)?;
+                Ok(whole(Cow::Borrowed(value)))
             }
             Shape::Any => Ok(whole(Cow::Borrowed(value))),
         }
@@ -822,6 +833,42 @@ impl Field {
         })
     }
 
+    /// The database takes a time without a zone for one in the zone of its session, and a date in
+    /// another form for whatever it likes.
+    fn moments(&self, value: &str, has_zone: bool, is_clock: bool) -> Result<(), Misfit> {
+        let parts = value.split([',', '"', '{', '}', '[', ']', '(', ')']);
+        for part in parts.map(str::trim) {
+            let is_other = matches!(part, "" | "NULL" | "empty" | "infinity" | "-infinity");
+            if is_other {
+                continue;
+            }
+            let has_its_zone = if is_clock {
+                let at = part.find(['+', '-', 'Z']).unwrap_or(part.len());
+                let (clock, zone) = part.split_at(at);
+                time_of_day(clock, false).ok_or_else(|| {
+                    format!("`{}` is no time such as 12:30:00+01", shortened(part))
+                })?;
+                time::zone(zone).is_some()
+            } else {
+                Moment::read(part, None)?.zone.is_some()
+            };
+            if has_zone && !has_its_zone {
+                return Err(format!(
+                    "`{}` has no time zone, so nobody knows the moment",
+                    shortened(part)
+                ));
+            }
+            if !has_zone && has_its_zone {
+                return Err(format!(
+                    "`{}` has a time zone, which `{}` can't keep",
+                    shortened(part),
+                    self.type_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn bytes<'v>(
         &self,
         value: &'v str,
@@ -940,10 +987,21 @@ fn bytes_in(value: &str, may_be_bare: bool) -> Option<&str> {
 }
 
 fn postgres(catalog: &Catalog, type_name: &str, depth: usize) -> Shape {
-    if type_name.ends_with(']') {
-        return Shape::Any;
-    }
     let (name, numbers) = parts(type_name);
+    if let Some(element) = name.strip_suffix("[]") {
+        let has_zone = element.ends_with(" with time zone");
+        return match element.split(' ').next() {
+            Some("date" | "timestamp") => Shape::Moments {
+                has_zone,
+                is_clock: false,
+            },
+            Some("time") => Shape::Moments {
+                has_zone,
+                is_clock: true,
+            },
+            _ => Shape::Any,
+        };
+    }
     let first = numbers.first().copied();
     let places = |all: i64| usize::try_from(first.unwrap_or(all)).unwrap_or(6);
     match name.as_str() {
@@ -965,6 +1023,18 @@ fn postgres(catalog: &Catalog, type_name: &str, depth: usize) -> Shape {
         "time" | "time without time zone" => Shape::Time {
             fraction: places(6),
             is_long: false,
+        },
+        "time with time zone" => Shape::Moments {
+            has_zone: true,
+            is_clock: true,
+        },
+        "daterange" | "datemultirange" | "tsrange" | "tsmultirange" => Shape::Moments {
+            has_zone: false,
+            is_clock: false,
+        },
+        "tstzrange" | "tstzmultirange" => Shape::Moments {
+            has_zone: true,
+            is_clock: false,
         },
         "timestamp" | "timestamp without time zone" => Shape::Moment {
             fraction: places(6),
