@@ -880,6 +880,11 @@ local function set_up()
     help = function()
       keys.help('sidebar')
     end,
+  }, false, {
+    g = function()
+      local key = keys.first('sidebar', 'help')
+      return key and key .. ' shows all keys' or 'nothing begins with this key here'
+    end,
   })
   local actions = {
     open = toggle,

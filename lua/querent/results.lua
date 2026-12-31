@@ -1057,17 +1057,24 @@ local function add(tab, buffer, instead)
       keys.help('results')
     end,
   }, false, {
-    c = function()
-      local list = keys.of('results', 'replace')
-      return ('`%s` or `cc` writes a new value'):format(keys.readable(list[1] or 'cw'))
-    end,
     y = function()
       return says({ { 'copy_cell', 'copies the value' }, { 'copy_row', 'the row' }, { 'copy_to_new', 'adds a row like this one' } })
     end,
     d = function()
       return says({ { 'delete_row', 'deletes the row' } })
     end,
+    g = function()
+      return says({ { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'help', 'shows all keys' } })
+    end,
+  }, {
+    -- The row may still be on its way.
+    gg = function()
+      M.go_to_row(tab, math.max(1, vim.v.count))
+    end,
   })
+  -- In Vim, `c` waits for what to change, and whoever types on means the new value. It would lose the
+  -- letters that belong to `c`, so it changes nothing.
+  keys.explain_c(tab.buffer)
   vim.keymap.set('n', '.', function()
     util.say('repeating the last change is still to come. In selected rows, one change counts for all of them')
   end, { buffer = tab.buffer, nowait = true, desc = 'Not yet' })
@@ -1075,9 +1082,6 @@ local function add(tab, buffer, instead)
   vim.keymap.set('n', 'G', function()
     M.go_to_row(tab, vim.v.count > 0 and vim.v.count or height(tab))
   end, { buffer = tab.buffer, desc = 'Go to a row' })
-  vim.keymap.set('n', 'gg', function()
-    M.go_to_row(tab, math.max(1, vim.v.count))
-  end, { buffer = tab.buffer, desc = 'Go to the first row' })
   -- Keys that change text in a file, and `x`, after which somebody could believe that they have
   -- deleted a letter.
   for letter in ('IODSrRxXJ'):gmatch('.') do

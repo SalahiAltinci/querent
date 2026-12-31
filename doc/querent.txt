@@ -182,7 +182,7 @@ You change the rows of a result as text, and `Ctrl-S` or `:w` saves them: >
 
     i, a        change the value, at the letter under the cursor or behind it
     A           the same, at the end of the value
-    s, cc       write a new value
+    s           write a new value
     p           put in what was copied, here or elsewhere
     gn          set it to null
     o           add a row, and write its first value
@@ -263,7 +263,9 @@ that nobody checks.
 
 Details ~
 
-- `cw`, `C` and `ciw` write a new value too. `c` alone does nothing but say so.
+- `C` writes a new value too. `c` does so only for selected rows: for a single
+  value it only says what to press, because in `cc` and `cw` the second letter
+  could as well be the first one of the value.
 - `:e!` takes back all changes, after a question, and keeps the rows. `:q`,
   `:q!` and `ZQ` in the results only hide them. In an open value, `:q!` and `ZQ`
   leave it as it was.
@@ -438,7 +440,7 @@ your files a mapping of yours always wins, also a global one;
     edit             `i` `e`     change the value, see |querent-editing|
     append           `a`         change it, behind the letter
     append_end       `A`         change it, at its end
-    replace          `s` `cc` `cw` `C` ...   write a new value
+    replace          `s` `C`     write a new value
     replace_rows     `s` `c`     in a selection: into this column of all rows
     paste            `p` `P`     put in what was copied
     null             `gn`        set it to null

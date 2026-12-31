@@ -76,11 +76,14 @@ function M.show(value, options)
   local footer = options.edit and 'q closes, i changes it' or 'q closes'
   local function show(what)
     local window, buffer = float.show(vim.tbl_extend('keep', what, { title = options.title, footer = footer }))
-    for key, how in pairs(options.edit and { i = {}, e = {}, a = { at = 'end' }, A = { at = 'end' }, c = { is_empty = true } } or {}) do
+    for key, how in pairs(options.edit and { i = {}, e = {}, a = { at = 'end' }, A = { at = 'end' }, s = { is_empty = true } } or {}) do
       vim.keymap.set('n', key, function()
         vim.api.nvim_win_close(window, true)
         options.edit(how)
       end, { buffer = buffer, nowait = true, desc = 'Change this value' })
+    end
+    if options.edit then
+      require('querent.keys').explain_c(buffer)
     end
     if options.save then
       -- So that `:w` means the same here as in the table.
