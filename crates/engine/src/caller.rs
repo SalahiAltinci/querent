@@ -87,15 +87,17 @@ const AI_AGENT: &str = "AI_AGENT";
 const SOME_AGENT: &str = "an AI agent";
 
 /// Programs that pass on what somebody else sends, usually from another machine.
-const RELAYS: [&str; 8] = [
+const RELAYS: [&str; 10] = [
     "dropbear",
     "nc",
     "ncat",
     "netcat",
+    "plink",
     "socat",
     "ssh",
     "sshd",
     "sshd-session",
+    "tsh",
 ];
 
 /// Programs that say nothing about who has started them.
@@ -184,7 +186,9 @@ impl fmt::Display for Sign {
             Self::Relay { name, process } => write!(
                 f,
                 "it comes through `{}` (process {process}), and nobody can tell who is at the \
-                 other end. If you are a person, run Querent on the machine where the engine runs.",
+                 other end. If you are a person, run Querent on the machine where the engine runs, \
+                 or let the other machine have an engine of its own: `querent connection share` \
+                 gives its key access to a connection.",
                 visible(name)
             ),
             Self::Orphan => write!(
@@ -670,7 +674,7 @@ mod tests {
 
     #[test]
     fn a_relay_counts_only_when_it_is_the_client_itself() {
-        for name in ["ssh", "sshd-session", "socat"] {
+        for name in ["ssh", "sshd-session", "tsh", "socat"] {
             let chain = [process(9, name), process(8, "zsh"), process(1, "launchd")];
             assert!(matches!(judge(&chain), Some(Sign::Relay { .. })), "{name}");
             // Somebody who works on a server.

@@ -18,7 +18,9 @@ querent-mcp = { path = "crates/mcp" }
 querent-oracle = { path = "crates/oracle" }
 querent-postgres = { path = "crates/postgres" }
 querent-protocol = { path = "crates/protocol" }
+querent-redis = { path = "crates/redis" }
 querent-sql = { path = "crates/sql" }
+querent-sqlite = { path = "crates/sqlite" }
 querent-tls = { path = "crates/tls" }
 querent-vault = { path = "crates/vault" }
 
@@ -41,6 +43,8 @@ proptest = "1.12"
 ring = "0.17"
 rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
 rpassword = "8"
+# "bundled" builds SQLite from source, so no library has to be installed.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "column_decltype", "column_metadata", "hooks", "limits"] }
 # ring instead of the default aws-lc, which needs cmake and a C toolchain to build.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

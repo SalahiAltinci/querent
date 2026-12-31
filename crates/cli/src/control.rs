@@ -72,7 +72,14 @@ pub fn stop() -> Result<(), Failure> {
 
 /// Ends an engine that refuses to end. This program has made sure that the user has asked for it.
 fn end(connector: &Connector, process: Option<i32>, error: &RpcError) -> Result<(), Failure> {
-    let folder = connector.socket.parent().filter(|_| !connector.foreign);
+    if connector.foreign {
+        return Err(format!(
+            "the engine refuses to stop: {error}. `QUERENT_SOCKET` leads to it, so it can run on \
+             another machine. Run `querent stop` there"
+        )
+        .into());
+    }
+    let folder = connector.socket.parent();
     let engine = folder.and_then(|folder| process.filter(|id| is_engine_of(folder, *id)));
     let Some(engine) = engine else {
         let process = process.map_or("unknown".to_owned(), |id| id.to_string());
@@ -92,6 +99,8 @@ fn end(connector: &Connector, process: Option<i32>, error: &RpcError) -> Result<
 
 pub fn unlock() -> Result<(), Failure> {
     caller::refuse_agents("unlock")?;
+    // Before anything that the other side says can change what happens.
+    client::refuse_to_unlock_elsewhere()?;
     block_on(async {
         let client = client::connect().await?;
         if !client.request::<Status>(Empty {})?.await?.locked {

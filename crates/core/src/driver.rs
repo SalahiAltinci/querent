@@ -13,6 +13,13 @@ use crate::{Column, DatabaseKind, Error, Profile, Row, catalog::Catalog, catalog
 pub trait Driver: Send + Sync {
     fn kind(&self) -> DatabaseKind;
 
+    /// Whether the driver connects to `profile.tunnel_socket` when there is one. The engine gives
+    /// it no profile with `ssh` otherwise: it would connect to `host` from here, and send the
+    /// password to whoever answers.
+    fn knows_tunnels(&self) -> bool {
+        false
+    }
+
     /// Opens a connection, or gives up within 15 seconds or so. The caller may drop the future
     /// at any time.
     ///

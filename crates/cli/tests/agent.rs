@@ -180,7 +180,7 @@ fn an_agent_that_calls_itself_an_editor_stays_an_agent() {
     }
     let mut output = agent.stdout.take().unwrap();
     let mut answers = String::new();
-    while [3, 4, 5, 6]
+    while [2, 3, 4, 5, 6]
         .iter()
         .any(|id| !answers.contains(&format!("\"id\":{id},")))
     {

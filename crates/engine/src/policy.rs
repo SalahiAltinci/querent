@@ -192,6 +192,7 @@ pub fn time_limit(role: Role) -> Option<Duration> {
 pub fn connecting_failed(connection: &str, profile: &Profile, error: &Error) -> Error {
     let message = match error.kind {
         ErrorKind::Unreachable => "the database server can't be reached",
+        ErrorKind::Tunnel => "the SSH server on the way to the database can't be used",
         ErrorKind::Authentication if profile.agent_login.is_some() => {
             "the database refused the user or password that the connection has for agents"
         }
@@ -298,6 +299,8 @@ mod tests {
             "querent/shutdown",
             "querent/attach",
             "querent/testAgentLogin",
+            "querent/sshLogin",
+            "querent/sshLoginDone",
             "textDocument/didOpen",
             "x",
         ] {

@@ -3,7 +3,7 @@
 Safe access to databases for Neovim, AI agents and the shell.
 
 > [!WARNING]
-> This is early work. So far it keeps connections in encrypted files, runs statements on PostgreSQL from the shell, and lets AI agents read there. The Neovim plugin is still missing.
+> This is early work. So far it keeps connections in encrypted files, runs statements on PostgreSQL, SQLite and Redis from the shell, and lets AI agents read there. The Neovim plugin is still missing.
 
 Querent is a Neovim plugin and a background program, the engine. The engine holds the connections and the passwords. Neovim, Claude Code and your shell all go through it, so you unlock your passwords once, and the rules for AI agents are kept in a place that the agent doesn't control. The name means "one who asks".
 
@@ -12,7 +12,7 @@ Querent is a Neovim plugin and a background program, the engine. The engine hold
 - **In Neovim:** a tree of tables and other objects, running the statement under the cursor, results in a split, and editing rows as text. Completion and error marks come from a built-in language server.
 - **For AI agents:** tools over MCP that can only read. Agents see how the tables are built, and they see rows only if you allow it for that connection.
 - **Passwords:** one encrypted file for each connection, which your SSH key opens. To use a connection on a server, add the key of that server to it.
-- **Databases:** PostgreSQL first, then Oracle, MySQL, SQLite and Redis.
+- **Databases:** PostgreSQL, SQLite and Redis work. MySQL and Oracle follow.
 
 The rules for agents stop accidents. They aren't a wall: [some ordinary work of an agent gets around them](#what-the-rules-for-agents-dont-stop), and a program on your computer that sets out to hide what it is could read your files anyway.
 
@@ -27,8 +27,8 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 5. Read-only tools for agents. Done.
 6. Neovim plugin
 7. Oracle
-8. MySQL, SQLite and Redis
-9. SSH tunnels, and use from servers
+8. MySQL, SQLite and Redis. Done for SQLite and Redis.
+9. SSH tunnels, and use from servers. Done.
 10. Query plans, comparing schemas, import and export
 11. Packages to install
 
@@ -36,7 +36,7 @@ The code refers to these numbers, for example as "task 4".
 
 ## Try the demo
 
-You need [Rust](https://rustup.rs). It is built and tested on macOS and on Linux, both on ARM processors.
+You need [Rust](https://rustup.rs). It is built and tested on macOS and on Linux, both on ARM processors, see [Linux](#linux) for others.
 
 ```sh
 git clone https://github.com/SalahiAltinci/querent
@@ -48,7 +48,7 @@ cargo run -- stop
 
 The first `cargo run` also starts the engine, which stays in the background. `stop` ends it. Otherwise it ends by itself after 30 minutes without clients.
 
-## Connect to PostgreSQL
+## Connect to a database
 
 You need an SSH key of the type Ed25519 or RSA. Querent uses `~/.ssh/id_ed25519`, or the file that `QUERENT_SSH_KEY` names.
 
@@ -59,7 +59,55 @@ cargo run -- connection test shop
 cargo run -- run shop "select version()"
 ```
 
-`add` asks for the host, the user, the password and what AI agents may see. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
+`add` asks for the kind of the database, the host, the user, the password and what AI agents may see. For SQLite it only needs the path of the file, and Redis takes one command where the others take a statement, as in `run cache "get greeting"`. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
+
+## Reach a database through SSH
+
+For a database that only another machine can reach, answer the question of `connection add` for an SSH server. It takes what you would type after `ssh`, such as `me@server`, `server:2222` or a name from your `~/.ssh/config`. The host of the database is meant as that machine sees it: for a database on the SSH server itself, it is `localhost`.
+
+Querent uses the `ssh` of your system, with your configuration, your keys and your ssh-agent. It never asks in the background. When the server is new to you, or wants a password, a code or the passphrase of a key that isn't in your ssh-agent, sign in at a terminal:
+
+```sh
+cargo run -- connection login shop
+```
+
+The connection to the server then stays open while you use a database behind it, and 30 minutes longer. When your computer has slept, the next statement makes a new connection to the server. Only if the server wants a password or a code, you have to sign in again.
+
+The encryption of SSH ends at the SSH server. If you don't trust the way from there to the database, or that server itself, set `tls` to `verify-full`.
+
+## Use it on a server
+
+There are two ways to use your connections while you work on another machine.
+
+**An engine on the server.** Build or copy `querent` there. The server needs an SSH key of its own (`ssh-keygen -t ed25519`). On your computer, give that key access to a connection and copy the file:
+
+```sh
+querent connection share shop --key server.pub    # the public key of the server
+ssh server mkdir -p .config/querent/connections
+scp ~/.config/querent/connections/shop.age server:.config/querent/connections/
+```
+
+Everything works there as at home. If the connection goes through an SSH server itself, your server also needs to get in there: a key that it accepts, and an entry in `~/.ssh/known_hosts`, which `querent connection login shop` adds after a question. The password is then readable for everybody who gets that key, also the administrator of the server. `connection unshare` doesn't change copies, so change the password of the database afterwards.
+
+**The engine on your computer.** No password leaves your computer, but everybody on the server counts as an AI agent, also you: only reading, and only connections whose `agents` allows it. Nothing can prove to your engine that it is you and not an agent on that server. Start the engine with any command, such as `querent unlock`, then:
+
+```sh
+ssh -R /home/me/querent.sock:$HOME/.local/state/querent/engine.sock server
+export QUERENT_SOCKET=/home/me/querent.sock      # on the server
+querent run shop "select 1"
+```
+
+Querent never asks for your passphrase there, so unlock on your own computer. The administrator of the server can use that socket too, for as long as you are connected. Delete `querent.sock` there before you connect again, because `ssh` doesn't. Choose a folder that only you can write to: whoever puts a socket there first sees your SQL and can answer with rows of their own. The engine still ends after 30 minutes without clients, and nobody can start it from the server.
+
+## Linux
+
+Building needs Rust and a C compiler (`apt install gcc libc6-dev`), and SSH tunnels need `ssh` (`apt install openssh-client`). A normal build runs only on distributions that are as new as the one it was built on. This one has everything inside and runs on older ones too:
+
+```sh
+sudo apt install musl-tools
+rustup target add x86_64-unknown-linux-musl       # or aarch64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
 
 ## Let an AI agent look into a database
 
@@ -102,7 +150,7 @@ This protects you even then:
 
 ## Development
 
-`scripts/test-db.sh up` starts PostgreSQL, MySQL and Oracle in Docker for the tests, which downloads about 1.6 GB the first time, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
+`scripts/test-db.sh up` starts PostgreSQL, MySQL, Oracle and an SSH server in Docker for the tests, which downloads about 1.6 GB the first time, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
 
 ## License
 

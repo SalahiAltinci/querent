@@ -504,6 +504,9 @@ async fn an_attached_buffer_comes_to_life_when_the_key_is_unlocked() {
     let answer = editor.statement_at(0, 0).await;
     assert_eq!(answer["error"]["code"], code::LOCKED);
     assert!(editor.labels(0, 30).await.is_empty());
+    // So the editor asks again with the next letter, when the key may be unlocked.
+    let list = editor.at("textDocument/completion", 0, 30).await;
+    assert_eq!(list["isIncomplete"], true);
 
     let client = engine.client(ClientKind::Cli).await;
     let passphrase = Secret::new(common::PASSPHRASE.to_owned());
