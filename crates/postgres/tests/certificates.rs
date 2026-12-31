@@ -2,7 +2,7 @@
 //! certificates come from the `openssl` program, because libraries that make
 //! certificates know no version 1.
 #![allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
-#![allow(deprecated, reason = "see `connector` in src/tls.rs")]
+#![allow(deprecated, reason = "see `connector` in querent-tls")]
 
 mod common;
 

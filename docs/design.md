@@ -26,12 +26,13 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
+| `crates/tls` | `querent-tls` | What the TLS modes mean, for all drivers. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
 | `nvim` | | The Neovim plugin. |
 
-`core` depends on no other crate here. Drivers, `vault` and `sql` depend only on `core`. `mcp` depends on `core` and `protocol`, never on `engine`.
+`core` depends on no other crate here. `vault`, `sql` and `tls` depend only on `core`, drivers on `core` and `tls`. `mcp` depends on `core` and `protocol`, never on `engine`.
 
 ## Connection profiles
 
