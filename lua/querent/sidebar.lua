@@ -106,7 +106,9 @@ local function add_relation(depth, parent)
     }, more or {})
   end
   if #relation.columns == 0 and relation.comment then
-    note(depth, parent, relation.comment, 'QuerentDim')
+    add(depth, { path = parent.path .. '\0note', connection = parent.connection, schema = parent.schema, relation = parent.name, note = true }, {
+      { util.one_line(relation.comment), 'QuerentDim' },
+    })
   end
   local primary, foreign = {}, {}
   for _, column in ipairs(relation.primaryKey and relation.primaryKey.columns or {}) do
@@ -918,6 +920,7 @@ local function set_up()
       toggle()
     end
   end, { buffer = buffer, desc = 'Querent: Open or close with a click on the arrow' })
+  vim.keymap.set({ 'n', 'x' }, '<RightMouse>', '<LeftMouse>', { buffer = buffer, desc = 'Go there' })
   vim.keymap.set('n', '<2-LeftMouse>', '<LeftMouse>', { buffer = buffer, desc = 'Go there' })
   vim.keymap.set('n', '<2-LeftRelease>', function()
     local node, column = clicked()

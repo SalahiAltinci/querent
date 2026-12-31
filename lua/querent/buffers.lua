@@ -252,6 +252,10 @@ local function offer(buffer)
   end
   bare[buffer] = true
   keys.map(buffer, 'sql', {
+    -- Asks for the connection first.
+    run = function()
+      M.run_statement(buffer)
+    end,
     connection = function()
       M.connect(buffer)
     end,

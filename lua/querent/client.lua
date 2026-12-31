@@ -27,13 +27,33 @@ local waiting
 --- Requests without an answer. Neovim forgets them when the program ends.
 local pending = {}
 local told_about_agent = false
---- Parameters of statements to which the user has just agreed.
+--- What the user has just agreed to: this statement in this session. By the table of parameters.
 local agreed = setmetatable({}, { __mode = 'k' })
 
 --- Marks the parameters of a `querent/run` as something that the user has agreed to. Only for
 --- `session.lua`, which takes this once and gives it to `run.lua`, the one that asks.
 local function confirm(params)
-  agreed[params] = true
+  agreed[params] = {
+    session = params.session,
+    connection = params.connection,
+    version = params.version,
+    sql = params.sql,
+  }
+end
+
+--- Whether somebody has agreed to exactly this. Each agreement is good for one time.
+local function take_agreement(params)
+  local its = agreed[params]
+  agreed[params] = nil
+  if not its then
+    return false
+  end
+  for name, value in pairs(its) do
+    if params[name] ~= value then
+      return false
+    end
+  end
+  return true
 end
 
 function M.take_confirm()
@@ -111,7 +131,7 @@ local function start(attempt)
       -- nobody but `run.lua` can say that the user has agreed.
       local function request(method, params, callback, ...)
         if method == 'querent/run' and type(params) == 'table' then
-          params = vim.tbl_extend('force', params, { confirmed = agreed[params] == true })
+          params = vim.tbl_extend('force', params, { confirmed = take_agreement(params) })
         end
         if method ~= 'initialize' then
           return rpc.request(method, params, callback, ...)
@@ -267,6 +287,7 @@ function M.request(method, params, options)
     if not running then
       return nil, problem
     end
+    local since = vim.uv.hrtime()
     local result, err = async.wait(function(done)
       local id = M.send(method, params, options, done)
       if options.on_start and id then
@@ -279,10 +300,10 @@ function M.request(method, params, options)
     local connections = require('querent.connections')
     local name = type(params) == 'table' and params.connection or nil
     if err.code == M.LOCKED then
-      if not connections.unlock(name) then
+      if not connections.unlock(name, since) then
         return nil, { code = M.LOCKED, message = 'the SSH key is still locked' }
       end
-    elseif not connections.sign_in(name, err) then
+    elseif not connections.sign_in(name, err, since) then
       return nil, err
     end
   end

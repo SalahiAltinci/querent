@@ -85,12 +85,13 @@ function M.marks(connection)
     table.insert(parts, { ' PRODUCTION ', 'QuerentProduction' })
     table.insert(parts, { ' ' })
   end
+  -- What tells more comes first, because the end is cut where there is little room.
+  if connection.via then
+    table.insert(parts, { 'via ' .. util.one_line(connection.via) .. ' ', 'QuerentDim' })
+  end
   table.insert(parts, { KINDS[rules.kind] or rules.kind, 'QuerentDim' })
   if rules.access == 'read-only' then
     table.insert(parts, { ' read-only', 'QuerentDim' })
-  end
-  if connection.via then
-    table.insert(parts, { ' via ' .. util.one_line(connection.via), 'QuerentDim' })
   end
   if not connection.rules then
     table.insert(parts, { ' locked', 'QuerentDim' })
@@ -99,11 +100,16 @@ function M.marks(connection)
 end
 
 local unlocking
+--- The same for the key.
+local unlocked
 
 --- Lets the user open the SSH key. Returns whether it is open. Several that need it at the same
---- time share one window. `name` is the connection that somebody wants to use.
-function M.unlock(name)
-  if unlocking then
+--- time share one window. `name` is the connection that somebody wants to use, and `since` when the
+--- request that has failed was sent.
+function M.unlock(name, since)
+  if unlocked and since and since < unlocked.at then
+    return unlocked.worked
+  elseif unlocking then
     return async.wait(function(done)
       table.insert(unlocking, done)
     end)
@@ -119,6 +125,7 @@ function M.unlock(name)
   })
   local others = unlocking
   unlocking = nil
+  unlocked = { at = vim.uv.hrtime(), worked = worked }
   if worked then
     M.load()
   end
@@ -138,15 +145,21 @@ local function wants_login(err)
 end
 
 local signing_in = {}
+--- When the last question about a server was answered, and how. What was asked for before that has
+--- its answer already.
+local signed_in = {}
 
 --- After an error on the way through an SSH server: offers to sign in there, in a terminal window.
 --- Returns whether that worked, so whatever has failed can be tried again. Several that need the
---- same connection share one question.
-function M.sign_in(name, err)
+--- same connection share one question. `since` is when the request that has failed was sent.
+function M.sign_in(name, err, since)
   if not name or not wants_login(err) then
     return false
   end
-  if signing_in[name] then
+  local last = signed_in[name]
+  if last and since and since < last.at then
+    return last.worked
+  elseif signing_in[name] then
     return async.wait(function(done)
       table.insert(signing_in[name], done)
     end)
@@ -170,6 +183,7 @@ function M.sign_in(name, err)
     })
   local others = signing_in[name]
   signing_in[name] = nil
+  signed_in[name] = { at = vim.uv.hrtime(), worked = worked }
   for _, done in ipairs(others) do
     done(worked)
   end

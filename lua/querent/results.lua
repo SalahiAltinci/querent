@@ -119,6 +119,9 @@ local function info(tab)
   else
     table.insert(parts, 'done')
   end
+  if tab.was_cancelled then
+    table.insert(parts, 1, 'cancelled')
+  end
   if tab.elapsed then
     table.insert(parts, util.duration(tab.elapsed))
   end
@@ -145,10 +148,9 @@ local function info(tab)
   tab.hints = {}
   if config.options.hints then
     local way = way_here(tab)
-    text = text .. '    '
+    local shown = {}
     if way then
-      table.insert(tab.info, { #text, #text + #way + 10, 'QuerentDim' })
-      text = text .. way .. ' goes here'
+      shown = { { way .. ' goes here' } }
     else
       for _, hint in ipairs(
         tab.kind == 'rows'
@@ -162,13 +164,41 @@ local function info(tab)
       ) do
         local key = keys.first('results', hint[1])
         if key then
-          local start = #text
-          text = text .. key .. ' ' .. hint[2]
-          table.insert(tab.info, { start, #text, 'QuerentDim' })
-          table.insert(tab.hints, { util.width(text:sub(1, start)), util.width(text), hint[1] })
-          text = text .. '  '
+          table.insert(shown, { key .. ' ' .. hint[2], hint[1] })
         end
       end
+      if tab.is_keys and shown[1] then
+        shown[1][1] = shown[1][1]:gsub('whole value', 'its value')
+      end
+      -- What tells about all the others is the last to go.
+      local window = vim.fn.bufwinid(tab.buffer or -1)
+      local room = (window ~= -1 and vim.api.nvim_win_get_width(window) or vim.o.columns)
+        - util.width(text)
+        - 4
+      local function needed()
+        local sum = 0
+        for _, hint in ipairs(shown) do
+          sum = sum + util.width(hint[1]) + 2
+        end
+        return sum - 2
+      end
+      for _, name in ipairs({ 'next_cell', 'copy', 'open' }) do
+        if needed() > room then
+          shown = vim.tbl_filter(function(hint)
+            return hint[2] ~= name
+          end, shown)
+        end
+      end
+    end
+    text = text .. '    '
+    for _, hint in ipairs(shown) do
+      local start = #text
+      text = text .. hint[1]
+      table.insert(tab.info, { start, #text, 'QuerentDim' })
+      if hint[2] then
+        table.insert(tab.hints, { util.width(text:sub(1, start)), util.width(text), hint[2] })
+      end
+      text = text .. '  '
     end
   end
   return text
@@ -637,6 +667,7 @@ local function add(tab, buffer)
       util.say('rows can\'t be changed here yet')
     end, { buffer = tab.buffer, nowait = true, desc = 'Nothing yet' })
   end
+  vim.keymap.set({ 'n', 'x' }, '<RightMouse>', '<LeftMouse>', { buffer = tab.buffer, desc = 'Go there' })
   -- The window of a value opens when the button is up. Otherwise Neovim would take the way from here
   -- to there for a selection.
   vim.keymap.set('n', '<2-LeftMouse>', '<LeftMouse>', { buffer = tab.buffer, desc = 'Go there' })
@@ -694,8 +725,15 @@ function M.add(order, statement, answer, options)
     renewed = answer.renewed,
     many = options.many,
     table = answer.table,
+    was_cancelled = options.cancelled,
     kind = answer.columns and 'rows' or 'text',
   })
+  -- A list of keys in Redis. Enter goes on to the value of one.
+  tab.is_keys = order.rules.kind == 'redis'
+    and answer.columns ~= nil
+    and #answer.columns == 2
+    and answer.columns[1].name == 'key'
+    and answer.columns[2].name == 'type'
   -- Its rows ended with its session, if the file has another connection by now.
   tab.gone = order.session.closed
   local display = add(tab, options.buffer)
@@ -1087,6 +1125,10 @@ function M.open_value()
     return
   end
   async.go(function()
+    if tab.is_keys then
+      M.open_key(tab, row)
+      return
+    end
     local value, problem, length = whole(tab, row, column)
     if value == nil then
       util.warn(problem)
@@ -1100,6 +1142,30 @@ function M.open_value()
       window = window,
     })
   end)
+end
+
+--- Reads the value of a key with the command for its type. Has to be called with `async.go`.
+function M.open_key(tab, row)
+  local key, problem = whole(tab, row, 1)
+  local kind = key and whole(tab, row, 2)
+  if not key or type(kind) ~= 'string' then
+    util.warn(problem or 'nobody knows what kind of value this key has')
+    return
+  elseif tab.connection ~= tab.session.connection then
+    util.warn(
+      ('these keys are from %s, but the file has the connection %s now'):format(
+        tab.connection,
+        tab.session.connection
+      )
+    )
+    return
+  end
+  local answer, err = client.request('querent/readKey', { key = key, type = kind })
+  if not answer then
+    util.warn(err.message)
+    return
+  end
+  require('querent.run').run(tab.session, { text = answer.text }, { version = tab.version })
 end
 
 function M.go_to_error(tab)
@@ -1351,8 +1417,12 @@ end
 
 vim.api.nvim_create_autocmd({ 'WinScrolled', 'WinResized', 'BufWinEnter' }, {
   group = group,
-  callback = function()
+  callback = function(event)
     each_window(function(window, tab)
+      if tab and event.event == 'WinResized' then
+        -- Fewer hints fit, or more.
+        show_info(tab)
+      end
       stick(window)
       if tab then
         visible(tab)
@@ -1419,7 +1489,7 @@ events.on('sessions', function()
         ENDED[session.ended] or ' The transaction has ended.',
       })
       tab.advice = nil
-      tab.undone = session.ended ~= 'commit'
+      tab.undone = session.ended == 'rollback' or session.ended == 'lost'
       show_info(tab)
     end
   end

@@ -7,13 +7,16 @@ local util = require('querent.util')
 
 local M = {}
 
---- Ends the recording of a macro and empties its register.
+--- Ends the recording of a macro. Its register gets back what it had before: Neovim tells that until
+--- the recording ends, and with `qA` it is a macro to which somebody adds.
 local function stop_recording(register)
   if register == '' then
     return
   end
+  register = register:lower()
+  local before, kind = vim.fn.getreg(register, 1, true), vim.fn.getregtype(register)
   vim.api.nvim_feedkeys('q', 'nx', false)
-  vim.fn.setreg(register:lower(), '')
+  vim.fn.setreg(register, before, kind)
 end
 
 --- The user doesn't expect that their recording is over. The `q` with which they want to end it
@@ -50,7 +53,6 @@ function M.run(command, options)
     -- Whatever is typed below would end up in this register, and from there in the shada file.
     stop_recording(recorded)
     swallow_last_q()
-    util.warn(('the recording into register %s has ended, because this may ask for a password'):format(recorded))
   end
   return async.wait(function(done)
     local before = vim.api.nvim_get_current_win()
@@ -59,10 +61,11 @@ function M.run(command, options)
     vim.bo[buffer].bufhidden = 'wipe'
     local place = float.place(options.width or 84, options.height or 18, {
       title = options.title,
-      footer = options.footer or 'Ctrl-C stops this',
+      footer = (recorded ~= '' and ('Your recording into %s has ended. '):format(recorded) or '')
+        .. (options.footer or 'Ctrl-C stops this'),
     })
     local window = vim.api.nvim_open_win(buffer, true, place)
-    vim.wo[window].winhighlight = 'NormalFloat:Normal'
+    vim.wo[window].winhighlight = util.FLOAT:gsub('QuerentFloat,', 'Normal,', 1)
     local worked, job = false, nil
     local ended = false
     local function finish()

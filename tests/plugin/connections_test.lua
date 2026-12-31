@@ -220,7 +220,7 @@ return {
       )
       local editor = world.with('behind', 'select 8 as eight;\n', { width = 130 })
       editor:command('Querent')
-      editor:sees('behind PostgreSQL via 127.0.0.1')
+      editor:sees('behind via 127.0.0.1 PostgreSQL')
       editor:keys('<C-w>l')
       editor:keys('<CR>')
       editor:sees('isn\'t known yet')

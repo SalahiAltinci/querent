@@ -74,7 +74,7 @@ function M.show(options)
   local place = M.place(width, height, { title = options.title, footer = footer })
   local window = vim.api.nvim_open_win(buffer, true, place)
   util.plain_window(window, { wrap = true, linebreak = options.syntax == nil, cursorline = false })
-  vim.wo[window].winhighlight = 'NormalFloat:QuerentFloat'
+  vim.wo[window].winhighlight = util.FLOAT
   for _, key in ipairs({ 'q', '<Esc>' }) do
     vim.keymap.set('n', key, function()
       pcall(vim.api.nvim_win_close, window, true)
@@ -177,9 +177,10 @@ function M.ask(options, done)
     zindex = 71,
   })
   util.plain_window(window, { wrap = true, linebreak = true, cursorline = false })
-  vim.wo[window].winhighlight = 'NormalFloat:QuerentFloat'
-  vim.wo[outer].winhighlight = 'NormalFloat:QuerentFloat'
-    .. (options.danger and ',FloatBorder:QuerentProductionName,FloatTitle:QuerentProduction' or '')
+  vim.wo[window].winhighlight = util.FLOAT
+  vim.wo[outer].winhighlight = options.danger
+      and 'NormalFloat:QuerentFloat,FloatBorder:QuerentProductionName,FloatTitle:QuerentProduction,FloatFooter:QuerentFloatTitle'
+    or util.FLOAT
 
   -- Each key begins the time again, also one that means nothing here.
   local typed_at = vim.uv.hrtime()

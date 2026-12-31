@@ -79,7 +79,7 @@ function M.pick(options, done)
   vim.wo[windows[2]].cursorline = true
   vim.wo[windows[2]].wrap = false
   for _, window in ipairs(windows) do
-    vim.wo[window].winhighlight = 'NormalFloat:QuerentFloat,CursorLine:QuerentSelected'
+    vim.wo[window].winhighlight = util.FLOAT .. ',CursorLine:QuerentSelected'
   end
   vim.wo[windows[3]].wrap = false
   for _, buffer in ipairs({ frame, list, input }) do

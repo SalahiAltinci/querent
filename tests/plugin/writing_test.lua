@@ -199,4 +199,45 @@ return {
       editor:sees('Show the first rows of a table or view')
     end,
   },
+  {
+    'enter takes what exists and leaves a new name alone at the speed of a person',
+    function()
+      local editor = write()
+      local function typed(text, wanted)
+        editor:keys('<Esc>')
+        editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+        editor:keys(':%d<CR>i')
+        editor:sees('-- INSERT --')
+        for letter in text:gmatch('.') do
+          editor:keys(letter)
+          vim.wait(70)
+        end
+        editor:keys('<CR>')
+        vim.wait(60)
+        editor:keys('|')
+        editor:until_true([[return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n'):find('|', 1, true) ~= nil]])
+        equal(editor:lua([[return vim.api.nvim_buf_get_lines(0, 0, -1, false)]]), vim.split(wanted, '\n'), text)
+      end
+      typed('select * from cust', 'select * from customers|')
+      typed('select * from orders where pri', 'select * from orders where price|')
+      typed('select * from orders order by cust', 'select * from orders order by customer_id|')
+      typed('select * from orders o jo', 'select * from orders o join|')
+      -- A name that the user makes up.
+      typed('select * from customers c', 'select * from customers c\n|')
+      typed('select * from orders o', 'select * from orders o\n|')
+      typed('select name n, id i', 'select name n, id i\n|')
+      typed('select * from customers', 'select * from customers\n|')
+      typed('select * from orders ', 'select * from orders \n|')
+    end,
+  },
+  {
+    'tab takes a word also where nothing is chosen',
+    function()
+      local editor = write()
+      editor:keys('iselect * from customers c')
+      editor:sees('cross join')
+      editor:keys('<Tab>')
+      editor:until_true([[return vim.api.nvim_get_current_line() == 'select * from customers cross join']])
+    end,
+  },
 }

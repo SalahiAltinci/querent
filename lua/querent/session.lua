@@ -25,7 +25,8 @@ local confirm = client.take_confirm()
 ---   that it was opened with
 --- - `transaction`: `idle`, `open` or `failed`
 --- - `lost`: a transaction ended without the user, who doesn't know yet what that means
---- - `ended`: how the last transaction ended: `commit`, `rollback` or `lost`
+--- - `ended`: how the last transaction ended: `commit`, `rollback` or `lost`. Nothing when that
+---   isn't certain: some databases end one by themselves before a `create table`
 --- - `order`: what runs or is about to
 --- - `closed`: nothing may run here any more, and `successor` has its tabs
 --- - `tabs` and `current`: results, see `results.lua`
@@ -133,6 +134,7 @@ function open(order)
     end_in_engine(session.id)
     forget(session, 'the connection was changed, so in a new session')
   end
+  local since = vim.uv.hrtime()
   local answer, err = async.wait(function(done)
     -- Connecting can take a while. Whoever cancels doesn't wait for it, and a session that comes
     -- after that belongs to nobody.
@@ -150,7 +152,7 @@ function open(order)
     end)
   end)
   order.give_up = nil
-  if not answer and not M.stopped(order) and require('querent.connections').sign_in(order.connection, err) then
+  if not answer and not M.stopped(order) and require('querent.connections').sign_in(order.connection, err, since) then
     return open(order)
   elseif not answer then
     return false, err
@@ -163,7 +165,8 @@ function open(order)
 end
 
 --- Runs one statement of an order and waits for its answer. `confirmed` means that the user has
---- just agreed to this very statement.
+--- just agreed to this very statement. With `statement.how` instead of a text, ends the transaction
+--- with whatever the database has for that.
 ---
 --- Not for others to call: `run.lua` asks the user. No function that a program outside of this
 --- Neovim could call by its name takes the agreement as a parameter.
@@ -191,12 +194,15 @@ local function execute(order, statement, options)
     return async.wait(function(done)
       if M.stopped(order) then
         done(nil, CANCELLED)
+      elseif statement.how then
+        order.request =
+          client.send('querent/endTransaction', { session = session.id, how = statement.how }, {}, done)
       else
         order.request = client.send('querent/run', params, {}, done)
       end
     end)
   end
-  order.running = { started = vim.uv.hrtime(), sql = statement.text, class = statement.class }
+  order.running = { started = vim.uv.hrtime(), sql = statement.text or statement.how, class = statement.class }
   events.emit('sessions')
   local answer, err = once()
   local is_lost = err
@@ -224,9 +230,12 @@ local function execute(order, statement, options)
     end
     if answer then
       if answer.transaction == 'idle' and before ~= 'idle' then
-        local word = statement.text:lower():match('^%s*(%a+)')
-        local keeps = before == 'open' and (word == 'commit' or word == 'end')
-        session.ended = keeps and 'commit' or 'rollback'
+        local how = statement.how or statement.step
+        if before == 'failed' and how then
+          -- Whatever was asked for, there was nothing to keep.
+          how = 'rollback'
+        end
+        session.ended = (how == 'commit' or how == 'rollback') and how or nil
       end
       set_transaction(session, answer.transaction)
     elseif type(err.data) == 'table' then

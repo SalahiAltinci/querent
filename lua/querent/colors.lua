@@ -92,12 +92,12 @@ function M.set()
     last[name] = vim.api.nvim_get_hl(0, { name = name })
   end
   --- A group with the color of another one, readable on the backgrounds where it is used.
-  local function text(name, from, least, more)
+  local function text(name, from, least, more, others)
     local its = group(from)
     define(
       name,
       vim.tbl_extend('force', {
-        fg = readable(its.fg or front, { back, float }, least),
+        fg = readable(its.fg or front, vim.list_extend({ back, float }, others or {}), least),
         ctermfg = its.ctermfg,
       }, more or {})
     )
@@ -107,7 +107,20 @@ function M.set()
   text('QuerentInfo', 'Normal', M.TEXT)
   text('QuerentHeader', 'Normal', M.TEXT, { bold = true, cterm = { bold = true } })
   text('QuerentDim', 'Comment', M.LESS)
-  text('QuerentNull', 'Comment', M.LESS)
+  -- A value like others, so it has to be read as well, also in the line of the cursor.
+  text('QuerentNull', 'Comment', M.TEXT, nil, { group('CursorLine').bg })
+  define('QuerentFloatBorder', {
+    fg = readable(group('FloatBorder').fg or front, { float }, M.LESS),
+    bg = float,
+    ctermfg = group('FloatBorder').ctermfg,
+  })
+  define('QuerentFloatTitle', {
+    fg = readable(group('FloatTitle').fg or front, { float }, M.TEXT),
+    bg = float,
+    bold = true,
+    ctermfg = group('FloatTitle').ctermfg,
+    cterm = { bold = true },
+  })
   text('QuerentLine', 'Comment', 1.5)
   text('QuerentKey', 'Special', M.TEXT)
   text('QuerentError', 'DiagnosticError', M.TEXT)
@@ -160,14 +173,36 @@ function M.set()
   if M.contrast(front, tab) < M.TEXT then
     tab = mix(back, front, 0.08)
   end
+  --- Whether two backgrounds are so alike that one takes a tab for a warning.
+  local function is_like(one, other)
+    local first, second = { channels(one) }, { channels(other) }
+    local sum = 0
+    for index = 1, 3 do
+      sum = sum + (first[index] - second[index]) ^ 2
+    end
+    return math.sqrt(sum) < 120
+  end
   local chosen
   for _, name in ipairs({ 'PmenuSel', 'Visual', 'TabLineSel' }) do
     local its = group(name).bg
-    if not chosen and its and M.contrast(front, its) >= M.TEXT and M.contrast(its, tab) >= 1.2 then
+    if
+      not chosen
+      and its
+      and M.contrast(front, its) >= M.TEXT
+      and M.contrast(its, tab) >= 1.2
+      and not is_like(its, signal)
+      and not is_like(its, 0xc4162a)
+    then
       chosen = its
     end
   end
-  chosen = chosen or mix(back, front, 0.28)
+  for _, part in ipairs({ 0.28, 0.36, 0.44, 0.52 }) do
+    local candidate = mix(back, front, part)
+    if not chosen and M.contrast(candidate, tab) >= 1.2 then
+      chosen = candidate
+    end
+  end
+  chosen = chosen or front
   local function on_tab(name, from, least, bold)
     local its = group(from)
     for suffix, behind in pairs({ [''] = tab, Current = chosen }) do

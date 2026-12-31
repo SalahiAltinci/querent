@@ -78,7 +78,9 @@ return {
       local groups = {
         QuerentTitle = colors.TEXT,
         QuerentDim = colors.LESS,
-        QuerentNull = colors.LESS,
+        QuerentNull = colors.TEXT,
+        QuerentFloatTitle = colors.TEXT,
+        QuerentFloatBorder = colors.LESS,
         QuerentKey = colors.TEXT,
         QuerentError = colors.TEXT,
         QuerentWarning = colors.TEXT,
@@ -114,6 +116,17 @@ return {
             local its = vim.api.nvim_get_hl(0, { name = group })
             assert(colors.contrast(its.fg, float.bg) >= colors.LESS, scheme .. ': ' .. group)
           end
+          local line = vim.api.nvim_get_hl(0, { name = 'CursorLine', link = false }).bg
+          local null = vim.api.nvim_get_hl(0, { name = 'QuerentNull' }).fg
+          -- No color can be read well on both when the line of the cursor turns black into white.
+          if line and colors.contrast(line, back) < 3 then
+            assert(colors.contrast(null, line) >= colors.LESS, scheme .. ': null in the line of the cursor')
+          end
+          local signal = vim.api.nvim_get_hl(0, { name = 'QuerentTransaction' }).bg
+          assert(
+            signal ~= vim.api.nvim_get_hl(0, { name = 'QuerentTabCurrent' }).bg,
+            scheme .. ': the current tab looks like an open transaction'
+          )
           local current = vim.api.nvim_get_hl(0, { name = 'QuerentTabCurrent' }).bg
           local other = vim.api.nvim_get_hl(0, { name = 'QuerentTab' }).bg
           assert(colors.contrast(current, other) >= 1.2, scheme .. ': the current tab looks like the others')

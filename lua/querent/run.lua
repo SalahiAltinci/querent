@@ -57,9 +57,11 @@ local function agree(connection, statements, production)
     )
   end
   if every > 0 then
+    local empties = statements[1].text:lower():find('^%s*truncate') ~= nil
     say(
-      #statements == 1 and 'It has no `where`, so it changes every row.'
-        or ('%d of them have no `where`, so they change every row.'):format(every)
+      #statements > 1 and ('%d of them have no `where`, so they change every row.'):format(every)
+        or empties and 'It deletes every row.'
+        or 'It has no `where`, so it changes every row.'
     )
   end
   table.insert(lines, '')
@@ -194,7 +196,7 @@ end
 function M.end_transaction(session, how)
   if session.transaction == 'idle' then
     util.say(
-      session.lost and 'the transaction was lost with its connection, and its changes are undone'
+      session.lost and 'the transaction was lost, its changes are undone'
         or 'there is no open transaction'
     )
     session.lost = nil
@@ -205,26 +207,18 @@ function M.end_transaction(session, how)
     util.warn('a statement is still running')
     return false
   end
-  local answer, err = execute(order, { text = how, class = 'transaction' }, {})
+  local before = session.transaction
+  local answer, err = execute(order, { how = how, class = 'transaction' }, {})
   sessions.finish(order)
   if not answer then
     util.warn(client.describe(err))
     return false
   end
-  util.say(how == 'commit' and 'the changes are kept' or 'the changes are undone')
+  util.say(
+    how == 'commit' and before == 'open' and 'the changes are kept' or 'the changes are undone'
+  )
   events.emit('catalog', session.connection)
   return true
-end
-
---- What a statement does to a transaction: `begin`, `end` or nothing.
-local function about_transaction(statement)
-  if statement.class ~= 'transaction' then
-    return nil
-  end
-  local word = statement.text:lower():match('^%s*(%a+)')
-  return (word == 'begin' or word == 'start') and 'begin'
-    or vim.list_contains({ 'commit', 'end', 'rollback', 'abort' }, word) and 'end'
-    or nil
 end
 
 --- Asks everything that has to be known before the first statement runs. Returns whether to go on,
@@ -242,13 +236,10 @@ local function prepare(order, statements)
   end
   order.may_write = #writes > 0
   if session.lost then
-    local first = about_transaction(statements[1])
-    if first == 'end' then
+    local first = statements[1].step
+    if first == 'commit' or first == 'rollback' then
       session.lost = nil
-      return false,
-        ('there is no open transaction any more. It was lost with its connection to %s, and its changes are undone'):format(
-          order.connection
-        )
+      return false, 'the transaction was lost, its changes are undone'
     elseif #writes > 0 and first ~= 'begin' then
       local go_on = put_question({
         title = 'The transaction is lost',
@@ -299,7 +290,7 @@ local function prepare(order, statements)
     end
     -- In the old session, so without the version of the new settings.
     local old = { session = session, connection = order.connection }
-    local answer, err = execute(old, { text = how, class = 'transaction' }, {})
+    local answer, err = execute(old, { how = how, class = 'transaction' }, {})
     if not answer then
       return false, client.describe(err)
     end
@@ -336,6 +327,8 @@ local function run_all(order, statements, agreed, options)
       buffer = buffer,
       many = options.max_rows ~= nil,
       row = options.row,
+      -- Some databases end a statement normally that somebody has cancelled.
+      cancelled = order.cancelled,
     }
     if err then
       local is_cancelled = err.code == 'stopped'
@@ -441,15 +434,22 @@ function M.run(session, what, options)
   util.clear_message()
   local order = sessions.begin(session)
   if not order then
-    util.warn(
+    local message = util.warn(
       session.closed and 'this session has ended'
         or 'the statement before is still running. `:Querent cancel` cancels it'
     )
+    if session.order then
+      session.order.complaint = message
+    end
     return false
   end
   local ok, worked = xpcall(carry_out, debug.traceback, order, what, vim.deepcopy(options or {}))
   -- Whatever happens, the next statement can run.
   sessions.finish(order)
+  if order.complaint then
+    -- It isn't true any more.
+    util.clear_message(order.complaint)
+  end
   if not ok then
     error(worked, 0)
   end

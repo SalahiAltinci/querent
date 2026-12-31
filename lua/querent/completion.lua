@@ -21,9 +21,25 @@ local AGAIN = { 250, 750, 2000, 5000 }
 --- has closed one: they don't want it back.
 local shown, closed = false, nil
 
+--- The place of the cursor and the text around it.
 local function here()
-  return vim.api.nvim_get_current_buf() .. ':' .. vim.api.nvim_win_get_cursor(0)[1] .. ':' .. vim.api.nvim_get_current_line()
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  return ('%d:%d:%d:%s'):format(
+    vim.api.nvim_get_current_buf(),
+    cursor[1],
+    cursor[2],
+    vim.api.nvim_get_current_line()
+  )
 end
+
+--- Whether the list on the screen has nothing chosen. The engine knows where somebody can write a
+--- name of their own, such as an alias: there Enter has to stay a new line.
+local is_open = false
+
+--- Grows with each new reason to ask, so that only the last one asks again.
+local round = 0
+--- The text for which somebody has asked last. Neovim tells about a change after an empty answer too.
+local asked
 
 --- Asks for a list after a letter, after a dot, and after a word with a space, where most plugins
 --- don't.
@@ -35,22 +51,22 @@ local function ask(time)
     return
   end
   closed = nil
-  local buffer, tick = vim.api.nvim_get_current_buf(), vim.b.changedtick
+  if time == 1 then
+    if asked == here() then
+      return
+    end
+    asked = here()
+    round = round + 1
+  end
+  local mine = round
+  local place = here()
   local column = vim.api.nvim_win_get_cursor(0)[2]
   local before = vim.api.nvim_get_current_line():sub(1, column)
   if before:find('[%w_."`]$') or before:find('[%w_,)]%s$') then
-    -- The first one is chosen from the start, so that Enter takes it. Not where no word has begun,
-    -- because there Enter usually means a new line. Behind `on` the first one is the condition of
-    -- the join, which is what everybody wants.
-    local is_begun = not before:find('%s$') or before:lower():find('%f[%w]on%s$')
-    vim.bo[buffer].completeopt = 'menuone,popup,' .. (is_begun and 'noinsert' or 'noselect')
     vim.lsp.completion.get()
     if AGAIN[time] then
       vim.defer_fn(function()
-        local is_same = vim.api.nvim_get_current_buf() == buffer
-          and vim.b.changedtick == tick
-          and vim.api.nvim_win_get_cursor(0)[2] == column
-        if is_same and vim.fn.pumvisible() == 0 then
+        if mine == round and vim.fn.pumvisible() == 0 and here() == place then
           ask(time + 1)
         end
       end, AGAIN[time])
@@ -71,21 +87,42 @@ local KINDS = {
   [25] = 'type',
 }
 
+--- The columns that the list needs, and the user's `pumwidth` while it has another one.
+local needed, width_before = 0, nil
+
+--- Called for each entry, right before Neovim shows the list.
 local function convert(item)
+  if item.sortText == '0000' then
+    is_open = item.preselect ~= true
+    vim.bo.completeopt = 'menuone,popup,' .. (is_open and 'noselect' or 'noinsert')
+    needed = 0
+  end
   local detail = util.one_line(item.detail or '')
   if detail == KINDS[item.kind] then
     detail = ''
   end
   local short = util.shorten(detail, 40)
-  local result = { kind = KINDS[item.kind], menu = short, info = short ~= detail and item.detail or '' }
-  -- Neovim opens the list at the cursor and cuts it at the edge of the screen. What it can't show
-  -- there stands next to the list in full.
-  local room = vim.o.columns - vim.fn.screencol() - #(result.kind or '') - 4
-  if util.width(item.label) > room then
-    result.menu = ''
-    result.info = item.label
+  local kind = KINDS[item.kind] or ''
+  needed = math.max(needed, util.width(item.label) + #kind + util.width(short) + 5)
+  -- Neovim opens the list at the cursor and cuts it at the edge of the screen. A list that has to be
+  -- as wide as this moves to the left instead.
+  if vim.fn.screencol() + needed > vim.o.columns then
+    width_before = width_before or vim.o.pumwidth
+    vim.o.pumwidth = math.min(needed, vim.o.columns - 2)
   end
-  return result
+  return { kind = kind, menu = short, info = short ~= detail and item.detail or '' }
+end
+
+--- Whether the engine would choose the first entry for what is typed now. Asks and waits, but not
+--- for long. For Enter right behind a letter, before the new list is there.
+local function is_chosen_by_now(client, buffer)
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local answer = client:request_sync('textDocument/completion', {
+    textDocument = { uri = vim.uri_from_bufnr(buffer) },
+    position = { line = cursor[1] - 1, character = cursor[2] },
+  }, 200, buffer)
+  local items = vim.tbl_get(answer or {}, 'result', 'items')
+  return items ~= nil and items[1] ~= nil and items[1].preselect == true
 end
 
 local function is_free(buffer, key)
@@ -99,7 +136,7 @@ local function press(key)
   return vim.api.nvim_replace_termcodes(key, true, false, true)
 end
 
-local function map_keys(buffer)
+local function map_keys(buffer, client)
   local function map(key, work, text)
     if is_free(buffer, key) then
       vim.keymap.set('i', key, work, {
@@ -141,7 +178,17 @@ local function map_keys(buffer)
     return vim.fn.pumvisible() == 1 and press('<C-p>') or jump(-1, '<S-Tab>')
   end, 'Go to the one before in the list')
   map('<CR>', function()
-    local _, is_new = chosen()
+    local is_any, is_new = chosen()
+    if vim.fn.pumvisible() == 1 and not is_any then
+      local before = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
+      if before:find('[%w_"`]$') and is_chosen_by_now(client, buffer) then
+        local first = vim.fn.complete_info({ 'items' }).items[1]
+        local word = first and first.word:lower() or ''
+        if word ~= '' and before:sub(-#word):lower() ~= word then
+          return press('<C-n><C-y>')
+        end
+      end
+    end
     if vim.fn.pumvisible() == 1 and not is_new then
       -- The word is complete, so this is the end of the line.
       return press('<C-e><CR>')
@@ -170,6 +217,7 @@ function M.enable(buffer, client)
     group = group,
     buffer = buffer,
     callback = function()
+      asked = nil
       if ready or client:is_stopped() or has_plugin() then
         return
       end
@@ -179,7 +227,18 @@ function M.enable(buffer, client)
         vim.bo[buffer].autocomplete = false
       end
       vim.lsp.completion.enable(true, client.id, buffer, { convert = convert })
-      map_keys(buffer)
+      map_keys(buffer, client)
+      vim.api.nvim_create_autocmd('TextChangedP', {
+        group = group,
+        buffer = buffer,
+        callback = function()
+          -- With the first letter it can become clear what fits. Neovim would only look at the
+          -- entries that it has.
+          if is_open and not client:is_stopped() then
+            vim.lsp.completion.get()
+          end
+        end,
+      })
       vim.api.nvim_create_autocmd('CompleteChanged', {
         group = group,
         buffer = buffer,
@@ -191,6 +250,9 @@ function M.enable(buffer, client)
         group = group,
         buffer = buffer,
         callback = function()
+          if width_before then
+            vim.o.pumwidth, width_before = width_before, nil
+          end
           if shown and vim.v.event.reason == 'cancel' then
             closed = here()
           end

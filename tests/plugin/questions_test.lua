@@ -158,4 +158,52 @@ return {
       equal(editor:lua('return vim.o.confirm'), true)
     end,
   },
+  {
+    'truncate asks as a delete of every row does',
+    function()
+      world.fill()
+      local editor = world.with('shop', 'truncate t;\nexplain analyse delete from t;\ncreate table other_one (id int);\ndrop table other_one;\n')
+      editor:keys('<CR>')
+      editor:sees('It deletes every row')
+      editor:answers('n')
+      editor:sees('nothing was run')
+      editor:keys('2G<CR>')
+      editor:sees('it changes every row')
+      editor:answers('n')
+      equal(world.count(), 10)
+      -- Not here, because nobody drops a table without meaning it.
+      editor:keys('3GVj<CR>')
+      editor:sees('statement 2 of 2')
+    end,
+  },
+  {
+    'an agreement is good for one statement and one time',
+    function()
+      world.fill()
+      local editor = world.with('live', 'delete from t where id = 1;\n')
+      editor:lua([[
+        local client = require('querent.client')
+        local send = client.send
+        client.send = function(method, params, ...)
+          if method == 'querent/run' then _G.stolen = params end
+          return send(method, params, ...)
+        end
+      ]])
+      editor:keys('<CR>')
+      editor:sees('PRODUCTION: live')
+      editor:answers('y')
+      editor:sees('1 row changed')
+      editor:lua([[
+        local its = vim.lsp.get_clients({ name = 'querent' })[1]
+        _G.codes = {}
+        local function note(err) table.insert(_G.codes, err and err.code or 'worked') end
+        its:request('querent/run', _G.stolen, note)
+        _G.stolen.sql = 'delete from t where id < 9'
+        its:request('querent/run', _G.stolen, note)
+      ]])
+      editor:until_true('return #_G.codes == 2')
+      equal(editor:lua('return _G.codes'), { -32004, -32004 })
+      equal(world.count(), 9)
+    end,
+  },
 }

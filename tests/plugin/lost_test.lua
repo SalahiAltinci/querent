@@ -18,7 +18,7 @@ return {
       editor:sees('and undone again')
       -- A commit that would commit nothing must not look like one.
       editor:keys('<Esc>3G<CR>')
-      editor:sees('there is no open transaction any more')
+      editor:sees('the transaction was lost, its changes are undone')
       editor:sees_no('transaction lost')
       equal(world.count(), 10)
     end,
@@ -202,6 +202,18 @@ return {
       vim.wait(700)
       editor:keys('qa')
       editor:sees('recording @a')
+    end,
+  },
+  {
+    'a macro to which somebody adds keeps what it had',
+    function()
+      local editor = world.editor()
+      editor:lua([[vim.fn.setreg('q', 'ihello', 'c')]])
+      editor:keys('qQ')
+      editor:sees('recording @Q')
+      editor:command('Querent test shop')
+      editor:sees('Your recording into Q has ended')
+      equal(editor:lua([[return vim.fn.getreg('q')]]), 'ihello')
     end,
   },
 }

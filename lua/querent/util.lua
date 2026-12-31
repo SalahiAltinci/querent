@@ -1,23 +1,96 @@
 --- Small things that several parts need.
 local M = {}
 
---- Whether the last message at the bottom may still be one of these.
-local has_spoken = false
+--- How the windows over others take their colors, see `colors.lua`.
+M.FLOAT =
+  'NormalFloat:QuerentFloat,FloatBorder:QuerentFloatBorder,FloatTitle:QuerentFloatTitle,FloatFooter:QuerentFloatTitle'
 
+--- The last message: its number, and the window if it has one.
+local message = { number = 0 }
+
+local function close_message()
+  if message.window then
+    pcall(vim.api.nvim_win_close, message.window, true)
+    vim.on_key(nil, message.keys)
+    message.window = nil
+  end
+end
+
+--- Shows a message that doesn't fit into the line at the bottom. Neovim would stop there and wait
+--- for Enter. It goes away with a key, once there was time to read it.
+local function show_message(text, group)
+  local width = math.min(76, vim.o.columns - 4)
+  local lines = M.wrap(text, width - 2)
+  local widest = 0
+  for index, line in ipairs(lines) do
+    lines[index] = ' ' .. line
+    widest = math.max(widest, M.width(lines[index]) + 1)
+  end
+  local buffer = vim.api.nvim_create_buf(false, true)
+  vim.bo[buffer].bufhidden = 'wipe'
+  vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+  message.window = vim.api.nvim_open_win(buffer, false, {
+    relative = 'editor',
+    anchor = 'SE',
+    row = vim.o.lines - vim.o.cmdheight - 1,
+    col = vim.o.columns,
+    width = widest,
+    height = math.min(#lines, math.max(1, vim.o.lines - 6)),
+    style = 'minimal',
+    border = 'rounded',
+    title = ' Querent ',
+    focusable = false,
+    noautocmd = true,
+    zindex = 90,
+  })
+  vim.wo[message.window].winhighlight =
+    ('NormalFloat:QuerentFloat,FloatBorder:%s,FloatTitle:%s'):format(group, group)
+  local shown = vim.uv.hrtime()
+  message.keys = vim.api.nvim_create_namespace('')
+  vim.on_key(function(_, typed)
+    if typed ~= '' and vim.uv.hrtime() - shown > 3000000000 then
+      vim.schedule(close_message)
+    end
+  end, message.keys)
+end
+
+--- Neovim's own way to show messages. A plugin of the user may have another one, which has room.
+local function is_plain()
+  return debug.getinfo(vim.notify, 'S').source:find('^@vim/') ~= nil
+end
+
+local function tell(text, level)
+  close_message()
+  message.number = message.number + 1
+  local full = 'Querent: ' .. text
+  -- The last columns of the line are for the keys of an unfinished command and for the ruler.
+  if is_plain() and (full:find('\n', 1, true) or M.width(full) > vim.o.columns - 30) then
+    show_message(text, level == vim.log.levels.WARN and 'QuerentWarning' or 'QuerentDim')
+  else
+    vim.notify(full, level)
+  end
+  return message.number
+end
+
+--- Both return a number for `M.clear_message`.
 function M.say(text)
-  has_spoken = true
-  vim.notify('Querent: ' .. text, vim.log.levels.INFO)
+  return tell(text, vim.log.levels.INFO)
 end
 
 function M.warn(text)
-  has_spoken = true
-  vim.notify('Querent: ' .. text, vim.log.levels.WARN)
+  return tell(text, vim.log.levels.WARN)
 end
 
---- Takes the last message away, because something new begins and it would soon be wrong.
-function M.clear_message()
-  if has_spoken then
-    has_spoken = false
+--- Takes the last message away, because something new begins and it would soon be wrong. With a
+--- number, only if it is that one.
+function M.clear_message(number)
+  if message.number == 0 or (number and number ~= message.number) then
+    return
+  end
+  message.number = message.number + 1
+  if message.window then
+    close_message()
+  else
     vim.api.nvim_echo({ { '' } }, false, {})
   end
 end
