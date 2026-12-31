@@ -435,6 +435,10 @@ function M.change(what, name)
     end
     return
   end
+  if what == 'off' and not all and not memory.rules()[name] then
+    -- Otherwise nobody could tell a new name of this one later.
+    connections.load()
+  end
   memory.set_history(function(wish)
     if all then
       wish.all = what == 'off' or nil
@@ -456,13 +460,13 @@ function M.change(what, name)
 end
 
 --- When somebody renames a connection in a shell, the plugin sees one that is gone and one that is
---- new. If the history of the first was off, it has to stay off. `known` are the names from the last
---- time, and `names` those of now, both as keys.
+--- new, maybe not at the same time. If the history of the first was off, it has to stay off. `known`
+--- are the names from the last time, and `names` those of now, both as keys.
 function M.look_for_renamed(known, names)
   local wish = memory.history()
   local gone, new = {}, {}
   for name in pairs(wish.off) do
-    if not names[name] and known[name] then
+    if not names[name] then
       table.insert(gone, name)
     end
   end

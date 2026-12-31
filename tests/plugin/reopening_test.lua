@@ -229,6 +229,120 @@ return {
     end,
   },
   {
+    'a swap file that a crash has left goes without a question once the file has its text',
+    function()
+      local env = world.fresh_home()
+      local options = { env = env, before = 'vim.o.directory = "' .. env.XDG_STATE_HOME .. '//"' }
+      local first = world.editor(options)
+      first:command('set swapfile')
+      open_files(first, 'again', { 'shop', 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      local path = world.folder .. '/files/again2.sql'
+      -- What `R` at the question of Neovim and `:w` do.
+      local text = vim.fn.readfile(path)
+      table.insert(text, 1, 'select 777;')
+      local second = world.editor(options)
+      equal(second:lua('return #vim.fn.swapfilelist()'), 2)
+      equal(second:lua('return require("querent.reopen").closed()[1].swap ~= nil or require("querent.reopen").closed()[2].swap ~= nil'), true)
+      vim.fn.writefile(text, path)
+      second:command('Querent')
+      second:sees('Enter reopens again1')
+      second:type('<CR>')
+      second:sees('2 again2.sql')
+      equal(tabs(second), { 'again1.sql shop', 'again2.sql shop' })
+      second:sees_no('wasn\'t saved')
+      equal(second:lua('return #vim.fn.swapfilelist()'), 0)
+    end,
+  },
+  {
+    'nothing of another computer is deleted, and one hears that a file may be open there',
+    function()
+      local env = world.fresh_home()
+      local options = { env = env, before = 'vim.o.directory = "' .. env.XDG_STATE_HOME .. '//"' }
+      local first = world.editor(options)
+      first:command('set swapfile')
+      open_files(first, 'far', { 'shop', 'shop', 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      local paths = first:lua('return vim.fn.swapfilelist()')
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      equal(#paths, 3)
+      for _, path in ipairs(paths) do
+        -- The name of the computer has its place in the first block of the file.
+        local file = assert(io.open(path, 'r+b'))
+        file:seek('set', 68)
+        equal(file:read(#vim.uv.os_gethostname()), vim.uv.os_gethostname())
+        file:seek('set', 68)
+        file:write('faraway' .. ('\0'):rep(33))
+        file:close()
+      end
+      local function all_there(editor)
+        for _, path in ipairs(paths) do
+          assert(vim.uv.fs_stat(path), path .. ' is gone')
+        end
+        equal(editor:lua('return vim.api.nvim_get_mode().mode'), 'n')
+      end
+      local second = world.editor(options)
+      second:command('Querent')
+      second:sees('Enter reopens far1')
+      second:type('<CR>')
+      second:sees('may be open on the computer faraway too')
+      second:sees('It is from the computer faraway, where the file may still be open.')
+      second:answers('o')
+      second:sees_no('It is from the computer')
+      second:until_true('return vim.fn.expand("%:t") == "far3.sql"')
+      equal(tabs(second), { 'far1.sql shop', 'far2.sql shop', 'far3.sql shop' })
+      equal(second:lua('return vim.fn.getline(1)'), 'select 1;')
+      all_there(second)
+      second:type('gX')
+      second:until_true('return #require("querent.buffers").tabs() == 2')
+      second:type('gb')
+      second:sees('far3.sql  shop  has unsaved text')
+      second:type('far3<CR>')
+      second:sees('It is from the computer')
+      second:answers('r')
+      second:until_true('return vim.fn.getline(1) == "select 777;"')
+      second:command('w')
+      second:until_true('return not vim.bo.modified')
+      all_there(second)
+    end,
+  },
+  {
+    'a file that is open already keeps its text when it is reopened next to an old swap file',
+    function()
+      local env = world.fresh_home()
+      local options = { env = env, before = 'vim.o.directory = "' .. env.XDG_STATE_HOME .. '//"' }
+      local first = world.editor(options)
+      first:command('set swapfile')
+      open_files(first, 'both', { 'shop', 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      local second = world.editor(options)
+      second:lua([[
+        vim.opt.shortmess:append('A')
+        vim.o.hidden = true
+        _G.offers = require('querent.reopen').offers()
+        vim.cmd.edit(...)
+        vim.api.nvim_buf_set_lines(0, 0, 1, false, { 'select 555;' })
+        vim.schedule(function() require('querent.reopen').open(offers[1]) end)
+      ]], world.folder .. '/files/both2.sql')
+      second:until_true('return #require("querent.buffers").tabs() == 2')
+      vim.wait(300)
+      second:sees_no('wasn\'t saved')
+      equal(second:lua('return vim.fn.getbufline("both2.sql", 1)'), { 'select 555;' })
+      equal(#second:lua('return vim.fn.swapfilelist()'), 1)
+    end,
+  },
+  {
     'a file comes back with the connection that it has now, or not at all without one',
     function()
       local env = world.fresh_home()
@@ -348,6 +462,46 @@ return {
       editor:sees('▾ consoles 2')
       equal(vim.uv.fs_stat(home .. '/consoles/more/shop/abcd.sql'), nil)
       equal(tabs(editor), { 'a*.sql shop' })
+    end,
+  },
+  {
+    'a console keeps its name when its file can\'t get another one, and is asked about again when it has changed',
+    function()
+      local env, home = world.fresh_home()
+      local editor = world.with('shop', 'select 1;\n', { env = env })
+      editor:command('Querent console shop notes')
+      editor:sees('console notes')
+      editor:type('iselect 5;<Esc>')
+      local folder = home .. '/consoles/more/shop'
+      local path = folder .. '/notes.sql'
+      assert(vim.wait(5000, function()
+        return vim.uv.fs_stat(path) ~= nil
+      end, 20))
+      vim.wait(700)
+      vim.uv.fs_chmod(folder, tonumber('500', 8))
+      editor:lua([[
+        vim.ui.input = function(_, done) done('other') end
+        vim.schedule(function() require('querent.consoles').rename_one('shop', 'notes') end)
+      ]])
+      editor:sees('the console keeps its name, because its file')
+      vim.uv.fs_chmod(folder, tonumber('700', 8))
+      equal(editor:lua('return { vim.fn.expand("%:t"), vim.fn.getline(1) }'), { 'notes.sql', 'select 5;' })
+      editor:lua([[require('querent.async').go(require('querent.consoles').remove, 'shop', 'notes')]])
+      editor:sees('with 1 line for good')
+      vim.fn.writefile({ 'select 5;', 'select 6;' }, path)
+      editor:answers('y')
+      editor:sees('Another Neovim has just written into it.')
+      editor:sees('with 2 lines for good')
+      equal(vim.fn.readfile(path), { 'select 5;', 'select 6;' })
+      editor:answers('<CR>')
+      editor:sees_no('for good')
+      equal(vim.fn.readfile(path), { 'select 5;', 'select 6;' })
+      editor:lua([[require('querent.async').go(require('querent.consoles').remove, 'shop', 'notes')]])
+      editor:sees('with 2 lines for good')
+      editor:answers('y')
+      assert(vim.wait(5000, function()
+        return vim.uv.fs_stat(path) == nil
+      end, 20))
     end,
   },
   {

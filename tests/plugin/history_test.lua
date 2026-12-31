@@ -158,6 +158,20 @@ return {
       -- In Neovim the wish goes along with the name.
       editor:lua('require("querent.history").rename("silent", "silent2")')
       equal(editor:lua('return require("querent.memory").history().off'), { silent2 = true })
+      -- Also when Neovim has never seen both names, and hears of the old one first.
+      local other = world.with('shop', 'select 1;\n', { env = world.fresh_home() })
+      world.add_connection('soft')
+      other:command('Querent history off soft')
+      other:sees('nothing more is written down for soft')
+      world.querent('connection', 'remove', 'soft', '--yes')
+      other:lua('require("querent.async").go(require("querent.connections").load)')
+      other:until_true('return require("querent.memory").rules().soft == nil')
+      world.add_connection('softer')
+      other:command('Querent connect softer')
+      other:until_true('return vim.b.querent == "softer"')
+      other:type('<CR>')
+      other:until_true('return require("querent.memory").history().off.softer == true')
+      world.querent('connection', 'remove', 'softer', '--yes')
     end,
   },
   {
@@ -288,6 +302,12 @@ return {
       -- As a terminal sends Cmd-E, also while typing.
       editor:type('i')
       vim.fn.chansend(editor.job, '\27[101;9u')
+      vim.wait(100)
+      editor:sees('Type to search')
+      -- The first one leads back to typing.
+      editor:keys('<Esc>')
+      editor:sees_no('Type to search')
+      editor:sees('-- INSERT --')
       vim.wait(100)
       editor:type('<Esc>gb')
       editor:sees('Files with a connection')

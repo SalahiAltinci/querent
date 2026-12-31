@@ -42,6 +42,12 @@ function M.connection_of(file)
   end
 end
 
+--- The same where nothing else names the connection: `console shop`, or `console shop cleanup`.
+function M.full_title(file)
+  local connection, name = M.connection_of(file)
+  return ('console %s%s'):format(connection, name and ' ' .. name or '')
+end
+
 --- What to call the file of a console: `console`, or `console cleanup`.
 function M.title(file)
   local _, name = M.connection_of(file)
@@ -305,18 +311,24 @@ function M.clean_up(buffer)
   end
 end
 
---- Gives the file of a console another path, and its buffer too. Returns whether the file has moved, or
---- nothing if there is one already.
+--- Gives the file of a console another path, and its buffer too. Returns whether the file has moved. If
+--- that isn't possible, everything stays as it is and a message says why.
 local function move(from, to)
   local buffer = buffer_of(from)
   if buffer then
     M.save(buffer)
   end
   if vim.uv.fs_stat(to) and not memory.is_same_file(from, to) then
-    return nil
+    util.warn(('there is a console already in %s, so this one keeps its name'):format(vim.fn.fnamemodify(to, ':~')))
+    return false
   end
-  vim.fn.mkdir(vim.fs.dirname(to), 'p', tonumber('700', 8))
-  local has_moved = vim.uv.fs_rename(from, to) == true
+  pcall(vim.fn.mkdir, vim.fs.dirname(to), 'p', tonumber('700', 8))
+  local has_moved, problem = vim.uv.fs_rename(from, to)
+  -- One that was never written has no file yet.
+  if not has_moved and vim.uv.fs_stat(from) then
+    util.warn(('the console keeps its name, because its file could not get another one: %s'):format(problem))
+    return false
+  end
   if buffer then
     vim.api.nvim_buf_set_name(buffer, to)
     -- Neovim takes a new name for another file and refuses to write to it. Text that couldn't be
@@ -327,7 +339,7 @@ local function move(from, to)
       end)
     end
   end
-  return has_moved
+  return has_moved == true
 end
 
 --- Moves the consoles after their connection got another name. Returns the new path for each old one.
@@ -358,9 +370,8 @@ function M.rename_one(connection, name)
     new = new and as_name(new)
     if not new or new == name or not is_fine(new) then
       return
-    elseif move(M.path(connection, name), M.path(connection, new)) == nil then
-      util.warn(('there is a console %s already'):format(new))
     end
+    move(M.path(connection, name), M.path(connection, new))
     events.emit('consoles')
     events.emit('sessions')
   end)
@@ -373,20 +384,32 @@ function M.remove(connection, name)
   if buffer then
     M.save(buffer)
   end
-  local count = #vim.split(memory.read(path) or '', '\n', { trimempty = true })
-  local sure = require('querent.async').wait(function(done)
-    require('querent.float').ask({
-      title = ('Delete the console %s of %s'):format(name, connection),
-      lines = { ('This deletes its file with %s for good.'):format(util.many(count, 'line')) },
-      choices = { { key = 'y', text = 'Yes, delete it', value = true } },
-      no = 'Keep it',
-    }, done)
-  end)
-  if not sure then
-    return
-  end
+  local text, has_changed = nil, false
+  repeat
+    has_changed = text ~= nil
+    text = memory.read(path) or ''
+    local count = #vim.split(text, '\n', { trimempty = true })
+    local sure = require('querent.async').wait(function(done)
+      require('querent.float').ask({
+        title = ('Delete the console %s of %s'):format(name, connection),
+        lines = {
+          (has_changed and 'Another Neovim has just written into it. ' or '')
+            .. ('This deletes its file with %s for good.'):format(util.many(count, 'line')),
+        },
+        choices = { { key = 'y', text = 'Yes, delete it', value = true } },
+        no = 'Keep it',
+      }, done)
+    end)
+    if not sure then
+      return
+    end
+  until (memory.read(path) or '') == text
   local function delete()
-    vim.uv.fs_unlink(path)
+    if (memory.read(path) or '') ~= text then
+      util.warn(('the console %s has just been changed, so it is still there'):format(name))
+    else
+      vim.uv.fs_unlink(path)
+    end
     events.emit('consoles')
   end
   if buffer and require('querent.buffers').state[buffer] then
