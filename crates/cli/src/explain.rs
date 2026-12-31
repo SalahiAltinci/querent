@@ -12,6 +12,7 @@ use querent_protocol::{
         ConnectionRules, Connections, Empty, Open, OpenParams, Run, RunParams, RunResult, Status,
     },
 };
+use querent_sql::Dialect;
 
 use crate::{
     Failure, caller,
@@ -32,6 +33,8 @@ pub struct Args {
     /// Name of the connection
     connection: String,
     /// One statement without the word `explain`, or `-` to read it from stdin
+    // It can begin with a comment, which begins with hyphens.
+    #[arg(allow_hyphen_values = true)]
     statement: String,
     /// Run the statement and show what it took
     #[arg(long)]
@@ -83,6 +86,15 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
         Some(session) => session,
         None => open().await?,
     };
+    // Agents say less to the engine than the user, and so does the check of their text. People
+    // often paste a statement with its comment, which is taken off before anything looks at it.
+    // What is sent has no comment in front then, so a server can't run one.
+    let is_agent =
+        caller::sign().is_some() || client.request::<Status>(Empty {})?.await?.agent.is_some();
+    let sql = match Dialect::of(kind) {
+        Some(dialect) if !is_agent => without_comments(sql, dialect),
+        _ => sql,
+    };
     let statement = if args.analyze {
         let is_maria = kind == DatabaseKind::Mysql && is_maria(&client, session).await?;
         plan::measured(kind, &sql, is_maria)?
@@ -123,8 +135,6 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
     // functions that write, and a view can hide them. So a plan for a person is made where
     // nothing that is written stays. What agents do is made that way by their driver, which
     // refuses these statements of them.
-    let is_agent =
-        caller::sign().is_some() || client.request::<Status>(Empty {})?.await?.agent.is_some();
     let guard = (!args.analyze && !is_agent)
         .then(|| guard(kind, class, rules.access))
         .flatten();
@@ -194,6 +204,17 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// A single statement without the comments around it. A text with several stays as it is, for the
+/// database to refuse.
+fn without_comments(sql: String, dialect: Dialect) -> String {
+    let mut pieces = querent_sql::split(&sql, Some(dialect));
+    pieces.retain(|piece| !piece.is_empty());
+    match &pieces[..] {
+        [one] => sql[one.body.clone()].to_owned(),
+        _ => sql,
+    }
 }
 
 async fn send(client: &Client, params: RunParams) -> Result<RunResult, ClientError> {

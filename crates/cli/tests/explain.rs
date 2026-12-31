@@ -389,3 +389,31 @@ fn a_plan_of_a_write_in_mysql_leaves_nothing_behind() {
         assert_eq!(count("log"), "0");
     });
 }
+
+/// People paste statements with their comments. An agent's text is taken as it is.
+#[test]
+fn a_person_may_put_a_comment_in_front() {
+    let home = Home::new("");
+    sqlite(&home, "shop", "agents = \"rows\"\n");
+    good(&home.run(&["run", "shop", "create table t (a int)"]));
+    let commented = "-- every row\n/* of t */ select * from t";
+    let plan = good(&home.run(&["explain", "shop", commented]));
+    assert!(plan.contains("SCAN t"), "{plan}");
+    // Still nothing but the statement itself.
+    for sql in [
+        "-- x\npragma journal_mode = wal",
+        "/* x */ explain select 1",
+    ] {
+        let error = bad(&home.run(&["explain", "shop", sql]));
+        assert!(error.contains("begins with select"), "{error}");
+    }
+    let output = home
+        .command_of(
+            env!("CARGO_BIN_EXE_querent"),
+            &["explain", "shop", commented],
+        )
+        .env("AI_AGENT", "1")
+        .output()
+        .unwrap();
+    assert!(bad(&output).contains("no comment"), "{output:?}");
+}
