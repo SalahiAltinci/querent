@@ -1,7 +1,7 @@
 #!/bin/sh
 # All tests of the Oracle driver, also those that `scripts/check.sh` leaves out: urgent bytes, a
 # server that answers nonsense, 5,000 tables, and the definition of every kind of object. Only for
-# the virtual machine, and takes about 20 minutes there:
+# the virtual machine, and takes about 10 minutes there:
 #
 #   scripts/vm.sh run 'scripts/test-oracle.sh'
 #
