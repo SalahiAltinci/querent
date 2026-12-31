@@ -206,6 +206,57 @@ impl fmt::Display for Sign {
     }
 }
 
+/// Who asks for a change, and in which folder they work, for the user who decides about it. Both
+/// come from the system and not from the client, which can't choose its words here. But a program
+/// can choose its name and its folder.
+pub fn describe(sign: Option<&Sign>, process: Option<i32>) -> (String, Option<String>) {
+    let of = |agent: &str, name: &str, process: i32| {
+        let who = format!("{agent} (process {process}, `{}`)", visible(name));
+        (who, process::folder(process))
+    };
+    match sign {
+        Some(
+            Sign::Program {
+                agent,
+                name,
+                process,
+            }
+            | Sign::Variable {
+                agent,
+                name,
+                process,
+                ..
+            },
+        ) => of(agent, name, *process),
+        Some(Sign::Relay { name, process }) => (
+            format!(
+                "somebody behind `{}` (process {process}), who can be on another computer",
+                visible(name)
+            ),
+            None,
+        ),
+        Some(Sign::Orphan) => (
+            "a program that nobody knows, because whoever started it is gone".to_owned(),
+            process.and_then(process::folder),
+        ),
+        Some(Sign::Unreadable(_) | Sign::Unknown) => (
+            "a program that the system says nothing about".to_owned(),
+            None,
+        ),
+        None => match process.and_then(|id| process::read(id, &[])) {
+            Some(client) => {
+                let above = process::read(client.parent, &[]).map(|above| above.name);
+                of(
+                    "a program that calls itself an AI agent",
+                    &above.unwrap_or(client.name),
+                    client.id,
+                )
+            }
+            None => ("a program that calls itself an AI agent".to_owned(), None),
+        },
+    }
+}
+
 /// A program can choose its name, and this one goes to terminals and to agents.
 fn visible(name: &str) -> String {
     let is_plain = |c: char| c.is_ascii_graphic() && c != '`' || c == ' ';

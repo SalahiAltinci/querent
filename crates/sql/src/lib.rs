@@ -1,6 +1,7 @@
 //! Understanding SQL without a database: which statement is which, and what it does, what
 //! can be typed next, and what is wrong.
 
+mod brief;
 mod classify;
 mod complete;
 mod dialect;
@@ -22,6 +23,7 @@ mod unlimited;
 mod words;
 mod write;
 
+pub use brief::{first_words, on_one_line};
 pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;

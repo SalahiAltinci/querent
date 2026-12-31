@@ -173,10 +173,10 @@ fn lost(connection: &str) -> RpcError {
 }
 
 /// Counts for as long as it lives, also when a driver panics.
-struct Counted<'a>(&'a AtomicUsize);
+pub struct Counted<'a>(&'a AtomicUsize);
 
 impl<'a> Counted<'a> {
-    fn new(counter: &'a AtomicUsize) -> Self {
+    pub fn new(counter: &'a AtomicUsize) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
         Self(counter)
     }
@@ -189,7 +189,7 @@ impl Drop for Counted<'_> {
 }
 
 /// How a statement ended, apart from its rows.
-enum Ended {
+pub enum Ended {
     Normally(Result<querent_core::Summary, Error>),
     /// It ignored all requests to stop.
     GivenUp,
@@ -389,7 +389,7 @@ fn failure(mut error: Error, transaction: TransactionState, notices: &[Notice]) 
     error
 }
 
-async fn run(
+pub async fn run(
     database: &mut dyn Database,
     sql: &str,
     limits: Limits,

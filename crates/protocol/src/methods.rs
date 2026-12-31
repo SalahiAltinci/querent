@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
+    Access, AgentAccess, Cell, Column, DatabaseKind, Error, Notice, Row, Secret, StatementClass,
     TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
@@ -72,7 +72,22 @@ methods! {
     SshLogin = "querent/sshLogin", OpenParams => SshLoginResult;
     /// Tells that the command of `querent/sshLogin` has worked. The engine takes over from there.
     SshLoginDone = "querent/sshLoginDone", SshLoginDoneParams => Empty;
+    /// Only for agents: asks the user for a change, and answers when it has run or won't. That can
+    /// take minutes.
+    RequestChange = "querent/requestChange", RequestChangeParams => ChangeResult;
+    /// The changes that agents ask for, and that wait for the user.
+    ChangeRequests = "querent/changeRequests", ChangeRequestsParams => ChangeRequestsResult;
+    /// The user has seen a request and agrees to it. The engine then asks the system for a proof
+    /// that a person is there, and runs the statements after that.
+    ApproveChange = "querent/approveChange", ApproveChangeParams => ChangeResult;
+    RefuseChange = "querent/refuseChange", RefuseChangeParams => Empty;
+    /// Asks for the proof with a harmless text and runs nothing, so that the user can see it.
+    TryApproval = "querent/tryApproval", Empty => TryApprovalResult;
 }
+
+/// The notification for clients that watch the requests of agents: there is a new one, or one
+/// less. It has no parameters.
+pub const CHANGE_REQUESTS_CHANGED: &str = "querent/changeRequestsChanged";
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +169,9 @@ pub struct ConnectionInfo {
     /// Agents sign in as somebody else than the user.
     #[serde(default)]
     pub agent_login: bool,
+    /// Agents may ask for changes with `querent/requestChange`.
+    #[serde(default)]
+    pub takes_requests: bool,
     /// The SSH server on the way to the database, as the connection names it. Agents don't learn
     /// it, as they don't learn the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,6 +558,157 @@ pub struct StatementAtResult {
     pub step: Option<TransactionStep>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestChangeParams {
+    pub connection: String,
+    /// One or more statements. They run together or not at all, where the database can do that.
+    pub sql: String,
+    /// Why, in the words of the agent, for the user.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChangeRequestsParams {
+    /// Send a notification from now on whenever the list changes. As long as nobody watches,
+    /// agents hear at once that nobody would answer them.
+    pub watch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestsResult {
+    /// The oldest first.
+    pub requests: Vec<ChangeRequest>,
+    /// Why this engine can't ask for the proof that a person is there, so nothing can be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Everything that the user has to see before they agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequest {
+    pub request: u64,
+    pub connection: String,
+    pub version: ProfileVersion,
+    pub rules: ConnectionRules,
+    /// With which login the statements run, and where.
+    pub login: String,
+    /// Who asks. The engine has found it out itself.
+    pub agent: String,
+    /// The folder in which the agent works, if the system tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// In the words of the agent.
+    pub reason: String,
+    pub statements: Vec<ChangeStatement>,
+    pub undo: Undo,
+    /// What the system will say when it asks for the proof.
+    pub question: String,
+    pub waited_seconds: u64,
+    /// After that the request ends by itself.
+    pub left_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeStatement {
+    pub text: String,
+    pub class: StatementClass,
+    /// As in [`StatementAtResult`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_row: bool,
+    /// How many rows the plan of the database expects, which is a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<u64>,
+}
+
+/// What is undone when one of the statements fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Undo {
+    All,
+    /// Some statement commits by itself, such as `create table` in MySQL and Oracle, and maybe
+    /// what was before it too.
+    Partly,
+    Nothing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveChangeParams {
+    pub request: u64,
+    /// What the user has seen: this and the next two. Nothing runs when the engine holds something
+    /// else, so send what was on the screen and not a fresh copy.
+    pub connection: String,
+    pub version: ProfileVersion,
+    pub statements: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefuseChangeParams {
+    pub request: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeResult {
+    pub outcome: ChangeOutcome,
+    /// The same in Querent's words, without a text from the database.
+    pub message: String,
+    /// For each statement how many rows it has changed, if the database tells. Only when all of
+    /// them have run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected: Vec<Option<u64>>,
+    /// Of the database. An agent that may not see rows gets no text, which could quote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+    /// The number of the statement that failed, counted from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<usize>,
+    /// What the database said meanwhile. Only for the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
+}
+
+/// How a request for a change has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeOutcome {
+    /// All statements ran, and what they changed is saved.
+    Done,
+    /// It began to run, and nothing of it is kept.
+    Failed,
+    /// It failed on the way, and a part of it is kept.
+    Partly,
+    /// Nobody knows how much of it is kept.
+    Unknown,
+    /// The user doesn't want it. Nothing has run.
+    Refused,
+    /// Nobody has decided in time. Nothing has run.
+    Expired,
+    /// There was no proof that a person is there, so nothing has run.
+    Unproven,
+    /// It can't run any more, for example because the connection has changed. Nothing has run.
+    Ended,
+}
+
+impl ChangeOutcome {
+    pub fn may_have_changed(self) -> bool {
+        matches!(self, Self::Done | Self::Partly | Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TryApprovalResult {
+    pub proven: bool,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,7 +739,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (2, "92eef87dcb9c9674"),
+            (3, "177088a9f32e8b59"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

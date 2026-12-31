@@ -1,6 +1,7 @@
 //! The engine: the one process that holds connections and passwords. Editors, agents and the
 //! shell are clients of its socket. See "Engine lifecycle" and "Protocol" in `docs/design.md`.
 
+mod approval;
 pub mod caller;
 mod catalogs;
 mod client;
@@ -10,6 +11,7 @@ mod language;
 mod log;
 mod origin;
 mod policy;
+mod presence;
 mod process;
 mod results;
 mod room;
@@ -43,9 +45,11 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
 use self::{
+    approval::Approvals,
     caller::Sign,
     catalogs::Catalogs,
     policy::{Need, Role},
+    presence::Presence,
     signins::SignIns,
     startup::Listening,
     tunnel::{Eager, Explained, Tunneled, Tunnels},
@@ -107,6 +111,7 @@ type Look = fn(Option<i32>) -> Option<Sign>;
 struct Engine {
     store: Arc<dyn ProfileStore>,
     drivers: Vec<Arc<dyn Driver>>,
+    approvals: Approvals,
     catalogs: Catalogs,
     sign_ins: SignIns,
     tunnels: Tunnels,
@@ -150,6 +155,7 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     };
     engine.tunnels = Tunnels::new(&options.state_dir, ssh_files);
     engine.files = options.files;
+    engine.approvals = Approvals::new(Presence::new(options.trust_clients, &options.state_dir));
     if !options.trust_clients {
         engine.look = caller::sign_of;
         engine.origin = Origin::find();
@@ -239,6 +245,8 @@ impl Engine {
         Self {
             store,
             drivers,
+            // `run` decides it for a real engine.
+            approvals: Approvals::new(Presence::nowhere()),
             catalogs: Catalogs::default(),
             sign_ins: SignIns::default(),
             tunnels: Tunnels::none(),

@@ -16,7 +16,7 @@ use serde_json::{json, value::RawValue};
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixStream, unix::OwnedReadHalf},
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::AbortHandle,
 };
 
@@ -46,6 +46,8 @@ pub struct Client {
     shared: Arc<Shared>,
     next_id: AtomicI64,
     closed: watch::Receiver<bool>,
+    /// Of the engine, by their names.
+    notifications: broadcast::Sender<String>,
     tasks: [AbortHandle; 2],
 }
 
@@ -121,10 +123,13 @@ impl Client {
                 }
             }
         });
+        // Whoever is this far behind learns that something was missed, which says the same.
+        let (notifications, _) = broadcast::channel(16);
         let read = tokio::spawn({
             let shared = Arc::clone(&shared);
+            let notifications = notifications.clone();
             async move {
-                read(input, &shared).await;
+                read(input, &shared, &notifications).await;
                 // Wakes everybody who still waits for an answer.
                 *shared.waiting() = None;
                 // Nobody listens when the client is already gone.
@@ -135,6 +140,7 @@ impl Client {
             shared,
             next_id: AtomicI64::new(1),
             closed,
+            notifications,
             tasks: [write.abort_handle(), read.abort_handle()],
         }
     }
@@ -149,6 +155,12 @@ impl Client {
 
     pub fn notify(&self, method: &str, params: impl Serialize) -> Result<(), ClientError> {
         self.shared.send(&Notification::new(method, params))
+    }
+
+    /// The names of the notifications that arrive from now on. What they carry is left out: the
+    /// ones for this client only say that it should ask again.
+    pub fn notifications(&self) -> broadcast::Receiver<String> {
+        self.notifications.subscribe()
     }
 
     /// Returns when the engine has closed the connection.
@@ -186,7 +198,7 @@ impl Drop for Client {
     }
 }
 
-async fn read(input: OwnedReadHalf, shared: &Shared) {
+async fn read(input: OwnedReadHalf, shared: &Shared, notifications: &broadcast::Sender<String>) {
     let mut frames = FrameReader::new(input);
     while let Ok(Some(frame)) = frames.next().await {
         let Ok(message) = serde_json::from_slice::<Incoming>(&frame) else {
@@ -207,7 +219,10 @@ async fn read(input: OwnedReadHalf, shared: &Shared) {
                     break;
                 }
             }
-            (Some(_), None) => {}
+            (Some(method), None) => {
+                // It is fine when nobody listens.
+                let _ = notifications.send(method.into_owned());
+            }
             (None, Some(RequestId::Number(id))) => {
                 let sender = shared
                     .waiting()

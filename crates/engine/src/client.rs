@@ -22,12 +22,13 @@ use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
-        CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
-        DefinitionResult, Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation,
-        InitializationOptions, Open, OpenResult, Outline, ReadKey, ReadKeyResult, RelationResult,
-        Release, Rows, Run, RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone,
-        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TestAgentLogin,
-        TestAgentLoginResult, Unlock,
+        ApproveChange, CHANGE_REQUESTS_CHANGED, CellResult, ChangeRequests, Close, ConnectionInfo,
+        Connections, ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction,
+        Export, GetCatalog, GetCell, GetRelation, InitializationOptions, Open, OpenResult, Outline,
+        ReadKey, ReadKeyResult, RefuseChange, RelationResult, Release, RequestChange, Rows, Run,
+        RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
+        StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult, TryApproval,
+        Unlock,
     },
 };
 use querent_sql::{Dialect, ending, redis::read_key, select_all};
@@ -51,7 +52,7 @@ use tracing::{info, warn};
 
 use crate::{
     Engine, Look,
-    caller::Sign,
+    caller::{self, Sign},
     catalogs::Change,
     export::export,
     host::{Host, rules},
@@ -171,6 +172,8 @@ struct Client {
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
     /// Where somebody is typing a password or a code for an SSH server.
     logins: Mutex<HashMap<u64, Login>>,
+    /// It wants to hear about the changes that agents ask for.
+    watches: AtomicBool,
 }
 
 struct Hello {
@@ -238,6 +241,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         ends_engine: AtomicBool::new(false),
         sessions: Mutex::default(),
         logins: Mutex::default(),
+        watches: AtomicBool::new(false),
     });
 
     let mut messages = FrameReader::new(input);
@@ -398,7 +402,14 @@ impl Client {
             Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
             Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
-        let waits_for_database = [Run::NAME, EndTransaction::NAME].contains(&method);
+        // These have to say what became of a statement also when they are cancelled.
+        let waits_for_database = [
+            Run::NAME,
+            EndTransaction::NAME,
+            RequestChange::NAME,
+            ApproveChange::NAME,
+        ]
+        .contains(&method);
         let ends_engine = method == Shutdown::NAME;
         let client = Arc::clone(self);
         self.tasks.spawn(async move {
@@ -544,6 +555,42 @@ impl Client {
                     ..RunParams::new(params.session, ending(kind, params.how))
                 };
                 client.run(role, run, cancel)?
+            }
+            RequestChange::NAME => {
+                if role == Role::User {
+                    return Err(RpcError::new(
+                        code::REFUSED,
+                        "only agents have to ask for a change. `querent run` runs it right away",
+                    ));
+                }
+                let params = read::<RequestChange>(params)?;
+                let cancel = cancel.clone();
+                work(async move {
+                    let (agent, folder) = caller::describe(client.sign(), client.process);
+                    let engine = &client.engine;
+                    engine.request_change(agent, folder, params, &cancel).await
+                })
+            }
+            ChangeRequests::NAME => {
+                let params = read::<ChangeRequests>(params)?;
+                if params.watch && !self.watches.swap(true, Ordering::Relaxed) {
+                    self.watch_requests()?;
+                }
+                ready(&self.engine.approvals.list())
+            }
+            ApproveChange::NAME => {
+                let params = read::<ApproveChange>(params)?;
+                let cancel = cancel.clone();
+                work(async move { client.engine.approve_change(params, &cancel).await })
+            }
+            RefuseChange::NAME => {
+                let params = read::<RefuseChange>(params)?;
+                self.engine.approvals.refuse(params.request)?;
+                ready(&Empty {})
+            }
+            TryApproval::NAME => {
+                let cancel = cancel.clone();
+                work(async move { client.engine.approvals.try_out(&cancel).await })
             }
             ReadKey::NAME => {
                 let params = read::<ReadKey>(params)?;
@@ -700,6 +747,20 @@ impl Client {
                 }
             }
         })
+    }
+
+    /// Tells the client from now on when there are other requests of agents.
+    fn watch_requests(&self) -> Result<(), RpcError> {
+        let host = self.host()?;
+        let (watching, mut changes) = self.engine.approvals.watch();
+        let teller = host.clone();
+        host.spawn(async move {
+            let _watching = watching;
+            while changes.changed().await.is_ok() {
+                teller.notify(CHANGE_REQUESTS_CHANGED, Empty {}).await;
+            }
+        });
+        Ok(())
     }
 
     /// Puts a statement in the queue of its session, before the next message is read.
@@ -955,6 +1016,7 @@ impl Client {
                         name,
                         rules: Some(rules(&profile)),
                         agent_login: profile.agent_login.is_some(),
+                        takes_requests: profile.takes_requests(),
                         via: match role {
                             Role::User => profile.ssh.as_ref().map(|ssh| ssh.host.clone()),
                             Role::Agent => None,
@@ -968,6 +1030,7 @@ impl Client {
                     name,
                     rules: None,
                     agent_login: false,
+                    takes_requests: false,
                     via: None,
                     problem: (error != querent_core::StoreError::Locked).then(|| error.to_string()),
                 }),
