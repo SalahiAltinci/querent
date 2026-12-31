@@ -189,7 +189,7 @@ fn literal(kind: &str, value: String) -> String {
     if number.iter().any(|end| name.ends_with(end)) {
         value
     } else {
-        format!("'{}'", value.replace('\'', "''"))
+        format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
     }
 }
 
