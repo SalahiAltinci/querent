@@ -21,6 +21,7 @@ local FILES = {
   'windows',
   'writing',
   'databases',
+  'history',
 }
 
 --- Runs the tests of one file. Returns how many there were and how many have failed.

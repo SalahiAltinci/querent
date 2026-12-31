@@ -6,6 +6,7 @@ local connections = require('querent.connections')
 local events = require('querent.events')
 local edit = require('querent.edit')
 local float = require('querent.float')
+local history = require('querent.history')
 local problems = require('querent.problems')
 local results = require('querent.results')
 local sessions = require('querent.session')
@@ -347,10 +348,14 @@ local function run_all(order, statements, agreed, options)
       mark(buffer, statement)
     end
     local before = order.session.transaction
+    local entry = options.is_from_file and history.begin(order, statement)
     local answer, err = execute(order, statement, {
       confirmed = agreed[statement],
       max_rows = options.max_rows,
     })
+    if entry then
+      history.finish(entry, answer, err)
+    end
     local about = {
       of = #statements > 1 and { number, #statements } or nil,
       buffer = buffer,
@@ -408,6 +413,8 @@ end
 
 --- Finds the statements of an order and runs them.
 local function carry_out(order, what, options)
+  -- What the plugin runs by itself, such as the first rows of a table, isn't for the history.
+  options.is_from_file = options.buffer ~= nil
   local found, err = client.request('querent/statements', {
     connection = order.connection,
     text = what.text,

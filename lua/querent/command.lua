@@ -40,7 +40,8 @@ end
 
 local FORMATS = { 'csv', 'json', 'insert' }
 
---- Each has what it `run`s, what it does as a `text`, and `complete` for what may follow.
+--- Each has what it `run`s, what it does as a `text`, and `complete` for what may follow. That is
+--- one word, or as many as `words` says, and `complete` gets those that are there already.
 M.commands = {
   sidebar = {
     text = 'Show or hide the list of connections. The same as without a subcommand',
@@ -67,6 +68,23 @@ M.commands = {
     run = with_connection('Open the console of', function(name)
       require('querent.consoles').open(name)
     end),
+  },
+  history = {
+    text = 'Show what has run before. `off`, `on` and `clear` are for one connection, or all',
+    words = 2,
+    complete = function(earlier)
+      return #earlier == 0 and { 'clear', 'off', 'on' } or names()
+    end,
+    run = function(what, name)
+      local history = require('querent.history')
+      if not what then
+        history.show()
+      elseif what == 'off' or what == 'on' or what == 'clear' then
+        async.go(history.change, what, name)
+      else
+        util.warn(('`:Querent history %s` doesn\'t exist. There is off, on and clear'):format(what))
+      end
+    end,
   },
   run = {
     text = 'Run the statement under the cursor, or with a range the statements in these lines',
@@ -292,9 +310,12 @@ function M.complete(typed, line)
   if before <= 1 then
     list = vim.tbl_keys(M.commands)
     table.sort(list)
-  elseif before == 2 then
+  else
     local command = M.commands[words[2]]
-    list = command and command.complete and command.complete() or {}
+    local earlier = vim.list_slice(words, 3, before)
+    if command and command.complete and #earlier < (command.words or 1) then
+      list = command.complete(earlier)
+    end
   end
   return vim.tbl_filter(function(name)
     return vim.startswith(name, typed)

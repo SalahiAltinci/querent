@@ -15,6 +15,7 @@ M.places = {
     { 'previous', 'Go to the previous tab', 'previous' },
     { 'tabs', 'Pick a tab from a list; 3gb goes to the third', 'tabs' },
     { 'close', 'Close this tab', 'close' },
+    { 'history', 'Show what has run before, and put one of it here', 'history' },
     { 'help', 'Show these keys', 'keys' },
     extra = {
       { 'K', 'Show how the table under the cursor is built' },
@@ -72,6 +73,7 @@ M.places = {
     { 'expand', 'Open it' },
     { 'collapse', 'Close it, or go to what it is in' },
     { 'console', 'Write SQL for this connection, in a file that is kept', 'console' },
+    { 'history', 'Show what has run on this connection' },
     { 'use', 'Use this connection for the SQL file next to this window' },
     { 'rows', 'Show the first rows of a table or view' },
     { 'definition', 'Show the SQL that creates something' },

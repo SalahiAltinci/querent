@@ -293,6 +293,7 @@ function M.rename(old, new)
     end
     require('querent.memory').rename(old, new)
     require('querent.consoles').rename(old, new)
+    require('querent.history').rename(old, new)
     require('querent.buffers').rename(old, new)
     M.load()
   end

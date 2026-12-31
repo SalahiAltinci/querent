@@ -323,6 +323,44 @@ function M.swallow()
   end, watching)
 end
 
+local MONTHS = { 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec' }
+local DAYS = { 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday' }
+
+--- How many midnights lie between a time and now.
+local function days_ago(time, now)
+  local function noon(of)
+    local date = os.date('*t', of)
+    return os.time({ year = date.year, month = date.month, day = date.day, hour = 12 })
+  end
+  return math.floor((noon(now) - noon(time)) / 86400 + 0.5)
+end
+
+--- A time in few letters: `14:05`, `yesterday 14:05`, `28 Dec 14:05`, `28 Dec 2025`.
+function M.when(time, now)
+  now = now or os.time()
+  local ago, date = days_ago(time, now), os.date('*t', time)
+  local clock = ('%02d:%02d'):format(date.hour, date.min)
+  local day = ('%d %s'):format(date.day, MONTHS[date.month])
+  if ago == 0 then
+    return clock
+  elseif ago == 1 then
+    return 'yesterday ' .. clock
+  elseif ago > 180 or ago < 0 then
+    return ('%s %d'):format(day, date.year)
+  end
+  return day .. ' ' .. clock
+end
+
+--- The day of a time, for a sentence: `today`, `yesterday`, `Monday`, `28 Dec`.
+function M.day(time, now)
+  now = now or os.time()
+  local ago, date = days_ago(time, now), os.date('*t', time)
+  return ago == 0 and 'today'
+    or ago == 1 and 'yesterday'
+    or ago > 1 and ago < 7 and DAYS[date.wday]
+    or ('%d %s'):format(date.day, MONTHS[date.month])
+end
+
 --- For a window that closes with `q`: another `q` right after it would begin to record a macro in
 --- the file behind, and whatever is typed from then on ends up in a register.
 function M.swallow_q()

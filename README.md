@@ -9,7 +9,7 @@ Querent is a Neovim plugin and a background program, the engine. The engine hold
 
 ## What it will do
 
-- **In Neovim:** a list of all connections with their tables and other objects, running the statement under the cursor, results in tabs, and editing rows as text. Completion and error marks come from a built-in language server.
+- **In Neovim:** a list of all connections with their tables and other objects, running the statement under the cursor, results in tabs, editing rows as text, values for parameters such as `:id`, and a history. Completion and error marks come from a built-in language server.
 - **For AI agents:** tools over MCP that can only read. Agents see how the tables are built, and they see rows only if you allow it for that connection.
 - **Passwords:** one encrypted file for each connection, which your SSH key opens. To use a connection on a server, add the key of that server to it.
 - **Databases:** PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis. None of them needs a client library. Oracle was only tested with version 26ai.

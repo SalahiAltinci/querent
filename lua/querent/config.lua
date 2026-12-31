@@ -17,6 +17,8 @@ M.options = {
   ask_without_where = true,
   --- `:quit` in a file closes its tab when there are others, instead of leaving Neovim.
   quit_closes_tab = true,
+  --- Write down what runs in a file, for `:Querent history`.
+  history = true,
   keys = {
     --- In SQL buffers with a connection. A mapping of the user always wins there.
     sql = {
@@ -28,6 +30,7 @@ M.options = {
       previous = 'H',
       tabs = 'gb',
       close = 'gX',
+      history = 'gh',
       help = 'g?',
     },
     results = {
@@ -67,6 +70,7 @@ M.options = {
       expand = { '<Right>', 'l' },
       collapse = { '<Left>', 'h' },
       console = 'c',
+      history = 'gh',
       use = 'u',
       rows = 'r',
       definition = 'd',

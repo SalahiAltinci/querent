@@ -31,10 +31,29 @@ local function matching(items, typed)
   return vim.list_extend(first, others)
 end
 
+local function parts_of(item)
+  return type(item.parts) == 'function' and item.parts() or item.parts
+end
+
+--- Keeps completion plugins away from the current buffer, a line to type in. There is nothing to
+--- complete here.
+function M.no_completion(input)
+  vim.b[input].completion = false
+  vim.b[input].minicompletion_disable = true
+  if package.loaded['cmp'] then
+    pcall(function()
+      require('cmp').setup.buffer({ enabled = false })
+    end)
+  end
+end
+
 --- - `title`, and `empty`: what to say when there is nothing
 --- - `items`: each has a `text` to search in and `parts` to show, pairs of a text and its
----   highlight group
+---   highlight group, or a function that returns them
 --- - `selected`: the number of the item to begin with, or its `text`
+---
+--- - `footer`: what the keys do, instead of the usual text
+--- - `preview`: gets an item and returns the text to show in full below the list, SQL
 ---
 --- Calls `done` with the item, or with nothing. Returns a function that exchanges the items, for
 --- when more is known. The chosen one stays chosen. Without items, `loading` says that they are still
@@ -44,26 +63,41 @@ function M.pick(options, done)
   local width = 56
   for index = 1, math.min(#items, MOST) do
     local text = ''
-    for _, part in ipairs(items[index].parts) do
+    for _, part in ipairs(parts_of(items[index])) do
       text = text .. part[1]
     end
     width = math.max(width, util.width(text) + 4)
   end
-  width = math.min(width, vim.o.columns - 6)
+  -- What is shown in full needs room, and nobody knows how much before it is chosen.
+  width = math.min(options.preview and 120 or width, vim.o.columns - 6)
   local height = math.max(1, math.min(options.loading and 15 or #items, 15, vim.o.lines - 9))
-  local place = float.place(width, height + 2, {
+  --- Of the part below the list, with the line above it.
+  local below = 0
+  if options.preview then
+    local room = vim.o.lines - vim.o.cmdheight - 6
+    height = math.max(3, math.min(15, math.floor(room / 2)))
+    below = math.max(2, math.min(14, room - height))
+  end
+  local place = float.place(width, height + 2 + below, {
     title = options.title,
-    footer = 'Type to search, arrows move, Enter takes, Esc leaves',
+    footer = options.footer or 'Type to search, arrows move, Enter takes, Esc leaves',
   })
   width = place.width
-  height = math.max(1, place.height - 2)
+  height = math.max(1, place.height - 2 - below)
   local before = vim.api.nvim_get_current_win()
 
   local frame = vim.api.nvim_create_buf(false, true)
   local list = vim.api.nvim_create_buf(false, true)
   local input = vim.api.nvim_create_buf(false, true)
   local rule = { ('─'):rep(width) }
-  vim.api.nvim_buf_set_lines(frame, 0, -1, false, { '', rule[1] })
+  local background = { '', rule[1] }
+  if options.preview then
+    for index = 1, height do
+      background[2 + index] = ''
+    end
+    table.insert(background, rule[1])
+  end
+  vim.api.nvim_buf_set_lines(frame, 0, -1, false, background)
   local windows = { vim.api.nvim_open_win(frame, false, place) }
   local inside = { relative = 'win', win = windows[1], style = 'minimal', border = 'none', zindex = 60 }
   windows[2] = vim.api.nvim_open_win(
@@ -76,23 +110,29 @@ function M.pick(options, done)
     true,
     vim.tbl_extend('error', inside, { row = 0, col = 1, width = width - 1, height = 1 })
   )
+  local preview
+  if options.preview then
+    preview = vim.api.nvim_create_buf(false, true)
+    windows[4] = vim.api.nvim_open_win(
+      preview,
+      false,
+      vim.tbl_extend('error', inside, { row = 3 + height, col = 1, width = width - 1, height = below - 1 })
+    )
+    vim.wo[windows[4]].wrap = true
+    vim.wo[windows[4]].breakindent = true
+    -- Not the filetype, which would start language servers and other plugins.
+    vim.bo[preview].syntax = 'sql'
+  end
   vim.wo[windows[2]].cursorline = true
   vim.wo[windows[2]].wrap = false
   for _, window in ipairs(windows) do
     vim.wo[window].winhighlight = util.FLOAT .. ',CursorLine:QuerentSelected'
   end
   vim.wo[windows[3]].wrap = false
-  for _, buffer in ipairs({ frame, list, input }) do
+  for _, buffer in ipairs({ frame, list, input, preview }) do
     vim.bo[buffer].bufhidden = 'wipe'
   end
-  -- Completion plugins look at these. There is nothing to complete here.
-  vim.b[input].completion = false
-  vim.b[input].minicompletion_disable = true
-  if package.loaded['cmp'] then
-    pcall(function()
-      require('cmp').setup.buffer({ enabled = false })
-    end)
-  end
+  M.no_completion(input)
 
   local shown, selected = items, 1
   --- What was typed when `shown` was last found.
@@ -123,13 +163,32 @@ function M.pick(options, done)
       return true
     end
   end
+  local previewed
+  --- Shows the chosen item in full, and says how many lines don't fit.
+  local function draw_preview()
+    local item = shown[selected]
+    if not preview or item == previewed then
+      return
+    end
+    previewed = item
+    local lines = item and vim.split(options.preview(item), '\r?\n') or { '' }
+    vim.api.nvim_buf_set_lines(preview, 0, -1, false, lines)
+    vim.api.nvim_win_set_cursor(windows[4], { 1, 0 })
+    local all = vim.api.nvim_win_text_height(windows[4], {}).all
+    local text = rule[1]
+    if all > below - 1 then
+      local note = (' %d lines, Ctrl-F and Ctrl-B scroll '):format(all)
+      text = '──' .. note .. ('─'):rep(math.max(0, width - 2 - #note))
+    end
+    vim.api.nvim_buf_set_lines(frame, 2 + height, 3 + height, false, { text })
+  end
   local function draw()
     selected = math.max(1, math.min(selected, #shown, MOST))
     local lines, highlights = {}, {}
     for index = 1, math.min(#shown, MOST) do
       local text = ' '
       highlights[index] = {}
-      for _, part in ipairs(shown[index].parts) do
+      for _, part in ipairs(parts_of(shown[index])) do
         if part[2] then
           table.insert(highlights[index], { #text, #text + #part[1], part[2] })
         end
@@ -145,6 +204,7 @@ function M.pick(options, done)
     vim.api.nvim_buf_set_lines(list, 0, -1, false, lines)
     float.highlight(list, highlights)
     vim.api.nvim_win_set_cursor(windows[2], { selected, 0 })
+    draw_preview()
   end
 
   local finished = false
@@ -156,7 +216,7 @@ function M.pick(options, done)
     end
     finished = true
     vim.cmd.stopinsert()
-    for index = 3, 1, -1 do
+    for index = #windows, 1, -1 do
       pcall(vim.api.nvim_win_close, windows[index], true)
     end
     if vim.api.nvim_win_is_valid(before) then
@@ -194,6 +254,15 @@ function M.pick(options, done)
     selected = selected - height
     draw()
   end)
+  if preview then
+    for key, command in pairs({ ['<C-f>'] = '<C-d>', ['<C-b>'] = '<C-u>' }) do
+      map({ key }, function()
+        vim.api.nvim_win_call(windows[4], function()
+          vim.cmd.normal({ vim.keycode(command), bang = true })
+        end)
+      end)
+    end
+  end
   map({ '<CR>' }, function()
     if read() then
       draw()
@@ -251,13 +320,15 @@ function M.pick(options, done)
     if is_waiting and shown[selected] then
       finish(shown[selected])
       return
-    elseif options.loading and height > #items then
+    elseif options.loading and not preview and height > #items then
       -- There was room for as many as there could be.
       height = math.max(1, #items)
       place.height = height + 2
       vim.api.nvim_win_set_config(windows[1], place)
       vim.api.nvim_win_set_config(windows[2], { height = height })
     end
+    -- Now everything is known, also that there is nothing.
+    options.loading = nil
     draw()
   end
 end

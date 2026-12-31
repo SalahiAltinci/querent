@@ -862,6 +862,12 @@ local function set_up()
     expand = expand,
     collapse = collapse,
     console = console,
+    history = function()
+      local name = connection_under_cursor()
+      if name then
+        require('querent.history').show(name)
+      end
+    end,
     use = use,
     rows = rows,
     definition = definition,

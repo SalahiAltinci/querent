@@ -229,6 +229,9 @@ local function map(buffer)
     close = function()
       M.close(buffer)
     end,
+    history = function()
+      require('querent.history').show()
+    end,
     help = function()
       keys.help('sql')
     end,

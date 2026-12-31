@@ -93,6 +93,11 @@ console of the other connection. The files are in
 `stdpath('data')/querent/consoles`. Renaming a connection renames its console,
 and deleting a connection keeps it.
 
+A connection can have more of them, each with a name: `C` in the list of
+connections asks for it, and `:Querent console shop cleanup` opens or makes
+one. They are in the folder `more` next to the first ones. An empty one goes
+away when you close its tab.
+
                                                               *querent-tabs*
 All open files with a connection are tabs in the bar at the top of the window:
 the number, the name, and the connection. A production database has a `!`. When
@@ -101,7 +106,7 @@ and the tab of this window is always there.
 
     L, H        go to the next tab and the previous one
     3gb         goes to the third
-    gb          shows all of them in a list
+    gb          shows all of them in a list, and closed files in grey
     gX          closes this one
 
 A click goes to a tab, a click on `×` or with the middle button closes it.
@@ -109,6 +114,24 @@ A click goes to a tab, a click on `×` or with the middle button closes it.
 |querent-options|; `:quitall` leaves Neovim. A tab with an open transaction
 has a `Tx`.
 Neovim's own tab pages, |tabpage|, stay as they are.
+
+                                                            *querent-reopen*
+Nothing opens by itself. When no file with a connection is open, `:Querent`
+offers at the top what was open the last time: `Enter reopens 4 files of
+yesterday`. They come back in their order, with their connections, and the
+cursor is where it was. With several Neovims, each one has its own list, and
+up to three are offered. Files that are gone are left out, and so are those that another
+Neovim has open with a swap file, or has left behind in a crash.
+
+The lists are in `stdpath('state')/querent/open`, one for each Neovim, for 30
+days. The files that you have closed are in `closed.jsonl` next to it, and
+`:Querent tabs` shows them also when no file is open. Both
+have paths, names of connections and places of cursors, no SQL. Other users
+can't read them.
+
+                                                               *querent-table*
+`gd` on the name of a table or view shows it in the list of connections, with
+its columns. On everything else, `gd` does what it does in Neovim, |gd|.
 
 ==============================================================================
 5. RUNNING STATEMENTS                                          *querent-run*
@@ -136,6 +159,60 @@ hasn't run yet doesn't run any more.
 An `update` or `delete` without a `where` changes every row, so it asks first
 on every connection. The option `ask_without_where` turns that off, except for
 production databases.
+
+                                                              *querent-typing*
+While you type, `Ctrl-J` runs the statement at the cursor, and you can go on
+typing. So does `Ctrl-Enter`, in terminals that tell it apart from `Enter`.
+Those with the keyboard protocol of kitty do, such as kitty, Ghostty,
+Alacritty, foot, iTerm2, and WezTerm with `enable_kitty_keyboard`. tmux passes
+it on with `set -g extended-keys on`. Ghostty on Linux keeps this key for
+itself unless you change that.
+
+                                                          *querent-parameters*
+A statement can have parameters: `:id`, `?` and `$1`, in SQLite also `@id` and
+`$id`. Before it runs, a window asks for all their values and shows below what
+will run. `Enter` goes to the next one and runs it after the last. What you
+typed the last time is there in grey, and `Enter` takes it. Neovim forgets it
+when it ends.
+
+    42  -1.5          a number
+    null true false   as they are
+    =now()            an expression: everything behind the `=`. It can also be
+                      several values with commas, as in `in (:ids)`
+    '42'  ''          a text, here one of digits and an empty one
+    007  O'Brien      anything else is a text and gets its quotes by itself
+
+What runs is the finished statement. It is also what the question for a
+production database shows, what an error points into, and what the history
+keeps. The file stays as it is.
+
+Nothing is asked for a `?` that is an operator of PostgreSQL, as in
+`doc ? 'key'`, for `:new.id` in a trigger of Oracle, or in Redis. When
+Querent takes something for a parameter that is none, the option
+`ask_parameters` turns the window off.
+
+                                                             *querent-history*
+`gh` or `:Querent history` lists what has run in your files, on all
+connections, the newest first. Type to search in the whole statements. `Enter`
+puts the statement into the file, below the one at the cursor, and never runs
+it. `gh` on a connection in the list at the left shows only what ran there.
+
+Each connection keeps at least its last 1,000 statements, in
+`stdpath('state')/querent/history`, unless they are very long together, and
+of one with more than 100,000 letters only the beginning. Up to 1,000 older
+ones can still be in the file. Other users can't read these files, but every
+program that you start can. Statements can have personal data in them:
+
+    :Querent history off     writes nothing more, for one connection or all
+    :Querent history on      does it again
+    :Querent history clear   deletes what is there
+
+A statement that holds a password isn't written down, as far as Querent can
+see that: `create role ... password`, `identified by`, `set password`, `auth`
+in Redis, `password=` in a text, and a value for a column with such a name.
+What a password looks like elsewhere, nobody can know. The option `history`
+turns all of it off. Renaming a connection renames its history, and deleting a
+connection keeps it.
 
 ==============================================================================
 6. RESULTS                                                 *querent-results*
@@ -378,7 +455,8 @@ follow.
   Files ~
     :Querent connect [name]          use this connection for this file
     :Querent disconnect              use none any more
-    :Querent console [name]          open the console of a connection
+    :Querent console [name] [which]  open the console of a connection, or
+                                     another one with a name
     :Querent next                    go to the next tab
     :Querent previous                go to the previous one
     :Querent tabs                    pick one from a list
@@ -388,6 +466,8 @@ follow.
     :Querent run                     run the statement under the cursor
     :{range}Querent run              run the statements in these lines
     :Querent file                    run the whole file
+    :Querent history                 show what has run before
+    :Querent history off [name]      write no history, also `on` and `clear`
     :Querent cancel                  cancel what runs
     :Querent commit                  keep the changes of the transaction
     :Querent rollback                undo them
@@ -417,12 +497,16 @@ your files a mapping of yours always wins, also a global one;
   In a file with a connection: `keys.sql` ~
     run              `<CR>`      run the statement, or the selection
     run_file         `g<CR>`     run the whole file
+    run_always       `<C-CR>`    the same as `run`, also while typing
+    run_typing       `<C-j>`     while typing: run the statement
     cancel           `<C-c>`     cancel what runs
     connection       `gs`        use another connection
     next             `L`         next tab
     previous         `H`         previous tab
     tabs             `gb`        list of tabs; `3gb` goes to the third
     close            `gX`        close this tab
+    history          `gh`        what has run before
+    table            `gd`        show the table in the list of connections
     help             `g?`        show the keys
 
   In the results: `keys.results` ~
@@ -462,6 +546,8 @@ your files a mapping of yours always wins, also a global one;
     expand           `<Right>` `l`    open
     collapse         `<Left>` `h`     close, or go to what it is in
     console          `c`         write SQL for this connection
+    new_console      `C`         the same, in another file with a name
+    history          `gh`        what has run on this connection
     use              `u`         use it for the file next to the list
     rows             `r`         first rows of a table
     definition       `d`         the SQL that creates something
@@ -492,6 +578,10 @@ Everything works without this. To change something: >lua
       -- Ask before an `update` or `delete` without a `where`. Production
       -- databases ask before each change, whatever this says.
       ask_without_where = true,
+      -- Ask for the values of `:id`, `?` and `$1` before a statement runs.
+      ask_parameters = true,
+      -- Write down what runs in a file, see |querent-history|.
+      history = true,
       -- `:quit` in a file closes its tab when there are others.
       quit_closes_tab = true,
       -- Other keys. A list gives several, `false` none.
