@@ -87,7 +87,7 @@ ssh server mkdir -p .config/querent/connections
 scp ~/.config/querent/connections/shop.age server:.config/querent/connections/
 ```
 
-Everything works there as at home. The password is then readable for everybody who gets that key, also the administrator of the server. `connection unshare` doesn't change copies, so change the password of the database afterwards.
+Everything works there as at home. If the connection goes through an SSH server itself, your server also needs to get in there: a key that it accepts, and an entry in `~/.ssh/known_hosts`, which `querent connection login shop` adds after a question. The password is then readable for everybody who gets that key, also the administrator of the server. `connection unshare` doesn't change copies, so change the password of the database afterwards.
 
 **The engine on your computer.** No password leaves your computer, but everybody on the server counts as an AI agent, also you: only reading, and only connections whose `agents` allows it. Nothing can prove to your engine that it is you and not an agent on that server. Start the engine with any command, such as `querent unlock`, then:
 

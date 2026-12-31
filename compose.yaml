@@ -129,8 +129,9 @@ services:
             done
         RUN printf '#!/bin/sh\necho "$$1 $$2"\n' > /usr/local/bin/any-key \
               && chmod 755 /usr/local/bin/any-key
-    image: querent-ssh
-    pull_policy: build
+    # Built only when it is missing, so that it needs no internet later. Raise the number with every
+    # change above.
+    image: querent-ssh:1
     profiles: [ssh]
     configs:
       - source: sshd
