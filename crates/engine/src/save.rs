@@ -136,6 +136,13 @@ pub async fn save(database: &mut dyn Database, order: &Order, cancel: &Cancellat
     let (problems, error) = match failure {
         None => (Vec::new(), None),
         Some(Failure::Problems(problems)) => (problems, None),
+        // What a driver says about its last statement isn't true for the whole.
+        Some(Failure::Error(error))
+            if outcome == SaveOutcome::NotSaved && error.kind == ErrorKind::Lost =>
+        {
+            let message = "the connection to the database broke before anything was kept";
+            (Vec::new(), Some(Error::new(ErrorKind::Lost, message)))
+        }
         Some(Failure::Error(error)) => (Vec::new(), Some(error)),
     };
     let is_done = matches!(outcome, SaveOutcome::Saved | SaveOutcome::Open);

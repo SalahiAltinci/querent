@@ -15,16 +15,40 @@ local function visible(text)
   return text
 end
 
+local ENDS = { ['\n'] = '↵', ['\r'] = '', ['\t'] = '⇥', [' '] = '␣' }
+
+--- The blanks and line breaks at the end of a text, so that one sees them, and the text without
+--- them.
+function M.split_end(text)
+  local last = #text
+  while last > 0 and text:find('^%s', last) do
+    last = last - 1
+  end
+  local body, rest = text:sub(1, last), text:sub(last + 1):gsub('[\v\f]', ' ')
+  if #rest > 6 then
+    return body, rest:sub(1, 3):gsub('.', ENDS) .. '…' .. rest:sub(-2):gsub('.', ENDS)
+  end
+  return body, (rest:gsub('.', ENDS))
+end
+
 --- What a cell looks like in at most `limit` columns of the screen: the text, its width, and the
 --- highlight group if it is not an ordinary value. A cell is a text, `vim.NIL`, or a table for a
---- value that the engine has cut, or for one that nobody has given yet, with `unset`.
-function M.cell(value, limit)
+--- value that the engine has cut, or for one that nobody has given yet, with `unset`. `shows_end`
+--- makes blanks and line breaks at its end visible, also when it is too long.
+function M.cell(value, limit, shows_end)
   if value == vim.NIL or value == nil then
     return M.NULL, #M.NULL, 'QuerentNull'
   elseif type(value) == 'table' and value.unset then
     return value.unset, #value.unset, 'QuerentNull'
   end
   local is_cut = type(value) == 'table'
+  if shows_end and not is_cut then
+    local body, rest = M.split_end(value)
+    if rest ~= '' then
+      body = util.shorten(visible(body), limit - util.width(rest))
+      return body .. rest, util.width(body .. rest)
+    end
+  end
   local text = visible(is_cut and value.cut or value)
   local width = util.width(text)
   if width <= limit and not is_cut then
@@ -88,16 +112,16 @@ end
 
 --- One row as a line, and the parts of it that look different: first byte, last one, group.
 ---
---- `look` is for a row with changes: its `mark` stands in front, a `*` in front of each value of
---- `changed`, so that one sees it without colors too. The `group` is for these, or for the whole
---- line with `all`.
+--- `look` is for a row with changes: a `*` stands in front of each value of `changed`, so that one
+--- sees it without colors too. The `group` is for these, or for the whole line with `all`. Of those in
+--- `ends`, blanks at the end are visible.
 function M.line(grid, row, look)
   look = look or {}
   local cells, marks = {}, nil
-  local at = #(look.mark or ' ')
+  local at = 1
   local starred = {}
   for index, column in ipairs(grid.columns) do
-    local text, width, group = M.cell(row[index], grid.limit)
+    local text, width, group = M.cell(row[index], grid.limit, look.ends and look.ends[index])
     local wanted = math.max(grid.widths[index], width)
     local right = column.kind == 'number'
     local start = at + (right and wanted - width or 0)
@@ -122,7 +146,7 @@ function M.line(grid, row, look)
     end
     at = at + #cells[index] + #M.SEPARATOR
   end
-  local line = look.mark or ' '
+  local line = ' '
   for index, cell in ipairs(cells) do
     if index > 1 then
       line = line .. (starred[index] and M.CHANGED or M.SEPARATOR)
@@ -130,9 +154,9 @@ function M.line(grid, row, look)
     line = line .. cell
   end
   line = line .. ' '
-  if look.mark then
+  if look.all then
     marks = marks or {}
-    table.insert(marks, { 0, look.all and #line or #look.mark, look.group })
+    table.insert(marks, { 0, #line, look.group })
   end
   return line, marks
 end

@@ -142,7 +142,7 @@ production databases.
 
 Every run adds a tab to the window below the SQL. Its name comes from the
 statement. The same statement again takes the place of its last tab. Querent
-holds the last 10 for each file, and those that you keep with `p`, up to 9,
+holds the last 10 for each file, and those that you keep with `gp`, up to 9,
 which have a `•`. `gX` closes one. A run without rows, such as an `update` or
 an error, gives its tab to the next one.
 
@@ -180,38 +180,60 @@ ones it finds only rows that have been on the screen.
 
 You change the rows of a result as text, and `:w` saves them: >
 
-    i, e        change the value under the cursor
-    a           the same, beginning at its end
+    i, a        change the value, at the letter under the cursor or behind it
+    A           the same, at the end of the value
+    c, s        write a new value; `cc`, `cw` and `C` do the same
+    p           put in what was copied, here or elsewhere
     gn          set it to null
-    o           add a row
+    o           add a row, and write its first value
     yp          add a row like this one
-    dd          delete the row; `3dd` deletes three, `d` those of a selection
+    dd          delete the row; `3dd` deletes three
     u, Ctrl-R   undo and redo, step by step
+    U           take back all changes of the row
     :w          show what this means as SQL, and save it after a yes
+    :e!         take back all changes, and keep the rows
 <
-Nothing reaches the database before that yes. Until then a row with changes
-has a mark in front: `~` when it is changed, with a `*` at each new value, `+`
-when it is new, and `×` when it will be deleted. The first line counts them,
-and the tab has a `+`. >
+In a selection, `c`, `p` and `gn` set this column in all selected rows, `d`
+deletes the rows, and `U` takes their changes back.
+
+Nothing reaches the database before the yes after `:w`. Until then a row with
+changes has a mark in front, also when you scroll to the side: `~` when it is
+changed, with a `*` at each new value, `+` when it is new, and `×` when it will
+be deleted. The first line counts them, and the tabs of the rows and of the
+file have a `+`. >
 
      shop  3 rows · 1 changed, 1 new, 1 deleted, not saved    :w saves
-          id │ name │ email
-    ~      1 │*Ida  │ ada@example.com
-    ×      2 │ Eva  │ <null>
-    +<default> │ Bo   │ <null>
+           id │ name │ email
+    ~       1 │*Ida  │ ada@example.com
+    ×       2 │ Eva  │ <null>
+    + <default> │ Bo   │ <null>
 <
 A small window opens for the value, with everything that Neovim can do with
-text. `Enter` takes the value, `Tab` takes it and goes on to the next column.
-`Esc` ends typing as always; a second `Esc` or `Enter` takes the value.
-`Ctrl-C` leaves it as it was. A value with several lines gets a larger window,
-in which `Enter` makes a line. To write several lines into a short value, press
-`Enter` on it first, then `i`.
+text. While it is open, the first line says what the keys do:
+
+    Enter       take the value. With several lines or JSON, a new line
+    Ctrl-J      a new line in any value
+    Tab         take it and go to the next column; `Shift-Tab` goes back
+    Esc         end typing. `Esc` again takes the value, and so does `Enter`;
+                `Up` and `Down` take it and go to another row
+    Ctrl-C      leave the value as it was, and so do `:q!` and `ZQ`
+    g?          after `Esc`: all of these
+
+A value with several lines gets a larger window, whose frame says the same.
+What you type is stored as it is: settings such as 'textwidth' and
+'expandtab', abbreviations and your own mappings do nothing in there, but for a
+mapping that is only `Esc`. A blank or a line break at the end of a value shows
+as `␣`, `⇥` or `↵`.
+
+`p` uses what was copied last, also in another program. `"ap` takes the
+register a. A paste of the terminal, such as Cmd-V, does the same as `p`.
 
 The word null is a text here, and so is a value with nothing in it. Only `gn`
 sets no value at all. In a new row, `<default>` is what the database fills in,
 and `<needed>` has to be filled in by you.
 
-`x` closes no tab, because in a file it deletes a letter. `gX` does.
+`x` closes no tab, because in a file it deletes a letter. `gX` does. `p` puts
+in a value, so `gp` keeps a tab.
 
 Saving ~
 
@@ -220,18 +242,35 @@ them, all or none. If you have begun a transaction, they run in it, and only
 `:Querent commit` keeps them. Afterwards the rows are as the database has them
 now, with defaults, new numbers, and what triggers have changed.
 
+The question shows exactly what runs, with your new values in color. An old
+value that is long is shortened there, which it says, and `f` shows all of it.
+Below a statement stands what you could overlook: a few values of a row that
+goes, a blank at the end of a new value, and what you would overwrite.
+
 If somebody else has changed such a row since you have read it, nothing is
 saved. The row then has a `!`, and a line below it says what is different. Your
-change is still there: `:w` once more writes it over what you have seen now,
-`u` takes it back. The same mark stands at a row that the database refuses,
-with its reason.
+change is still there. `:w` once more writes it over theirs, after a question
+that names what gets lost, and `U` takes theirs. The `!` stays until you do one
+of these; `u` only goes back one step, which may have been in another row. If
+the row is gone, all that is left is `U`. The same mark stands at a row that
+the database refuses, with its reason.
 
 "Saved" and "not saved" are certain. If the connection ends in the moment in
-which the changes are being kept, Querent says that nobody knows.
+which the changes are being kept, Querent says that nobody knows. If it has
+ended before, Querent opens it again and saves. It asks once more if you had
+set something in the old session, such as a time zone, or run a statement that
+Querent doesn't know, because then the same text could mean something else.
+
+You can move keys: from 1, 2, 3 to 2, 3, 4 at once, for example. Two rows can't
+trade a key or another unique value in one save, because the database looks at
+each row as it changes. Give one of them another value first.
 
 Nothing that you have typed goes away without a question: not when you close
 the tab or the file, run the statement again, get more rows, choose another
-connection or leave Neovim. `:qa!` doesn't ask.
+connection or leave Neovim. Nothing happens before the last question is
+answered. When a statement runs again, the changes go only once its new rows
+are there. `:q`, `:q!` and `ZQ` in the results only hide them. `:qa!` doesn't
+ask.
 
 What can be changed ~
 
@@ -240,9 +279,18 @@ table, or a unique key whose columns can't be null. A plain `select` from one
 table works, with any condition and order. In a join, you can change the values
 of one table, but not add or delete rows. When something can't be changed, the
 first key says why, and often what helps: a view, a column that the statement
-computes, a `union`, a table without a key, a connection that is read-only, a
-value so long that only its beginning is here, or a temporary table. Redis has
-no rows; a command such as `set` changes a value there.
+computes, a `union`, a `group by`, a table without a key, a connection that is
+read-only, a value so long that only its beginning is here, or a temporary
+table. To a table without a key you can add rows. Redis has no rows; a command
+such as `set` changes a value there.
+
+A date in PostgreSQL has to be written as `2024-01-31`, with a time as
+`2024-01-31 12:30:00`. Any other way can mean another day, as `datestyle` says.
+
+SQLite looks after foreign keys only when it is told to, with the option
+`foreign-keys = true` of the connection or `pragma foreign_keys = on`. Without
+that, it saves an order of a customer who doesn't exist, and the question says
+that nobody checks.
 
 ==============================================================================
 8. TRANSACTIONS                                       *querent-transactions*
@@ -382,7 +430,10 @@ your files a mapping of yours always wins, also a global one;
     next_cell        `<Tab>`     next column
     previous_cell    `<S-Tab>`   previous column
     edit             `i` `e`     change the value, see |querent-editing|
-    append           `a`         change it, beginning at its end
+    append           `a`         change it, behind the letter
+    append_end       `A`         change it, at its end
+    replace          `c` `s` `C` `cc` `cw` ...   write a new value
+    paste            `p` `P`     put in what was copied
     null             `gn`        set it to null
     new_row          `o`         add a row
     copy_to_new      `yp`        add a row like this one
@@ -390,6 +441,7 @@ your files a mapping of yours always wins, also a global one;
     delete_rows      `d`         in a selection: delete these rows
     undo             `u`         undo a change that isn't saved
     redo             `<C-r>`     do it again
+    revert           `U`         take back all changes of the row
     copy_cell        `yc`        copy the value
     copy_row         `yy`        copy the row as CSV
     copy_selection   `y`         in a selection: copy the rows, or the text
@@ -399,7 +451,7 @@ your files a mapping of yours always wins, also a global one;
     next             `L`         next tab
     previous         `H`         previous tab
     tabs             `gb`        list of tabs; `3gb` goes to the third
-    keep             `p`         keep this tab, or don't any more
+    keep             `gp`        keep this tab, or don't any more
     close            `gX`        close this tab, unless you keep it
     cancel           `<C-c>`     cancel what runs
     hide             `q`         hide the window

@@ -194,7 +194,7 @@ return vim.list_extend(tests, {
       editor:sees('1 row changed')
       editor:is_done()
       editor:keys('<C-w>j')
-      editor:keys('p')
+      editor:keys('gp')
       editor:sees('•')
       editor:keys('<C-w>k')
       editor:keys('3G<CR>')

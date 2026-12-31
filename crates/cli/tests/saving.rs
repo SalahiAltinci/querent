@@ -1314,8 +1314,8 @@ async fn a_statement_that_changes_the_schema_of_its_session_has_no_certain_table
         .await
         .result
         .unwrap();
-    let origin = shop.origin(result).await;
-    assert!(origin.table.is_none(), "{origin:?}");
+    let problem = shop.origin(result).await.problem.unwrap();
+    assert!(problem.contains("which schema"), "{problem}");
     let shop = home.open("oracle").await;
     shop.run(&format!("drop table {table}")).await;
     shop.run(&format!("drop function {function}")).await;

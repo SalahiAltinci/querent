@@ -47,6 +47,7 @@ end
 ---
 --- - `title`, `lines`, `footer`
 --- - `marks`: see `M.highlight`
+--- - `scrolls`: the footer for when not all lines fit
 --- - `syntax`: of the text
 --- - `wide`: use most of the screen instead of only what the lines need
 function M.show(options)
@@ -61,8 +62,10 @@ function M.show(options)
   for index = 1, math.min(#lines, 1000) do
     height = height + math.max(1, math.ceil(util.width(lines[index]) / width))
   end
-  height = math.min(height, math.floor(vim.o.lines * 0.8))
-  local footer = options.footer or 'q closes'
+  local most_lines = math.max(1, vim.o.lines - vim.o.cmdheight - 4)
+  local is_long = height > most_lines
+  height = math.min(height, most_lines)
+  local footer = is_long and options.scrolls or options.footer or 'q closes'
   width = math.max(width, util.width(options.title or '') + 4, util.width(footer) + 4)
   local buffer = vim.api.nvim_create_buf(false, true)
   vim.bo[buffer].bufhidden = 'wipe'
@@ -72,6 +75,8 @@ function M.show(options)
   vim.bo[buffer].syntax = options.syntax or ''
   M.highlight(buffer, options.marks or {})
   local place = M.place(width, height, { title = options.title, footer = footer })
+  -- Also over the window of a value.
+  place.zindex = 65
   local window = vim.api.nvim_open_win(buffer, true, place)
   util.plain_window(window, { wrap = true, linebreak = options.syntax == nil, cursorline = false })
   vim.wo[window].winhighlight = util.FLOAT
@@ -226,13 +231,20 @@ function M.ask(options, done)
       answer(choice.value)
     end)
   end
-  key('<LeftMouse>', function()
+  -- The answer comes when the button is up. Otherwise that would move the cursor in the window behind.
+  local pressed
+  local function under_mouse()
     local mouse = vim.fn.getmousepos()
-    local choice = mouse.winid == outer and choices[mouse.line - height - 1]
-    if choice then
-      answer(choice.value)
+    return mouse.winid == outer and choices[mouse.line - height - 1] or nil
+  end
+  vim.keymap.set('n', '<LeftMouse>', function()
+    pressed = typed_at - previous > QUIET and under_mouse() or nil
+  end, { buffer = text, nowait = true })
+  vim.keymap.set('n', '<LeftRelease>', function()
+    if pressed and pressed == under_mouse() then
+      answer(pressed.value)
     end
-  end)
+  end, { buffer = text, nowait = true })
   vim.api.nvim_create_autocmd('BufWipeout', {
     buffer = text,
     once = true,

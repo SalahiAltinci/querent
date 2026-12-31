@@ -267,10 +267,10 @@ function M.editor(options)
       vim.g.clipboard = {
         name = 'test',
         copy = {
-          ['+'] = function(lines) _G.copied = table.concat(lines, '\n') end,
+          ['+'] = function(lines) _G.copied, _G.outside = table.concat(lines, '\n'), nil end,
           ['*'] = function() end,
         },
-        paste = { ['+'] = function() return {} end, ['*'] = function() return {} end },
+        paste = { ['+'] = function() return vim.split(_G.outside or _G.copied or '', '\n') end, ['*'] = function() return {} end },
       }
       vim.opt.rtp:prepend(%q)
       vim.o.swapfile = false

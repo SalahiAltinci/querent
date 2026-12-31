@@ -28,6 +28,8 @@ local confirm = client.take_confirm()
 ---   doesn't say what became of all changes: a second `begin` in MySQL, `rollback to a`, `call p()`
 --- - `lost`: a transaction ended without the user, who doesn't know yet what that means: `undone`,
 ---   or `unsure` when nobody knows
+--- - `is_special`: something ran here that can have changed the settings of the session, or made
+---   something that only it has
 --- - `ended`: how the last transaction ended, one of the keys of `ENDED` in `results.lua`, or
 ---   nothing when only that it has ended is certain
 --- - `order`: what runs or is about to
@@ -64,7 +66,7 @@ local function forget(session, why, keeps_rows)
   if session.id then
     session.renewed = why or 'connected again, in a new session'
   end
-  session.id, session.version = nil, nil
+  session.id, session.version, session.is_special = nil, nil, nil
   -- Rows that aren't here yet can't be read any more.
   for _, tab in ipairs(keeps_rows and {} or session.tabs) do
     tab.gone = true
@@ -212,6 +214,16 @@ function open(order)
   return true
 end
 
+--- Whether another session would do the same afterwards. A statement that nobody knows can set
+--- anything, and `create table` can make a temporary one.
+local function is_special(statement)
+  if statement.how then
+    return false
+  end
+  local is_plain = vim.list_contains({ 'read', 'write', 'transaction' }, statement.class)
+  return not is_plain or statement.text:lower():find('set_config', 1, true) ~= nil
+end
+
 --- Runs one statement of an order and waits for its answer. `confirmed` means that the user has
 --- just agreed to this very statement. With `statement.how` instead of a text, ends the transaction
 --- with whatever the database has for that.
@@ -252,6 +264,9 @@ local function execute(order, statement, options)
       end
     end)
     sent = order.request ~= nil
+    if sent and is_special(statement) then
+      session.is_special = true
+    end
     return result, err
   end
   order.running = { started = vim.uv.hrtime(), sql = statement.text or statement.how, class = statement.class }
@@ -323,7 +338,9 @@ end
 --- `statements`.
 ---
 --- Returns the answer of the engine, or nothing and an error. With `err.is_unknown`, nobody knows
---- whether the changes are saved. Without it, they certainly aren't.
+--- whether the changes are saved. Without it, they certainly aren't. Then `is_renewed` tells that the
+--- connection had ended, and that only the user can say whether the same may run in a new session: in
+--- the old one, something was set that could give the changes another meaning.
 ---
 --- Not for others to call, as `execute`: `edit.lua` asks the user.
 local function save(order, request)
@@ -358,6 +375,7 @@ local function save(order, request)
   session.may_commit = nil
   events.emit('sessions')
   local answer, err = once()
+  local is_renewed = false
   local function is_lost()
     return answer and answer.lost or err and err.code == client.NOT_FOUND and session.id ~= nil and sent
   end
@@ -365,12 +383,21 @@ local function save(order, request)
     -- A server or a firewall has closed a connection that nobody has used for a while. Nothing was
     -- saved in it, so the same can run again.
     local is_certain = not answer or answer.outcome == 'notSaved' and #(answer.problems or {}) == 0
+    local was_special = session.is_special
     if is_certain then
       forget(session, nil, true)
+    end
+    if is_certain and was_special then
+      is_renewed = true
+    elseif is_certain then
       answer, err = once()
     end
   end
   order.running, order.request = nil, nil
+  if is_renewed then
+    events.emit('sessions')
+    return nil, err or { message = answer.error and answer.error.message or 'the connection has ended' }, true
+  end
   if err and err.code == client.GONE and sent then
     if before == 'idle' then
       err.is_unknown = true

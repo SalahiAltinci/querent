@@ -90,7 +90,7 @@ return {
         lines[number] = ('select %d as n%d;'):format(number, number)
       end
       local editor = rows_of(table.concat(lines, '\n') .. '\n', { width = 200 })
-      editor:keys('p')
+      editor:keys('gp')
       editor:sees('1 • select 1 as n1')
       editor:keys('<C-w>k')
       editor:keys('g<CR>')
@@ -118,7 +118,7 @@ return {
       editor:sees(' n1  ')
       editor:keys('gX')
       editor:sees('you keep this result')
-      editor:keys('pgX')
+      editor:keys('gpgX')
       editor:sees_no('• select 1')
     end,
   },
@@ -181,7 +181,7 @@ return {
       end
       equal(titles(), { 'select 1 as one', 'select 2 as two' })
       editor:keys('<C-w>j')
-      editor:keys('p')
+      editor:keys('gp')
       editor:sees('• select 1')
       editor:keys('<C-w>k')
       editor:keys('1G<CR>')
@@ -294,7 +294,7 @@ return {
     'keys that change text in a file name the right ones and close nothing',
     function()
       local editor = rows_of('select 1 as one;\n')
-      for _, key in ipairs({ 'x', 'C', 'rA', 'P' }) do
+      for _, key in ipairs({ 'x', 'D', 'R', 'S' }) do
         editor:keys(key)
         editor:sees('i changes a value')
         editor:sees(' one ')

@@ -70,16 +70,30 @@ end
 --- - `title`
 --- - `kind`: of the column
 --- - `length`: how many characters there would be, if the end is missing
---- - `edit`: changes the value instead, if that is possible. Gets whether to begin at the end
+--- - `edit`: changes the value instead, if that is possible. Gets options for `edit.change`
+--- - `save`: saves the changes of the result
 function M.show(value, options)
   local footer = options.edit and 'q closes, i changes it' or 'q closes'
   local function show(what)
     local window, buffer = float.show(vim.tbl_extend('keep', what, { title = options.title, footer = footer }))
-    for key, at_end in pairs(options.edit and { i = false, e = false, a = true } or {}) do
+    for key, how in pairs(options.edit and { i = {}, e = {}, a = { at = 'end' }, A = { at = 'end' }, c = { is_empty = true } } or {}) do
       vim.keymap.set('n', key, function()
         vim.api.nvim_win_close(window, true)
-        options.edit(at_end)
+        options.edit(how)
       end, { buffer = buffer, nowait = true, desc = 'Change this value' })
+    end
+    if options.save then
+      -- So that `:w` means the same here as in the table.
+      vim.bo[buffer].buftype = 'acwrite'
+      pcall(vim.api.nvim_buf_set_name, buffer, ('querent://whole/%d'):format(buffer))
+      vim.bo[buffer].modified = false
+      vim.api.nvim_create_autocmd('BufWriteCmd', {
+        buffer = buffer,
+        callback = vim.schedule_wrap(function()
+          pcall(vim.api.nvim_win_close, window, true)
+          options.save()
+        end),
+      })
     end
   end
   if value == vim.NIL then

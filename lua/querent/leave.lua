@@ -25,13 +25,50 @@ local function stay()
   end
 end
 
+--- A file that isn't saved, which keeps Neovim from leaving whatever becomes of the rest.
+local function unsaved_file()
+  for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
+    local kind = vim.bo[buffer].buftype
+    if
+      vim.api.nvim_buf_is_loaded(buffer)
+      and vim.bo[buffer].modified
+      and (kind == '' or kind == 'acwrite')
+      and not vim.api.nvim_buf_get_name(buffer):find('^querent://')
+    then
+      return buffer
+    end
+  end
+end
+
 local function ask()
   async.go(function()
+    local buffers = require('querent.buffers')
+    util.clear_message()
+    local file = unsaved_file()
+    if file then
+      -- Before any question: the answers would throw something away, and Neovim would stay.
+      stay()
+      local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(file), ':t')
+      util.warn(('%s has changes that aren\'t saved. `:wqall` saves them and leaves, `:qall!` loses them'):format(name ~= '' and name or 'a file without a name'))
+      return
+    end
+    local plans = {}
     for _, session in ipairs(unsettled()) do
-      if not require('querent.buffers').settle(session, 'Leave Neovim') then
+      local plan = buffers.decide(session, 'Leave Neovim')
+      if not plan then
         stay()
         return
       end
+      table.insert(plans, plan)
+    end
+    for _, plan in ipairs(plans) do
+      if not buffers.carry(plan) then
+        stay()
+        return
+      end
+    end
+    for _, plan in ipairs(plans) do
+      buffers.discard(plan)
     end
     -- Without `!`, so that Neovim still speaks up for files that aren't saved.
     local ok, problem = pcall(vim.cmd.qall)
@@ -47,6 +84,8 @@ end
 vim.api.nvim_create_autocmd('ExitPre', {
   group = vim.api.nvim_create_augroup('querent.leave', {}),
   callback = function()
+    -- What somebody is typing is a change too.
+    require('querent.cell').settle()
     if #unsettled() == 0 then
       return
     end

@@ -447,12 +447,16 @@ local function carry_out(order, what, options)
       M.clear(buffer)
     end
   end
+  local choices = {}
   for _, statement in ipairs(statements) do
     -- Its rows would take the place of those that somebody has changed.
     local tab = results.last_of(order.session, statement.text)
-    if tab and not edit.settle(tab, 'Run it again', order) then
-      util.say('nothing was run')
-      return false
+    if tab and not tab.may_go and not choices[tab] then
+      choices[tab] = edit.decide(tab, 'Run it again')
+      if not choices[tab] then
+        util.say('nothing was run')
+        return false
+      end
     end
   end
   local go_on, agreed = prepare(order, statements)
@@ -460,7 +464,18 @@ local function carry_out(order, what, options)
     util.say(agreed)
     return false
   end
-  return run_all(order, statements, agreed, options)
+  -- After the last question. What is thrown away goes when the new rows are there.
+  for tab, choice in pairs(choices) do
+    if choice == 'save' and not edit.save(tab, order) then
+      return false
+    end
+    tab.may_go = choice == 'discard' or nil
+  end
+  local worked = run_all(order, statements, agreed, options)
+  for tab in pairs(choices) do
+    tab.may_go = nil
+  end
+  return worked
 end
 
 --- Runs statements in a session, up to the first error. Has to be called with `async.go`.

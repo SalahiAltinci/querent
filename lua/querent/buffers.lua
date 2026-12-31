@@ -299,11 +299,17 @@ local function set(buffer, connection, quiet)
   return attach(buffer, quiet)
 end
 
---- Asks what should become of an open transaction before `what` happens. Returns whether it may
---- go on. Has to be called with `async.go`.
-function M.settle(session, what)
-  if not require('querent.edit').settle_all(session, what) then
-    return false
+--- Asks everything about a session that has to be known before `what` happens, and does nothing yet:
+--- whoever stays after the last question has lost nothing. Returns the answers for `M.carry` and
+--- `M.discard`, or nothing when the user wants to stay. Has to be called with `async.go`.
+function M.decide(session, what)
+  local plan = { session = session, what = what, tabs = {} }
+  for _, tab in ipairs(sessions.unsaved(session)) do
+    local choice = require('querent.edit').decide(tab, what)
+    if not choice then
+      return nil
+    end
+    table.insert(plan.tabs, { tab = tab, choice = choice })
   end
   -- Most statements are over before anybody could read a question about them.
   for _ = 1, 20 do
@@ -329,17 +335,22 @@ function M.settle(session, what)
       }, done)
     end)
     if not choice then
-      return false
+      return nil
     end
-    sessions.cancel(session)
-    sessions.wait(session)
+    plan.cancels = true
   end
-  if session.transaction ~= 'open' then
+  return M.decide_transaction(plan) and plan or nil
+end
+
+--- Asks how an open transaction ends. Returns false when the user wants to stay.
+function M.decide_transaction(plan)
+  local session = plan.session
+  if session.transaction ~= 'open' or plan.how then
     return true
   end
-  local how = async.wait(function(done)
+  plan.how = async.wait(function(done)
     float.ask({
-      title = what,
+      title = plan.what,
       lines = {
         ('%s has an open transaction on %s.'):format(session.label:gsub('^the ', 'The '), session.connection),
         session.mixed and 'Some of its changes may be kept already.' or 'Its changes aren\'t kept yet.',
@@ -352,7 +363,47 @@ function M.settle(session, what)
       danger = connections.is_production(session.connection),
     }, done)
   end)
-  return how ~= nil and run.end_transaction(session, how)
+  return plan.how ~= nil
+end
+
+--- Does what the user has answered, but for throwing changes away. Returns whether all of it has
+--- worked. Has to be called with `async.go`.
+function M.carry(plan)
+  local session = plan.session
+  if plan.cancels then
+    sessions.cancel(session)
+    sessions.wait(session)
+  end
+  for _, its in ipairs(plan.tabs) do
+    -- The statements are shown first, and the user can still say no.
+    if its.choice == 'save' and not require('querent.edit').save(its.tab) then
+      return false
+    end
+  end
+  -- The statement that was running can have begun one.
+  if session.transaction ~= 'open' then
+    return true
+  end
+  return M.decide_transaction(plan) and run.end_transaction(session, plan.how)
+end
+
+--- The last step, when nothing can keep the user here any more.
+function M.discard(plan)
+  for _, its in ipairs(plan.tabs) do
+    if its.choice == 'discard' then
+      require('querent.edit').discard(its.tab)
+    end
+  end
+end
+
+--- All of it, where no other question can follow. Returns whether `what` may happen.
+function M.settle(session, what)
+  local plan = M.decide(session, what)
+  if not plan or not M.carry(plan) then
+    return false
+  end
+  M.discard(plan)
+  return true
 end
 
 --- Lets the user pick a connection for a buffer, or takes the one with this name. Returns whether
@@ -627,15 +678,17 @@ function M.close(buffer)
     return
   end
   async.go(function()
-    if not M.settle(state.session, 'Close ' .. M.title(buffer)) then
+    local plan = M.decide(state.session, 'Close ' .. M.title(buffer))
+    if not plan then
       return
     end
     local file = file_of(buffer)
     if file and consoles.connection_of(file) then
       consoles.save(buffer)
     end
+    local choice
     if vim.bo[buffer].modified then
-      local choice = async.wait(function(done)
+      choice = async.wait(function(done)
         float.ask({
           title = 'Close ' .. M.title(buffer),
           lines = { ('%s has changes that aren\'t saved.'):format(M.title(buffer)) },
@@ -648,16 +701,21 @@ function M.close(buffer)
       end)
       if not choice then
         return
-      elseif choice == 'save' then
-        local ok, problem = pcall(vim.api.nvim_buf_call, buffer, function()
-          vim.cmd.write()
-        end)
-        if not ok then
-          util.warn('it could not be saved: ' .. tostring(problem))
-          return
-        end
       end
     end
+    if not M.carry(plan) then
+      return
+    end
+    if choice == 'save' then
+      local ok, problem = pcall(vim.api.nvim_buf_call, buffer, function()
+        vim.cmd.write()
+      end)
+      if not ok then
+        util.warn('it could not be saved: ' .. tostring(problem))
+        return
+      end
+    end
+    M.discard(plan)
     local place = place_of(buffer)
     if not place then
       return

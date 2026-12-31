@@ -26,6 +26,26 @@ local function rows()
   return world.querent('run', 'shop', 'select * from p order by id'):gsub('^[^\n]*\n', ''):gsub('\n+$', '')
 end
 
+local function sql(statement)
+  return (world.querent('run', 'shop', statement):gsub('^[^\n]*\n', ''):gsub('\n+$', ''))
+end
+
+--- What the user has made of a value.
+local function value_of(editor, row, column)
+  return editor:lua(
+    [[
+      local tab = require('querent.buffers').current_session().current
+      return require('querent.edit').value(tab, ...)
+    ]],
+    row,
+    column
+  )
+end
+
+local function changes(editor)
+  return editor:lua([[return require('querent.buffers').current_session().current.unsaved]])
+end
+
 local BEFORE = '1\tAda\ta\n2\tEva\t\\N\n3\tBo\t\n4\tCy\td'
 local PEOPLE = 'select * from p order by id'
 
@@ -35,18 +55,18 @@ return {
     function()
       people()
       local editor = rows_of(PEOPLE)
-      editor:keys('<Tab>aline<CR>')
-      editor:sees('~ 1 │*Adaline │ a')
+      editor:keys('<Tab>Aline<CR>')
+      editor:sees('~  1 │*Adaline │ a')
       editor:sees('1 changed, not saved')
       editor:keys('j<Tab>ix<CR>')
-      editor:sees('~ 2 │ Eva     │*x')
+      editor:sees('~  2 │ Eva     │*x')
       editor:keys('jgn')
-      editor:sees('~ 3 │ Bo      │*<null>')
+      editor:sees('~  3 │ Bo      │*<null>')
       editor:keys('jdd')
-      editor:sees('× 4 │ Cy')
+      editor:sees('×  4 │ Cy')
       -- Typed at once, as somebody does who knows the keys.
-      editor:keys('oi9<Tab>dd<Tab>new<CR>')
-      editor:sees('+       9 │ dd')
+      editor:keys('o9<Tab>dd<Tab>new<CR>')
+      editor:sees('+        9 │ dd')
       editor:sees('3 changed, 1 new, 1 deleted, not saved')
       editor:sees(' +')
       equal(rows(), BEFORE, 'nothing is saved yet')
@@ -70,7 +90,7 @@ return {
     function()
       people()
       local editor = rows_of(PEOPLE)
-      editor:keys('<Tab>aX<CR>')
+      editor:keys('<Tab>AX<CR>')
       editor:sees('*AdaX')
       -- The hints can be clicked.
       editor:click('undoes')
@@ -92,7 +112,7 @@ return {
       editor:keys('<C-r><C-r>')
       editor:sees('1 changed, 1 new, 2 deleted')
       -- The same value again is no change.
-      editor:keys('uugg0<Tab>a<BS><CR>')
+      editor:keys('uugg0<Tab>A<BS><CR>')
       editor:sees_no('not saved')
       equal(rows(), BEFORE)
     end,
@@ -104,13 +124,14 @@ return {
       local editor = rows_of(PEOPLE)
       editor:keys('dd')
       editor:sees('1 deleted')
-      editor:keys('i')
+      -- What somebody types on after a key that could not begin a text is no other key.
+      editor:keys('idd')
       editor:sees('marked as deleted')
-      editor:keys('dd')
+      editor:answers('dd')
       editor:sees_no('1 deleted')
-      editor:keys('o')
-      editor:sees('+<needed>')
-      editor:keys('dd')
+      editor:answers('o')
+      editor:sees('<needed>')
+      editor:keys('<C-c>dd')
       editor:sees_no('<needed>')
       editor:keys('gg3dd')
       editor:sees('3 deleted')
@@ -123,10 +144,10 @@ return {
       local value = 'it\'s "x" \\ \r\n\tü😀 │ $1 :id ?\n\n'
       local editor = rows_of(PEOPLE)
       editor:lua([[vim.fn.setreg('a', ...)]], value)
-      -- `Enter` makes a line in the window that shows a value in full.
+      -- `Enter` takes a value in one line, wherever it stands. `Ctrl-J` makes a line.
       editor:keys('<Tab><CR>')
       editor:sees('i changes it')
-      editor:keys('a<CR>!<Esc>')
+      editor:keys('A<C-j>!<Esc>')
       editor:sees('Ctrl-C leaves it as it was')
       editor:keys('<CR>')
       editor:sees('*Ada↵!')
@@ -177,14 +198,14 @@ return {
       local editor = rows_of(PEOPLE)
       editor:keys('j<Tab><Tab>inull<CR>')
       editor:sees('this is the word `null`')
-      editor:sees('~ 2 │ Eva  │*null')
+      editor:sees('~  2 │ Eva  │*null')
       -- Opening a null and leaving it again changes nothing.
       editor:keys('ui<Esc><Esc>')
       editor:sees_no('not saved')
       -- An empty text in place of the null.
       editor:keys('ix<BS><CR>')
       editor:sees('1 changed')
-      editor:keys('<S-Tab><S-Tab>a<C-u><CR>')
+      editor:keys('<S-Tab><S-Tab>A<C-u><CR>')
       editor:sees('an empty text is no number')
       editor:keys(':w<CR>')
       editor:sees("set note = '' where id = 2 and note is null")
@@ -245,9 +266,9 @@ return {
       )
       editor:keys('i')
       editor:sees('only values of `orders`')
-      editor:keys('dd')
+      editor:answers('dd')
       editor:sees('not add or delete rows')
-      editor:keys('<Tab><Tab>a<C-u>8<CR>')
+      editor:keys('<Tab><Tab>A<C-u>8<CR>')
       editor:sees('*8')
       editor:keys(':w<CR>')
       editor:sees('Save on shop')
@@ -265,7 +286,7 @@ return {
       world.querent('run', 'shop', 'create table many as select g as id, null::text as name from generate_series(1, 9000) g')
       world.querent('run', 'shop', 'alter table many add primary key (id)')
       local editor = rows_of(PEOPLE)
-      editor:keys('<Tab>aX<CR>')
+      editor:keys('<Tab>AX<CR>')
       editor:sees('1 changed')
       local function asks(title, keys)
         editor:keys(keys)
@@ -318,7 +339,7 @@ return {
       people()
       local editor, name = rows_of(PEOPLE)
       name = editor:lua([[return vim.api.nvim_buf_get_name(require('querent.buffers').tabs()[1])]])
-      editor:keys('<Tab>aX<CR><C-w>k')
+      editor:keys('<Tab>AX<CR><C-w>k')
       editor:command('bdelete')
       editor:sees('still has rows with changes')
       editor:command('edit ' .. name)
@@ -338,7 +359,7 @@ return {
       for _, case in ipairs({ { 's', 'AdaX', 'qa' }, { 'd', 'Ada', 'qa' }, { 's', 'AdaX', 'wqa' } }) do
         people()
         local editor = rows_of(PEOPLE)
-        editor:keys('<Tab>aX<CR>')
+        editor:keys('<Tab>AX<CR>')
         editor:command(case[3])
         editor:sees('Leave Neovim')
         editor:answers(case[1])
@@ -361,8 +382,8 @@ return {
       editor:sees('No rows.')
       editor:keys('<C-w>j')
       editor:keys('o')
-      editor:sees('+<needed>')
-      editor:keys(':w<CR>')
+      editor:sees('<needed>')
+      editor:keys('<C-c>:w<CR>')
       editor:sees('! `id` needs a value')
       editor:keys('i1<CR>:w<CR>')
       editor:sees('insert into public.p (id) values (1)')
@@ -376,7 +397,7 @@ return {
     function()
       people()
       local editor = rows_of(PEOPLE)
-      editor:keys('<Tab>aX<CR>')
+      editor:keys('<Tab>AX<CR>')
       editor:sees('*AdaX')
       editor:keys('yy')
       editor:sees('without the changes that aren\'t saved')
@@ -384,8 +405,528 @@ return {
       editor:keys('yc')
       editor:sees('the value copied')
       equal(editor:lua('return _G.copied'), 'AdaX')
-      editor:keys('oyy')
+      editor:keys('o<C-c>yy')
       editor:sees('isn\'t in the database yet')
+    end,
+  },
+  {
+    'enter takes a value in one line and what ends in a blank or a line break shows it',
+    function()
+      people()
+      sql("update p set note = 'The mail to asa@example.com bounces. The one before that did not, and nobody knows why it does now' where id = 1")
+      -- As wide as it is, and in a narrow window.
+      for _, width in ipairs({ 80, 130 }) do
+        local editor = rows_of(PEOPLE, { width = width })
+        editor:keys('<Tab><Tab>A')
+        editor:sees('Ctrl-C leaves it')
+        editor:keys(' Done.<CR>')
+        editor:sees('1 changed')
+        assert(value_of(editor, 1, 3):find('now Done%.$'))
+        world.close_all()
+      end
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>A<C-j>')
+      editor:sees('Enter new line')
+      editor:keys('x<Tab>')
+      -- The next value is open, and what is typed goes there.
+      editor:sees('note  text')
+      editor:keys('<C-c>')
+      editor:sees('*Ada↵x')
+      -- An end that nobody would see.
+      editor:keys('j<S-Tab>A <CR>jA<C-j><Esc><CR>')
+      editor:sees('*Eva␣')
+      editor:sees('*Bo↵')
+      editor:keys(':w<CR>')
+      editor:sees('`name` ends with a space')
+      editor:sees('`name` ends with a line break')
+      editor:answers('<CR>')
+      editor:sees_no('Save on')
+      -- Also behind the end of the column.
+      editor:keys('gg<Tab>A <CR>')
+      editor:sees('…␣')
+      equal(rows():match('\n(.*)'), BEFORE:match('\n(.*)'))
+    end,
+  },
+  {
+    'json gets lines and the frame says how to get out',
+    function()
+      local editor = rows_of('select id, detail from orders where id = 6', { width = 110 })
+      editor:keys('<Tab>i')
+      editor:sees('Enter new line · Esc Enter takes it · Tab next column')
+      editor:keys('<Esc>')
+      editor:sees('Enter or Esc takes it')
+      -- The other keys are one away, and don't lose the text.
+      editor:keys('g?')
+      editor:sees('Changing a value')
+      editor:keys('q')
+      editor:sees_no('Changing a value')
+      editor:keys('<CR>')
+      editor:sees_no('Enter or Esc takes it')
+      equal(changes(editor), 0)
+    end,
+  },
+  {
+    'typing begins at the letter under the cursor',
+    function()
+      people()
+      sql("update p set name = 'Grcae Ü' where id = 1")
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>lli')
+      editor:sees('Enter or Esc Esc takes it')
+      editor:keys('1<CR>')
+      editor:sees('*Gr1cae Ü')
+      editor:keys('u0<Tab>llla2<CR>')
+      editor:sees('*Grca2e Ü')
+      editor:keys('u0<Tab>$F│hhhhi3<CR>')
+      editor:sees('*Grcae3 Ü')
+      editor:keys('uA4<CR>')
+      editor:sees('*Grcae Ü4')
+      -- Numbers stand at the right, and JSON has other spaces than in the table.
+      editor:keys('u')
+      world.close_all()
+      editor = rows_of('select id, detail from orders where id = 105')
+      editor:keys('lla7<C-c>')
+      editor:sees_no('leaves it')
+      editor:keys('0lli')
+      editor:sees('leaves it')
+      equal(editor:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]]), 1)
+      editor:keys('<C-c><Tab>f2i')
+      editor:sees('leaves it')
+      equal(editor:lua([[
+        local at = vim.api.nvim_win_get_cursor(0)
+        return vim.api.nvim_get_current_line():sub(at[2] + 1)
+      ]]), '2.50')
+    end,
+  },
+  {
+    'a value can be written anew and copied into another cell',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      for _, key in ipairs({ 's', 'cw', 'cc', 'C', 'ciw' }) do
+        editor:keys('gg0<Tab>' .. key .. 'New<CR>')
+        editor:sees('*New ')
+        editor:keys('u')
+        editor:sees_no('not saved')
+      end
+      editor:keys('cx<CR>')
+      editor:sees('*x ')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      -- Nothing typed, and out again.
+      editor:keys('s<C-c>')
+      editor:sees_no('leaves it')
+      equal(changes(editor), 0)
+      editor:keys('ycjp')
+      editor:sees('2 │*Ada')
+      -- What was yanked in the file comes in too, without the end of the line.
+      editor:keys('<C-w>kyy<C-w>jjp')
+      editor:sees('*select * from p order by id;')
+      equal(value_of(editor, 3, 2), PEOPLE .. ';')
+      -- And what another program has copied since.
+      editor:keys('yc')
+      editor:sees('the value copied')
+      editor:lua([[_G.outside = 'from outside']])
+      editor:keys('jp')
+      editor:sees('*from outside')
+      -- A row is no value.
+      editor:keys('yy')
+      editor:sees('1 row as CSV')
+      editor:keys('p')
+      editor:sees('a whole row was copied. yp makes a new row like this one')
+    end,
+  },
+  {
+    'a copied null is null and what the terminal pastes goes into the value',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('j<Tab><Tab>yc')
+      editor:sees('null copied')
+      editor:keys('kp')
+      editor:sees('1 │ Ada  │*<null>')
+      editor:keys('\27[200~two\rlines\27[201~')
+      editor:sees('*two↵lines')
+      editor:keys('u')
+      editor:sees('1 │ Ada  │*<null>')
+      -- A copy of a line from a program ends with a line break.
+      editor:keys('\27[200~one line\r\27[201~')
+      editor:sees('*one line ')
+      equal(value_of(editor, 1, 3), 'one line')
+    end,
+  },
+  {
+    'a selection gets one value and one step takes it back',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab><Tab>Vjjgn')
+      editor:sees('3 │ Bo   │*<null>')
+      editor:sees('2 changed')
+      editor:keys('u')
+      editor:sees_no('not saved')
+      editor:keys('ggVjc')
+      editor:sees('in 2 rows')
+      editor:keys('both<CR>')
+      editor:sees('2 changed')
+      editor:sees('2 │ Eva  │*both')
+      editor:keys('gg0<Tab>ycVjjjp')
+      editor:sees('4 │*Ada')
+      editor:sees('4 changed')
+      editor:keys('ggVjU')
+      editor:sees('2 changed')
+      editor:sees('1 │ Ada  │ a')
+      editor:keys('ggddVjs')
+      editor:sees('leaves it')
+      editor:keys('Z<CR>')
+      editor:sees('2 │*Z')
+      editor:sees('×  1 │ Ada')
+    end,
+  },
+  {
+    'the first line says what the keys do and the arrows go on after esc',
+    function()
+      people()
+      local editor = rows_of(PEOPLE, { width = 80 })
+      editor:keys('<Tab>A')
+      editor:sees(' name  text')
+      editor:sees('Enter or Esc Esc takes it')
+      editor:sees('Ctrl-C leaves it as it was')
+      editor:keys('X<Esc>')
+      editor:sees('Enter or Esc takes it')
+      editor:keys('<Down>')
+      editor:sees('*AdaX')
+      editor:sees('row 2 · name')
+      editor:sees(':w saves')
+      -- A null can be seen while it is open.
+      editor:keys('<Tab>i')
+      editor:sees('leaves it')
+      editor:sees('2 │ Eva  │ <null>')
+      editor:keys('<Esc>')
+      editor:sees('Up Down too')
+      editor:keys(':q!<CR>')
+      editor:sees(':w saves')
+      editor:keys('AX<Esc>')
+      editor:sees('Up Down too')
+      editor:keys(':q!<CR>')
+      editor:sees(':w saves')
+      equal(changes(editor), 1)
+      editor:keys('AX<Esc>')
+      editor:sees('Up Down too')
+      editor:keys('ZQ')
+      editor:sees(':w saves')
+      equal(changes(editor), 1)
+      editor:keys('AX<Esc>')
+      editor:sees('Up Down too')
+      editor:keys(':q<CR>')
+      editor:sees('2 changed')
+      equal(editor:lua([[return vim.v.errmsg]]), '')
+    end,
+  },
+  {
+    'no setting of the user changes what is typed',
+    function()
+      people()
+      local editor = rows_of(PEOPLE, {
+        before = [[
+          vim.o.textwidth = 20
+          vim.o.wrapmargin = 40
+          vim.o.formatoptions = 'tcqan'
+          vim.o.expandtab = true
+          vim.o.shiftwidth = 4
+          vim.o.autoindent = true
+          vim.o.smartindent = true
+          vim.cmd('iabbrev teh the')
+          vim.keymap.set('i', 'x', 'y')
+          vim.keymap.set('i', '(', '()<Left>')
+          vim.keymap.set('i', 'jk', '<Esc>')
+          vim.api.nvim_create_autocmd('BufEnter', { callback = function(event)
+            vim.keymap.set('i', '{', '{}<Left>', { buffer = event.buf })
+          end })
+        ]],
+      })
+      local text = 'teh x (a long text of several words, that goes on { and on teh end'
+      editor:keys('<Tab>s')
+      editor:sees('leaves it')
+      editor:keys(text .. ' ')
+      editor:keys('<C-j>  {<C-v><Tab>b<C-j>c<Esc>')
+      editor:sees('i goes on typing')
+      editor:keys('<CR>')
+      editor:sees('1 changed')
+      equal(value_of(editor, 1, 2), text .. ' \n  {\tb\nc')
+      -- But fingers that know `jk` for Esc still do.
+      editor:keys('jAZjk')
+      editor:sees('i goes on typing')
+      editor:keys('<CR>')
+      editor:sees('*EvaZ')
+    end,
+  },
+  {
+    'nothing replaces the rows while somebody types',
+    function()
+      people()
+      -- Each run waits until the test lets it go on.
+      local editor = rows_of('select p.*, pg_advisory_lock_shared(77)::text as x, pg_advisory_unlock_shared(77) as y from p order by id', { width = 130 })
+      local holder = world.with('shop', 'select pg_advisory_lock(77);\nselect pg_advisory_unlock(77);\n')
+      holder:keys('<CR>')
+      holder:sees('1 row')
+      editor:keys('<C-w>k<CR>')
+      editor:sees('running')
+      editor:keys('<C-w>j0<Tab>Atyped')
+      editor:sees('leaves it')
+      holder:keys('j<CR>')
+      editor:is_done()
+      editor:sees('Adatyped')
+      editor:keys(' on<CR>')
+      editor:sees('*Adatyped on')
+      editor:sees('Its rows are in the next tab')
+      editor:keys('L')
+      editor:sees_no('*Adatyped on')
+      editor:sees('i change')
+      editor:keys('H')
+      editor:sees('*Adatyped on')
+      -- A save runs the statement again. Without a change, its rows come once nobody types.
+      editor:keys(':w<CR>')
+      editor:sees('Save on shop')
+      holder:keys('k<CR>')
+      holder:is_done()
+      editor:answers('y')
+      editor:sees('running')
+      editor:keys('jA')
+      editor:sees('leaves it')
+      holder:keys('j<CR>')
+      editor:is_done()
+      editor:keys('<C-c>')
+      editor:sees('i change')
+      editor:sees('row 2 · name')
+      equal(rows(), (BEFORE:gsub('Ada', 'Adatyped on')))
+    end,
+  },
+  {
+    'keys right after the yes go into the value and not into the file',
+    function()
+      people()
+      local editor = rows_of('select p.*, 1 as one from p order by id')
+      editor:keys('<Tab>AX<CR>:w<CR>')
+      editor:sees('Save on shop')
+      editor:answers('yjAquick<CR>')
+      editor:sees('*Evaquick')
+      equal(editor:lua([[return vim.api.nvim_buf_get_lines(require('querent.buffers').tabs()[1], 0, -1, false)]]), {
+        'select p.*, 1 as one from p order by id;',
+      })
+      equal(rows(), (BEFORE:gsub('Ada', 'AdaX')))
+    end,
+  },
+  {
+    'leaving from the window of a value takes it and asks',
+    function()
+      for _, command in ipairs({ 'wqa', 'xa', 'qa' }) do
+        people()
+        local editor = rows_of(PEOPLE)
+        editor:keys('<Tab>AX<Esc>')
+        editor:sees('i goes on typing')
+        editor:keys(':' .. command .. '<CR>')
+        editor:sees('Leave Neovim')
+        editor:answers('s')
+        editor:sees("name = 'AdaX'")
+        editor:answers('y')
+        assert(editor:has_ended())
+        equal(rows(), (BEFORE:gsub('Ada', 'AdaX')))
+      end
+    end,
+  },
+  {
+    'nothing happens before the last question is answered',
+    function()
+      people()
+      local editor = world.with('shop', 'begin;\n' .. PEOPLE .. ';\n')
+      editor:keys('<CR>')
+      editor:sees('transaction open')
+      editor:keys('j<CR>')
+      editor:sees('row 1 ')
+      editor:keys('<C-w>j')
+      editor:sees('i change')
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      local function stays()
+        editor:sees('Throw them away')
+        editor:answers('d')
+        editor:sees('has an open transaction')
+        editor:answers('<CR>')
+        editor:sees_no('has an open transaction')
+        editor:sees('*AdaX')
+        editor:sees('transaction open')
+      end
+      editor:keys(':qa<CR>')
+      stays()
+      editor:keys('<C-w>k:Querent close<CR>')
+      stays()
+      editor:keys(':Querent connect live<CR>')
+      stays()
+      -- A file that isn't saved keeps Neovim, so there is nothing to ask.
+      editor:keys('<C-w>kox<Esc>:qa<CR>')
+      editor:sees('has changes that aren\'t saved')
+      equal(editor:screen():find('Throw them away', 1, true), nil)
+      editor:sees('*AdaX')
+      editor:keys('u:qa<CR>')
+      editor:sees('Throw them away')
+      editor:answers('d')
+      editor:sees('has an open transaction')
+      editor:answers('r')
+      assert(editor:has_ended())
+    end,
+  },
+  {
+    'rows with changes go only when new ones come',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      sql('alter table p rename to p2')
+      editor:keys('<C-w>k<CR>')
+      editor:sees('Run it again')
+      editor:answers('d')
+      editor:sees('does not exist')
+      editor:keys('<C-w>jH')
+      editor:sees('*AdaX')
+      sql('alter table p2 rename to p')
+      editor:keys('<C-w>k<CR>')
+      editor:sees('Run it again')
+      editor:answers('d')
+      editor:sees_no('*AdaX')
+      editor:sees_no('not saved')
+    end,
+  },
+  {
+    'edit with force takes back all changes and quit with force hides the rows',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>AX<CR>jdd')
+      editor:sees('1 changed, 1 deleted')
+      editor:keys(':e!<CR>')
+      editor:sees('Take back all changes')
+      editor:answers('<CR>')
+      editor:sees_no('Take back all changes')
+      editor:sees('*AdaX')
+      editor:keys(':e!<CR>')
+      editor:sees('Take back all changes')
+      editor:answers('y')
+      editor:sees_no('not saved')
+      editor:sees('2 │ Eva')
+      editor:sees('row 2 · name')
+      -- Even that can be undone.
+      editor:keys('u')
+      editor:sees('*AdaX')
+      for _, keys in ipairs({ ':q!<CR>', 'ZQ', ':q<CR>' }) do
+        editor:keys(keys)
+        editor:sees_no('*AdaX')
+        editor:command('Querent results')
+        editor:sees('*AdaX')
+        editor:keys('<C-w>j')
+        editor:sees(':w saves')
+      end
+      editor:keys('uu:e!<CR>')
+      editor:sees_no('*AdaX')
+      equal(editor:lua([[return vim.v.errmsg]]), '')
+      equal(rows(), BEFORE)
+    end,
+  },
+  {
+    'marks and the key stay when the columns scroll away',
+    function()
+      sql('drop table if exists wide')
+      local columns = {}
+      for number = 1, 30 do
+        columns[number] = ("'value %d'::text as field_%d"):format(number, number)
+      end
+      sql('create table wide as select g as id, ' .. table.concat(columns, ', ') .. ' from generate_series(5, 7) g')
+      sql('alter table wide add primary key (id)')
+      local editor = rows_of('select * from wide order by id')
+      editor:keys('dd')
+      editor:keys('j5000l')
+      editor:sees('id 6 · field_30 text')
+      editor:sees('×')
+      editor:keys('k')
+      editor:sees('id 5 · field_30 text')
+      equal(editor:screen():find('~', 1, true) ~= nil, true)
+      equal(#vim.tbl_filter(function(line)
+        return line:find('^~') ~= nil and line:find('value') ~= nil
+      end, editor:lines()), 0)
+    end,
+  },
+  {
+    'undo goes to what it has undone',
+    function()
+      people()
+      sql("insert into p select g, 'n', 'n' from generate_series(5, 300) g")
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      editor:keys('G0')
+      editor:sees('row 300 · id')
+      editor:keys('u')
+      editor:sees('row 1 · name')
+      editor:sees_no('not saved')
+    end,
+  },
+  {
+    'a table without a key takes new rows and says why nothing else',
+    function()
+      people()
+      sql('drop table if exists no_key')
+      sql('create table no_key (a int, b text)')
+      sql("insert into no_key values (1, 'x')")
+      local editor = rows_of('select * from no_key', { is_fixed = true })
+      editor:sees('o add a row')
+      editor:keys('i')
+      editor:sees('`no_key` has no primary key')
+      editor:answers('o2<Tab>y<CR>')
+      editor:sees('1 new, not saved')
+      editor:keys('yp')
+      editor:sees('2 new, not saved')
+      editor:keys(':w<CR>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('2 rows saved')
+      equal(sql('select count(*) from no_key'), '3')
+      editor:keys('gg')
+      editor:answers('dd')
+      editor:sees('`no_key` has no primary key')
+      world.close_all()
+      editor = rows_of('select note, count(*) from p group by note', { is_fixed = true })
+      editor:keys('i')
+      editor:sees('stand for several rows')
+    end,
+  },
+  {
+    'the window that shows a value saves too and offers only what works',
+    function()
+      people()
+      local editor = rows_of('select id, name, upper(name) as loud from p order by id')
+      editor:keys('<Tab>AX<CR><Tab><CR>')
+      editor:sees('q closes')
+      equal(editor:screen():find('i changes it', 1, true), nil)
+      editor:keys(':w<CR>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('ADAX')
+    end,
+  },
+  {
+    'other files show that their rows are not saved',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      editor:keys('<C-w>k')
+      editor:command('edit ' .. world.file('other.sql', 'select 1;\n'))
+      editor:command('Querent connect shop')
+      editor:sees('other.sql')
+      editor:until_true([[return #require('querent.buffers').tabs() == 2]])
+      assert(editor:lines()[1]:find('1 sql%d+%.sql%+'), editor:lines()[1])
     end,
   },
 }
