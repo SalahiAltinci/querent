@@ -167,3 +167,26 @@ async fn a_row_of_300_mb_costs_neither_the_session_nor_its_transaction() {
     assert!(!session.is_lost());
     assert_eq!(session.transaction(), TransactionState::Open);
 }
+
+/// Changes a setting of the whole server, so only in a machine of its own.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn other_quotes_in_show_grants_hide_no_right() {
+    if std::env::var_os("QUERENT_STRESS").is_none() {
+        return;
+    }
+    in_database(async |s, database| {
+        run(s, "create table g (`a(b` int, x int)").await;
+        let grant = "grant select (`a(b`), insert (x) on {db}.g to '{user}'@'%'";
+        with_login(database, &[grant], async |login| {
+            run(&mut *admin().await, "set global sql_mode = 'ANSI_QUOTES'").await;
+            let mut agent = connect(&profile_in(database, &login), Purpose::Agent).await;
+            let result = run_with(&mut *agent, "select 1", Limits::default()).await.0;
+            run(&mut *admin().await, "set global sql_mode = default").await;
+            let error = result.unwrap_err();
+            assert!(error.message.contains("INSERT"), "{error:?}");
+        })
+        .await;
+    })
+    .await;
+}

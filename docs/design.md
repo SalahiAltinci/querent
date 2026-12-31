@@ -240,7 +240,7 @@ create user 'querent_agent'@'%' identified by '...';
 grant select, show view on your_database.* to 'querent_agent'@'%';
 ```
 
-The rights are read before every statement, with all roles switched on. The statement runs after `set session transaction read only` and `start transaction read only`, with `max_execution_time` (MariaDB: `max_statement_time`) as a second limit, and then the connection is reset, which rolls back and releases locks, variables, temporary tables and prepared statements. As a second line, agents can only run what a read-only connection runs, described below.
+The rights are read before every statement, with all roles switched on. A line of `show grants` that isn't understood in all its parts refuses the login. Around these queries, and those for the catalog and definitions, the driver sets `sql_mode`, `sql_quote_show_create` and `sql_select_limit` to what it expects, because they change what the server writes, and then puts them back. The statement runs after `set session transaction read only` and `start transaction read only`, with `max_execution_time` (MariaDB: `max_statement_time`) as a second limit, and then the connection is reset, which rolls back and releases locks, variables, temporary tables and prepared statements. As a second line, agents can only run what a read-only connection runs, described below.
 
 What an agent can still do:
 

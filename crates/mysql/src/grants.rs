@@ -78,34 +78,121 @@ fn lines(rows: Vec<TextRow>) -> Vec<String> {
         .collect()
 }
 
-/// Splits at a text that is not inside of backticks or parentheses.
+/// Splits at a text that is not inside of quotes or parentheses.
 fn find(line: &str, wanted: &str) -> Option<usize> {
     let mut depth = 0u32;
-    let mut quoted = false;
+    let mut quote = None;
+    let mut escaped = false;
     for (at, c) in line.char_indices() {
+        if let Some(open) = quote {
+            if !escaped && c == open {
+                quote = None;
+            }
+            escaped = !escaped && open == '\'' && c == '\\';
+            continue;
+        }
         match c {
-            '`' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => depth = depth.saturating_sub(1),
-            _ if !quoted && depth == 0 && line[at..].starts_with(wanted) => return Some(at),
+            '`' | '\'' | '"' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && line[at..].starts_with(wanted) => return Some(at),
             _ => {}
         }
     }
     None
 }
 
-/// Nothing for a line that grants no privileges, such as that of a role.
+/// Takes a name in backticks, where two of them stand for one.
+fn name(text: &str) -> Option<&str> {
+    let mut rest = text.strip_prefix('`')?;
+    loop {
+        let (_, after) = rest.split_once('`')?;
+        match after.strip_prefix('`') {
+            Some(more) => rest = more,
+            None => return Some(after),
+        }
+    }
+}
+
+/// `*.*`, `` `shop`.`orders` `` or `` PROCEDURE `shop`.`p` ``
+fn is_object(text: &str) -> bool {
+    let text = [
+        "TABLE ",
+        "FUNCTION ",
+        "PROCEDURE ",
+        "PACKAGE BODY ",
+        "PACKAGE ",
+    ]
+    .iter()
+    .find_map(|kind| text.strip_prefix(kind))
+    .unwrap_or(text);
+    let part = |text| match str::strip_prefix(text, "*") {
+        Some(rest) => Some(rest),
+        None => name(text),
+    };
+    part(text)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(part)
+        == Some("")
+}
+
+/// `SELECT`, or ``SELECT (`a`, `b`)``, without the columns.
+fn privilege(text: &str) -> Option<&str> {
+    let (word, columns) = match text.split_once(" (") {
+        Some((word, columns)) => (word, Some(columns)),
+        None => (text, None),
+    };
+    if let Some(mut rest) = columns {
+        loop {
+            rest = name(rest)?;
+            match rest.strip_prefix(", ") {
+                Some(more) => rest = more,
+                None if rest == ")" => break,
+                None => return None,
+            }
+        }
+    }
+    let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ' || c == '_';
+    (!word.is_empty() && word.chars().all(plain)).then_some(word)
+}
+
+/// ``GRANT `writer`@`%`,`reader` TO ...``
+fn grants_roles(line: &str) -> bool {
+    let Some(mut rest) = line.strip_prefix("GRANT ") else {
+        return false;
+    };
+    loop {
+        let Some(after) = name(rest) else {
+            return false;
+        };
+        rest = match after.strip_prefix('@') {
+            Some(host) => match name(host) {
+                Some(after) => after,
+                None => return false,
+            },
+            None => after,
+        };
+        match rest.strip_prefix(',') {
+            Some(more) => rest = more.trim_start(),
+            None => return rest.starts_with(" TO "),
+        }
+    }
+}
+
+/// Nothing for a line that isn't, in all its parts, a grant of privileges.
 pub fn parse(line: &str) -> Option<Grant> {
     let rest = line.strip_prefix("GRANT ")?;
     let on = find(rest, " ON ")?;
     let (mut list, object) = (&rest[..on], &rest[on + 4..]);
-    let object = &object[..find(object, " TO ").unwrap_or(object.len())];
+    let object = &object[..find(object, " TO ")?];
+    if !is_object(object) {
+        return None;
+    }
     let mut privileges = Vec::new();
     loop {
-        let end = find(list, ",").unwrap_or(list.len());
-        let one = list[..end].split('(').next().unwrap_or_default().trim();
-        privileges.push(one.to_ascii_uppercase());
-        match list.get(end + 1..) {
+        let end = find(list, ", ").unwrap_or(list.len());
+        privileges.push(privilege(&list[..end])?.to_owned());
+        match list.get(end + 2..) {
             Some(rest) => list = rest,
             None => break,
         }
@@ -114,6 +201,11 @@ pub fn parse(line: &str) -> Option<Grant> {
         privileges,
         object: object.to_owned(),
     })
+}
+
+/// Lines that give nothing: they take rights away, or name the role that is on at the start.
+fn gives_nothing(line: &str) -> bool {
+    line.starts_with("REVOKE ") || line.starts_with("SET DEFAULT ROLE ")
 }
 
 /// Why this login is too powerful for agents, if it is.
@@ -130,7 +222,13 @@ pub fn power(lines: &[String]) -> Option<String> {
         if find(line, " WITH ADMIN OPTION").is_some() {
             return Some("it may pass on a role".to_owned());
         }
-        let Some(grant) = grant else { continue };
+        let Some(grant) = grant else {
+            if grants_roles(line) || gives_nothing(line) {
+                continue;
+            }
+            // The line can hold the hash of a password.
+            return Some("Querent doesn't understand a line of `show grants`".to_owned());
+        };
         let more: Vec<&str> = grant
             .privileges
             .iter()
@@ -206,6 +304,9 @@ mod tests {
             "GRANT SELECT (`a ON b`, `c,d`), SHOW VIEW ON `x`.`t` TO `a`@`%`",
             "GRANT SHOW_ROUTINE ON *.* TO `a`@`%`",
             "GRANT `writer`@`%` TO `a`@`%`",
+            "GRANT `writer`@`%`,`other``s`@`%` TO `a`@`%`",
+            "GRANT `writer` TO `a`@`%`",
+            "GRANT SELECT ON TABLE `x`.`a``b` TO `a`@`%`",
             "REVOKE INSERT ON `mysql`.* FROM `a`@`%`",
             "SET DEFAULT ROLE `r` FOR `a`@`%`",
         ] {
@@ -221,6 +322,12 @@ mod tests {
             "GRANT PROXY ON ``@`` TO `a`@`%` WITH GRANT OPTION",
             "GRANT SELECT ON `x`.* TO `a`@`%` WITH GRANT OPTION",
             "GRANT `r` TO `a`@`%` WITH ADMIN OPTION",
+            // As a server with `ANSI_QUOTES` writes it.
+            "GRANT SELECT (\"a(b\"), INSERT (\"x\") ON \"q\".\"g\" TO \"a\"@\"%\"",
+            "GRANT SELECT ON \"q\".* TO \"a\"@\"%\"",
+            "GRANT SELECT (`a`), INSERT ON `x`.`t` TO `a`@`%`",
+            "GRANT SELECT ON `x`.`t` AND MORE TO `a`@`%`",
+            "SOMETHING NEW",
         ] {
             assert!(power_of(powerful).is_some(), "{powerful}");
         }

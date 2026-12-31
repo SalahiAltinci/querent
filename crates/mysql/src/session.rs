@@ -198,8 +198,43 @@ impl MysqlSession {
         ))
     }
 
+    /// The queries of the driver read what the server writes about tables and rights, which
+    /// `sql_mode` changes, and `sql_select_limit` would cut their answers. Returns what was set.
+    async fn set_for_own_queries(&mut self) -> Result<String, Error> {
+        let ask = "select @@sql_mode, @@sql_quote_show_create + 0, @@sql_select_limit";
+        let row = self.wire.query(ask).await?.into_iter().next();
+        let [Some(mode), Some(quote), Some(limit)] = row.as_deref().unwrap_or_default() else {
+            return Err(self.wire.garbage());
+        };
+        let back = format!(
+            "set session sql_mode = '{}', sql_quote_show_create = {}, sql_select_limit = {}",
+            mode.replace('\'', "''"),
+            quote.parse::<u8>().unwrap_or(1),
+            limit.parse::<u64>().unwrap_or(u64::MAX),
+        );
+        let plain = format!(
+            "set session sql_mode = '', sql_quote_show_create = 1, sql_select_limit = {}",
+            u64::MAX
+        );
+        self.wire.execute(&plain).await?;
+        Ok(back)
+    }
+
+    /// Puts back what was set. The session is lost if that is impossible.
+    async fn set_back(&mut self, back: &str) {
+        for _ in 0..ATTEMPTS {
+            if self.wire.lost || self.wire.execute(back).await.is_ok() {
+                return;
+            }
+        }
+        self.wire.lost = true;
+    }
+
     async fn check_powers(&mut self) -> Result<(), Error> {
-        let lines = grants::load(&mut self.wire, true).await.map_err(not_run)?;
+        let back = self.set_for_own_queries().await.map_err(not_run)?;
+        let lines = grants::load(&mut self.wire, true).await;
+        self.set_back(&back).await;
+        let lines = lines.map_err(not_run)?;
         match grants::power(&lines) {
             None => Ok(()),
             Some(reason) => Err(grants::too_powerful(
@@ -580,7 +615,14 @@ impl Session for MysqlSession {
         self.settle().await?;
         self.busy = true;
         self.canceler.asked.store(false, Ordering::SeqCst);
-        let result = catalog::load(&mut self.wire, self.mode == Mode::Agent).await;
+        let result = match self.set_for_own_queries().await {
+            Ok(back) => {
+                let result = catalog::load(&mut self.wire, self.mode == Mode::Agent).await;
+                self.set_back(&back).await;
+                result
+            }
+            Err(error) => Err(error),
+        };
         if result.is_err() {
             self.refresh_status().await;
         }
@@ -592,7 +634,14 @@ impl Session for MysqlSession {
         self.settle().await?;
         self.busy = true;
         self.canceler.asked.store(false, Ordering::SeqCst);
-        let result = definition::load(&mut self.wire, object).await;
+        let result = match self.set_for_own_queries().await {
+            Ok(back) => {
+                let result = definition::load(&mut self.wire, object).await;
+                self.set_back(&back).await;
+                result
+            }
+            Err(error) => Err(error),
+        };
         if result.is_err() {
             self.refresh_status().await;
         }

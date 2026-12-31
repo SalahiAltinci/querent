@@ -231,3 +231,40 @@ async fn five_thousand_tables_are_described_in_time() {
     })
     .await;
 }
+
+/// The user's own settings must not change what the driver reads from the server.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_catalog_and_definitions_do_not_depend_on_the_settings_of_the_session() {
+    in_database(async |s, database| {
+        run(s, "create table t (a int, b int, key k (b))").await;
+        let index = ObjectPath {
+            schema: database.to_owned(),
+            name: "k".to_owned(),
+            kind: ObjectKind::Index,
+            relation: Some("t".to_owned()),
+            signature: None,
+        };
+        let usual = s.definition(&index).await.unwrap();
+        let relations = |catalog: Catalog| {
+            let mine = catalog
+                .schemas
+                .iter()
+                .find(|schema| schema.name == database);
+            format!("{:?}", mine.unwrap())
+        };
+        let catalog = relations(s.catalog().await.unwrap());
+        run(
+            s,
+            "set sql_mode = 'ANSI_QUOTES', sql_quote_show_create = 0, sql_select_limit = 1",
+        )
+        .await;
+        assert_eq!(s.definition(&index).await.unwrap(), usual);
+        assert_eq!(relations(s.catalog().await.unwrap()), catalog);
+        // And they are still as the user has set them.
+        let settings = "select concat(@@sql_mode, ' ', @@sql_quote_show_create + 0, ' ', \
+                        @@sql_select_limit)";
+        assert_eq!(value(s, settings).await, "ANSI_QUOTES 0 1");
+    })
+    .await;
+}
