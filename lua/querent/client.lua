@@ -140,7 +140,7 @@ local function only_latest(callback)
 end
 
 --- How often an engine that is just ending may be in the way of a new one.
-local ATTEMPTS = 5
+local ATTEMPTS = 10
 
 local function start(attempt)
   attempt = attempt or 1
@@ -217,6 +217,9 @@ local function start(attempt)
           vim.defer_fn(function()
             start(attempt + 1)
           end, 100 * attempt)
+          return
+        elseif not initialized and code == 0 then
+          started(nil, gone('the engine from before is still ending. Try again in a moment'))
           return
         elseif not initialized then
           ask_for_reason(path, function(reason)
