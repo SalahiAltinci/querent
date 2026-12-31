@@ -22,6 +22,8 @@ pub struct Parameter {
     pub name: String,
     /// It has a name, so the same one in another statement means the same. `?` and `$1` don't.
     pub shared: bool,
+    /// It is all that stands in the brackets of an `in (...)`, so several values make sense.
+    pub list: bool,
 }
 
 /// Where a value stands. Both are bytes.
@@ -43,6 +45,9 @@ pub struct Filled {
     pub places: Vec<Place>,
     /// What is wrong with a value, with the number of its parameter.
     pub problems: Vec<(usize, String)>,
+    /// A value has a backslash, which is only right while the server reads two of them as one. A
+    /// session of MySQL can have that turned off.
+    pub needs_escapes: bool,
 }
 
 /// How a value is written at its place.
@@ -65,8 +70,14 @@ struct Found {
 /// this list is too short, PostgreSQL complains about the `?`, and nothing is taken for something
 /// that it isn't.
 const BEFORE_A_VALUE: &str = "all and any between by case distinct else escape from having ilike in \
-    is like limit not offset on or returning select similar some symmetric then to using values \
-    when where";
+    is like limit not offset on or returning select similar some symmetric then to using when \
+    where";
+
+/// With these, a parenthesis behind doesn't make a call: `not (a) = b`.
+const NO_CALLS: &str = "all any binary case distinct interval not prior select some";
+
+/// Behind a negative number, these signs would take the number without its sign: `-5::text`.
+const TIGHT: &[u8] = b":*^/%[.|&!~@#";
 
 /// The parameters of a statement, each once. Redis has none: a `?` belongs to a pattern and a
 /// `:` to the name of a key.
@@ -85,6 +96,7 @@ pub fn fill(statement: &str, kind: DatabaseKind, values: &[Option<&str>]) -> Fil
         text: String::with_capacity(statement.len()),
         places: Vec::new(),
         problems: Vec::new(),
+        needs_escapes: false,
     };
     let Some(dialect) = Dialect::of(kind) else {
         filled.text.push_str(statement);
@@ -112,13 +124,18 @@ pub fn fill(statement: &str, kind: DatabaseKind, values: &[Option<&str>]) -> Fil
         };
         let is_filled = text != source;
         let before = filled.text.bytes().last();
-        if is_filled && before == Some(b'-') && text.starts_with('-') {
+        let is_negative = is_filled && text.starts_with('-');
+        let next = statement[behind..].trim_start().bytes().next();
+        if is_negative && (before == Some(b'-') || next.is_some_and(|byte| TIGHT.contains(&byte))) {
             // Two of them begin a comment.
             text = format!("({text})");
         }
+        filled.needs_escapes |= is_filled && dialect == Dialect::Mysql && text.contains('\\');
         // `in?` and `?and`: the next letters would belong to the value.
         let sticks = |byte: u8| is_word_part(byte, dialect) || b"'\"`@.&".contains(&byte);
-        if is_filled && before.is_some_and(sticks) {
+        // `*` and `-` together can be another operator.
+        let joins = is_negative && before.is_some_and(|byte| b"+*/<>=~!#%^|".contains(&byte));
+        if is_filled && (joins || before.is_some_and(sticks)) {
             filled.text.push(' ');
         }
         let start = filled.text.len();
@@ -156,6 +173,11 @@ fn misfit(statement: &str, filled: &Filled, dialect: Dialect) -> Option<usize> {
             .map(|token| (token.kind, text[token.start..token.end].to_owned()))
             .collect()
     };
+    if dialect == Dialect::Mysql
+        && let Some(parameter) = merged(filled)
+    {
+        return Some(parameter);
+    }
     let mut lexer = Lexer::new(statement, 0, dialect);
     let mut places = filled.places.iter().peekable();
     let mut found = tokens(&filled.text, 0..filled.text.len()).into_iter();
@@ -176,6 +198,28 @@ fn misfit(statement: &str, filled: &Filled, dialect: Dialect) -> Option<usize> {
         }
     }
     found.next().map(|_| last)
+}
+
+/// The first value that MySQL would read as one text with its neighbor: `'a' 'b'` is `ab` there.
+fn merged(filled: &Filled) -> Option<usize> {
+    let mut lexer = Lexer::new(&filled.text, 0, Dialect::Mysql);
+    let tokens: Vec<Token> = std::iter::from_fn(|| lexer.next())
+        .filter(|token| !token.is_comment())
+        .collect();
+    let value = |token: &Token| {
+        let is_in = |place: &&Place| place.at.start <= token.start && token.end <= place.at.end;
+        filled.places.iter().find(is_in)
+    };
+    // What the server runs in a comment can begin with a text.
+    let is_text = |token: &Token| matches!(token.kind, Kind::String | Kind::Executable);
+    tokens
+        .windows(2)
+        .filter(|two| is_text(&two[0]) && is_text(&two[1]))
+        .find_map(|two| match (value(&two[0]), value(&two[1])) {
+            // Two texts in one expression are the wish of whoever has typed it.
+            (Some(one), Some(other)) if one == other => None,
+            (one, other) => one.or(other).map(|place| place.parameter),
+        })
 }
 
 /// What an open bracket is for.
@@ -210,20 +254,36 @@ fn find(statement: &str, dialect: Dialect) -> (Vec<Parameter>, Vec<Found>) {
     };
     // `:new.id` and `:old.id`, which can have other names too.
     let is_trigger = dialect == Dialect::Oracle && makes(&["trigger"]);
+    // The label of a loop, also with a space in front of the colon.
+    let is_label = |at: usize| {
+        dialect == Dialect::Mysql
+            && ["begin", "loop", "repeat", "while"]
+                .iter()
+                .any(|word| text(at)[1..].eq_ignore_ascii_case(word))
+    };
     // `$1` is an argument there.
     let has_arguments = dialect == Dialect::Postgres
         && (makes(&["function", "procedure"]) || begins_with(&["prepare"]));
     let mut open = Vec::new();
+    let mut skip = None;
     for (at, token) in tokens.iter().enumerate() {
+        if skip == Some(at) {
+            continue;
+        }
         let before = at.checked_sub(1);
+        let touches_next = tokens
+            .get(at + 1)
+            .is_some_and(|next| next.start == token.end);
         let follows = |symbol: u8| before.is_some_and(|at| tokens[at].is(symbol));
         let follows_word = |wanted: &str| before.is_some_and(|at| is_word(at, wanted));
         match token.kind {
-            Kind::Symbol(b'(') => open.push(if follows_word("json_object") {
-                Open::Json
-            } else {
-                Open::Paren
-            }),
+            Kind::Symbol(b'(') => open.push(
+                if follows_word("json_object") || follows_word("json_objectagg") {
+                    Open::Json
+                } else {
+                    Open::Paren
+                },
+            ),
             Kind::Symbol(b'[') => {
                 let inner = open.last() == Some(&Open::List) && (follows(b'[') || follows(b','));
                 open.push(if inner || follows_word("array") {
@@ -246,7 +306,7 @@ fn find(statement: &str, dialect: Dialect) -> (Vec<Parameter>, Vec<Found>) {
             ) || matches!(kind, Kind::Symbol(b')' | b']'))
         });
         let follows_name = before.is_some_and(|at| tokens[at].kind == Kind::Word);
-        let written = text(at);
+        let mut written = text(at);
         let is_one = match (written.as_bytes()[0], token.kind) {
             (b':', Kind::Param) => {
                 let is_separator = match open.last() {
@@ -254,7 +314,24 @@ fn find(statement: &str, dialect: Dialect) -> (Vec<Parameter>, Vec<Found>) {
                     Some(Open::Json) => follows_name && !follows_word("value"),
                     _ => false,
                 };
-                token.closed && !is_trigger && !follows_value && !is_separator
+                let is_label = follows_name && is_label(at);
+                token.closed && !is_trigger && !follows_value && !is_separator && !is_label
+            }
+            // `limit:n`: a colon behind a letter is none for the lexer.
+            (b':', Kind::Symbol(_)) if touches_next && tokens[at + 1].kind == Kind::Word => {
+                let is_one = !is_trigger
+                    && before.is_some_and(|before| {
+                        tokens[before].kind == Kind::Word
+                            && !open.contains(&Open::Subscript)
+                            && !open.contains(&Open::Json)
+                            && !(before > 0 && tokens[before - 1].is(b'.'))
+                            && is_before_a_value(text(before))
+                    });
+                if is_one {
+                    written = &statement[token.start..tokens[at + 1].end];
+                    skip = Some(at + 1);
+                }
+                is_one
             }
             (b'$', Kind::Param) => match dialect {
                 Dialect::Postgres => !has_arguments,
@@ -266,18 +343,27 @@ fn find(statement: &str, dialect: Dialect) -> (Vec<Parameter>, Vec<Found>) {
             (b'?', Kind::Symbol(_)) => {
                 dialect == Dialect::Postgres
                     && !follows_value
+                    && !follows(b'.')
                     && !is_operator(statement, token.start)
                     && before.is_none_or(|before| {
                         let is_column = before > 0 && tokens[before - 1].is(b'.');
-                        let word = text(before).to_ascii_lowercase();
                         tokens[before].kind != Kind::Word
-                            || !is_column && BEFORE_A_VALUE.split_whitespace().any(|w| w == word)
+                            || !is_column && is_before_a_value(text(before))
                     })
             }
             _ => false,
         };
         if !is_one {
             continue;
+        }
+        if written == "?" && touches_next {
+            // `?1`, as JPA has it.
+            let next = &tokens[at + 1];
+            let digits = &statement[next.start..next.end];
+            if next.kind == Kind::Number && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                written = &statement[token.start..next.end];
+                skip = Some(at + 1);
+            }
         }
         let (name, style) = match written.as_bytes() {
             [b':', b'\'', ..] => (format!(":{}", written[1..].trim_matches('\'')), Style::Text),
@@ -291,19 +377,28 @@ fn find(statement: &str, dialect: Dialect) -> (Vec<Parameter>, Vec<Found>) {
         };
         let parameter = parameters.iter().position(same).unwrap_or_else(|| {
             let is_numbered = name[1..].bytes().all(|byte| byte.is_ascii_digit());
+            let behind = tokens.get(skip.unwrap_or(at) + 1);
+            let is_alone = follows(b'(') && behind.is_some_and(|token| token.is(b')'));
             parameters.push(Parameter {
                 name: name.clone(),
                 shared: !is_numbered,
+                list: is_alone && at > 1 && is_word(at - 2, "in"),
             });
             parameters.len() - 1
         });
         all.push(Found {
             parameter,
-            at: token.start..token.end,
+            at: token.start..token.start + written.len(),
             style,
         });
     }
     (parameters, all)
+}
+
+fn is_before_a_value(word: &str) -> bool {
+    BEFORE_A_VALUE
+        .split_whitespace()
+        .any(|known| known.eq_ignore_ascii_case(word))
 }
 
 /// Whether the `?` at this place is a part of `?|`, `?&` or `@?`, or of the `??` that JDBC has for
@@ -314,6 +409,9 @@ fn is_operator(statement: &str, at: usize) -> bool {
         || behind.starts_with(['&', '?'])
         // `?||'%'` puts two texts together.
         || behind.starts_with('|') && !behind.starts_with("||")
+        // `?- line`, which asks whether it is horizontal, and `?-|`.
+        || behind.starts_with("-|")
+        || behind.starts_with("- ")
 }
 
 /// `42` or `-1.50`. Digits with a zero in front are the number of a house, a phone or a part, and
@@ -398,7 +496,7 @@ fn expression_as_value(text: &str, dialect: Dialect) -> Result<String, String> {
         .into_iter()
         .map(|part| {
             let written = &text[part[0].start..part[part.len() - 1].end];
-            if stands_alone(part) {
+            if stands_alone(part, text) {
                 written.to_owned()
             } else {
                 format!("({written})")
@@ -409,7 +507,8 @@ fn expression_as_value(text: &str, dialect: Dialect) -> Result<String, String> {
 }
 
 /// A single token, a name with dots, a call, or something in parentheses.
-fn stands_alone(tokens: &[Token]) -> bool {
+fn stands_alone(tokens: &[Token], text: &str) -> bool {
+    let written = |token: &Token| &text[token.start..token.end];
     let is_name = |token: &Token| matches!(token.kind, Kind::Word | Kind::Quoted);
     if let [token] = tokens {
         return !matches!(token.kind, Kind::Symbol(_));
@@ -432,7 +531,11 @@ fn stands_alone(tokens: &[Token]) -> bool {
         depth -= usize::from(token.is(b')') && depth > 0);
         depth == 0
     });
-    first.is(b'(') && end == Some(rest.len() - 1)
+    let is_call = name != 1
+        || !NO_CALLS
+            .split_whitespace()
+            .any(|word| word.eq_ignore_ascii_case(written(&tokens[0])));
+    is_call && first.is(b'(') && end == Some(rest.len() - 1)
 }
 
 #[cfg(test)]
@@ -483,6 +586,13 @@ mod tests {
             ),
             (Oracle, "begin x := :a; p(:b); end;", ":a :b"),
             (Sqlite, "select ?, ?2, :a, @a, $a, ?2", "? ?2 :a @a $a"),
+            (Postgres, "select ?1, ?2, ?1", "?1 ?2"),
+            (
+                Postgres,
+                "select b.c like:a and x in:ids limit:n",
+                ":a :ids :n",
+            ),
+            (Postgres, "select ?-1, ? - 1", "? ?"),
         ] {
             assert_eq!(
                 names(statement, kind).join(" "),
@@ -520,6 +630,13 @@ mod tests {
             (Postgres, "select json_object('a' :v, k :w, 'b':x)"),
             (Postgres, "create function f(int) returns int return $1 + 1"),
             (Postgres, "prepare p as select $1"),
+            (Postgres, "select '{}' operator(pg_catalog.?) 'a'"),
+            (Postgres, "select ?- l1, ?-| l2, values ? 'a' from t"),
+            (
+                Postgres,
+                "select json_objectagg(k :v), a[limit:n], t.limit:n",
+            ),
+            (Mysql, "l :loop set x = 1; end loop"),
             (Mysql, "again:loop set @a := 1, x := 2; end loop"),
             (Mysql, "select @a, @@global.b, '?', `?`, \":a\" # ?"),
             (Mysql, "select 1 /*! + :a */"),
@@ -574,6 +691,8 @@ mod tests {
             ("=t.b", "t.b"),
             ("=a.f(1, (2))", "a.f(1, (2))"),
             ("=1 or true", "(1 or true)"),
+            ("=not (x)", "(not (x))"),
+            ("=exists (select 1)", "exists (select 1)"),
             ("=(1) + (2)", "((1) + (2))"),
             ("=(select 1)", "(select 1)"),
             ("=1, 2, a + 1", "1, 2, (a + 1)"),
@@ -619,12 +738,54 @@ mod tests {
             "select 1 in 5 and 2"
         );
         assert_eq!(filled("select :a::int", Postgres, "5"), "select 5::int");
+        assert_eq!(
+            filled("select :a::text", Postgres, "-5"),
+            "select (-5)::text"
+        );
+        assert_eq!(filled("select :a ** 2", Oracle, "-5"), "select (-5) ** 2");
+        assert_eq!(filled("select 2^:a, 1", Postgres, "-5"), "select 2^ -5, 1");
+        assert_eq!(
+            filled("select x=:a or y", Postgres, "-5"),
+            "select x= -5 or y"
+        );
         assert_eq!(filled("select :'a'", Postgres, "5"), "select '5'");
         assert_eq!(filled("select :\"a\"", Postgres, "5"), "select \"5\"");
         assert_eq!(filled("select :'a'", Postgres, "null"), "select null");
         // Two texts in two lines are one for PostgreSQL.
         let merged = fill("select :a\n'b'", Postgres, &[Some("c")]);
         assert_eq!(merged.problems.len(), 1, "{merged:?}");
+        // For MySQL also two in one line, and what it runs in a comment.
+        for statement in [
+            "select :a 'City'",
+            "select 'City' /* a */ ?",
+            "select ? ?",
+            "select :a /*! 'City' */",
+        ] {
+            let values = [Some("c"), Some("d")];
+            let merged = fill(statement, Mysql, &values);
+            assert_eq!(merged.problems.len(), 1, "{statement}: {merged:?}");
+        }
+        assert!(
+            fill("select :a, 'b'", Mysql, &[Some("c")])
+                .problems
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_backslash_needs_the_usual_setting_of_mysql() {
+        let needs = |kind, value| fill("select :a", kind, &[Some(value)]).needs_escapes;
+        assert!(needs(Mysql, "C:\\dir"));
+        assert!(!needs(Mysql, "dir"));
+        assert!(!needs(Postgres, "C:\\dir"));
+    }
+
+    #[test]
+    fn a_list_is_what_stands_alone_in_the_brackets_of_in() {
+        let list = |statement| parameters(statement, Postgres)[0].list;
+        assert!(list("select a in (:ids)"));
+        assert!(!list("select a in (:one, 2)"));
+        assert!(!list("select f(:one)"));
     }
 
     #[test]

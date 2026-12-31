@@ -290,6 +290,10 @@ pub struct RunParams {
     /// has changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<ProfileVersion>,
+    /// A text in it has two backslashes for one. If the session doesn't read them so, as MySQL with
+    /// `NO_BACKSLASH_ESCAPES`, nothing runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_escapes: bool,
 }
 
 impl RunParams {
@@ -303,6 +307,7 @@ impl RunParams {
             confirmed: false,
             connection: None,
             version: None,
+            needs_escapes: false,
         }
     }
 }
@@ -703,6 +708,9 @@ pub struct ParameterInfo {
     /// The same one in another statement means the same, as `:id` does and `$1` doesn't.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// Several values make sense, because it stands alone in the brackets of `in (...)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,6 +747,9 @@ pub struct FilledStatement {
     /// Where the values are, in their order.
     pub places: Vec<FilledPlace>,
     pub problems: Vec<FillProblem>,
+    /// For [`RunParams::needs_escapes`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_escapes: bool,
 }
 
 /// All numbers count characters from 0, as positions in errors do.
@@ -792,7 +803,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (4, "8f0cfaa922178660"),
+            (4, "67dfdf586b14267b"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

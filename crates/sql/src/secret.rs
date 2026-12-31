@@ -1,210 +1,205 @@
-//! Recognizes statements that hold a password, so that nobody writes them into a history.
+//! Recognizes statements that could hold a password, so that nobody writes them into a history.
 //!
-//! A wrong yes costs an entry that somebody would have liked to find again. A wrong no leaves a
-//! password in a file. So whatever looks like one counts.
+//! A list of the statements that set one would never be complete. So this is a wide net: a word for a
+//! secret anywhere in the text, also in a comment or inside of another text, together with a value.
+//! It catches many statements that hold none, which costs an entry in the history. It is a help and
+//! no promise: a password that nothing around it calls one goes through.
 
 use querent_core::DatabaseKind;
 
 use crate::{
     Dialect,
-    token::{Kind, Lexer, Token},
-    unlimited::without_disguise,
+    token::{Kind, Lexer},
 };
 
-/// What the names of columns, options and variables with a password contain.
-const NAMES: [&str; 7] = [
-    "password",
-    "passwd",
-    "passphrase",
-    "passwort",
-    "pwd",
-    "secret",
-    "api_key",
+/// Parts of a word, see [`parts`]. An `s` behind them counts too.
+const WORDS: &str = "pass password passwd passphrase passwort pwd pw secret token credential auth \
+    authentication authorization bearer wallet encrypt decrypt hmac crypt \
+    apikey privatekey accesskey \
+    requirepass masterauth userpass dbpass sshpass authtoken";
+
+/// These say enough inside of a longer word too, such as `sslpassword`.
+const WITHIN: [&str; 4] = ["password", "passwd", "passphrase", "credential"];
+
+/// Two parts, one behind the other.
+const PAIRS: [(&str, &str); 4] = [
+    ("api", "key"),
+    ("private", "key"),
+    ("access", "key"),
+    ("acl", "setuser"),
 ];
 
-/// A statement without any of these holds nothing that is looked for here.
-const TRACES: [&str; 12] = [
-    "pass",
-    "pwd",
-    "secret",
-    "api_key",
-    "identified",
-    "crypt",
-    "://",
-    "key",
-    "auth",
-    "acl",
-    "credential",
-    "sentinel",
-];
+/// Whole words that are followed by the key of an encrypted file in SQLite.
+const FILE_KEYS: &str = "key rekey hexkey hexrekey textkey textrekey sqlite3_key sqlite3_rekey";
 
-/// Functions that get a password or a key as an argument.
-const FUNCTIONS: [&str; 6] = [
-    "crypt",
-    "pgp_sym_encrypt",
-    "pgp_sym_decrypt",
-    "aes_encrypt",
-    "aes_decrypt",
-    "create_credential",
-];
-
-/// Whether a statement holds a password, as `create role ... password` and `identified by` do, or
-/// a text such as `host=db password=x`. Looks into texts and comments too, because a statement can
-/// be the text of another one.
+/// Whether a statement could hold a password: it has a word for one, and a value. That is any text or
+/// number, or a word right behind it, as in `password hunter2`.
 pub fn holds_password(statement: &str, kind: DatabaseKind) -> bool {
-    let lower = statement.to_lowercase();
-    if !TRACES.iter().any(|trace| lower.contains(trace)) {
-        return false;
-    }
-    match Dialect::of(kind) {
-        Some(dialect) => in_sql(&without_disguise(statement, dialect), dialect, 0),
-        None => in_redis(&lower),
-    }
-}
-
-fn is_name(word: &str) -> bool {
-    NAMES.iter().any(|name| word.contains(name))
-}
-
-fn in_sql(statement: &str, dialect: Dialect, depth: usize) -> bool {
-    let mut lexer = Lexer::new(statement, 0, dialect);
-    let (comments, tokens): (Vec<Token>, Vec<Token>) =
-        std::iter::from_fn(|| lexer.next()).partition(Token::is_comment);
-    let text = |token: &Token| &statement[token.start..token.end];
-    if comments.iter().any(|comment| in_text(text(comment))) {
+    let plain = without_escapes(statement);
+    let words = words(&plain);
+    let dialect = Dialect::of(kind);
+    // Oracle takes a bare word there, and a comment can stand in between.
+    let identified = words.iter().position(|word| word.lower == "identified");
+    if identified.is_some_and(|at| {
+        words[at..words.len() - 1]
+            .iter()
+            .any(|word| word.lower == "by")
+    }) {
         return true;
     }
-    // In lower case, and nothing for everything else.
-    let words: Vec<String> = tokens
-        .iter()
-        .map(|token| match token.kind {
-            Kind::Word | Kind::Quoted | Kind::Param => text(token).to_lowercase(),
-            _ => String::new(),
+    let is_about_keys = dialect == Some(Dialect::Sqlite)
+        && words.iter().any(|word| {
+            ["pragma", "attach", "sqlite3_key", "sqlite3_rekey"].contains(&&*word.lower)
+        });
+    let found: Vec<usize> = (0..words.len())
+        .filter(|&at| {
+            let word = &words[at];
+            let next = words.get(at + 1).and_then(|next| next.parts.first());
+            is_secret(&word.parts, next)
+                || is_about_keys && FILE_KEYS.split_whitespace().any(|key| key == word.lower)
         })
         .collect();
-    let is_text = |at: usize| {
-        let content = |token: &Token| text(token).trim_matches(|c| c == '\'' || c == '"').len();
-        tokens
-            .get(at)
-            .is_some_and(|token| token.kind == Kind::String && content(token) > 0)
-    };
-    let text_follows = |at: usize| (at + 1..tokens.len()).any(is_text);
-    let word = |at: usize| words.get(at).map_or("", String::as_str);
-    let first = word(0);
-    let changes_rows = ["insert", "replace", "update", "merge", "with"].contains(&first);
-    // These only name a column so, unless the text is right behind it.
-    let is_about_tables = words.iter().take(8).any(|word| {
-        [
-            "table",
-            "view",
-            "index",
-            "type",
-            "trigger",
-            "function",
-            "procedure",
-            "package",
-            "policy",
-        ]
-        .contains(&word.as_str())
-    });
-    let sets_up =
-        ["create", "alter", "set", "change", "start"].contains(&first) && !is_about_tables;
-    for at in 0..tokens.len() {
-        let known = word(at);
-        let has_key = match known {
-            // `identified externally` has none.
-            "identified" => {
-                (at + 1..tokens.len()).any(|at| ["by", "as", "using", "values"].contains(&word(at)))
-            }
-            _ if at == 1 && first == "pragma" => {
-                ["key", "rekey", "hexkey", "hexrekey", "textkey", "textrekey"].contains(&known)
-            }
-            "key" => first == "attach",
-            _ if FUNCTIONS.contains(&known) => text_follows(at),
-            _ if is_name(known) => {
-                let mut next = at + 1;
-                while tokens
-                    .get(next)
-                    .is_some_and(|token| b"=:><(!".iter().any(|symbol| token.is(*symbol)))
-                {
-                    next += 1;
-                }
-                is_text(next) || (changes_rows || sets_up) && text_follows(at)
-            }
+    if found.is_empty() {
+        return names_a_login(&plain);
+    }
+    let has_value = dialect.is_some_and(|dialect| {
+        let mut lexer = Lexer::new(statement, 0, dialect);
+        std::iter::from_fn(|| lexer.next()).any(|token| match token.kind {
+            Kind::Number => true,
+            // MySQL runs what is in there.
+            Kind::Executable => statement[token.start..token.end].contains(['\'', '"']),
+            Kind::String => !statement[token.start..token.end]
+                .trim_matches(['\'', '"'])
+                .is_empty(),
             _ => false,
-        };
-        if has_key {
-            return true;
-        }
-    }
-    tokens
-        .iter()
-        .filter(|token| token.kind == Kind::String)
-        .map(text)
-        .any(|text| {
-            in_text(text) || depth < 2 && in_sql(&inside(text, dialect), dialect, depth + 1)
-        })
-}
-
-/// What stands between the quotes of a text.
-fn inside(text: &str, dialect: Dialect) -> String {
-    let marks: &[char] = &['\'', '"', '$'];
-    let Some(first) = text.find(marks) else {
-        return String::new();
-    };
-    let content = &text[first..];
-    if let Some(tag) = content.strip_prefix('$') {
-        // The tag at the end can stay: no rule looks at it.
-        return tag.split_once('$').map_or("", |(_, rest)| rest).to_owned();
-    }
-    let content = content.trim_matches(|c| c == '\'' || c == '"');
-    let content = content.replace("''", "'");
-    if dialect == Dialect::Mysql {
-        return content.replace("\\'", "'").replace("\\\"", "\"");
-    }
-    content
-}
-
-/// `password=x`, `"password": "x"` or `postgres://user:x@host`.
-fn in_text(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let named = NAMES.iter().any(|name| {
-        lower.match_indices(name).any(|(at, name)| {
-            let rest = lower[at + name.len()..].trim_start_matches(['"', '\'', ' ', '\t']);
-            rest.strip_prefix(['=', ':'])
-                .is_some_and(|value| !value.trim_matches(['"', '\'', ' ', '*', '/']).is_empty())
         })
     });
-    let is_end = |c: char| c.is_whitespace() || matches!(c, '/' | '\'' | '"');
-    named
-        || lower.split("://").skip(1).any(|rest| {
-            let login = rest.split(is_end).next().unwrap_or_default();
-            login
-                .rsplit_once('@')
-                .is_some_and(|(login, _)| login.contains(':'))
+    has_value
+        || names_a_login(&plain)
+        || found.into_iter().any(|at| {
+            let (word, next) = (&words[at], words.get(at + 1));
+            // In `api key x`, the value stands behind the second word.
+            let next = match next {
+                Some(by) if is_pair(word, by) => words.get(at + 2).map(|next| (by, next)),
+                next => next.map(|next| (word, next)),
+            };
+            next.is_some_and(|(word, next)| {
+                let between = &plain[word.end..next.start];
+                // A script in Redis has commas between its words.
+                let is_behind = dialect.is_none() || !between.contains([',', ')', ';', '.', '\n']);
+                let is_value = dialect.is_none_or(|dialect| !dialect.is_reserved(&next.lower))
+                    && !["null", "is", "from", "set"].contains(&&*next.lower);
+                is_behind && is_value
+            })
         })
 }
 
-fn in_redis(line: &str) -> bool {
-    let words: Vec<&str> = line
-        .split_whitespace()
-        .map(|word| word.trim_matches(['"', '\'']))
-        .collect();
-    match words.as_slice() {
-        ["auth", ..] | ["acl", "setuser", ..] => true,
-        ["hello" | "migrate", rest @ ..] => {
-            rest.iter().any(|word| ["auth", "auth2"].contains(word))
-        }
-        ["config" | "sentinel", "set", rest @ ..] => rest
-            .iter()
-            .any(|word| word.contains("pass") || word.contains("auth")),
-        [_, rest @ ..] => {
-            // The name of a key or field, with a value behind it.
-            let named = rest.iter().position(|word| is_name(word));
-            named.is_some_and(|at| at + 1 < rest.len()) || in_text(line)
-        }
-        [] => false,
+struct Word {
+    start: usize,
+    end: usize,
+    lower: String,
+    /// In small letters.
+    parts: Vec<String>,
+}
+
+fn is_pair(word: &Word, next: &Word) -> bool {
+    match (word.parts.last(), next.parts.first()) {
+        (Some(first), Some(second)) => PAIRS.contains(&(first, second)),
+        _ => false,
     }
+}
+
+/// Everything that consists of letters, digits and `_`.
+fn words(text: &str) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    let mut start = None;
+    for (at, char) in text.char_indices().chain([(text.len(), ' ')]) {
+        match (start, char.is_alphanumeric() || char == '_') {
+            (None, true) => start = Some(at),
+            (Some(from), false) => {
+                start = None;
+                words.push(Word {
+                    start: from,
+                    end: at,
+                    lower: text[from..at].to_lowercase(),
+                    parts: parts(&text[from..at]),
+                });
+            }
+            _ => {}
+        }
+    }
+    words
+}
+
+/// `smtp_password`, `smtpPassword` and `password2` have a part `password`. So `passengers` and
+/// `author` have none that counts.
+fn parts(word: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut before = ' ';
+    for char in word.chars() {
+        let begins = char.is_uppercase() && before.is_lowercase();
+        if begins || !char.is_alphabetic() {
+            parts.push(String::new());
+        }
+        if char.is_alphabetic()
+            && let Some(part) = parts.last_mut()
+        {
+            part.extend(char.to_lowercase());
+        }
+        before = char;
+    }
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// `next` is the first part of the next word, for `api key` in two words.
+fn is_secret(parts: &[String], next: Option<&String>) -> bool {
+    let is_word = |part: &str| {
+        let single = part.strip_suffix('s').unwrap_or(part);
+        WORDS
+            .split_whitespace()
+            .any(|word| word == part || word == single)
+            || WITHIN.iter().any(|word| part.contains(word))
+    };
+    let all: Vec<&str> = parts.iter().chain(next).map(String::as_str).collect();
+    parts.iter().any(|part| is_word(part))
+        || all
+            .windows(2)
+            .any(|two| PAIRS.contains(&(two[0], two[1].strip_suffix('s').unwrap_or(two[1]))))
+}
+
+/// `postgres://user:x@host`
+fn names_a_login(text: &str) -> bool {
+    let is_end = |c: char| c.is_whitespace() || matches!(c, '/' | '\'' | '"');
+    text.split("://").skip(1).any(|rest| {
+        let login = rest.split(is_end).next().unwrap_or_default();
+        login
+            .rsplit_once('@')
+            .is_some_and(|(login, _)| login.contains(':'))
+    })
+}
+
+/// Letters that are written as `\x61`.
+fn without_escapes(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\\x") {
+        let code = rest.get(at + 2..at + 4);
+        let byte = code.and_then(|code| u8::from_str_radix(code, 16).ok());
+        plain.push_str(&rest[..at]);
+        match byte.filter(u8::is_ascii_graphic) {
+            Some(byte) => {
+                plain.push(char::from(byte));
+                rest = &rest[at + 4..];
+            }
+            None => {
+                plain.push_str("\\x");
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    plain.push_str(rest);
+    plain
 }
 
 #[cfg(test)]
@@ -214,109 +209,132 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_statement_that_sets_a_password_is_recognized() {
-        for (kind, statement) in [
-            (Postgres, "create role app login password 'x'"),
-            (Postgres, "ALTER USER app WITH ENCRYPTED PASSWORD 'x'"),
+    fn a_word_for_a_secret_with_a_value_is_recognized() {
+        for (kind, statements) in [
             (
                 Postgres,
-                "alter role app valid until '2030-01-01' password 'x",
+                &[
+                    "create role app login password 'x'",
+                    "ALTER USER app WITH ENCRYPTED PASSWORD 'x",
+                    "alter role app password $$x$$",
+                    "alter role x with password hunter2",
+                    "alter user a password \"x\"",
+                    "create user mapping for a server b options (user 'a', password 'x')",
+                    "alter user mapping for a server s options (add pass 'x')",
+                    "create server s foreign data wrapper w options (token 'x')",
+                    "create server s foreign data wrapper w options (sslpassword 'x')",
+                    "create server s foreign data wrapper w options (aws_secret_access_key 'y')",
+                    "create subscription s connection 'host=a password=x' publication p",
+                    "select dblink_connect('postgres://a:x@host/db')",
+                    "select set_config('app.password', 'x', false)",
+                    "set app.token = 'x'",
+                    "do $$ begin execute format('alter role x password %L', 'x'); end $$",
+                    "insert into users (id, pass) values (1,'x')",
+                    "insert into users (id, pw) values (1,'x')",
+                    "insert into users (id, apikey) values (1,'x')",
+                    "insert into users (id, \"privateKey\") values (1,'x')",
+                    "insert into settings values ('smtp_password', 'x')",
+                    "update users set password = 12345",
+                    "select * from users where 'x' = password",
+                    "select * from users where lower(password) like 'x%'",
+                    "select crypt('x', gen_salt('bf'))",
+                    "select hmac('d', 'key', 'sha256')",
+                    "select pgp_sym_decrypt_bytea(d, 'x')",
+                    "copy t from program 'curl -u user:pass https://h/x'",
+                    "copy t from program 'curl -H \"Authorization: Bearer abc\" https://h'",
+                    "copy t to program 'PGPASSWORD=x psql'",
+                    "select '-----BEGIN PRIVATE KEY----- MII'",
+                    "-- password hunter2\nselect a from b",
+                    "select 1 /* accessKey: x */",
+                ][..],
             ),
-            (Postgres, "alter role app password $$x$$"),
-            (
-                Postgres,
-                "create user mapping for a server b options (user 'a', password 'x')",
-            ),
-            (
-                Postgres,
-                "create subscription s connection 'host=a password=x' publication p",
-            ),
-            (Postgres, "select dblink_connect('host=a password = x')"),
-            (Postgres, "select dblink_connect('postgres://a:x@host/db')"),
-            (
-                Postgres,
-                "insert into users (name, password) values ('a', 'x')",
-            ),
-            (
-                Postgres,
-                "update users set password = crypt('x', gen_salt('bf')) where id = 1",
-            ),
-            (Postgres, "select * from users where \"Password\" = 'x'"),
-            (
-                Postgres,
-                "do $$ begin execute 'create role a password ''x'''; end $$",
-            ),
-            (
-                Postgres,
-                "do $a$ begin perform set_config('app.secret', 'x', false); end $a$ -- pwd: x",
-            ),
-            (Postgres, "/* password: x */ select 1"),
-            (Mysql, "create user a@b identified by 'x'"),
             (
                 Mysql,
-                "alter user a identified with caching_sha2_password as 'x'",
-            ),
-            (Mysql, "/*!50000 create user a identified by 'x' */"),
-            (Mysql, "set password for 'a'@'b' = 'x'"),
-            (Mysql, "set password = password('x')"),
-            (
-                Mysql,
-                "change master to master_host='a', master_password='x'",
-            ),
-            (Mysql, "prepare s from 'alter user a identified by \\'x\\''"),
-            (Mysql, "select aes_encrypt('text', 'x')"),
-            (Oracle, "create user a identified by x"),
-            (Oracle, "alter user a identified by \"x\" replace y"),
-            (
-                Oracle,
-                "create database link l connect to a identified by x using 'b'",
+                &[
+                    "create user a@b identified by 'x'",
+                    "create user a identified with p as '*AB' /* password */",
+                    "/*!50000 create user a identified by 'x' */",
+                    "set password = 'x'",
+                    "set @pass='x'",
+                    "change master to master_password='x'",
+                    "update mysql.user set authentication_string='x'",
+                    "select aes_encrypt('text', 'x')",
+                ],
             ),
             (
                 Oracle,
-                "begin execute immediate 'alter user a identified by x'; end;",
+                &[
+                    "create user a identified by x",
+                    "alter table t modify (a encrypt using 'AES256' identified by x)",
+                    "create user a identified /* so */ by x",
+                    "declare v_pwd varchar2(9) := 'x'; begin null; end;",
+                    "begin dbms_credential.update_credential('C','p','x'); end;",
+                    "begin utl_http.set_wallet('file:/w','x'); end;",
+                    "begin utl_http.set_authentication(r,'u','x'); end;",
+                    "begin execute immediate q'[alter user a identified by x]'; end;",
+                ],
             ),
             (
-                Oracle,
-                "begin dbms_cloud.create_credential(username => 'a', password => 'x'); end;",
+                Sqlite,
+                &[
+                    "pragma key = 'x'",
+                    "pragma main.key = 'x'",
+                    "pragma \"key\" = 'x'",
+                    "pragma main.rekey = 'x'",
+                    "pragma hexkey='AB'",
+                    "pragma textkey = 'x'",
+                    "attach 'file:a?key=x' as b",
+                    "explain attach 'a' as b key 'x'",
+                ],
             ),
-            (Sqlite, "pragma key = 'x'"),
-            (Sqlite, "attach 'a.db' as a key 'x'"),
-            (Redis, "AUTH x"),
-            (Redis, "auth app x"),
-            (Redis, "hello 3 auth app x"),
-            (Redis, "acl setuser app on >x"),
-            (Redis, "config set requirepass x"),
-            (Redis, "hset user:1 name a password x"),
-            (Redis, "set user:1:password x"),
-            (Redis, "set backup postgres://a:x@host/db"),
+            (
+                Redis,
+                &[
+                    "AUTH x",
+                    "\"\\x61uth\" x",
+                    "hello 3 auth app x",
+                    "acl setuser app on >x",
+                    "config set requirepass x",
+                    "config set masterauth x",
+                    "migrate h 6379 k 0 5000 auth2 u x",
+                    "sentinel config set sentinel-pass x",
+                    "eval \"redis.call('auth','x')\" 0",
+                    "eval \"return redis.call('acl','setuser','a','>x')\" 0",
+                    "hset user:1 name a password x",
+                    "set token:1 x",
+                    "set backup postgres://a:x@host/db",
+                ],
+            ),
         ] {
-            assert!(holds_password(statement, kind), "{kind}: {statement}");
+            for statement in statements {
+                assert!(holds_password(statement, kind), "{kind}: {statement}");
+            }
         }
     }
 
     #[test]
-    fn a_statement_that_only_mentions_one_is_kept() {
+    fn without_such_a_word_or_a_value_a_statement_is_kept() {
         for (kind, statement) in [
             (Postgres, "select 1"),
-            (Postgres, "select id, password from users where name = 'a'"),
-            (Postgres, "select * from users where password is null"),
-            (Postgres, "select * from users where password <> ''"),
-            (Postgres, "alter role app password null"),
-            (Postgres, "create role app login"),
+            (Postgres, "select * from passengers where author = 'a'"),
+            (Postgres, "select 'compass', 'https://example.com/a:b@c', 1"),
+            (Postgres, "select id, password from users"),
             (
                 Postgres,
-                "create table users (id int, password text not null, state text default 'new')",
+                "select password from users where password is null",
             ),
-            (Postgres, "delete from users where password is null"),
-            (Postgres, "select 'https://example.com/a:b@c'"),
+            (Postgres, "select * from users where password <> ''"),
+            (Postgres, "alter role app password null"),
             (Postgres, "select key from settings where key = 'a'"),
-            (Postgres, "comment on column users.password is 'a hash'"),
+            (Postgres, "select count(token), name from users"),
             (Oracle, "create user a identified externally"),
             (Mysql, "create user a"),
             (Sqlite, "pragma foreign_keys = on"),
+            (Sqlite, "pragma foreign_key_list('t')"),
             (Redis, "get user:1:password"),
             (Redis, "config get requirepass"),
             (Redis, "hget user:1 password"),
+            (Redis, "set author 1"),
             (Redis, ""),
         ] {
             assert!(!holds_password(statement, kind), "{kind}: {statement}");

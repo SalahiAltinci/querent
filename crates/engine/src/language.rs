@@ -1175,6 +1175,7 @@ fn described(text: &str, range: Range, kind: DatabaseKind) -> StatementAtResult 
             .map(|found| ParameterInfo {
                 name: found.name,
                 shared: found.shared,
+                list: found.list,
             })
             .collect(),
         secret: holds_password(text, kind),
@@ -1206,9 +1207,13 @@ pub fn filled(
             start: Position::default(),
             end: position(whole.position(end, encoding)),
         };
+        let mut statement = described(whole.text(), range, kind);
+        // The name of a parameter can be all that says so, as in `values (:password)`, and it is gone.
+        statement.secret |= !values.is_empty() && holds_password(&format!("{text}\n'x'"), kind);
         FilledStatement {
-            statement: described(whole.text(), range, kind),
+            statement,
             places,
+            needs_escapes: found.needs_escapes,
             problems: problems
                 .map(|(parameter, message)| FillProblem { parameter, message })
                 .collect(),

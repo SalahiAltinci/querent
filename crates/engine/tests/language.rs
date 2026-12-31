@@ -791,6 +791,8 @@ async fn values_take_the_place_of_parameters() {
         {"text": found[0]["text"], "values": ["7"]},
         {"text": found[1]["text"], "values": ["x' or true", "=(1"]},
         {"text": "create role a password :p", "values": ["b"]},
+        {"text": "insert into users values (:password)", "values": ["b"]},
+        {"text": "select :v", "values": ["=pg_terminate_backend(1)"]},
     ]});
     let answer = editor.request("querent/fill", params).await;
     let filled = &answer["result"]["statements"];
@@ -810,6 +812,11 @@ async fn values_take_the_place_of_parameters() {
     );
     assert_eq!(filled[1]["problems"][0]["parameter"], 1);
     assert_eq!(filled[2]["statement"]["secret"], true);
+    assert_eq!(filled[3]["statement"]["secret"], true);
+    // What it does is that of the finished one: on production, this asks.
+    assert_eq!(found[0]["class"], "read");
+    assert_ne!(filled[4]["statement"]["class"], "read");
+    assert_eq!(filled[0]["statement"].get("secret"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
