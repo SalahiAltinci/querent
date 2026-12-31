@@ -217,10 +217,12 @@ fn routines(found: &[(&Schema, &Routine)], at: Range<usize>) -> Option<Hover> {
                 format!("{mode}{name}{}{default}", argument.type_name)
             })
             .collect();
+        let package = routine.package.as_ref().map(|name| format!("{name}."));
         let _ = write!(
             text,
-            "{}.{}({})",
+            "{}.{}{}({})",
             schema.name,
+            package.unwrap_or_default(),
             routine.name,
             arguments.join(", ")
         );

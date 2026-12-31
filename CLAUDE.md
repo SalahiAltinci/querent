@@ -9,6 +9,7 @@ Read `docs/design.md` before you change anything. It holds the decisions that al
 - `scripts/check.sh` runs everything that must pass: formatting, clippy, and all tests, including those that need a database.
 - `scripts/test-db.sh up` starts the test databases in Docker, `down` stops them. They are shared by all worktrees, so never run `down` while you work on a task.
 - `scripts/vm.sh run '<command>'` copies your worktree into a virtual machine and runs the command there. Dangerous tests run only this way, see below.
+- `scripts/vm.sh run 'scripts/test-oracle.sh'` runs what `scripts/check.sh` leaves out for Oracle: requests to cancel by urgent bytes, 5,000 tables, all kinds of definitions, and nonsense from the server. Run it after a change to `crates/oracle`.
 - `cargo test -p querent-core` tests one crate. Prefer this while you work.
 
 Every worktree builds into its own `target` folder. Leave `CARGO_TARGET_DIR` unset.

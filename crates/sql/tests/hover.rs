@@ -3,8 +3,13 @@
 
 mod common;
 
-use querent_core::catalog::ObjectKind;
-use querent_sql::{Dialect, Hover, hover};
+use std::sync::Arc;
+
+use querent_core::{
+    DatabaseKind,
+    catalog::{ObjectKind, Routine},
+};
+use querent_sql::{Dialect, Hover, Index, hover};
 
 fn at_cursor(marked: &str) -> Option<Hover> {
     let shop = common::shop();
@@ -116,4 +121,26 @@ fn unknown_names_get_no_answer() {
     ] {
         assert_eq!(at_cursor(marked), None, "{marked}");
     }
+}
+
+#[test]
+fn a_member_of_a_package_is_found_by_both_names() {
+    let mut catalog = common::catalog("create table T (A int)", DatabaseKind::Oracle, &["SHOP"]);
+    catalog.schemas[0].routines.push(Routine {
+        name: "PRICE".to_owned(),
+        package: Some("KIT".to_owned()),
+        signature: "KIT#1".to_owned(),
+        ..Routine::default()
+    });
+    let index = Index::new(Arc::new(catalog), DatabaseKind::Oracle).unwrap();
+    let at = |text: &str| hover(text, text.find("price").unwrap(), Dialect::Oracle, &index);
+    for text in [
+        "select kit.price(1) from t",
+        "select shop.kit.price(1) from t",
+    ] {
+        let found = at(text).unwrap();
+        assert!(found.text.contains("SHOP.KIT.PRICE("), "{}", found.text);
+        assert_eq!(found.object.unwrap().signature.as_deref(), Some("KIT#1"));
+    }
+    assert_eq!(at("select price(1) from t"), None);
 }

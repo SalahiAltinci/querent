@@ -46,6 +46,11 @@ pub(crate) enum Lookup {
     Missing,
 }
 
+/// No name has such a character.
+fn member_key(package: &str, name: &str) -> String {
+    format!("{package}\0{name}")
+}
+
 impl Index {
     /// `None` for a database without SQL.
     pub fn new(catalog: Arc<Catalog>, kind: DatabaseKind) -> Option<Self> {
@@ -73,7 +78,14 @@ impl Index {
                 same.push(RelationId(number, at));
             }
             for (at, routine) in (0..).zip(&schema.routines) {
-                let key = dialect.catalog_key(&routine.name);
+                // A member of a package is found by the names of both.
+                let key = match &routine.package {
+                    Some(package) => member_key(
+                        &dialect.catalog_key(package),
+                        &dialect.catalog_key(&routine.name),
+                    ),
+                    None => dialect.catalog_key(&routine.name),
+                };
                 index.routines.entry(key).or_default().push((number, at));
             }
             let types = schema.types.iter().map(|found| &found.name);
@@ -236,16 +248,22 @@ impl Index {
     }
 
     pub(crate) fn routines(&self, path: &[Name]) -> Vec<(&Schema, &Routine)> {
-        let (schema, name) = match path {
-            [name] => (None, name),
-            [schema, name] => (self.schemas.get(&schema.key).copied(), name),
+        // `package.f` looks like `schema.f`, and `schema.package.f` is possible too.
+        let (schema, key) = match path {
+            [name] => (None, name.key.clone()),
+            [schema, name] if self.schemas.contains_key(&schema.key) => {
+                (Some(schema), name.key.clone())
+            }
+            [package, name] => (None, member_key(&package.key, &name.key)),
+            [schema, package, name] => (Some(schema), member_key(&package.key, &name.key)),
             _ => return Vec::new(),
         };
-        if path.len() == 2 && schema.is_none() {
+        let number = schema.and_then(|schema| self.schemas.get(&schema.key).copied());
+        if schema.is_some() && number.is_none() {
             return Vec::new();
         }
-        let same = self.routines.get(&name.key).into_iter().flatten();
-        same.filter(|(found, _)| schema.is_none_or(|schema| schema == *found))
+        let same = self.routines.get(&key).into_iter().flatten();
+        same.filter(|(found, _)| number.is_none_or(|number| number == *found))
             .map(|&(schema, at)| {
                 let schema = &self.catalog.schemas[schema as usize];
                 (schema, &schema.routines[at as usize])

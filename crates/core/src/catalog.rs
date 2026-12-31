@@ -180,6 +180,9 @@ pub struct Trigger {
 #[serde(rename_all = "camelCase", default)]
 pub struct Routine {
     pub name: String,
+    /// The package that it is a part of. A call names both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
     pub kind: RoutineKind,
     pub arguments: Vec<Argument>,
     /// The type of the result as the database spells it, also `SETOF text` or `TABLE(...)`.

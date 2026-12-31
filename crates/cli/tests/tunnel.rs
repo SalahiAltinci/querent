@@ -298,6 +298,38 @@ fn mysql_behind_a_tunnel_runs_and_cancels() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
+/// `oracle` is its name as the SSH server knows it.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn oracle_behind_a_tunnel_runs_cancels_and_says_why_it_cannot_be_reached() {
+    let home = Home::new();
+    let database = "host = \"oracle\"\ndatabase = \"querent\"";
+    home.add_kind("oracle", "shop", database, &server("querent"));
+    let output = home.run(&["run", "shop", "select 'far away' a from dual"]);
+    assert_eq!(good(&output), "A\nfar away\n");
+    // `prefer` found no TLS, and the server is another machine than the SSH server.
+    let notices = text(&output.stderr);
+    assert!(notices.contains("from the SSH server"), "{notices}");
+    assert_eq!(home.tunnels().len(), 1);
+
+    let started = Instant::now();
+    let endless = "begin loop null; end loop; end;";
+    let mut terminal = Terminal::start(home.command(&["run", "shop", endless]));
+    sleep(Duration::from_secs(1));
+    terminal.press(CTRL_C);
+    let (_, seen) = terminal.end();
+    assert!(seen.contains("the statement was cancelled"), "{seen}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    for (name, tls) in [("closed", "prefer"), ("closed-tls", "require")] {
+        let closed = format!("host = \"oracle\"\nport = 1\ndatabase = \"x\"\ntls = \"{tls}\"");
+        home.add_kind("oracle", name, &closed, &server("querent"));
+        let error = bad(&home.run(&["connection", "test", name]));
+        let expected = "works, but it can't reach the database";
+        assert!(error.contains(expected), "{tls}: {error}");
+    }
+}
+
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
 fn a_broken_tunnel_is_reported_and_the_next_connection_makes_a_new_one() {

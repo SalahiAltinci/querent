@@ -151,18 +151,30 @@ pub fn check_run(
     if !rules.production {
         return Ok(());
     }
+    // The usual reason in Oracle, and easy to change.
+    let doubt = || {
+        let name = querent_sql::possible_call(sql, rules.kind)?;
+        Some(format!(
+            "`{name}` could be a function, which Oracle also calls without parentheses. If it is \
+             a column, put its table in front of it, such as `t.{name}`"
+        ))
+    };
     if role == Role::Agent {
         // Their sessions can't write, but a rollback doesn't undo everything.
         return if querent_sql::classify(sql, rules.kind) == StatementClass::Read {
             Ok(())
         } else {
+            let advice = doubt().unwrap_or_else(|| {
+                "If it refuses even a plain `select` without functions, no other way to write it \
+                 helps"
+                    .to_owned()
+            });
             Err(RpcError::new(
                 code::REFUSED,
                 format!(
                     "`{connection}` is a production database, where agents may only run \
                      statements that certainly change nothing, and Querent isn't certain about \
-                     this one. If it refuses even a plain `select` without functions, no other \
-                     way to write it helps"
+                     this one. {advice}"
                 ),
             ))
         };
@@ -171,9 +183,12 @@ pub fn check_run(
         return Ok(());
     }
     if querent_sql::classify(sql, rules.kind).may_write() {
+        let doubt = doubt().map_or(String::new(), |doubt| format!(". {doubt}"));
         return Err(RpcError::new(
             code::NEEDS_CONFIRMATION,
-            format!("`{connection}` is a production database and this statement may change it"),
+            format!(
+                "`{connection}` is a production database and this statement may change it{doubt}"
+            ),
         ));
     }
     Ok(())
@@ -355,5 +370,28 @@ mod tests {
         );
         check(true, true).unwrap();
         check(false, false).unwrap();
+    }
+
+    #[test]
+    fn a_column_that_looks_like_a_function_is_named() {
+        let rules = ConnectionRules {
+            kind: DatabaseKind::Oracle,
+            access: Access::ReadWrite,
+            agents: AgentAccess::Rows,
+            production: true,
+        };
+        let check = |role, sql: &str| check_run(role, "x", &rules, sql, false);
+        let sql = "select * from orders o, json_table(doc, '$' columns (a number path '$'))";
+        for role in [Role::User, Role::Agent] {
+            let error = check(role, sql).unwrap_err();
+            assert!(
+                error.message.contains("such as `t.doc`"),
+                "{}",
+                error.message
+            );
+            check(role, &sql.replace("(doc", "(o.doc")).unwrap();
+            let error = check(role, "delete from orders").unwrap_err();
+            assert!(!error.message.contains("function,"), "{}", error.message);
+        }
     }
 }
