@@ -91,11 +91,11 @@ local function ran()
 end
 
 --- A program that says a version. `status` is what it does for `querent status`.
-local function stand_in(version, status)
+local function stand_in(version, status, silent)
   return ([[#!/bin/sh
 echo "ran $*" >> '%s'
 [ -e "$(dirname "$0")/extra" ] && echo "next to extra" >> '%s'
-[ "$1" = --version ] && echo "querent %s" && exit 0
+[ "$1" = --version ] && ]] .. (silent and 'exec sleep 600\n' or '') .. [[[ "$1" = --version ] && echo "querent %s" && exit 0
 [ "$1" = status ] && { %s; }
 echo "querent: no engine is running" >&2
 exit 1
@@ -108,7 +108,7 @@ local function release(version, options)
   options = options or {}
   local folder = serving().folder .. '/releases/v' .. version
   local stage = folder .. '.stage'
-  write(stage .. '/querent', stand_in(options.says or version, options.status), '755')
+  write(stage .. '/querent', stand_in(options.says or version, options.status, options.silent), '755')
   local files = { 'querent', 'LICENSE', 'THIRD-PARTY-LICENSES.txt', 'RUST-LIBRARY-LICENSES.html' }
   for index = 2, #files do
     write(stage .. '/' .. files[index], files[index])
@@ -423,11 +423,79 @@ return {
     end,
   },
   {
+    'install does not wait for ever for a program that says nothing',
+    function()
+      local its = plugin()
+      refused(its, 'did not say its version within 10 seconds', { release = release('0.6.0', { silent = true }) })
+    end,
+  },
+  {
+    'install asks what the plugin on the disk needs, not the one that was loaded',
+    function()
+      local its = plugin()
+      local next_release = release('0.1.0')
+      says(
+        its.run({ release = next_release, then_requests = next_release.requests + 1 }),
+        'newer than the last release'
+      )
+      assert(its.version() == nil)
+    end,
+  },
+  {
+    'the program is moved last, so a failure before it leaves the old one',
+    function()
+      local its = plugin()
+      says(its.run({ release = release('0.1.0') }), 'installed querent 0.1.0')
+      local licenses = its.folder .. '/bin/THIRD-PARTY-LICENSES.txt'
+      vim.uv.fs_unlink(licenses)
+      write(licenses .. '/in-the-way', '')
+      refused(its, 'cannot put the program', { release = release('0.7.0') })
+    end,
+  },
+  {
+    'a build that fails changes nothing, and one that works replaces the program in one step',
+    function()
+      local its = plugin()
+      says(its.run({ release = release('0.1.0') }), 'installed querent 0.1.0')
+      -- What an earlier build has left.
+      write(its.folder .. '/target/release/querent', stand_in('0.8.0'), '755')
+      local path = only({ 'sh' })
+      write(path .. '/cargo', '#!/bin/sh\nexit 1\n', '755')
+      local output = its.run({ action = 'failing build', path = path .. ':/usr/bin:/bin' })
+      says_not(output, 'built querent')
+      assert(its.version() == 'querent 0.1.0')
+      -- Another name for the old file: it keeps its content only when the file isn't written over.
+      local before = its.folder .. '/before'
+      assert(vim.uv.fs_link(its.program, before))
+      write(path .. '/cargo', '#!/bin/sh\nexit 0\n', '755')
+      says(its.run({ action = 'build', path = path .. ':/usr/bin:/bin' }), 'built querent 0.8.0')
+      says(contents(before), 'querent 0.1.0')
+    end,
+  },
+  {
+    'one installation at a time, and Neovim leaves nothing behind when it is quit',
+    function()
+      local its = plugin()
+      local output = its.run({ release = release('0.1.0'), action = 'twice' })
+      says(output, 'the installation is still running')
+      assert(select(2, output:gsub('installed querent', '')) == 1, output)
+      local next_release, package = release('0.9.0', { big = true })
+      write(package .. '.stall', '')
+      says(its.run({ release = next_release, action = 'quit' }), 'quitting')
+      assert(#its.left() == 0, vim.inspect(its.left()))
+      assert(vim.wait(30000, function()
+        return not sh({ 'ps', 'ax', '-o', 'command=' }):find(its.folder .. '/bin/.install-', 1, true)
+      end, 100), 'curl still runs')
+    end,
+  },
+  {
     'after an update the plugin says what gets the new program',
     function()
       local its = plugin()
       local output = its.run({ release = release('0.1.0'), action = 'updated' })
-      says(output, 'Start Neovim again, then `:Querent install`')
+      says(output, 'Querent: the plugin was updated. Start Neovim again, then `:Querent install`')
+      -- Once: nothing is said about an update of another plugin.
+      assert(select(2, output:gsub('was updated', '')) == 1, output)
       output = its.run({ release = { sums = {}, requests = 0 }, action = 'updated' })
       says(output, 'Start Neovim again, then `:Querent build`')
     end,

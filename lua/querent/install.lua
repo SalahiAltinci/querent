@@ -423,7 +423,7 @@ end
 --- What to do after `vim.pack` has updated the plugin, whose new files aren't loaded yet.
 function M.updated()
   local next_step = M.unavailable() and '`:Querent build`' or '`:Querent install`'
-  util.say(('Querent was updated. Start Neovim again, then %s gets the program for it'):format(next_step))
+  util.say(('the plugin was updated. Start Neovim again, then %s gets the program for it'):format(next_step))
 end
 
 vim.api.nvim_create_autocmd('VimLeavePre', {

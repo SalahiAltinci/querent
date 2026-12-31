@@ -122,6 +122,6 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           cd dist
-          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "v$VERSION" \
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "v$VERSION: don't publish by hand, see docs/releasing.md" \
             --notes "Finished programs of querent for macOS and Linux. \`:Querent install\` downloads the one for your computer." \
             querent-*.tar.gz SHA256SUMS

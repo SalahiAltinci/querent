@@ -51,6 +51,8 @@ local function stop()
     util.warn('the engine did not end within 30 seconds')
   elseif answer.code ~= 0 then
     util.warn(vim.trim(answer.stderr):gsub('^querent: ', ''))
+  elseif answer.stdout:find('by a signal') then
+    util.say('the engine did not answer and was ended by a signal. The next command starts a new one')
   else
     util.say('the engine has stopped. The next command starts a new one')
   end
