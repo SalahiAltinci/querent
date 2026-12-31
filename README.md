@@ -3,7 +3,7 @@
 Safe access to databases for Neovim, AI agents and the shell.
 
 > [!WARNING]
-> This is early work. So far it keeps connections in encrypted files, runs statements on PostgreSQL from the shell, and lets AI agents read there. The Neovim plugin is still missing.
+> This is early work. So far it keeps connections in encrypted files, runs statements on PostgreSQL, SQLite and Redis from the shell, and lets AI agents read there. The Neovim plugin is still missing.
 
 Querent is a Neovim plugin and a background program, the engine. The engine holds the connections and the passwords. Neovim, Claude Code and your shell all go through it, so you unlock your passwords once, and the rules for AI agents are kept in a place that the agent doesn't control. The name means "one who asks".
 
@@ -12,7 +12,7 @@ Querent is a Neovim plugin and a background program, the engine. The engine hold
 - **In Neovim:** a tree of tables and other objects, running the statement under the cursor, results in a split, and editing rows as text. Completion and error marks come from a built-in language server.
 - **For AI agents:** tools over MCP that can only read. Agents see how the tables are built, and they see rows only if you allow it for that connection.
 - **Passwords:** one encrypted file for each connection, which your SSH key opens. To use a connection on a server, add the key of that server to it.
-- **Databases:** PostgreSQL first, then Oracle, MySQL, SQLite and Redis.
+- **Databases:** PostgreSQL, SQLite and Redis work. MySQL and Oracle follow.
 
 The rules for agents stop accidents. They aren't a wall: [some ordinary work of an agent gets around them](#what-the-rules-for-agents-dont-stop), and a program on your computer that sets out to hide what it is could read your files anyway.
 
@@ -27,7 +27,7 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 5. Read-only tools for agents. Done.
 6. Neovim plugin
 7. Oracle
-8. MySQL, SQLite and Redis
+8. MySQL, SQLite and Redis. Done for SQLite and Redis.
 9. SSH tunnels, and use from servers. Done.
 10. Query plans, comparing schemas, import and export
 11. Packages to install
@@ -48,7 +48,7 @@ cargo run -- stop
 
 The first `cargo run` also starts the engine, which stays in the background. `stop` ends it. Otherwise it ends by itself after 30 minutes without clients.
 
-## Connect to PostgreSQL
+## Connect to a database
 
 You need an SSH key of the type Ed25519 or RSA. Querent uses `~/.ssh/id_ed25519`, or the file that `QUERENT_SSH_KEY` names.
 
@@ -59,7 +59,7 @@ cargo run -- connection test shop
 cargo run -- run shop "select version()"
 ```
 
-`add` asks for the host, the user, the password and what AI agents may see. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
+`add` asks for the kind of the database, the host, the user, the password and what AI agents may see. For SQLite it only needs the path of the file, and Redis takes one command where the others take a statement, as in `run cache "get greeting"`. If your SSH key has a passphrase, the engine asks for it once and then keeps the key open until it ends.
 
 ## Reach a database through SSH
 
