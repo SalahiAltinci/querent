@@ -602,7 +602,7 @@ The tool `explain` and `querent explain <connection> <statement>` ask each datab
 
 The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because that is where every plugin manager looks. Installing is one line, and nothing has to be set up. It has no dependencies and supports Neovim from 0.12, but is only tested with 0.13.
 
-**The program.** The option `program`, then `querent` on the `PATH`, then `target/release/querent` in the folder of the plugin, which `:Querent build` makes. If there is none, the message says so.
+**The program.** The option `program`, then `querent` on the `PATH`, then the folder of the plugin: `bin/querent` from `:Querent install` or `target/release/querent` from `:Querent build`, whichever was made last. If there is none, the message says so. See "Packages".
 
 **Windows**
 
@@ -664,6 +664,18 @@ Between a key and its effect there is always a wait: for the engine, the network
 **Completion** is Neovim's own, with two differences: it also asks after a space, and the first entry is chosen from the start where only something that exists can stand. The engine decides that and says it with `preselect` on the first entry. It chooses none where no word has begun, except for the condition behind `on`, and none where somebody can write a name of their own: behind a table, behind an expression in `select`, and after `as`. There Enter ends the line, however many letters are typed, and Tab takes the first entry. Because one letter can decide it, the engine calls such a list incomplete and Neovim asks again with the next letter. The list moves to the left where it would be cut. Neovim shows whichever answer comes last, so `client.lua` lets only the answer to the last question through, and only while the text still fits. When there is no list because the engine is still reading the catalog, it asks again. Next to nvim-cmp, blink.cmp, mini.completion or coq_nvim it stays off.
 
 **Modules.** `client.lua` is the only one that talks to the engine, `buffers.lua` knows which buffer has which connection, `run.lua` runs, `results.lua` shows. What waits for an answer is written as a coroutine, see `async.lua`, and nothing blocks. Modules tell each other about changes with `events.lua`.
+
+## Packages
+
+**What is handed out.** One file for each of macOS on ARM and Intel, and Linux on ARM and Intel, `querent-<target>.tar.gz`: the program, `LICENSE`, and the licenses of everything inside. The Linux ones are built with musl, so that they run on every distribution. The macOS ones run from macOS 11 and are not signed by a developer of Apple's; `curl` doesn't mark a download for Gatekeeper, so they start, but somebody who downloads one with a browser is stopped by macOS. `scripts/release.sh` builds one, with the paths of the builder taken out.
+
+**A release.** A tag `v<version of Cargo.toml>` starts `.github/workflows/release.yml`, which builds the four and puts them with `SHA256SUMS` into a draft. The owner of the repository looks, publishes it, and then runs `scripts/release-sums.sh`, which writes the sums into `lua/querent/release.lua`, and commits that. So the sums are part of the version of the plugin that somebody installs, and a release that was changed afterwards, or a server in between, can't get a program started. It doesn't protect against whoever can change the repository, who can change the plugin itself.
+
+**Installing.** `:Querent install` downloads into a new folder next to the place, over HTTPS only and without the user's `.curlrc`, checks the sum before anything is unpacked, unpacks only the names that it expects, asks the program for its version, and then moves the files, the program last. After any failure what was there before is still there. It refuses a release whose `REQUESTS` is lower than the plugin's, and then offers `build`. It never stops an engine by itself, because that rolls back the transactions of others; it says how to.
+
+**Licenses.** `scripts/release-licenses.py` names every crate that `cargo metadata` links into the program for that target, with its license files, and stops at a license that it doesn't know to go with MIT. It adds `THIRD_PARTY.md`, musl for Linux, and the notices that the compiler brings for its standard library.
+
+**GitHub.** `check.yml` runs on each push to `main` and each pull request with a token that can only read, no secrets and no cache. Linux has all databases of `compose.yaml` but Oracle. macOS has no Docker, so only PostgreSQL from Homebrew, for the tests of the plugin. Only the last job of a release can write, and it runs no code of the repository.
 
 ## Testing
 
