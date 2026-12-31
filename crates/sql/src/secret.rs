@@ -12,21 +12,48 @@ use crate::{
     token::{Kind, Lexer},
 };
 
-/// Parts of a word, see [`parts`]. An `s` behind them counts too.
-const WORDS: &str = "pass password passwd passphrase passwort pwd pw secret token credential auth \
-    authentication authorization bearer wallet encrypt decrypt hmac crypt \
+/// Parts of a word, see [`parts`]. An `s` behind them counts too. `auth` and `wallet` count only
+/// where [`is_secret`] says so.
+const WORDS: &str = "pass password passwd passphrase passwort pwd pw secret token credential \
+    authentication authorization bearer encrypt decrypt hmac crypt \
     apikey privatekey accesskey \
     requirepass masterauth userpass dbpass sshpass authtoken";
 
 /// These say enough inside of a longer word too, such as `sslpassword`.
 const WITHIN: [&str; 4] = ["password", "passwd", "passphrase", "credential"];
 
-/// Two parts, one behind the other.
-const PAIRS: [(&str, &str); 4] = [
+/// Two parts, one behind the other. `auth` alone says too little: each project with Django has a
+/// table `auth_user`, and each one with Supabase a schema `auth`.
+const PAIRS: [(&str, &str); 8] = [
     ("api", "key"),
     ("private", "key"),
     ("access", "key"),
+    ("auth", "key"),
+    ("auth", "string"),
+    ("auth", "code"),
+    ("auth", "salt"),
     ("acl", "setuser"),
+];
+
+/// Two parts of a name that counts or limits tokens, such as those of a language model, and holds
+/// none. `used_tokens` and `cached_tokens` aren't here, because they can be a list of real ones.
+const COUNTS: [(&str, &str); 16] = [
+    ("tokens", "used"),
+    ("tokens", "per"),
+    ("tokens", "count"),
+    ("tokens", "remaining"),
+    ("token", "count"),
+    ("token", "usage"),
+    ("token", "limit"),
+    ("token", "lifespan"),
+    ("max", "tokens"),
+    ("min", "tokens"),
+    ("total", "tokens"),
+    ("num", "tokens"),
+    ("prompt", "tokens"),
+    ("completion", "tokens"),
+    ("input", "tokens"),
+    ("output", "tokens"),
 ];
 
 /// Whole words that are followed by the key of an encrypted file in SQLite.
@@ -55,7 +82,7 @@ pub fn holds_password(statement: &str, kind: DatabaseKind) -> bool {
         .filter(|&at| {
             let word = &words[at];
             let next = words.get(at + 1).and_then(|next| next.parts.first());
-            is_secret(&word.parts, next)
+            is_secret(&word.parts, next, dialect)
                 || is_about_keys && FILE_KEYS.split_whitespace().any(|key| key == word.lower)
         })
         .collect();
@@ -152,9 +179,24 @@ fn parts(word: &str) -> Vec<String> {
     parts
 }
 
-/// `next` is the first part of the next word, for `api key` in two words.
-fn is_secret(parts: &[String], next: Option<&String>) -> bool {
+/// `next` is the first part of the next word, for `api key` in two words. Without a dialect it is
+/// Redis, where `auth` is the command to sign in.
+fn is_secret(parts: &[String], next: Option<&String>, dialect: Option<Dialect>) -> bool {
+    // `password_changed_at` says when, not what.
+    if parts.len() > 1 && parts.last().is_some_and(|last| last == "at") {
+        return false;
+    }
+    let counts_tokens = parts
+        .windows(2)
+        .any(|two| COUNTS.contains(&(two[0].as_str(), two[1].as_str())));
     let is_word = |part: &str| {
+        match part {
+            "token" | "tokens" if counts_tokens => return false,
+            "auth" => return dialect.is_none(),
+            // Elsewhere it is what customers pay with.
+            "wallet" => return dialect == Some(Dialect::Oracle),
+            _ => {}
+        }
         let single = part.strip_suffix('s').unwrap_or(part);
         WORDS
             .split_whitespace()
@@ -234,6 +276,20 @@ mod tests {
                     "insert into users (id, apikey) values (1,'x')",
                     "insert into users (id, \"privateKey\") values (1,'x')",
                     "insert into settings values ('smtp_password', 'x')",
+                    "update auth_user set password = 'x' where id = 1",
+                    "select * from auth.users where encrypted_password = 'x'",
+                    "update t set auth_token = 'x'",
+                    "update t set auth_key = 'x'",
+                    "update t set \"authKey\" = 'x'",
+                    "update t set auth_string = 'x'",
+                    "update t set auth_code = 'x'",
+                    "update t set auth_secret = 'x'",
+                    "update t set auth_password = 'x'",
+                    "update wp_options set option_value = 'x' where option_name = 'auth_salt'",
+                    "select * from users where token = 'x'",
+                    "select * from used_tokens where value = 'x'",
+                    "select * from calls where max_tokens > 1 and api_token = 'x'",
+                    "select * from users where password_at_work = 'x'",
                     "update users set password = 12345",
                     "select * from users where 'x' = password",
                     "select * from users where lower(password) like 'x%'",
@@ -270,6 +326,7 @@ mod tests {
                     "declare v_pwd varchar2(9) := 'x'; begin null; end;",
                     "begin dbms_credential.update_credential('C','p','x'); end;",
                     "begin utl_http.set_wallet('file:/w','x'); end;",
+                    "select utl_http.request('https://h', null, 'file:/wallet', 'x') from dual",
                     "begin utl_http.set_authentication(r,'u','x'); end;",
                     "begin execute immediate q'[alter user a identified by x]'; end;",
                 ],
@@ -296,6 +353,7 @@ mod tests {
                     "acl setuser app on >x",
                     "config set requirepass x",
                     "config set masterauth x",
+                    "migrate h 6379 k 0 5000 auth x",
                     "migrate h 6379 k 0 5000 auth2 u x",
                     "sentinel config set sentinel-pass x",
                     "eval \"redis.call('auth','x')\" 0",
@@ -327,6 +385,29 @@ mod tests {
             (Postgres, "alter role app password null"),
             (Postgres, "select key from settings where key = 'a'"),
             (Postgres, "select count(token), name from users"),
+            // Tables and columns of well-known frameworks.
+            (Postgres, "select * from auth_user where id = 5"),
+            (
+                Postgres,
+                "select * from auth_group_permissions where id = 5",
+            ),
+            (Postgres, "select * from auth.users where email = 'a@b.c'"),
+            (
+                Postgres,
+                "select * from t where user_id = auth.uid() and a = 'b'",
+            ),
+            (Mysql, "select * from auth_permission where codename = 'a'"),
+            (Postgres, "select * from wallets where user_id = 5"),
+            (Postgres, "select * from calls where tokens_used > 100"),
+            (
+                Postgres,
+                "select sum(prompt_tokens) from calls where model = 'a'",
+            ),
+            (Postgres, "select * from calls where \"maxTokens\" > 100"),
+            (
+                Postgres,
+                "select id from users where reset_password_sent_at > '2026-01-01'",
+            ),
             (Oracle, "create user a identified externally"),
             (Mysql, "create user a"),
             (Sqlite, "pragma foreign_keys = on"),

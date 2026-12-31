@@ -240,10 +240,11 @@ program that you start can. Statements can have personal data in them:
 When a statement could hold a password, only its first word is written down,
 and the list says `not kept: it could hold a password`. That is so for every
 statement with a value in it and a word such as `password`, `pass`, `token`,
-`secret`, `auth` or `api_key`, also as a part of a longer name, in a text or in
-a comment. This is a help and no promise: a password that nothing around it
-calls one is kept. And your SQL files and consoles hold what you have typed
-anyway.
+`secret`, `auth_key` or `api_key`, also as a part of a longer name, in a text or
+in a comment. So queries on a table such as `password_resets` aren't kept
+either, but those on `auth_user` or `tokens_used` are. This is a help and no
+promise: a password that nothing around it calls one is kept. And your SQL files
+and consoles hold what you have typed anyway.
 
 The values of parameters are kept with the statement, to suggest them the next
 time. The option `history` turns all of it off. Renaming a connection renames
