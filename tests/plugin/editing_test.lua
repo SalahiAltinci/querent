@@ -1615,7 +1615,9 @@ return {
       equal(rows_shown(editor), { '300', '20' })
       editor:keys('5900G')
       editor:sees('row 5,900 · ')
-      equal(rows_shown(editor)[1], '300')
+      -- These rows are read only now.
+      editor:sees(' 5900 │')
+      equal(rows_shown(editor), { '300', '5900' })
     end,
   },
 }
