@@ -67,7 +67,7 @@ end
 local function note(depth, node, text, group)
   local width = math.max(20, (M.window() and vim.api.nvim_win_get_width(M.window()) or 34) - 4 - 2 * depth)
   for _, line in ipairs(util.wrap(text, width)) do
-    add(depth, vim.tbl_extend('keep', { path = node.path .. '\0note' }, node, { note = true }), { { line, group } })
+    add(depth, vim.tbl_extend('keep', { path = node.path .. '\0note', opens = false }, node, { note = true }), { { line, group } })
   end
 end
 
