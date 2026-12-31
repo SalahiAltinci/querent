@@ -1,12 +1,25 @@
 --- Small things that several parts need.
 local M = {}
 
+--- Whether the last message at the bottom may still be one of these.
+local has_spoken = false
+
 function M.say(text)
+  has_spoken = true
   vim.notify('Querent: ' .. text, vim.log.levels.INFO)
 end
 
 function M.warn(text)
+  has_spoken = true
   vim.notify('Querent: ' .. text, vim.log.levels.WARN)
+end
+
+--- Takes the last message away, because something new begins and it would soon be wrong.
+function M.clear_message()
+  if has_spoken then
+    has_spoken = false
+    vim.api.nvim_echo({ { '' } }, false, {})
+  end
 end
 
 --- `5,000`
@@ -85,6 +98,11 @@ end
 
 --- A buffer for a window of Querent's own.
 function M.scratch(name, filetype)
+  -- One that `:mksession` has brought back has the name, and nothing else.
+  local old = name and vim.fn.bufnr('^' .. vim.fn.escape(name, '[]*?{},\\') .. '$') or -1
+  if old ~= -1 then
+    vim.api.nvim_buf_delete(old, { force = true })
+  end
   local buffer = vim.api.nvim_create_buf(false, true)
   if name then
     vim.api.nvim_buf_set_name(buffer, name)
@@ -119,6 +137,10 @@ function M.plain_window(window, more)
     cursorcolumn = false,
     conceallevel = 0,
   }
+  -- With one line for all windows it belongs to the user.
+  if vim.o.laststatus ~= 3 and not M.is_float(window) then
+    options.statusline = ' '
+  end
   for name, value in pairs(vim.tbl_extend('force', options, more or {})) do
     vim.api.nvim_set_option_value(name, value, { win = window, scope = 'local' })
   end
@@ -183,18 +205,26 @@ function M.real(path)
   end
 end
 
---- Has the problems of a namespace shown in words. Neovim shows only a sign by itself, in a column
---- that comes and goes and pushes the text aside.
-function M.show_problems(namespace)
-  local has = vim.diagnostic.config() or {}
-  local options = {}
-  if not has.virtual_text and not has.virtual_lines then
-    options.virtual_text = true
+--- What a database says, with a margin, so that nobody takes a line of it for one of Querent's.
+function M.quoted(text)
+  local lines = vim.split(text, '\r?\n')
+  for index, line in ipairs(lines) do
+    lines[index] = ' │ ' .. line:gsub('\t', ' ')
   end
-  if vim.o.signcolumn == 'auto' then
-    options.signs = false
+  return lines
+end
+
+--- For a window that closes with `q`: another `q` right after it would begin to record a macro in
+--- the file behind, and whatever is typed from then on ends up in a register.
+function M.swallow_q()
+  local buffer = vim.api.nvim_get_current_buf()
+  if vim.fn.maparg('q', 'n') ~= '' then
+    return
   end
-  vim.diagnostic.config(options, namespace)
+  vim.keymap.set('n', 'q', '<Nop>', { buffer = buffer, nowait = true, desc = 'Querent: Nothing' })
+  vim.defer_fn(function()
+    pcall(vim.keymap.del, 'n', 'q', { buffer = buffer })
+  end, 600)
 end
 
 return M

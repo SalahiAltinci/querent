@@ -47,10 +47,19 @@ local function tabs(list, current, room, click, close)
     end
     measure()
   end
+  --- Whether one of the tabs that don't fit has an open transaction.
+  local function is_open(from, to)
+    for index = from, to do
+      if list[index].open then
+        return true
+      end
+    end
+    return false
+  end
   -- Room for the arrows with their numbers.
   local function arrows(first, last)
-    return (first > 1 and #tostring(first - 1) + 3 or 0)
-      + (last < #list and #tostring(#list - last) + 3 or 0)
+    return (first > 1 and #tostring(first - 1) + 3 + (is_open(1, first - 1) and 3 or 0) or 0)
+      + (last < #list and #tostring(#list - last) + 3 + (is_open(last + 1, #list) and 3 or 0) or 0)
   end
   local first, last, used = current, current, widths[current]
   if used + arrows(first, last) > room then
@@ -78,6 +87,7 @@ local function tabs(list, current, room, click, close)
   local texts = {}
   if arrows(first, last) > 0 and first > 1 then
     local arrow = paint('QuerentTab', (' ‹%d '):format(first - 1))
+      .. (is_open(1, first - 1) and paint('QuerentTabOpen', 'Tx ') or '')
     table.insert(texts, clickable(click, list[first - 1].number, arrow))
   end
   for index = first, last do
@@ -101,7 +111,8 @@ local function tabs(list, current, room, click, close)
     table.insert(texts, text)
   end
   if arrows(first, last) > 0 and last < #list then
-    local arrow = paint('QuerentTab', (' %d› '):format(#list - last))
+    local arrow = (is_open(last + 1, #list) and paint('QuerentTabOpen', ' Tx') or '')
+      .. paint('QuerentTab', (' %d› '):format(#list - last))
     table.insert(texts, clickable(click, list[last + 1].number, arrow))
   end
   return table.concat(texts)
@@ -116,12 +127,12 @@ end
 --- What a session is doing, as pairs of a text and a group.
 local function activity(session)
   local parts = {}
-  local running = session.running
+  local running = session.order and session.order.running
   if running then
     local seconds = (vim.uv.hrtime() - running.started) / 1000000000
     local time = seconds >= 1 and (' %d s'):format(seconds) or ''
     local cancel = hint('sql', 'cancel', 'cancels'):gsub('%s+$', '')
-    local how = running.cancelled and 'cancelling' .. time
+    local how = session.order.cancelled and 'cancelling' .. time
       or 'running' .. time .. (seconds >= 1 and cancel ~= '' and ', ' .. cancel or '')
     table.insert(parts, { (' %s '):format(how), 'QuerentBusy' })
   end
@@ -129,6 +140,8 @@ local function activity(session)
     table.insert(parts, { ' transaction open ', 'QuerentTransaction' })
   elseif session.transaction == 'failed' then
     table.insert(parts, { ' transaction failed, roll back ', 'QuerentTransaction' })
+  elseif session.lost then
+    table.insert(parts, { ' transaction lost ', 'QuerentTransaction' })
   end
   return parts
 end
@@ -141,12 +154,12 @@ function M.sql()
   local buffer = vim.api.nvim_win_get_buf(window)
   local state = buffers.state[buffer]
   if not state then
-    return ''
+    return buffers.is_bare(buffer) and M.bare() or ''
   end
   local width = vim.api.nvim_win_get_width(window)
   local name = state.session.connection
   local production = connections.is_production(name)
-  local connection = connections.get(name)
+  local rules = connections.rules(name)
   local parts = {}
   if production then
     table.insert(parts, { (' PRODUCTION %s '):format(name), 'QuerentProduction' })
@@ -154,8 +167,9 @@ function M.sql()
     table.insert(parts, { (' %s '):format(name), 'QuerentConnection' })
   end
   if state.problem then
-    table.insert(parts, { (' %s '):format(state.problem), 'QuerentTransaction' })
-  elseif connection and connection.rules and connection.rules.access == 'read-only' then
+    local unknown = state.problem == 'locked' and not rules and ', maybe production' or ''
+    table.insert(parts, { (' %s%s '):format(state.problem, unknown), 'QuerentTransaction' })
+  elseif rules and rules.access == 'read-only' then
     table.insert(parts, { ' read-only ', 'QuerentBar' })
   end
   vim.list_extend(parts, activity(state.session))
@@ -163,7 +177,8 @@ function M.sql()
   for index, part in ipairs(parts) do
     -- The connection has to be whole. The rest leaves room for the current tab.
     local text = index == 1 and part[1] or util.shorten(part[1], math.max(1, width - used - 16))
-    left = left .. paint(part[2], text)
+    local painted = paint(part[2], text)
+    left = left .. (index == 1 and clickable('click_connection', buffer, painted) or painted)
     used = used + util.width(text)
   end
   local list, current = {}, 1
@@ -174,6 +189,8 @@ function M.sql()
     local its = buffers.state[other].session.connection
     local its_production = connections.is_production(its)
     local number = { index .. ' ', 'QuerentTabDim' }
+    -- `Tx` as in DataGrip: this one has changes that aren't kept yet.
+    local open = buffers.state[other].session.transaction ~= 'idle' and { ' Tx', 'QuerentTabOpen' }
     local title = buffers.title(other)
     local changed = vim.bo[other].modified and '+' or ''
     local connected = {
@@ -181,14 +198,20 @@ function M.sql()
       its_production and 'QuerentTabProduction' or 'QuerentTabDim',
     }
     local short = { number, { title:gsub('%.sql$', '') .. changed } }
+    local parts_of_tab = { number, { title .. changed }, connected }
     if other ~= buffer then
       -- That of the current one is at the left already.
       table.insert(short, connected)
+      if open then
+        table.insert(short, open)
+        table.insert(parts_of_tab, open)
+      end
     end
     table.insert(list, {
       number = other,
-      parts = { number, { title .. changed }, connected },
+      parts = parts_of_tab,
       short = short,
+      open = open and other ~= buffer,
     })
   end
   local keys = hint('sql', 'help', 'keys')
@@ -202,7 +225,18 @@ function M.sql()
     .. tabs(list, current, room, 'click_sql', 'close_sql')
     .. paint(base, '')
     .. '%='
-    .. paint(production and base or 'QuerentBarDim', keys)
+    .. clickable('click_keys', window, paint(production and base or 'QuerentBarDim', keys))
+end
+
+--- For a file with SQL that has no connection yet.
+function M.bare()
+  local key = require('querent.keys').first('sql', 'connection')
+  local text = key and ('%s chooses one'):format(key) or '`:Querent connect` chooses one'
+  return clickable(
+    'click_connection',
+    vim.api.nvim_win_get_buf(vim.api.nvim_get_current_win()),
+    paint('QuerentBarDim', (' no connection, %s '):format(text))
+  ) .. paint('QuerentBar', '')
 end
 
 --- For the window with results.
@@ -242,7 +276,23 @@ function M.sidebar()
   return paint('QuerentTitle', ' Connections')
     .. paint('QuerentBar', '')
     .. '%='
-    .. paint('QuerentBarDim', hint('sidebar', 'help', 'keys'))
+    .. clickable(
+      'click_keys',
+      vim.api.nvim_get_current_win(),
+      paint('QuerentBarDim', hint('sidebar', 'help', 'keys'))
+    )
+end
+
+--- Opens the list of connections for the file.
+function M.click_connection(buffer)
+  require('querent.buffers').connect(buffer)
+end
+
+function M.click_keys(window)
+  if vim.api.nvim_win_is_valid(window) then
+    vim.api.nvim_set_current_win(window)
+    require('querent.keys').help(require('querent.util').role(window) or 'sql')
+  end
 end
 
 function M.click_sql(buffer, _, button)
@@ -282,7 +332,7 @@ local timer
 function M.tick()
   local running = false
   for _, session in ipairs(require('querent.session').all) do
-    running = running or session.running ~= nil
+    running = running or (session.order and session.order.running) ~= nil
   end
   if running and not timer then
     timer = assert(vim.uv.new_timer())

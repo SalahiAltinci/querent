@@ -62,7 +62,9 @@ local function check_engine(version)
     vim.health.error(err.message)
     return
   end
-  if status.version ~= version then
+  if (status.requests or 0) < client.REQUESTS then
+    vim.health.error(client.outdated())
+  elseif status.version ~= version then
     vim.health.warn(
       ('the engine that runs has version %s, the program %s'):format(status.version, version),
       'run `querent stop` in a terminal. The next command starts the new one'

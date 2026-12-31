@@ -361,21 +361,23 @@ local function add_hints()
   }) do
     local key = keys.first('sidebar', hint[1])
     if key then
-      table.insert(hints, { key, hint[2] })
+      table.insert(hints, { key, hint[2], hint[1] })
     end
   end
+  table.insert(hints, { 'Ctrl-W l', 'to the right' })
   local width = M.window() and vim.api.nvim_win_get_width(M.window()) or 34
-  local text, list = ' ', {}
+  local text, list, places = ' ', {}, {}
   local function flush()
-    table.insert(nodes, { path = '\0hint' .. #nodes, kind = 'hint', text = text })
+    table.insert(nodes, { path = '\0hint' .. #nodes, kind = 'hint', text = text, places = places })
     marks[#nodes] = list
-    text, list = ' ', {}
+    text, list, places = ' ', {}, {}
   end
   for _, hint in ipairs(hints) do
     local piece = hint[1] .. ' ' .. hint[2]
     if #text + #piece + 1 > width and text ~= ' ' then
       flush()
     end
+    table.insert(places, { #text, #text + #piece, hint[3] })
     table.insert(list, { #text, #text + #hint[1], 'QuerentKey' })
     table.insert(list, { #text + #hint[1], #text + #piece, 'QuerentDim' })
     text = text .. piece .. '  '
@@ -576,8 +578,49 @@ local function connection_under_cursor()
   local node = node_under_cursor()
   if node and node.connection then
     return node.connection
+  elseif connections.list and #connections.list == 0 then
+    util.say(
+      ('there is no connection yet. %s adds one'):format(keys.first('sidebar', 'add') or '`:Querent add`')
+    )
+    return nil
   end
   util.say('go to a connection first')
+end
+
+local OBJECTS = { relation = true, routine = true, type = true, sequence = true, index = true, trigger = true }
+
+local function definition()
+  local node = node_under_cursor()
+  local kind, name = node and node.kind, node and node.name
+  if node and not OBJECTS[kind] and node.relation then
+    kind, name = 'relation', node.relation
+  end
+  if not OBJECTS[kind] then
+    util.say('go to a table, view, function or another object first')
+    return
+  end
+  async.go(function()
+    local answer, err = client.request('querent/definition', {
+      connection = node.connection,
+      object = {
+        kind = kind,
+        schema = node.schema,
+        name = name,
+        relation = (kind == 'index' or kind == 'trigger') and node.relation or nil,
+        signature = kind == 'routine' and node.signature or nil,
+      },
+    })
+    if not answer then
+      util.warn(client.describe(err))
+      return
+    end
+    require('querent.float').show({
+      title = ('%s.%s'):format(node.schema, name),
+      lines = vim.split(vim.trim(answer.sql), '\n'),
+      syntax = 'sql',
+      footer = 'q closes, y copies a selection',
+    })
+  end)
 end
 
 --- Adds a connection and goes to it, so that Enter opens it.
@@ -608,6 +651,35 @@ local function toggle()
       load_node(node)
     end
     M.draw()
+  elseif OBJECTS[node.kind] then
+    definition()
+  end
+end
+
+--- Opens what is under the cursor, or goes into it.
+local function expand()
+  local node = node_under_cursor()
+  if node and node.opens and not open[node.path] then
+    toggle()
+  elseif node and node.opens then
+    vim.cmd.normal({ 'j', bang = true })
+  end
+end
+
+--- Closes what is under the cursor, or goes to what it is in.
+local function collapse()
+  local window = M.window()
+  local node = node_under_cursor()
+  if node and node.opens and open[node.path] then
+    toggle()
+  elseif node and node.depth then
+    for index = vim.api.nvim_win_get_cursor(window)[1] - 1, 1, -1 do
+      local above = nodes[index]
+      if above.depth and above.depth < node.depth and not above.note then
+        vim.api.nvim_win_set_cursor(window, { index, 0 })
+        return
+      end
+    end
   end
 end
 
@@ -649,45 +721,10 @@ local function rows()
       return
     end
     local name = node.connection
-    readers[name] = readers[name] or sessions.new(name, 'the list of connections')
-    local statement = { text = answer.select, class = 'read' }
-    require('querent.run').run(readers[name], { statement })
-  end)
-end
-
-local OBJECTS = { relation = true, routine = true, type = true, sequence = true, index = true, trigger = true }
-
-local function definition()
-  local node = node_under_cursor()
-  local kind, name = node and node.kind, node and node.name
-  if node and not OBJECTS[kind] and node.relation then
-    kind, name = 'relation', node.relation
-  end
-  if not OBJECTS[kind] then
-    util.say('go to a table, view, function or another object first')
-    return
-  end
-  async.go(function()
-    local answer, err = client.request('querent/definition', {
-      connection = node.connection,
-      object = {
-        kind = kind,
-        schema = node.schema,
-        name = name,
-        relation = (kind == 'index' or kind == 'trigger') and node.relation or nil,
-        signature = kind == 'routine' and node.signature or nil,
-      },
-    })
-    if not answer then
-      util.warn(client.describe(err))
-      return
+    if not readers[name] or readers[name].closed then
+      readers[name] = sessions.new(name, 'the list of connections')
     end
-    require('querent.float').show({
-      title = ('%s.%s'):format(node.schema, name),
-      lines = vim.split(vim.trim(answer.sql), '\n'),
-      syntax = 'sql',
-      footer = 'q closes, y copies a selection',
-    })
+    require('querent.run').run(readers[name], { text = answer.select })
   end)
 end
 
@@ -796,10 +833,17 @@ local function with_connection(work)
   end
 end
 
+--- Where the cursor was before it went to a hint.
+local last_line
+--- Where it was when the window closed.
+local last_path
+
 local function set_up()
   buffer = util.scratch('querent://connections', 'querent-sidebar')
   keys.map(buffer, 'sidebar', {
     open = toggle,
+    expand = expand,
+    collapse = collapse,
     console = console,
     use = use,
     rows = rows,
@@ -820,25 +864,98 @@ local function set_up()
       keys.help('sidebar')
     end,
   })
-  -- A click on the arrow, as in other programs.
-  vim.keymap.set('n', '<LeftRelease>', function()
+  local actions = {
+    open = toggle,
+    console = console,
+    use = use,
+    rows = rows,
+    search = function()
+      M.find()
+    end,
+    add = function()
+      async.go(add_connection_here)
+    end,
+  }
+  --- The node under the mouse, and the column there.
+  local function clicked()
     local mouse = vim.fn.getmousepos()
     local node = mouse.winid == M.window() and nodes[mouse.line]
-    if node and node.opens and mouse.column - 1 >= node.arrow and mouse.column - 1 <= node.arrow + 3 then
+    return node or nil, mouse.column - 1, mouse
+  end
+  -- A click on the arrow, as in other programs, or on a hint.
+  vim.keymap.set('n', '<LeftRelease>', function()
+    local node, column, mouse = clicked()
+    if not node then
+      return
+    end
+    for _, place in ipairs(node.places or {}) do
+      if column >= place[1] and column < place[2] and actions[place[3]] then
+        -- The hint is about the line where the cursor was before the click.
+        if last_line and nodes[last_line] then
+          vim.api.nvim_win_set_cursor(mouse.winid, { last_line, 0 })
+        end
+        actions[place[3]]()
+        return
+      end
+    end
+    if node.opens and column >= node.arrow and column <= node.arrow + 3 then
       vim.api.nvim_win_set_cursor(mouse.winid, { mouse.line, 0 })
       toggle()
     end
   end, { buffer = buffer, desc = 'Querent: Open or close with a click on the arrow' })
+  vim.keymap.set('n', '<2-LeftMouse>', function()
+    local node, column = clicked()
+    if not node or node.places or (node.opens and column <= node.arrow + 3) then
+      return
+    elseif node.kind == 'relation' then
+      rows()
+    else
+      toggle()
+    end
+  end, { buffer = buffer, desc = 'Querent: Show the rows of a table, or open what is there' })
+  vim.api.nvim_create_autocmd('CursorMoved', {
+    buffer = buffer,
+    callback = function()
+      local line = vim.api.nvim_win_get_cursor(0)[1]
+      if nodes[line] and nodes[line].kind ~= 'hint' then
+        last_line = line
+      end
+    end,
+  })
 end
 
 --- Where people begin: at the first connection, or at what is in the way of having one.
 local function go_to_first(window)
+  for index, node in ipairs(nodes) do
+    if last_path and node.path == last_path then
+      vim.api.nvim_win_set_cursor(window, { index, 0 })
+      return
+    end
+  end
   for index, node in ipairs(nodes) do
     if node.kind ~= 'hint' then
       vim.api.nvim_win_set_cursor(window, { index, 0 })
       break
     end
   end
+end
+
+--- The settings of the window.
+local function dress(window)
+  util.plain_window(window, {
+    winbar = '%{%v:lua.require\'querent.bar\'.sidebar()%}',
+    winfixwidth = true,
+    -- Dots where a line goes on behind the edge.
+    list = true,
+    listchars = 'extends:…,precedes:…',
+  })
+end
+
+--- Puts the list back into the window, after a file has got into it.
+function M.restore(window)
+  vim.api.nvim_win_set_buf(window, buffer)
+  dress(window)
+  M.draw()
 end
 
 --- Opens the window, or goes there.
@@ -854,11 +971,7 @@ function M.show()
   local width = math.max(28, math.min(44, math.floor(vim.o.columns * 0.3)))
   window = vim.api.nvim_open_win(buffer, true, { split = 'left', win = -1, width = width })
   vim.w[window].querent = 'sidebar'
-  util.plain_window(window, {
-    winbar = '%{%v:lua.require\'querent.bar\'.sidebar()%}',
-    winfixwidth = true,
-    statusline = ' ',
-  })
+  dress(window)
   M.draw()
   go_to_first(window)
   async.go(connections.load)
@@ -867,10 +980,13 @@ end
 function M.hide()
   local window = M.window()
   if window then
+    local node = nodes[vim.api.nvim_win_get_cursor(window)[1]]
+    last_path = node and node.kind ~= 'hint' and node.path or last_path
     if #vim.api.nvim_tabpage_list_wins(0) == 1 then
       util.main_window()
     end
     vim.api.nvim_win_close(window, false)
+    util.swallow_q()
   end
 end
 

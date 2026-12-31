@@ -1,12 +1,15 @@
 --- The connection to the engine. All buffers and windows of this Neovim share one, which Neovim's
 --- own language server client holds.
 local async = require('querent.async')
+local problems = require('querent.problems')
 local program = require('querent.program')
 local util = require('querent.util')
 
 local M = {}
 
 local PROTOCOL = 1
+--- The number of the requests that this plugin needs, `REQUESTS` in crates/protocol.
+M.REQUESTS = 1
 
 --- Codes of errors, see "Protocol" in docs/design.md.
 M.DATABASE = -32001
@@ -14,6 +17,7 @@ M.LOCKED = -32002
 M.REFUSED = -32003
 M.NEEDS_CONFIRMATION = -32004
 M.NOT_FOUND = -32005
+M.OUTDATED = -32006
 --- Not from the engine: there is none, or it has ended.
 M.GONE = 'gone'
 
@@ -23,6 +27,21 @@ local waiting
 --- Requests without an answer. Neovim forgets them when the program ends.
 local pending = {}
 local told_about_agent = false
+--- Parameters of statements to which the user has just agreed.
+local agreed = setmetatable({}, { __mode = 'k' })
+
+--- Marks the parameters of a `querent/run` as something that the user has agreed to. Only for
+--- `session.lua`, which takes this once and gives it to `run.lua`, the one that asks.
+local function confirm(params)
+  agreed[params] = true
+end
+
+function M.take_confirm()
+  local taken = confirm
+  confirm = nil
+  return taken
+end
+
 --- Called with nothing when the engine is gone, with all its sessions.
 M.when_gone = {}
 --- Called after each start.
@@ -83,11 +102,17 @@ local function start()
     init_options = { client = 'editor', protocol = PROTOCOL },
     cmd = function(dispatchers)
       local rpc = vim.lsp.rpc.start({ path, 'lsp' }, dispatchers)
-      -- Neovim only logs why the engine refuses to talk to it.
+      -- Every request goes through here, whoever sends it: this plugin, or something that has
+      -- found the client with `vim.lsp.get_clients`. So nothing returned below leads past it, and
+      -- nobody but `run.lua` can say that the user has agreed.
       local function request(method, params, callback, ...)
+        if method == 'querent/run' and type(params) == 'table' then
+          params = vim.tbl_extend('force', params, { confirmed = agreed[params] == true })
+        end
         if method ~= 'initialize' then
           return rpc.request(method, params, callback, ...)
         end
+        -- Neovim only logs why the engine refuses to talk to it.
         return rpc.request(method, params, function(err, result)
           if err then
             initialized = true
@@ -98,12 +123,29 @@ local function start()
           end
         end, ...)
       end
-      return setmetatable({ request = request }, { __index = rpc })
+      return {
+        request = request,
+        notify = function(method, params)
+          return method ~= 'querent/run' and rpc.notify(method, params)
+        end,
+        is_closing = function()
+          return rpc.is_closing()
+        end,
+        terminate = function()
+          return rpc.terminate()
+        end,
+      }
     end,
-    on_init = function(new)
-      util.show_problems(vim.lsp.diagnostic.get_namespace(new.id))
+    on_init = function(new, answer)
+      problems.watch(vim.lsp.diagnostic.get_namespace(new.id))
+      local its = vim.tbl_get(answer or {}, 'experimental', 'querent', 'requests') or 0
       vim.schedule(function()
         initialized = true
+        if its < M.REQUESTS then
+          new:stop(true)
+          started(nil, gone(M.outdated()))
+          return
+        end
         started(new)
         tell_about_agent()
         for _, callback in ipairs(M.when_started) do
@@ -111,12 +153,15 @@ local function start()
         end
       end)
     end,
-    on_exit = function()
+    on_exit = function(_, _, id)
       vim.schedule(function()
         if not initialized then
           ask_for_reason(path, function(reason)
             started(nil, gone(reason))
           end)
+          return
+        end
+        if not client or client.id ~= id then
           return
         end
         client = nil
@@ -177,7 +222,7 @@ function M.send(method, params, options, done)
   pending[finish] = true
   local sent, id = client:request(method, params, function(err, result)
     if err and err.code == -32601 then
-      err = { code = err.code, message = M.outdated(err.message) }
+      err = { code = err.code, message = M.outdated() }
     end
     if type(result) == 'table' and not vim.islist(result) then
       util.without_null(result)
@@ -192,10 +237,9 @@ function M.send(method, params, options, done)
   return id
 end
 
-function M.outdated(message)
-  return ('%s. The program is older than the plugin: `:Querent build` builds it again, then run `querent stop` in a terminal'):format(
-    message
-  )
+function M.outdated()
+  return 'the program or the engine that runs is older than the plugin. `:Querent build` builds the '
+    .. 'program again, then run `querent stop` in a terminal'
 end
 
 --- Sends a request and waits. Starts the engine, and when the SSH key is locked, lets the user
@@ -222,7 +266,7 @@ function M.request(method, params, options)
     if not (err and err.code == M.LOCKED) or options.quiet then
       return result, err
     end
-    if not require('querent.connections').unlock() then
+    if not require('querent.connections').unlock(type(params) == 'table' and params.connection or nil) then
       return nil, { code = M.LOCKED, message = 'the SSH key is still locked' }
     end
   end

@@ -1,53 +1,111 @@
---- Colors, taken from the color scheme.
+--- Colors, taken from the color scheme. Many schemes have colors that can't be read on some of the
+--- backgrounds used here, so each pair is checked, and corrected if it has to be.
 local M = {}
 
-local LINKS = {
-  QuerentBar = 'WinBar',
-  QuerentBarDim = 'QuerentDim',
-  QuerentConnection = 'QuerentTitle',
-  QuerentBusy = 'DiagnosticInfo',
-  QuerentDim = 'Comment',
-  QuerentError = 'DiagnosticError',
-  QuerentHeader = 'QuerentTitle',
-  QuerentInfo = 'Normal',
-  QuerentKey = 'Special',
-  QuerentLine = 'QuerentDim',
-  QuerentNull = 'QuerentDim',
-  QuerentOutcome = 'DiagnosticHint',
-  QuerentRunning = 'Visual',
-  QuerentSelected = 'PmenuSel',
-  QuerentWarning = 'DiagnosticWarn',
-}
+--- The least contrast for text, and for what is less important, as the Web Content Accessibility
+--- Guidelines count it.
+M.TEXT = 4.5
+M.LESS = 3
 
-local function color(name, part)
-  local group = vim.api.nvim_get_hl(0, { name = name, link = false })
-  return group[part]
+local function channels(color)
+  return bit.rshift(color, 16), bit.band(bit.rshift(color, 8), 255), bit.band(color, 255)
 end
 
---- A color of the terminal, for one that can't show others.
-local function terminal(name, part)
-  local group = vim.api.nvim_get_hl(0, { name = name, link = false })
-  return (group.cterm or {})[part] or group['cterm' .. part]
+local function mix(one, other, part)
+  local result = 0
+  local first, second = { channels(one) }, { channels(other) }
+  for index = 1, 3 do
+    result = result * 256 + math.floor(first[index] + (second[index] - first[index]) * part + 0.5)
+  end
+  return result
+end
+
+local function luminance(color)
+  local sum = 0
+  for index, share in ipairs({ 0.2126, 0.7152, 0.0722 }) do
+    local value = select(index, channels(color)) / 255
+    sum = sum + share * (value <= 0.04045 and value / 12.92 or ((value + 0.055) / 1.055) ^ 2.4)
+  end
+  return sum
+end
+
+--- From 1 for the same color to 21 for black and white.
+function M.contrast(one, other)
+  local first, second = luminance(one), luminance(other)
+  return (math.max(first, second) + 0.05) / (math.min(first, second) + 0.05)
+end
+
+--- The color, or one near it that can be read on all of these backgrounds.
+local function readable(color, backs, least)
+  local function worst(candidate)
+    local result = 21
+    for _, back in ipairs(backs) do
+      result = math.min(result, M.contrast(candidate, back))
+    end
+    return result
+  end
+  if worst(color) >= least then
+    return color
+  end
+  local goal = worst(0xffffff) > worst(0x000000) and 0xffffff or 0x000000
+  for step = 1, 10 do
+    local candidate = mix(color, goal, step / 10)
+    if worst(candidate) >= least then
+      return candidate
+    end
+  end
+  return goal
+end
+
+--- The colors that a group shows, with the color scheme's ways to say it untangled.
+local function group(name)
+  local found = vim.api.nvim_get_hl(0, { name = name, link = false })
+  local cterm = found.cterm or {}
+  if found.reverse then
+    found.fg, found.bg = found.bg, found.fg
+  end
+  if cterm.reverse then
+    found.ctermfg, found.ctermbg = found.ctermbg, found.ctermfg
+  end
+  return found
 end
 
 function M.set()
-  for name, link in pairs(LINKS) do
-    vim.api.nvim_set_hl(0, name, { link = link, default = true })
-  end
-  local function define(name, group)
-    -- The bar of a window is bold in many schemes.
-    group.nocombine = name:find('^QuerentTab') and true or nil
-    group.default = true
-    vim.api.nvim_set_hl(0, name, group)
-  end
   local light = vim.o.background == 'light'
-  local back = color('Normal', 'bg') or (light and 0xffffff or 0x000000)
-  local front = color('Normal', 'fg') or (light and 0x000000 or 0xffffff)
-  local red = color('DiagnosticError', 'fg') or (light and 0xb00000 or 0xff6060)
-  local yellow = color('DiagnosticWarn', 'fg') or (light and 0x806000 or 0xffd060)
-  local dim = color('Comment', 'fg')
-  local term_red = terminal('DiagnosticError', 'fg') or 9
-  define('QuerentTitle', { bold = true, fg = front })
+  local normal = group('Normal')
+  local back = normal.bg or (light and 0xffffff or 0x000000)
+  local front = readable(normal.fg or (light and 0x000000 or 0xffffff), { back }, M.TEXT)
+  local float = group('NormalFloat').bg or back
+  local bar = group('WinBar').bg or back
+  local function define(name, its)
+    -- The user can have set it already.
+    its.default = true
+    vim.api.nvim_set_hl(0, name, its)
+  end
+  --- A group with the color of another one, readable on the backgrounds where it is used.
+  local function text(name, from, least, more)
+    local its = group(from)
+    define(
+      name,
+      vim.tbl_extend('force', {
+        fg = readable(its.fg or front, { back, float }, least),
+        ctermfg = its.ctermfg,
+      }, more or {})
+    )
+  end
+  text('QuerentTitle', 'Normal', M.TEXT, { bold = true, cterm = { bold = true } })
+  text('QuerentInfo', 'Normal', M.TEXT)
+  text('QuerentHeader', 'Normal', M.TEXT, { bold = true, cterm = { bold = true } })
+  text('QuerentDim', 'Comment', M.LESS)
+  text('QuerentNull', 'Comment', M.LESS)
+  text('QuerentLine', 'Comment', 1.5)
+  text('QuerentKey', 'Special', M.TEXT)
+  text('QuerentError', 'DiagnosticError', M.TEXT)
+  text('QuerentWarning', 'DiagnosticWarn', M.TEXT)
+  text('QuerentOutcome', 'DiagnosticHint', M.TEXT)
+  text('QuerentProductionName', 'DiagnosticError', M.TEXT, { bold = true, cterm = { bold = true } })
+  define('QuerentRunning', { link = 'Visual' })
+
   -- The one color that doesn't come from the scheme: many have a pale one for errors, and nobody
   -- should overlook this.
   define('QuerentProduction', {
@@ -58,34 +116,67 @@ function M.set()
     ctermbg = 1,
     cterm = { bold = true },
   })
-  define('QuerentProductionName', { fg = red, bold = true, ctermfg = term_red, cterm = { bold = true } })
-  define('QuerentBarProduction', { fg = red, ctermfg = term_red })
+
+  -- The bars of the windows. They are bold in many schemes.
+  local function on_bar(name, from, least, more)
+    local its = group(from)
+    define(
+      name,
+      vim.tbl_extend('force', {
+        fg = readable(its.fg or front, { bar }, least),
+        bg = bar,
+        ctermfg = its.ctermfg,
+        nocombine = true,
+      }, more or {})
+    )
+  end
+  on_bar('QuerentBar', 'WinBar', M.TEXT)
+  on_bar('QuerentBarDim', 'Comment', M.LESS)
+  on_bar('QuerentBarProduction', 'DiagnosticError', M.TEXT)
+  on_bar('QuerentConnection', 'Normal', M.TEXT, { bold = true, cterm = { bold = true } })
+  on_bar('QuerentBusy', 'DiagnosticInfo', M.TEXT)
+  local yellow = group('DiagnosticWarn')
+  local signal = yellow.fg or 0xe0b000
   define('QuerentTransaction', {
-    fg = back,
-    bg = yellow,
+    fg = readable(back, { signal }, M.TEXT),
+    bg = signal,
     ctermfg = light and 15 or 0,
-    ctermbg = terminal('DiagnosticWarn', 'fg') or 11,
+    ctermbg = yellow.ctermfg or 11,
+    nocombine = true,
   })
-  local selected = {
-    bg = color('PmenuSel', 'bg') or color('Visual', 'bg') or color('TabLineSel', 'bg'),
-    ctermbg = terminal('Visual', 'bg'),
-  }
-  local tab = { bg = color('TabLine', 'bg'), ctermbg = terminal('TabLine', 'bg') }
-  if color('PmenuSel', 'reverse') or not selected.bg then
-    selected = { bg = color('Visual', 'bg'), ctermbg = terminal('Visual', 'bg') }
+
+  -- Tabs. The current one stands out by its background, so that has to differ from the others.
+  local tab = group('TabLine').bg or mix(back, front, 0.08)
+  if M.contrast(front, tab) < M.TEXT then
+    tab = mix(back, front, 0.08)
   end
-  if tab.bg == selected.bg then
-    tab = {}
+  local chosen
+  for _, name in ipairs({ 'PmenuSel', 'Visual', 'TabLineSel' }) do
+    local its = group(name).bg
+    if not chosen and its and M.contrast(front, its) >= M.TEXT and M.contrast(its, tab) >= 1.2 then
+      chosen = its
+    end
   end
-  local function tabs(name, fore, bold)
-    define(name, { fg = fore, bg = tab.bg, ctermbg = tab.ctermbg, bold = bold })
-    define(name .. 'Current', { fg = fore, bg = selected.bg, ctermbg = selected.ctermbg, bold = bold })
+  chosen = chosen or mix(back, front, 0.28)
+  local function on_tab(name, from, least, bold)
+    local its = group(from)
+    for suffix, behind in pairs({ [''] = tab, Current = chosen }) do
+      define(name .. suffix, {
+        fg = readable(its.fg or front, { behind }, least),
+        bg = behind,
+        bold = bold or (suffix ~= '' and name == 'QuerentTab') or nil,
+        ctermfg = its.ctermfg,
+        cterm = { bold = bold, reverse = suffix ~= '' or nil },
+        nocombine = true,
+      })
+    end
   end
-  tabs('QuerentTabDim', dim)
-  tabs('QuerentTabProduction', red, true)
-  tabs('QuerentTabError', red)
-  define('QuerentTab', { fg = dim and front or nil, bg = tab.bg, ctermbg = tab.ctermbg })
-  define('QuerentTabCurrent', { fg = front, bg = selected.bg, ctermbg = selected.ctermbg, bold = true, cterm = { bold = true } })
+  on_tab('QuerentTab', 'Normal', M.TEXT)
+  on_tab('QuerentTabDim', 'Comment', M.LESS)
+  on_tab('QuerentTabProduction', 'DiagnosticError', M.TEXT, true)
+  on_tab('QuerentTabError', 'DiagnosticError', M.TEXT)
+  on_tab('QuerentTabOpen', 'DiagnosticWarn', M.TEXT, true)
+  define('QuerentSelected', { bg = chosen, cterm = { reverse = true } })
 end
 
 return M

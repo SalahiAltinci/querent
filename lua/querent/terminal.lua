@@ -3,22 +3,47 @@
 local async = require('querent.async')
 local float = require('querent.float')
 local program = require('querent.program')
+local util = require('querent.util')
 
 local M = {}
+
+--- Ends the recording of a macro and empties its register.
+local function stop_recording(register)
+  if register == '' then
+    return
+  end
+  vim.api.nvim_feedkeys('q', 'nx', false)
+  vim.fn.setreg(register:lower(), '')
+end
 
 --- Runs a command and waits until the user has closed the window. Returns whether it worked. Has
 --- to be called with `async.go`.
 ---
---- - `title`
+--- - `title`, and `footer` while it runs
+--- - `width`, `height`
 --- - `close`: close the window by itself when it worked
 --- - `cwd`: the folder to run in
 function M.run(command, options)
+  if vim.fn.reg_executing() ~= '' then
+    -- The rest of the macro would be typed into the questions.
+    util.warn('a macro can\'t do this')
+    return false
+  end
+  local recorded = vim.fn.reg_recording()
+  if recorded ~= '' then
+    -- Whatever is typed below would end up in this register, and from there in the shada file.
+    stop_recording(recorded)
+    util.warn(('the recording into register %s has ended, because this may ask for a password'):format(recorded))
+  end
   return async.wait(function(done)
     local before = vim.api.nvim_get_current_win()
     vim.cmd.stopinsert()
     local buffer = vim.api.nvim_create_buf(false, true)
     vim.bo[buffer].bufhidden = 'wipe'
-    local place = float.place(84, 18, { title = options.title, footer = 'Ctrl-C stops this' })
+    local place = float.place(options.width or 84, options.height or 18, {
+      title = options.title,
+      footer = options.footer or 'Ctrl-C stops this',
+    })
     local window = vim.api.nvim_open_win(buffer, true, place)
     vim.wo[window].winhighlight = 'NormalFloat:Normal'
     local worked, job = false, nil
@@ -71,6 +96,24 @@ function M.run(command, options)
         vim.schedule(finish)
       end,
     })
+    -- None can begin while this is open. The key does nothing here outside of the terminal mode.
+    vim.keymap.set('n', 'q', '<Nop>', { buffer = buffer, nowait = true })
+    local watch = vim.api.nvim_create_autocmd('RecordingEnter', {
+      callback = function()
+        if vim.api.nvim_get_current_buf() == buffer then
+          vim.schedule(function()
+            stop_recording(vim.fn.reg_recording())
+          end)
+        end
+      end,
+    })
+    vim.api.nvim_create_autocmd('WinClosed', {
+      pattern = tostring(window),
+      once = true,
+      callback = function()
+        vim.api.nvim_del_autocmd(watch)
+      end,
+    })
     vim.cmd.startinsert()
   end)
 end
@@ -79,7 +122,7 @@ end
 function M.querent(arguments, options)
   local path, problem = program.find()
   if not path then
-    require('querent.util').warn(problem)
+    util.warn(problem)
     return false
   end
   return M.run(vim.list_extend({ path }, arguments), options)

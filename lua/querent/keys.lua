@@ -18,8 +18,9 @@ M.places = {
     { 'help', 'Show these keys', 'keys' },
     extra = {
       { 'K', 'Show how the table under the cursor is built' },
-      { 'Tab, Enter', 'While typing: go through the list, take from it' },
+      { 'Tab, Enter', 'While typing: take from the list. The arrows go through it' },
       { 'Ctrl-W j', 'Go down to the results. Ctrl-W k comes back' },
+      { 'Ctrl-W h', 'Go to the connections at the left. Ctrl-W l comes back' },
       { ':Querent', 'Show or hide all connections' },
       { ':Querent commit', 'Keep the changes of an open transaction' },
       { ':Querent rollback', 'Undo them' },
@@ -32,6 +33,7 @@ M.places = {
     { 'previous_cell', 'Go to the previous column' },
     { 'copy_cell', 'Copy the value under the cursor', 'copy cell' },
     { 'copy_row', 'Copy the row as CSV', 'copy row' },
+    { 'copy_selection', 'In a selection: copy these rows as CSV, or the marked text of one value' },
     { 'copy', 'Copy rows as CSV, JSON or insert. In a selection: these rows', 'copy' },
     { 'more', 'Get more rows, when there are more', 'more' },
     { 'messages', 'Show what the database has said', 'messages' },
@@ -46,12 +48,14 @@ M.places = {
     extra = {
       { '/', 'Search in the rows. In results of over 5,000 rows only in those you have seen' },
       { 'G, gg', 'Go to the last row, to the first' },
-      { 'Ctrl-W k', 'Go up to the SQL' },
+      { 'Ctrl-W k', 'Go up to the SQL. Ctrl-W h goes to the connections' },
     },
   },
   sidebar = {
     title = 'Connections',
-    { 'open', 'Open or close what is under the cursor' },
+    { 'open', 'Open or close what is under the cursor, or show the SQL of a function' },
+    { 'expand', 'Open it' },
+    { 'collapse', 'Close it, or go to what it is in' },
     { 'console', 'Write SQL for this connection, in a file that is kept', 'console' },
     { 'use', 'Use this connection for the SQL file next to this window' },
     { 'rows', 'Show the first rows of a table or view' },
@@ -65,6 +69,10 @@ M.places = {
     { 'remove', 'Delete a connection', 'remove' },
     { 'hide', 'Hide this window. `:Querent` brings it back' },
     { 'help', 'Show these keys' },
+    extra = {
+      { 'double click', 'Show the rows of a table, or open what is there' },
+      { 'Ctrl-W l', 'Go to the window at the right. Ctrl-W h comes back' },
+    },
   },
 }
 
@@ -151,6 +159,9 @@ function M.help(place)
     local keys = {}
     for _, key in ipairs(M.of(place, entry[1])) do
       local mapping = vim.fn.maparg(key, 'n', false, true)
+      if vim.tbl_isempty(mapping) then
+        mapping = vim.fn.maparg(key, 'x', false, true)
+      end
       -- Otherwise the user has a mapping of their own here.
       if not has_keys or (mapping.desc or ''):find('^Querent: ') then
         table.insert(keys, M.readable(key))

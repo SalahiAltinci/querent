@@ -77,6 +77,7 @@ function M.show(options)
   for _, key in ipairs({ 'q', '<Esc>' }) do
     vim.keymap.set('n', key, function()
       pcall(vim.api.nvim_win_close, window, true)
+      util.swallow_q()
     end, { buffer = buffer, nowait = true, desc = 'Close' })
   end
   vim.api.nvim_create_autocmd('WinLeave', {
@@ -89,25 +90,19 @@ function M.show(options)
   return window, buffer
 end
 
---- What somebody has typed ahead must not answer a question that they haven't seen.
-local TYPED_AHEAD = 300 * 1000000
+--- What somebody types without having read a question must not answer it. So a key counts only
+--- when none came for this long, in nanoseconds.
+local QUIET = 300 * 1000000
 
 --- Asks a question. Each choice has a `key`, a `text` and what `done` gets for it. Everything
---- that closes the window without a choice, `Enter` included, calls `done` with nothing.
+--- that closes the window without a choice, `Enter`, `n` and `q` included, calls `done` with
+--- nothing. A click on a choice takes it.
 ---
---- - `title`, `lines`, `marks`, `syntax`: what the question is about
+--- - `title`, `lines`, `marks`: what the question is about. If it is long, it scrolls above the
+---   choices, which are always there
 --- - `no`: what `Enter` does, in words
 --- - `danger`: draw the border in the color of errors
 function M.ask(options, done)
-  local lines = vim.list_extend({}, options.lines)
-  local list = vim.deepcopy(options.marks or {})
-  table.insert(lines, '')
-  local choices = vim.list_extend({}, options.choices)
-  table.insert(choices, { key = 'Enter', text = options.no })
-  for _, choice in ipairs(choices) do
-    table.insert(lines, (' %-6s %s'):format(choice.key, choice.text))
-    list[#lines] = { { 1, 1 + #choice.key, 'QuerentKey' } }
-  end
   local before = vim.api.nvim_get_current_win()
   local mode = vim.api.nvim_get_mode().mode
   if vim.startswith(mode, 'no') then
@@ -117,45 +112,134 @@ function M.ask(options, done)
   elseif mode ~= 'n' then
     vim.cmd.stopinsert()
   end
-  local window, buffer = M.show({
-    title = options.title,
-    lines = lines,
-    marks = list,
-    syntax = options.syntax,
-    footer = 'Press one of these keys',
-  })
-  if options.danger then
-    vim.wo[window].winhighlight = 'FloatBorder:QuerentProductionName,FloatTitle:QuerentProduction'
+
+  local choices = vim.list_extend({}, options.choices)
+  local no = { key = 'Enter', text = options.no }
+  table.insert(choices, no)
+  local below, below_marks = {}, {}
+  for index, choice in ipairs(choices) do
+    below[index] = (' %-6s %s'):format(choice.key, choice.text)
+    below_marks[index] = { { 1, 1 + #choice.key, 'QuerentKey' } }
   end
-  local opened = vim.uv.hrtime()
+  local footer = 'Press one of these keys'
+  local width = math.max(util.width(options.title) + 4, #footer + 4)
+  for _, line in ipairs(vim.list_extend(vim.list_extend({}, options.lines), below)) do
+    width = math.max(width, util.width(line) + 1)
+  end
+  width = math.min(width, math.floor(vim.o.columns * 0.9))
+  local height = 0
+  for _, line in ipairs(options.lines) do
+    height = height + math.max(1, math.ceil(util.width(line) / width))
+  end
+  local room = vim.o.lines - vim.o.cmdheight - 6 - #below
+  local is_long = height > room
+  if is_long then
+    height = math.max(2, room)
+    footer = 'j and k scroll. ' .. footer
+    width = math.max(width, #footer + 4)
+  end
+
+  -- The frame has the choices at its bottom, and the question is a window over the rest of it.
+  local frame, text = vim.api.nvim_create_buf(false, true), vim.api.nvim_create_buf(false, true)
+  local blank = {}
+  for index = 1, height + 1 do
+    blank[index] = ''
+  end
+  if is_long then
+    blank[height + 1] = ('─'):rep(width)
+  end
+  vim.api.nvim_buf_set_lines(frame, 0, -1, false, vim.list_extend(blank, below))
+  vim.api.nvim_buf_set_lines(text, 0, -1, false, options.lines)
+  local shifted = {}
+  for index, parts in ipairs(below_marks) do
+    shifted[height + 1 + index] = parts
+  end
+  M.highlight(frame, shifted)
+  M.highlight(text, options.marks or {})
+  for _, buffer in ipairs({ frame, text }) do
+    vim.bo[buffer].bufhidden = 'wipe'
+    vim.bo[buffer].modifiable = false
+  end
+  local place = M.place(width, height + 1 + #below, { title = options.title, footer = footer })
+  place.zindex = 70
+  local outer = vim.api.nvim_open_win(frame, false, place)
+  util.plain_window(outer, { cursorline = false })
+  local window = vim.api.nvim_open_win(text, true, {
+    relative = 'win',
+    win = outer,
+    row = 0,
+    col = 0,
+    width = place.width,
+    height = math.min(height, place.height),
+    style = 'minimal',
+    border = 'none',
+    zindex = 71,
+  })
+  util.plain_window(window, { wrap = true, linebreak = true, cursorline = false })
+  if options.danger then
+    vim.wo[outer].winhighlight = 'FloatBorder:QuerentProductionName,FloatTitle:QuerentProduction'
+  end
+
+  -- Each key begins the time again, also one that means nothing here.
+  local typed_at = vim.uv.hrtime()
+  local previous = typed_at
+  local watching = vim.api.nvim_create_namespace('')
+  vim.on_key(function(_, key)
+    if key ~= '' then
+      previous, typed_at = typed_at, vim.uv.hrtime()
+    end
+  end, watching)
   local answered = false
   local function answer(value)
     if answered then
       return
     end
     answered = true
+    vim.on_key(nil, watching)
     pcall(vim.api.nvim_win_close, window, true)
+    pcall(vim.api.nvim_win_close, outer, true)
     if vim.api.nvim_win_is_valid(before) then
       vim.api.nvim_set_current_win(before)
     end
     done(value)
   end
+  local function key(name, work)
+    vim.keymap.set('n', name, function()
+      if typed_at - previous > QUIET then
+        work()
+      end
+    end, { buffer = text, nowait = true })
+  end
+  -- Letters that change text have nothing to do here.
+  for letter in ('aAcCdDiIoOpPrRsSuUxXyY.'):gmatch('.') do
+    vim.keymap.set('n', letter, '<Nop>', { buffer = text, nowait = true })
+  end
+  for _, name in ipairs({ '<CR>', '<Esc>', 'q', 'n', '<C-c>' }) do
+    key(name, function()
+      answer(nil)
+    end)
+  end
   for _, choice in ipairs(options.choices) do
-    vim.keymap.set('n', choice.key, function()
-      if vim.uv.hrtime() - opened > TYPED_AHEAD then
-        answer(choice.value)
-      end
-    end, { buffer = buffer, nowait = true, desc = choice.text })
+    key(choice.key, function()
+      answer(choice.value)
+    end)
   end
-  for _, key in ipairs({ '<CR>', '<Esc>', 'q', '<C-c>' }) do
-    vim.keymap.set('n', key, function()
-      if vim.uv.hrtime() - opened > TYPED_AHEAD then
-        answer(nil)
-      end
-    end, { buffer = buffer, nowait = true, desc = options.no })
-  end
+  key('<LeftMouse>', function()
+    local mouse = vim.fn.getmousepos()
+    local choice = mouse.winid == outer and choices[mouse.line - height - 1]
+    if choice then
+      answer(choice.value)
+    end
+  end)
   vim.api.nvim_create_autocmd('BufWipeout', {
-    buffer = buffer,
+    buffer = text,
+    once = true,
+    callback = vim.schedule_wrap(function()
+      answer(nil)
+    end),
+  })
+  vim.api.nvim_create_autocmd('WinLeave', {
+    buffer = text,
     once = true,
     callback = vim.schedule_wrap(function()
       answer(nil)

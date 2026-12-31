@@ -48,8 +48,12 @@ vim.api.nvim_create_autocmd('ExitPre', {
     end
     asking = true
     local window, before = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+    -- With this option Neovim would ask a question of its own about the buffer, whose answer can
+    -- lose the transaction. `:confirm qall` still does that, so the name says what is right.
+    local confirms = vim.o.confirm
+    vim.o.confirm = false
     local guard = vim.api.nvim_create_buf(false, false)
-    vim.api.nvim_buf_set_name(guard, 'an open transaction')
+    vim.api.nvim_buf_set_name(guard, 'an open transaction - Cancel keeps it, No loses it')
     vim.bo[guard].buftype = 'acwrite'
     vim.bo[guard].modified = true
     vim.api.nvim_create_autocmd('BufWriteCmd', {
@@ -60,6 +64,7 @@ vim.api.nvim_create_autocmd('ExitPre', {
       end,
     })
     vim.schedule(function()
+      vim.o.confirm = confirms
       -- Neovim shows the buffer that has kept it from leaving.
       if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == guard then
         vim.api.nvim_win_set_buf(window, before)
@@ -81,6 +86,47 @@ vim.api.nvim_create_autocmd('ExitPre', {
   end,
 })
 
+--- Files with a connection look like tabs, so `:quit` closes one and shows the next. Nothing can
+--- keep Neovim from closing the window, so another one takes its place just before. Returns
+--- whether this is such a case.
+local function close_tab(window)
+  local buffers = require('querent.buffers')
+  local buffer = vim.api.nvim_win_get_buf(window)
+  if
+    not require('querent.config').options.quit_closes_tab
+    or not buffers.state[buffer]
+    or #buffers.tabs() < 2
+    or #vim.api.nvim_list_tabpages() > 1
+  then
+    return false
+  end
+  local same = vim.api.nvim_open_win(buffer, false, { split = 'above', win = window })
+  local view = vim.api.nvim_win_call(window, vim.fn.winsaveview)
+  local is_leaving = false
+  local watch = vim.api.nvim_create_autocmd('ExitPre', {
+    once = true,
+    callback = function()
+      -- It was `:quitall`.
+      is_leaving = true
+      pcall(vim.api.nvim_win_close, same, true)
+    end,
+  })
+  vim.schedule(function()
+    pcall(vim.api.nvim_del_autocmd, watch)
+    if is_leaving or not vim.api.nvim_win_is_valid(same) then
+      return
+    elseif vim.api.nvim_win_is_valid(window) then
+      -- Something else has kept the window.
+      vim.api.nvim_win_close(same, true)
+      return
+    end
+    vim.api.nvim_set_current_win(same)
+    vim.fn.winrestview(view)
+    buffers.close(buffer)
+  end)
+  return true
+end
+
 --- With only windows of Querent left, `:quit` in the last file should leave Neovim, or close the
 --- tab page. So they close first, and come back if Neovim stays.
 vim.api.nvim_create_autocmd('QuitPre', {
@@ -98,6 +144,9 @@ vim.api.nvim_create_autocmd('QuitPre', {
       elseif other ~= window and not util.is_float(other) then
         return
       end
+    end
+    if close_tab(window) then
+      return
     end
     for _, other in pairs(own) do
       vim.api.nvim_win_close(other, false)

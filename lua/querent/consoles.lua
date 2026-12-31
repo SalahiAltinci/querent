@@ -1,8 +1,12 @@
 --- A file for each connection in which to write SQL without thinking about files. It saves
 --- itself and is still there after a restart.
+local config = require('querent.config')
+local keys = require('querent.keys')
 local util = require('querent.util')
 
 local M = {}
+
+local hints = vim.api.nvim_create_namespace('querent.consoles')
 
 local function folder()
   return util.real(vim.fn.stdpath('data') .. '/querent/consoles')
@@ -93,6 +97,32 @@ function M.set_up(buffer)
     callback = function()
       seen[buffer] = time_of(vim.api.nvim_buf_get_name(buffer))
     end,
+  })
+  local hint
+  local function show_hint()
+    if hint then
+      vim.api.nvim_buf_del_extmark(buffer, hints, hint)
+      hint = nil
+    end
+    local is_empty = vim.api.nvim_buf_line_count(buffer) == 1
+      and vim.api.nvim_buf_get_lines(buffer, 0, 1, false)[1] == ''
+    local key = keys.first('sql', 'run')
+    if is_empty and key and config.options.hints and vim.api.nvim_get_mode().mode ~= 'i' then
+      hint = vim.api.nvim_buf_set_extmark(buffer, hints, 0, 0, {
+        virt_text = { { ('i to write, Esc, then %s runs it'):format(key), 'QuerentDim' } },
+        virt_text_pos = 'overlay',
+      })
+    end
+  end
+  show_hint()
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'InsertEnter', 'InsertLeave' }, {
+    group = group,
+    buffer = buffer,
+    callback = vim.schedule_wrap(function()
+      if vim.api.nvim_buf_is_valid(buffer) then
+        show_hint()
+      end
+    end),
   })
   vim.api.nvim_create_autocmd('BufEnter', {
     group = group,

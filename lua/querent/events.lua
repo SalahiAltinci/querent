@@ -14,7 +14,11 @@ end
 
 function M.emit(event, ...)
   for _, listener in ipairs(listeners[event] or {}) do
-    listener(...)
+    -- One window that can't show something must not stop what has happened for all others.
+    local ok, problem = xpcall(listener, debug.traceback, ...)
+    if not ok then
+      vim.notify('Querent: ' .. problem, vim.log.levels.ERROR)
+    end
   end
 end
 

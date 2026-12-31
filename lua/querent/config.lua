@@ -12,6 +12,11 @@ M.options = {
   hints = true,
   --- Offer completion while typing. It is off by itself next to a completion plugin.
   completion = true,
+  --- Ask before an `update` or `delete` without a `where` changes every row. On a production
+  --- database every change asks, whatever this says.
+  ask_without_where = true,
+  --- `:quit` in a file closes its tab when there are others, instead of leaving Neovim.
+  quit_closes_tab = true,
   keys = {
     --- In SQL buffers with a connection. A mapping of the user always wins there.
     sql = {
@@ -26,10 +31,11 @@ M.options = {
       help = 'g?',
     },
     results = {
-      open = '<CR>',
+      open = { '<CR>', '<2-LeftMouse>' },
       copy = 'Y',
       copy_cell = 'yc',
       copy_row = 'yy',
+      copy_selection = 'y',
       next_cell = '<Tab>',
       previous_cell = '<S-Tab>',
       next = 'L',
@@ -44,7 +50,9 @@ M.options = {
       help = 'g?',
     },
     sidebar = {
-      open = { '<CR>', '<2-LeftMouse>' },
+      open = '<CR>',
+      expand = { '<Right>', 'l' },
+      collapse = { '<Left>', 'h' },
       console = 'c',
       use = 'u',
       rows = 'r',

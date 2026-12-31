@@ -34,9 +34,10 @@ end
 --- - `title`, and `empty`: what to say when there is nothing
 --- - `items`: each has a `text` to search in and `parts` to show, pairs of a text and its
 ---   highlight group
---- - `selected`: the number of the item to begin with
+--- - `selected`: the number of the item to begin with, or its `text`
 ---
---- Calls `done` with the item, or with nothing.
+--- Calls `done` with the item, or with nothing. Returns a function that exchanges the items, for
+--- when more is known. The chosen one stays chosen.
 function M.pick(options, done)
   local items = options.items
   local width = 56
@@ -90,7 +91,35 @@ function M.pick(options, done)
     end)
   end
 
-  local shown, selected = items, options.selected or 1
+  local shown, selected = items, 1
+  --- What was typed when `shown` was last found.
+  local typed = ''
+
+  local function choose(text)
+    for index, item in ipairs(shown) do
+      if item.text == text then
+        selected = index
+        return true
+      end
+    end
+  end
+  if type(options.selected) == 'string' then
+    choose(options.selected)
+  else
+    selected = options.selected or 1
+  end
+
+  --- Neovim tells about typed text only when no more keys wait. So every key that depends on it
+  --- looks at the line first: a name and Enter can arrive together.
+  local function read()
+    local now = vim.api.nvim_buf_get_lines(input, 0, 1, false)[1] or ''
+    if now ~= typed then
+      typed = now
+      shown = matching(items, typed)
+      selected = 1
+      return true
+    end
+  end
   local function draw()
     selected = math.max(1, math.min(selected, #shown, MOST))
     local lines, highlights = {}, {}
@@ -140,6 +169,7 @@ function M.pick(options, done)
   end
   local function move(by)
     return function()
+      read()
       local count = math.min(#shown, MOST)
       if count > 0 then
         selected = (selected - 1 + by) % count + 1
@@ -150,20 +180,28 @@ function M.pick(options, done)
   map({ '<Down>', '<C-n>', '<Tab>', '<C-j>' }, move(1))
   map({ '<Up>', '<C-p>', '<S-Tab>', '<C-k>' }, move(-1))
   map({ '<PageDown>', '<C-d>' }, function()
+    read()
     selected = selected + height
     draw()
   end)
   map({ '<PageUp>', '<C-u>' }, function()
+    read()
     selected = selected - height
     draw()
   end)
   map({ '<CR>' }, function()
-    finish(shown[selected])
+    if read() then
+      draw()
+    end
+    if shown[selected] then
+      finish(shown[selected])
+    end
   end)
   map({ '<Esc>', '<C-c>' }, function()
     finish(nil)
   end)
   vim.keymap.set('i', '<LeftMouse>', function()
+    read()
     local mouse = vim.fn.getmousepos()
     if mouse.winid == windows[2] and shown[mouse.line] then
       finish(shown[mouse.line])
@@ -172,9 +210,9 @@ function M.pick(options, done)
   vim.api.nvim_create_autocmd({ 'TextChangedI', 'TextChanged' }, {
     buffer = input,
     callback = function()
-      shown = matching(items, vim.api.nvim_buf_get_lines(input, 0, 1, false)[1] or '')
-      selected = 1
-      draw()
+      if read() then
+        draw()
+      end
     end,
   })
   vim.api.nvim_create_autocmd('BufLeave', {
@@ -186,6 +224,19 @@ function M.pick(options, done)
   })
   draw()
   vim.cmd.startinsert()
+  return function(new)
+    if finished then
+      return
+    end
+    read()
+    local chosen = shown[selected] and shown[selected].text
+    items = new
+    shown = matching(items, typed)
+    if not (chosen and choose(chosen)) then
+      selected = 1
+    end
+    draw()
+  end
 end
 
 return M

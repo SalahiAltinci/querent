@@ -2,7 +2,9 @@
 local async = require('querent.async')
 local client = require('querent.client')
 local events = require('querent.events')
+local memory = require('querent.memory')
 local picker = require('querent.picker')
+local sessions = require('querent.session')
 local terminal = require('querent.terminal')
 local util = require('querent.util')
 
@@ -30,6 +32,16 @@ function M.load()
   local answer, err = client.request('querent/connections', vim.empty_dict(), { quiet = true })
   if answer then
     M.list, M.locked, M.problem = answer.connections, answer.locked, nil
+    local known = memory.rules()
+    local rules = {}
+    for _, connection in ipairs(M.list) do
+      -- While the key is locked nobody can read them, so those from the last time count.
+      connection.remembered = not connection.rules and known[connection.name] or nil
+      rules[connection.name] = connection.rules or known[connection.name]
+    end
+    if not M.locked then
+      memory.set_rules(rules)
+    end
   else
     M.problem = client.describe(err)
   end
@@ -45,18 +57,27 @@ function M.get(name)
   end
 end
 
-function M.is_production(name)
+--- What is known about a connection, maybe only from the last time that the key was open.
+function M.rules(name)
   local connection = M.get(name)
-  return connection ~= nil and connection.rules ~= nil and connection.rules.production
+  if connection then
+    return connection.rules or connection.remembered
+  end
+  return memory.rules()[name]
+end
+
+function M.is_production(name)
+  local rules = M.rules(name)
+  return rules ~= nil and rules.production == true
 end
 
 --- Pieces of text with their highlight group that say what a connection is.
 function M.marks(connection)
-  local rules = connection.rules
+  local rules = connection.rules or connection.remembered
   if connection.problem then
     return { { 'can\'t be read', 'QuerentError' } }
   elseif not rules then
-    return { { 'locked', 'QuerentDim' } }
+    return { { 'locked, maybe production', 'QuerentWarning' } }
   end
   local parts = {}
   if rules.production then
@@ -67,21 +88,31 @@ function M.marks(connection)
   if rules.access == 'read-only' then
     table.insert(parts, { ' read-only', 'QuerentDim' })
   end
+  if not connection.rules then
+    table.insert(parts, { ' locked', 'QuerentDim' })
+  end
   return parts
 end
 
 local unlocking
 
 --- Lets the user open the SSH key. Returns whether it is open. Several that need it at the same
---- time share one window.
-function M.unlock()
+--- time share one window. `name` is the connection that somebody wants to use.
+function M.unlock(name)
   if unlocking then
     return async.wait(function(done)
       table.insert(unlocking, done)
     end)
   end
   unlocking = {}
-  local worked = terminal.querent({ 'unlock' }, { title = 'Open the SSH key', close = true })
+  local key = vim.env.QUERENT_SSH_KEY or '~/.ssh/id_ed25519'
+  local worked = terminal.querent({ 'unlock' }, {
+    title = 'Open the SSH key ' .. vim.fn.fnamemodify(key, ':~'),
+    footer = (name and ('To open the connection %s. '):format(name) or '') .. 'Ctrl-C stops this',
+    width = 70,
+    height = 4,
+    close = true,
+  })
   local others = unlocking
   unlocking = nil
   if worked then
@@ -93,35 +124,42 @@ function M.unlock()
   return worked
 end
 
---- Lets the user choose a connection. Returns its name.
+--- Lets the user choose a connection. Returns its name. Opens at once with the list that is known,
+--- because whoever types on would otherwise type into their file.
 function M.pick(title, current)
-  M.load()
+  if not M.list then
+    M.load()
+  end
   if not M.list then
     util.warn(M.problem)
     return nil
   end
-  local items, selected, widest = {}, nil, 0
-  for _, connection in ipairs(M.list) do
-    widest = math.max(widest, #connection.name)
-  end
-  for _, connection in ipairs(M.list) do
-    local is_current = connection.name == current
-    if is_current then
-      selected = #items + 1
-    end
-    local parts = {
-      { is_current and '● ' or '  ', 'QuerentKey' },
-      { connection.name .. (' '):rep(widest + 2 - #connection.name) },
-    }
-    vim.list_extend(parts, M.marks(connection))
-    table.insert(items, { text = connection.name, parts = parts, connection = connection })
-  end
   local add = { text = 'add a connection', parts = { { '+ Add a connection', 'QuerentDim' } } }
-  table.insert(items, add)
+  local function items()
+    local list, widest = {}, 0
+    for _, connection in ipairs(M.list) do
+      widest = math.max(widest, #connection.name)
+    end
+    for _, connection in ipairs(M.list) do
+      local parts = {
+        { connection.name == current and '● ' or '  ', 'QuerentKey' },
+        { connection.name .. (' '):rep(widest + 2 - #connection.name) },
+      }
+      vim.list_extend(parts, M.marks(connection))
+      table.insert(list, { text = connection.name, parts = parts, connection = connection })
+    end
+    table.insert(list, add)
+    return list
+  end
   local item = async.wait(function(done)
-    picker.pick({ title = title, items = items, selected = selected }, done)
+    local update = picker.pick({ title = title, items = items(), selected = current }, done)
+    async.go(function()
+      if M.load() then
+        update(items())
+      end
+    end)
   end)
-  if item == add then
+  if item and item.text == add.text then
     return M.add()
   elseif not item then
     return nil
@@ -163,6 +201,14 @@ function M.rename(old, new)
   if not new or new == old then
     return
   end
+  -- The session of the old name ends, wherever it is.
+  for _, session in ipairs(vim.list_extend({}, sessions.all)) do
+    if session.connection == old and sessions.has_changes(session) then
+      if not require('querent.buffers').settle(session, 'Rename ' .. old) then
+        return
+      end
+    end
+  end
   if terminal.querent({ 'connection', 'rename', old, new }, { title = 'Rename ' .. old, close = true }) then
     require('querent.memory').rename(old, new)
     require('querent.consoles').rename(old, new)
@@ -178,7 +224,10 @@ function M.remove(name)
 end
 
 function M.test(name)
-  terminal.querent({ 'connection', 'test', name }, { title = 'Test ' .. name })
+  terminal.querent({ 'connection', 'test', name }, {
+    title = 'Test ' .. name,
+    footer = ('Connecting to %s ... Ctrl-C stops this'):format(name),
+  })
   M.load()
 end
 
