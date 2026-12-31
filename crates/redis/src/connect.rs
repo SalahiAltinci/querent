@@ -9,7 +9,7 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{self, pki_types::ServerName};
 
 use crate::{
     error::{lost, protocol, server},
@@ -196,11 +196,18 @@ async fn encrypted(target: &Target) -> Result<Box<dyn Stream>, Error> {
             Some(_) => unreachable(&target.endpoint, "no answer in time"),
             None => Error::new(ErrorKind::Tls, silent),
         })?
-        // A connection that ends without a word of TLS says nothing about TLS. It is what a
-        // tunnel does when nothing listens behind it.
-        .map_err(|e| match e.get_ref() {
-            Some(_) => handshake_error(&e, &target.endpoint.name),
-            None => unreachable(&target.endpoint, &e),
+        // A tunnel ends without a word of TLS when nothing listens behind it. Whether that looks
+        // like an end or like an error of the system is a matter of time.
+        .map_err(|e| {
+            let is_about_tls = match e.get_ref() {
+                Some(inner) => inner.is::<rustls::Error>() || target.endpoint.tunnel.is_none(),
+                None => false,
+            };
+            if is_about_tls {
+                handshake_error(&e, &target.endpoint.name)
+            } else {
+                unreachable(&target.endpoint, &e)
+            }
         })?;
     Ok(Box::new(stream))
 }
@@ -406,6 +413,34 @@ mod tests {
             let warning = unencrypted(&endpoint);
             assert_eq!(warning.is_some(), warned, "{host}");
             assert!(warning.is_none_or(|text| text.contains("from the SSH server")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_leads_nowhere_is_no_problem_of_tls() {
+        use tokio::{io::AsyncReadExt, net::UnixListener};
+
+        for reads_first in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let socket = folder.path().join("t");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    if reads_first {
+                        let _ = stream.read(&mut [0; 4096]).await;
+                    }
+                }
+            });
+            let mut profile = tunneled("db.example.com");
+            profile.tunnel_socket = Some(socket);
+            for mode in [TlsMode::Prefer, TlsMode::Require, TlsMode::VerifyFull] {
+                profile.tls = mode;
+                let error = connect(&target(&profile, Purpose::User).unwrap()).await;
+                let error = error.err().unwrap();
+                assert_eq!(error.kind, ErrorKind::Unreachable, "{mode:?}: {error}");
+            }
+            server.abort();
         }
     }
 }
