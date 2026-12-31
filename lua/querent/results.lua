@@ -43,7 +43,7 @@ local numbers = 0
 --- The second, small window over the top of a results window that is scrolled, by that window.
 local sticky = {}
 
-local visible, stick, fill, read_on, complete
+local visible, stick, arrange, fill, read_on, complete
 
 function M.tab_of(buffer)
   return by_buffer[buffer]
@@ -294,6 +294,7 @@ local function fit(tab, rows)
     tab.layout = tab.layout + 1
     set_lines(tab, 1, 2, { grid.header(tab.grid) })
     for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
+      arrange(window, tab)
       stick(window)
     end
   end
@@ -508,6 +509,46 @@ local function close_sticky(window)
     pcall(vim.api.nvim_win_close, over.window, true)
     pcall(vim.api.nvim_buf_delete, over.buffer, { force = true })
   end
+end
+
+--- By window: the column of the screen and that of the table where the cursor was last, and whether
+--- the user has scrolled to the side with the mouse or `zl`.
+local seen = {}
+
+--- Scrolls a window to the side only as far as the column under the cursor needs, and not at all when
+--- the whole table fits. So the key at the left stays on the screen for as long as it can.
+--- `is_moved`: the cursor has just gone somewhere.
+function arrange(window, tab, is_moved)
+  if tab.kind ~= 'rows' or tab.editing or not vim.api.nvim_win_is_valid(window) then
+    -- The window of a value lies over its place.
+    return
+  end
+  vim.api.nvim_win_call(window, function()
+    -- One column of the screen is for the marks of the rows.
+    local room = vim.api.nvim_win_get_width(window) - 1
+    local left, cursor = vim.fn.winsaveview().leftcol, vim.fn.virtcol('.')
+    local column, start = grid.column_at(tab.grid, cursor)
+    local last = #tab.grid.widths
+    local before = seen[window] or {}
+    local is_dragged = before.is_dragged
+    if is_moved and before.cursor and before.cursor ~= cursor then
+      -- Scrolling takes the cursor along at the edge of the window, which no other key does.
+      is_dragged = before.cursor <= left and cursor <= left + 2
+        or before.cursor > left + room and cursor >= left + room - 1
+    end
+    seen[window] = { cursor = cursor, column = column, is_dragged = is_dragged }
+    local wanted = left
+    if grid.start_of(tab.grid, last) + tab.grid.widths[last] - 1 <= room then
+      wanted = 0
+    elseif not is_dragged and not (is_moved and before.column == column) then
+      wanted = math.max(0, math.min(start - 2, start + tab.grid.widths[column] - 1 - room))
+    end
+    -- Where the cursor can't be seen, Neovim would scroll again.
+    wanted = math.max(cursor - room, math.min(wanted, cursor - 1))
+    if wanted ~= left then
+      vim.fn.winrestview({ leftcol = wanted })
+    end
+  end)
 end
 
 --- Shows the first two lines over a window in which they have scrolled away.
@@ -975,6 +1016,9 @@ end
 function M.set_editing(tab, editing)
   tab.editing = editing
   show_info(tab)
+  for _, window in ipairs(editing and {} or vim.fn.win_findbuf(tab.buffer)) do
+    arrange(window, tab)
+  end
 end
 
 --- Somebody has finished with a value, and its result had run again meanwhile. The new rows take the
@@ -1221,6 +1265,7 @@ function M.refill(tab, answer)
   for window, cursor in pairs(cursors) do
     local last = vim.api.nvim_buf_line_count(tab.buffer)
     vim.api.nvim_win_set_cursor(window, { math.max(TOP + 1, math.min(cursor[1], last)), cursor[2] })
+    arrange(window, tab)
     stick(window)
   end
   read_on(tab)
@@ -1575,7 +1620,9 @@ function M.cell_of(tab, row, column)
 end
 
 --- Where the cursor is, in words, for the bar.
-function M.position(window, tab)
+---
+--- With `is_short` only which row it is, if that can't be seen in the table.
+function M.position(window, tab, is_short)
   if tab.kind ~= 'rows' or height(tab) == 0 then
     return ''
   end
@@ -1597,6 +1644,9 @@ function M.position(window, tab)
       table.insert(parts, tab.grid.columns[at + 1].name .. ' ' .. text)
     end
     which = table.concat(parts, ', ')
+  end
+  if is_short then
+    return is_away and which .. ' ' or ''
   end
   return ('%s · %s %s '):format(which, column.name, column.type)
 end
@@ -1627,16 +1677,9 @@ function M.go_to_cell(tab, row, column, window)
   if column then
     local byte = vim.fn.virtcol2col(window, line, grid.start_of(tab.grid, column))
     vim.api.nvim_win_set_cursor(window, { line, math.max(0, byte - 1) })
-    vim.api.nvim_win_call(window, function()
-      -- All of the value, if it fits, and not only its first letter.
-      local start = grid.start_of(tab.grid, column)
-      -- One column is for the marks of the rows.
-      local view, width = vim.fn.winsaveview(), vim.api.nvim_win_get_width(window) - 1
-      local wanted = math.min(start - 2, start + tab.grid.widths[column] - width)
-      if view.leftcol < wanted then
-        vim.fn.winrestview({ leftcol = wanted })
-      end
-    end)
+    -- All of the value, if it fits, and not only its first letter.
+    seen[window] = nil
+    arrange(window, tab)
   else
     vim.api.nvim_win_set_cursor(window, { line, vim.api.nvim_win_get_cursor(window)[2] })
   end
@@ -2083,6 +2126,9 @@ vim.api.nvim_create_autocmd({ 'WinScrolled', 'WinResized', 'BufWinEnter' }, {
         -- Fewer hints fit, or more.
         show_info(tab)
       end
+      if tab then
+        arrange(window, tab)
+      end
       stick(window)
       if tab then
         visible(tab)
@@ -2101,6 +2147,7 @@ vim.api.nvim_create_autocmd('WinClosed', {
   group = group,
   callback = function(event)
     close_sticky(tonumber(event.match))
+    seen[tonumber(event.match)] = nil
   end,
 })
 
@@ -2121,6 +2168,7 @@ vim.api.nvim_create_autocmd('CursorMoved', {
     if cursor[1] <= TOP and height(tab) > 0 and vim.fn.mode() == 'n' then
       vim.api.nvim_win_set_cursor(0, { TOP + 1, cursor[2] })
     end
+    arrange(vim.api.nvim_get_current_win(), tab, true)
     bar.redraw()
   end,
 })

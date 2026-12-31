@@ -276,6 +276,9 @@ function M.results()
   end
   local right = results.position(window, tab)
   if util.width(right) > width - 40 then
+    right = results.position(window, tab, true)
+  end
+  if util.width(right) > width - 20 then
     right = ''
   end
   return tabs(list, current, width - util.width(right) - 1, 'click_result', 'close_result')

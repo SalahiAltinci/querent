@@ -379,7 +379,7 @@ impl Saving<'_> {
         let name = &self.order.result.columns[column].name;
         let show = |row: &Row| row.get(column).map_or_else(String::new, shown);
         format!(
-            "`{name}` is now {} in the database, and was {} here",
+            "`{name}` is {} in the database now, not {}",
             show(new),
             show(old)
         )
