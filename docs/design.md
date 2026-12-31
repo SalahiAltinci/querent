@@ -602,7 +602,7 @@ The tool `explain` and `querent explain <connection> <statement>` ask each datab
 
 The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because that is where every plugin manager looks. Installing is one line, and nothing has to be set up. It has no dependencies and supports Neovim from 0.12, but is only tested with 0.13.
 
-**The program.** The option `program`, then `querent` on the `PATH`, then the folder of the plugin: `bin/querent` from `:Querent install` or `target/release/querent` from `:Querent build`, whichever was made last. If there is none, the message says so. See "Packages".
+**The program.** The option `program`, then `bin/querent` in the folder of the plugin, which `:Querent install` and `:Querent build` write, then `querent` on the `PATH`, and last `target/release/querent`. If there is none, the message says so. See "Packages".
 
 **Windows**
 
@@ -669,13 +669,22 @@ Between a key and its effect there is always a wait: for the engine, the network
 
 **What is handed out.** One file for each of macOS on ARM and Intel, and Linux on ARM and Intel, `querent-<target>.tar.gz`: the program, `LICENSE`, and the licenses of everything inside. The Linux ones are built with musl, so that they run on every distribution. The macOS ones run from macOS 11 and are not signed by a developer of Apple's; `curl` doesn't mark a download for Gatekeeper, so they start, but somebody who downloads one with a browser is stopped by macOS. `scripts/release.sh` builds one, with the paths of the builder taken out.
 
-**A release.** A tag `v<version of Cargo.toml>` starts `.github/workflows/release.yml`, which builds the four and puts them with `SHA256SUMS` into a draft. The owner of the repository looks, publishes it, and then runs `scripts/release-sums.sh`, which writes the sums into `lua/querent/release.lua`, and commits that. So the sums are part of the version of the plugin that somebody installs, and a release that was changed afterwards, or a server in between, can't get a program started. It doesn't protect against whoever can change the repository, who can change the plugin itself.
+**A release** is described step by step in `docs/releasing.md`. The sums have to be part of the version of the plugin that somebody installs, so the version tag is made last, on the commit that holds them:
 
-**Installing.** `:Querent install` downloads into a new folder next to the place, over HTTPS only and without the user's `.curlrc`, checks the sum before anything is unpacked, unpacks only the names that it expects, asks the program for its version, and then moves the files, the program last. After any failure what was there before is still there. It refuses a release whose `REQUESTS` is lower than the plugin's, and then offers `build`. It never stops an engine by itself, because that rolls back the transactions of others; it says how to.
+1. `.github/workflows/release.yml`, started by hand on `main`, takes the version from `Cargo.toml`, stops when there is a release, a draft or a tag for it, builds the four packages, starts each program once, attests that it has built them and makes a draft. A draft makes no tag.
+2. `scripts/release-publish.py` downloads the packages of the draft, verifies the attestation, computes the sums itself and compares them with `SHA256SUMS`, writes `lua/querent/release.lua` into a commit on top of what was built, pushes it as a branch, asks, publishes the draft with that commit as its target, which creates the tag there, and moves `main` to it. It can be run again after any failure.
+
+So somebody who installs a tag with `vim.pack` gets the program of that tag, and a release that was changed afterwards, or a server in between, can't get a program started. It doesn't protect against whoever can change the repository, who can change the plugin itself.
+
+**Installing.** `:Querent install` reads `release.lua` from the disk, not what Neovim has loaded before an update. It downloads into a new folder next to the place, over HTTPS only and without the user's `.curlrc`, checks the sum before anything is unpacked, unpacks only the names that it expects, asks the program for its version, and then moves the files, the program last. After any failure what was there before is still there. It waits at most 10 seconds for the program to say its version or what its engine does. It refuses a release whose `REQUESTS` is lower than the plugin's, and then offers `build` and the releases. `:Querent build` puts what `cargo` has built into the same place in the same way, so that a link there always leads to the right program.
+
+**The engine of before** keeps running after an update. Nothing ends it by itself, because that rolls back the transactions of others. `:Querent stop` says so, says how many sessions and clients there are, and asks. The plugin also says when `QUERENT_DEMO` is set but the engine that runs has no demo.
 
 **Licenses.** `scripts/release-licenses.py` names every crate that `cargo metadata` links into the program for that target, with its license files, and stops at a license that it doesn't know to go with MIT. It adds `THIRD_PARTY.md`, musl for Linux, and the notices that the compiler brings for its standard library.
 
-**GitHub.** `check.yml` runs on each push to `main` and each pull request with a token that can only read, no secrets and no cache. Linux has all databases of `compose.yaml` but Oracle. macOS has no Docker, so only PostgreSQL from Homebrew, for the tests of the plugin. Only the last job of a release can write, and it runs no code of the repository.
+The `*.tar.gz` of the same files is the same byte for byte, so that two runs of the workflow differ only if their programs do.
+
+**GitHub.** `check.yml` runs on each push to `main` and each pull request with a token that can only read, no secrets and no cache. Linux has all databases of `compose.yaml` but Oracle. macOS has no Docker, so only PostgreSQL from Homebrew, for the tests of the plugin. In the workflow of a release, the job that makes the draft and the one that looks for one may write, and neither runs code of the repository.
 
 ## Testing
 

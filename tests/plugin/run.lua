@@ -23,6 +23,7 @@ local FILES = {
   'writing',
   'databases',
   'install',
+  'release',
 }
 
 local skipped = vim.split(vim.env.QUERENT_TEST_SKIP or '', ',', { trimempty = true })

@@ -27,9 +27,16 @@ esac
 # would name the folders of whoever has built it.
 root=$(pwd)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
-RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$root=/querent"
-CFLAGS="-ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$root=/querent"
-export RUSTFLAGS CFLAGS
+# Not RUSTFLAGS and plain CFLAGS, which are split at spaces, and a folder can have one.
+separator=$(printf '\037')
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo$separator--remap-path-prefix=$root=/querent"
+CC_SHELL_ESCAPED_FLAGS=1
+# As one word of a shell, which is how `cc` reads CFLAGS with CC_SHELL_ESCAPED_FLAGS.
+word() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+CFLAGS="$(word "-ffile-prefix-map=$cargo_home=/cargo") $(word "-ffile-prefix-map=$root=/querent")"
+export CARGO_ENCODED_RUSTFLAGS CC_SHELL_ESCAPED_FLAGS CFLAGS
 # The oldest macOS that the program runs on. Without this, the C code would ask for a newer one.
 export MACOSX_DEPLOYMENT_TARGET=11.0
 
@@ -42,24 +49,25 @@ mkdir -p "$stage" dist
 cp "target/$target/release/querent" LICENSE "$stage/"
 python3 -I scripts/release-licenses.py "$target" "$stage/THIRD-PARTY-LICENSES.txt"
 
-# With Python and not with `tar`, which would note the name of whoever has built it, and differs
-# between macOS and Linux.
+# With Python and not with `tar`, which would note the name of whoever has built it and the time,
+# and differs between macOS and Linux. So the same files give the same package.
 python3 -I - "$stage" "dist/querent-$target.tar.gz" <<'PYTHON'
-import hashlib, os, sys, tarfile
+import gzip, hashlib, os, sys, tarfile
 
 stage, package = sys.argv[1], sys.argv[2]
 
 
 def nameless(entry):
-    entry.uid = entry.gid = 0
+    entry.uid = entry.gid = entry.mtime = 0
     entry.uname = entry.gname = ""
     entry.mode = 0o755 if entry.name == "querent" else 0o644
     return entry
 
 
-with tarfile.open(package, "w:gz") as archive:
-    for name in sorted(os.listdir(stage)):
-        archive.add(os.path.join(stage, name), arcname=name, filter=nameless)
+with open(package, "wb") as file, gzip.GzipFile(filename="", mode="wb", fileobj=file, mtime=0) as packed:
+    with tarfile.open(fileobj=packed, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for name in sorted(os.listdir(stage)):
+            archive.add(os.path.join(stage, name), arcname=name, filter=nameless)
 with open(package, "rb") as file:
     digest = hashlib.sha256(file.read()).hexdigest()
 # The format of `sha256sum`, which `sha256sum -c` checks.

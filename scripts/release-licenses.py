@@ -34,6 +34,10 @@ ALLOWED = {
     "Zlib",
 }
 
+# The notice of a crate that is only under MIT and ships no license file, taken from its repository:
+# MIT asks for its copyright line. By crate, a file in release-licenses.
+NOTICES = {"cookie-factory": "cookie-factory.txt"}
+
 LICENSE_FILE = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
 
 
@@ -60,7 +64,8 @@ def allowed(expression):
 
     def one():
         if not words:
-            return False
+            # An expression that ends too early, such as `MIT OR`, allows nothing.
+            raise ValueError
         word = words.pop(0)
         if word == "(":
             result = either()
@@ -72,7 +77,10 @@ def allowed(expression):
             word += " WITH " + (words.pop(0) if words else "")
         return word in ALLOWED
 
-    return either() and not words
+    try:
+        return either() and not words
+    except ValueError:
+        return False
 
 
 def packages(target):
@@ -164,6 +172,9 @@ def main(target, output):
         if package["repository"]:
             parts.append("Source: %s\n" % package["repository"])
         files = license_files(package)
+        if not files and package["name"] in NOTICES:
+            name = NOTICES[package["name"]]
+            files = [(name, os.path.join(here, "release-licenses", name))]
         if not files:
             parts.append(
                 "\nThe crate comes without a license file. The text of its license is at\n"
