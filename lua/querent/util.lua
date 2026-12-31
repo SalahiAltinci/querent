@@ -306,10 +306,11 @@ function M.hold(is_done, milliseconds)
   return is_done() or (vim.wait(milliseconds or 2000, is_done, 5)) == true
 end
 
---- A text without the line break at its end, if it is one line. Whoever copies a line in another
---- program gets that break too and doesn't mean it.
-function M.one_pasted_line(text)
-  return text:match('^([^\r\n]+)\r?\n$') or text
+--- A text without one line break at its end. Whoever copies whole lines gets that break too and
+--- doesn't mean it. A line break alone is one.
+function M.without_last_break(text)
+  local short = text:gsub('\r?\n$', '')
+  return short ~= '' and short or text
 end
 
 --- As long as somebody types on without a break, in nanoseconds.

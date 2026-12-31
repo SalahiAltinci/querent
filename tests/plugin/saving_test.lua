@@ -112,7 +112,7 @@ return {
       people()
       local editor = open('live')
       editor:keys('<Tab>AX<CR>')
-      editor:sees(':w saves')
+      editor:sees('Ctrl-S saves')
       editor:click('saves')
       editor:sees('PRODUCTION: live')
       editor:sees('This changes the production database')

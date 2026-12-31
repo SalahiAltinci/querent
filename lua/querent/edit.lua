@@ -549,7 +549,7 @@ function M.change(options)
     return false
   end
   local row = place.row
-  if tab.id ~= place.at.id then
+  if tab.id ~= place.at.id or tab.layout ~= place.layout then
     -- The line and the width of the value can be others.
     results().go_to_cell(tab, row, column)
     local now = results().place()
@@ -779,7 +779,8 @@ local function ask_about_lines(tab, count, lines)
       lines = {
         #lines ~= count and ('What was copied has %s, and %s are selected.'):format(util.many(#lines, 'line'), util.many(count, 'row'))
           or 'What was copied has several columns, and this is one.',
-        has_columns and #lines ~= count and 'It also has several columns.' or 'Select as many rows as lines to give each row its own.',
+        has_columns and 'Copy one column at a time, and as many lines as rows, to give each row its own value.'
+          or 'Select as many rows as lines to give each row its own.',
       },
       choices = { { key = 'w', text = ('Put the whole text into each of the %s'):format(util.many(count, 'row')), value = true } },
       no = 'Put in nothing',
@@ -790,8 +791,8 @@ end
 
 --- Puts a text or null into the value under the cursor, or into the same column of all selected rows.
 --- As many lines as rows go one into each, as a column of a spreadsheet does. `place` is from
---- `place_for`.
-function M.put(value, place)
+--- `place_for`. `is_exact`: it is a value that was copied here.
+function M.put(value, place, is_exact)
   with_origin(place, check_cell, function()
     local tab, column, selected = place.tab, place.column, place.selected
     local rows = rows_for(tab, place.row, selected)
@@ -806,6 +807,9 @@ function M.put(value, place)
     local count = selected and math.min(selected[2], tab.count + M.new_rows(tab)) - first + 1 or 1
     if count == 1 or #lines == 1 then
       take(tab, rows, column, value)
+      if count == 1 and #lines > 1 and not is_exact then
+        tell(util.say, ('%d lines went into this value. Select %d rows to give each its own line'):format(#lines, #lines))
+      end
     elseif #lines == count and not value:find('\t', 1, true) then
       put_lines(tab, first, column, lines)
     else
@@ -824,13 +828,13 @@ end
 --- Puts in what was copied.
 function M.paste(selected)
   local place = M.place_for(selected)
-  local value, why = results().pasted()
+  local value, why, is_exact = results().pasted()
   if value == nil then
     util.clear_message()
     util.say(why)
     return
   end
-  M.put(value, place)
+  M.put(value, place, is_exact)
 end
 
 --- Takes back all changes of rows, whatever has changed since elsewhere.
@@ -1256,9 +1260,9 @@ local function hidden_ends(tab, row)
 end
 
 --- What the changed rows get, by column, so that one slip in many rows shows: `qty: '5' in 198 rows,
---- '55' in 1 row`.
+--- '55' in 1 row`. The second result tells whether a value comes more than once.
 local function by_column(tab, rows)
-  local texts = {}
+  local texts, repeats = {}, false
   for column, its in ipairs(tab.grid.columns) do
     local count, values, order = {}, 0, {}
     local all = 0
@@ -1276,6 +1280,7 @@ local function by_column(tab, rows)
           table.insert(order, shown)
         end
         count[shown] = count[shown] + 1
+        repeats = repeats or count[shown] > 1
       end
     end
     if all > 0 then
@@ -1304,7 +1309,7 @@ local function by_column(tab, rows)
       table.insert(texts, ('%s: %s'):format(its.name, table.concat(parts, ', ')))
     end
   end
-  return texts
+  return texts, repeats
 end
 
 --- The values of a new row, each with its name, because names and values are far apart in the SQL.
@@ -1367,8 +1372,9 @@ local function describe(order, tab, found, rows, is_whole, renewed)
     )
   end
   local changed = M.count(tab)
-  if changed > 2 then
-    for _, text in ipairs(by_column(tab, rows)) do
+  local texts, repeats = by_column(tab, rows)
+  if changed >= 10 or repeats then
+    for _, text in ipairs(texts) do
       say(text, 'QuerentInfo', '  ')
     end
   end

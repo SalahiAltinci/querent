@@ -199,7 +199,7 @@ cursor in all of them, `d` deletes the rows, and `U` takes their changes back.
 Nothing reaches the database before the yes. Until then a row with changes has
 a mark in front, also when you scroll to the side: >
 
-     shop  3 rows · 1 changed, 1 new, 1 deleted, not saved    :w saves
+     shop  3 rows · 1 changed, 1 new, 1 deleted, not saved    Ctrl-S saves
            id │ name │ email
     ~       1 │*Ida  │ ada@example.com         changed, `*` at each new value
     ×       2 │ Eva  │ <null>                  deleted

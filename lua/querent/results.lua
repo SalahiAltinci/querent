@@ -44,7 +44,11 @@ local numbers = 0
 --- The second, small window over the top of a results window that is scrolled, by that window.
 local sticky = {}
 
-local visible, stick, arrange, fill, read_on, complete
+--- By window: the column of the screen and that of the table where the cursor was last, and whether
+--- the user has scrolled to the side with the mouse or `zl`.
+local seen = {}
+
+local visible, stick, arrange, fill, read_on, complete, keep_columns, set_cursor
 
 function M.tab_of(buffer)
   return by_buffer[buffer]
@@ -205,7 +209,7 @@ local function info(tab)
       for _, hint in ipairs(
         tab.unsaved > 0
             and {
-              { ':w', 'saves' },
+              { keys.first('results', 'save') and 'save' or ':w', 'saves' },
               { 'undo', 'undoes' },
               { 'help', 'keys' },
             }
@@ -293,9 +297,10 @@ end
 local function fit(tab, rows)
   if grid.fit(tab.grid, rows) then
     tab.layout = tab.layout + 1
+    -- Lines that aren't drawn again yet still have the widths of before.
+    tab.layouts[tab.layout] = vim.deepcopy(tab.grid.widths)
     set_lines(tab, 1, 2, { grid.header(tab.grid) })
     for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
-      arrange(window, tab)
       stick(window)
     end
   end
@@ -321,8 +326,10 @@ local function draw(tab, index)
     lines[number], tab.marks[first + number] = grid.line(tab.grid, row, looks[number])
     tab.signs[first + number] = looks[number]
   end
-  set_lines(tab, TOP + first, TOP + first + #rows, lines)
-  tab.drawn[index] = tab.layout
+  keep_columns(tab, first + 1, first + #rows, function()
+    set_lines(tab, TOP + first, TOP + first + #rows, lines)
+    tab.drawn[index] = tab.layout
+  end)
 end
 
 --- Writes the rows that aren't in the database yet, behind the others.
@@ -348,7 +355,10 @@ local function draw_new(tab)
   if height(tab) == 0 then
     lines = { ' No rows.' }
   end
-  set_lines(tab, TOP + tab.count, -1, lines)
+  keep_columns(tab, tab.count + 1, math.huge, function()
+    set_lines(tab, TOP + tab.count, -1, lines)
+    tab.drawn_new = tab.layout
+  end)
 end
 
 --- Forgets the chunks that are farthest away from `index`.
@@ -414,7 +424,6 @@ function visible(tab)
     return
   end
   if tab.drawn_new ~= tab.layout and edit.new_rows(tab) > 0 then
-    tab.drawn_new = tab.layout
     draw_new(tab)
   end
   for _, window in ipairs(tab.count > 0 and vim.fn.win_findbuf(tab.buffer) or {}) do
@@ -487,7 +496,6 @@ function M.draw_changes(tab)
     draw(tab, index)
   end
   draw_new(tab)
-  tab.drawn_new = tab.layout
   show_info(tab)
   -- A value that is wider than its column moves all others.
   visible(tab)
@@ -503,17 +511,107 @@ end
 
 M.cells = row_at
 
---- What a window has under its cursor, for when its rows are replaced: the row, bound, and the column.
-local function hold_place(window, tab)
+-- Where a cursor is
+--
+-- The columns get wider with their values, and then everything behind them moves. So a cursor belongs to
+-- a row, a column by its number, and a letter of the value, and never to a place on the screen. All
+-- lines of rows are written by `draw` and `draw_new`, and both go through `keep_columns`.
+
+--- The widths with which the line of a row was drawn, or nothing if it has no text yet.
+local function widths_of(tab, row)
+  if row < 1 then
+    return tab.grid.widths
+  elseif row > tab.count then
+    return tab.layouts[tab.drawn_new or -1]
+  end
+  return tab.layouts[tab.drawn[math.floor((row - 1) / CHUNK) + 1] or -1]
+end
+
+local function line_text(tab, row)
+  return vim.api.nvim_buf_get_lines(tab.buffer, M.line_of(row) - 1, M.line_of(row), false)[1] or ''
+end
+
+--- What stands before a number, which is at the right of its cell.
+local function pad_of(tab, column, text)
+  return tab.grid.columns[column].kind == 'number' and #text:match('^ *%*?') or 0
+end
+
+--- Where the cursor of a window is: the `row` and the `column` by their numbers, how many `letters` of
+--- the value are before it, and the `start` of the column in the line, on the screen and as a `byte`.
+local function place_in(window, tab)
   local cursor = vim.api.nvim_win_get_cursor(window)
   local row = cursor[1] - TOP
-  if row < 1 or row > height(tab) then
+  local widths, line = widths_of(tab, row), line_text(tab, row)
+  if not widths or line == '' or #widths ~= #tab.grid.widths then
+    -- The text is still to come. It is the column in which the cursor was before.
+    local kept = tab.at[window] or tab.at.last or { column = 1, letters = 0 }
+    return { row = row, column = kept.column, letters = kept.letters, start = grid.start_of(tab.grid, kept.column), byte = 1 }
+  end
+  local its = { widths = widths }
+  local column, start = grid.column_at(its, vim.fn.virtcol({ cursor[1], cursor[2] + 1 }, 0, window))
+  local byte = math.max(1, vim.fn.virtcol2col(window, cursor[1], start))
+  local before = line:sub(byte, cursor[2])
+  before = before:sub(pad_of(tab, column, before) + 1)
+  return { row = row, column = column, letters = vim.fn.strchars(before), start = start, byte = byte }
+end
+
+--- Puts the cursor of a window on a letter of a value, or on the last one if there are fewer now. In a
+--- line without text it gets there once the text comes.
+function set_cursor(window, tab, row, column, letters)
+  column = math.max(1, math.min(column, #tab.grid.widths))
+  tab.at[window] = { column = column, letters = letters or 0 }
+  tab.at.last = tab.at[window]
+  local number, widths, line = M.line_of(row), widths_of(tab, row), line_text(tab, row)
+  local at = 0
+  if widths and line ~= '' then
+    local start = grid.start_of({ widths = widths }, column)
+    local byte = math.max(1, vim.fn.virtcol2col(window, number, start))
+    at = byte - 1
+    if (letters or 0) > 0 then
+      local last = vim.fn.virtcol2col(window, number, start + widths[column])
+      local text = line:sub(byte, last - 1)
+      local pad = pad_of(tab, column, text)
+      text = text:sub(pad + 1):gsub(' *$', '')
+      local most = math.max(0, vim.fn.strchars(text) - 1)
+      at = at + pad + math.max(0, vim.fn.byteidxcomp(text, math.min(letters, most)))
+    end
+  end
+  local before = vim.api.nvim_win_get_cursor(window)
+  if before[1] ~= number or before[2] ~= at then
+    vim.api.nvim_win_set_cursor(window, { number, at })
+  end
+end
+
+--- Writes lines of rows, from `first` to `last`, and keeps each cursor in there in its column.
+function keep_columns(tab, first, last, write)
+  local places = {}
+  for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
+    local row = vim.api.nvim_win_get_cursor(window)[1] - TOP
+    if row >= math.max(1, first) and row <= last then
+      places[window] = place_in(window, tab)
+    end
+  end
+  write()
+  for window, place in pairs(places) do
+    -- A new row can be gone.
+    local row = math.min(place.row, height(tab))
+    if row >= 1 then
+      set_cursor(window, tab, row, place.column, place.letters)
+      arrange(window, tab)
+    end
+  end
+end
+
+--- What a window has under its cursor, for when its rows are replaced: the row, bound, and the column.
+local function hold_place(window, tab)
+  local place = place_in(window, tab)
+  if place.row < 1 or place.row > height(tab) then
     return nil
   end
-  local screen = vim.api.nvim_win_call(window, function()
-    return vim.fn.virtcol('.')
-  end)
-  return { new = tab.edits and tab.edits.new or {}, at = bound_rows.bind(tab, row), row = row, column = (grid.column_at(tab.grid, screen)), cursor = cursor }
+  place.new = tab.edits and tab.edits.new or {}
+  place.at = bound_rows.bind(tab, place.row)
+  place.cursor = vim.api.nvim_win_get_cursor(window)
+  return place
 end
 
 --- Finds the rows under the cursors of all windows with a tab in a new result, so that each cursor
@@ -552,12 +650,9 @@ local function put_back(window, tab, place)
   end
   M.go_to_row(tab, row)
   if row <= vim.api.nvim_buf_line_count(tab.buffer) - TOP then
-    if place.cursor and place.keeps_byte then
-      vim.api.nvim_win_set_cursor(window, { M.line_of(row), place.cursor[2] })
-      arrange(window, tab)
-    else
-      M.go_to_cell(tab, row, math.min(place.column, #tab.grid.columns), window)
-    end
+    seen[window] = nil
+    set_cursor(window, tab, row, place.column, place.letters)
+    arrange(window, tab)
   end
   -- Without a key nothing can be changed there, and other keys do no harm.
   local has_key = #(place.at.positions or {}) > 0
@@ -577,10 +672,6 @@ local function close_sticky(window)
   end
 end
 
---- By window: the column of the screen and that of the table where the cursor was last, and whether
---- the user has scrolled to the side with the mouse or `zl`.
-local seen = {}
-
 --- Scrolls a window to the side only as far as the column under the cursor needs, and not at all when
 --- the whole table fits. So the key at the left stays on the screen for as long as it can.
 --- `is_moved`: the cursor has just gone somewhere.
@@ -593,7 +684,8 @@ function arrange(window, tab, is_moved)
     -- One column of the screen is for the marks of the rows.
     local room = vim.api.nvim_win_get_width(window) - 1
     local left, cursor = vim.fn.winsaveview().leftcol, vim.fn.virtcol('.')
-    local column, start = grid.column_at(tab.grid, cursor)
+    local place = place_in(window, tab)
+    local column, start = place.column, place.start
     local last = #tab.grid.widths
     local before = seen[window] or {}
     local is_dragged = before.is_dragged
@@ -814,6 +906,12 @@ local function put(window, tab)
   end
   show_info(tab)
   visible(tab)
+  local row = vim.api.nvim_win_get_cursor(window)[1] - TOP
+  if rows and tab.at.last and row >= 1 and row <= height(tab) then
+    -- The columns can have got wider while the tab wasn't on the screen.
+    set_cursor(window, tab, row, tab.at.last.column, tab.at.last.letters)
+    arrange(window, tab)
+  end
 end
 
 --- Opens the window below the one with the SQL, if it isn't there yet, and shows a tab.
@@ -1222,6 +1320,8 @@ end
 --- - `unsaved`: how many rows have changes. These are in `edits`, see `edit.lua`
 --- - `turn`: grows with each change of them
 --- - `undo`, `redo`: earlier and later states of `edits`
+--- - `at`: by window, the column and the letter where the cursor belongs, and the `last` of them
+--- - `layouts`: the widths of the columns after each change, by the number that `layout` had then
 --- - `problems`: by row, why it couldn't be saved, as `lines`
 --- - `overwrites`: by row and column, what somebody else has written there since
 --- - `vanished`: by row, whether somebody else has deleted it
@@ -1240,6 +1340,7 @@ local function new_tab(order, statement, options)
     turn = 0,
     undo = {},
     redo = {},
+    at = {},
     problems = {},
     overwrites = {},
     vanished = {},
@@ -1335,6 +1436,7 @@ function fill(tab, answer)
     tab.chunks[1] = answer.rows
     grid.fit(tab.grid, answer.rows)
   end
+  tab.layouts = { [0] = vim.deepcopy(tab.grid.widths) }
   local first = {}
   tab.lines = math.min(tab.count, LINES)
   for index = 1, tab.lines do
@@ -1364,7 +1466,11 @@ function M.draw_again(tab)
   local cursor = tab.cursor
   for _, window in ipairs(cursor and vim.fn.win_findbuf(tab.buffer) or {}) do
     local last = vim.api.nvim_buf_line_count(tab.buffer)
-    vim.api.nvim_win_set_cursor(window, { math.min(cursor[1], last), cursor[2] })
+    local row = math.min(cursor[1], last) - TOP
+    if row >= 1 and height(tab) > 0 then
+      local kept = tab.at.last or { column = 1, letters = 0 }
+      set_cursor(window, tab, row, kept.column, kept.letters)
+    end
     stick(window)
   end
   visible(tab)
@@ -1419,7 +1525,6 @@ function M.refill(tab, answer, is_saved, forget)
       elseif not place.found and place.at.is_new and not is_saved then
         place.found = tab.count + place.at.from_end
       end
-      place.keeps_byte = true
       put_back(window, tab, place)
       stick(window)
     end
@@ -1713,18 +1818,14 @@ local function cell_under_cursor()
   if not tab or tab.kind ~= 'rows' or height(tab) == 0 then
     return
   end
-  local line = vim.api.nvim_win_get_cursor(window)[1]
-  local screen = vim.api.nvim_win_call(window, function()
-    return vim.fn.virtcol('.')
-  end)
-  local column, start = grid.column_at(tab.grid, screen)
-  return tab, line - TOP, column, start, window
+  local place = place_in(window, tab)
+  return tab, place.row, place.column, place, window
 end
 
 --- Where the cursor is, for `edit.lua`: the `tab`, its `window`, the `row` and `column`, and where the
 --- value is in the line. With `anywhere` also without rows, and then without a `row`.
 function M.place(anywhere)
-  local tab, row, column, start, window = cell_under_cursor()
+  local tab, row, column, its, window = cell_under_cursor()
   if not tab or row < 1 or row > height(tab) then
     tab, window = current()
     if not tab then
@@ -1735,22 +1836,16 @@ function M.place(anywhere)
     end
     return anywhere and { tab = tab, window = window } or nil
   end
-  local byte = math.max(1, vim.fn.virtcol2col(window, M.line_of(row), start))
-  local line = vim.api.nvim_buf_get_lines(tab.buffer, M.line_of(row) - 1, M.line_of(row), false)[1] or ''
-  local before = line:sub(byte, vim.api.nvim_win_get_cursor(window)[2])
-  if tab.grid.columns[column].kind == 'number' then
-    -- Numbers stand at the right.
-    before = before:gsub('^ *%*?', '')
-  end
   return {
     tab = tab,
     window = window,
     row = row,
     column = column,
-    byte = byte,
+    byte = its.byte,
+    layout = tab.layout,
     width = tab.grid.widths[column],
     -- How many letters of the value are before the cursor.
-    letters = vim.fn.strchars(before),
+    letters = its.letters,
   }
 end
 
@@ -1782,7 +1877,7 @@ function M.position(window, tab, is_short)
     return ''
   end
   local row = math.max(1, vim.api.nvim_win_get_cursor(window)[1] - TOP)
-  local column = tab.grid.columns[grid.column_at(tab.grid, vim.fn.virtcol('.'))]
+  local column = tab.grid.columns[place_in(window, tab).column]
   local which = 'row ' .. util.count(row)
   local key = tab.origin and tab.origin.key or {}
   local left = vim.fn.winsaveview().leftcol
@@ -1828,15 +1923,14 @@ function M.go_to_cell(tab, row, column, window)
   if window == -1 or row < 1 or row > vim.api.nvim_buf_line_count(tab.buffer) - TOP then
     return
   end
-  local line = M.line_of(row)
   if column then
-    local byte = vim.fn.virtcol2col(window, line, grid.start_of(tab.grid, column))
-    vim.api.nvim_win_set_cursor(window, { line, math.max(0, byte - 1) })
+    set_cursor(window, tab, row, column, 0)
     -- All of the value, if it fits, and not only its first letter.
     seen[window] = nil
     arrange(window, tab)
   else
-    vim.api.nvim_win_set_cursor(window, { line, vim.api.nvim_win_get_cursor(window)[2] })
+    local place = place_in(window, tab)
+    set_cursor(window, tab, row, place.column, place.letters)
   end
 end
 
@@ -2013,7 +2107,8 @@ function M.pasted()
     if copied.kind == 'null' then
       return vim.NIL
     elseif copied.kind == 'value' then
-      return text
+      -- As it is in the database, with whatever it ends.
+      return text, nil, true
     elseif copied.kind == 'row' then
       local new, value = keys.first('results', 'copy_to_new'), keys.first('results', 'copy_cell')
       return nil,
@@ -2027,9 +2122,7 @@ function M.pasted()
     local value = keys.first('results', 'copy_cell')
     return nil, 'nothing was copied' .. (value and ('. %s copies a value'):format(value) or '')
   end
-  -- A line that was copied as a whole isn't meant to end the value with a line break.
-  text = util.one_pasted_line(text)
-  return kind == 'V' and (text:gsub('\n$', '')) or text
+  return util.without_last_break(text)
 end
 
 function M.copy_cell()
@@ -2155,8 +2248,10 @@ function M.go_to_row(tab, row)
   local lines = tab.lines < tab.count and tab.lines or height(tab)
   tab.wanted = row > lines and row or nil
   for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
-    local column = vim.api.nvim_win_get_cursor(window)[2]
-    vim.api.nvim_win_set_cursor(window, { TOP + math.max(1, math.min(row, lines)), column })
+    local place = place_in(window, tab)
+    if lines > 0 then
+      set_cursor(window, tab, math.max(1, math.min(row, lines)), place.column, place.letters)
+    end
   end
   visible(tab)
 end
@@ -2351,7 +2446,13 @@ vim.api.nvim_create_autocmd('CursorMoved', {
     if cursor[1] <= TOP and height(tab) > 0 and vim.fn.mode() == 'n' then
       vim.api.nvim_win_set_cursor(0, { TOP + 1, cursor[2] })
     end
-    arrange(vim.api.nvim_get_current_win(), tab, true)
+    local here = vim.api.nvim_get_current_win()
+    local place = place_in(here, tab)
+    if place.row >= 1 and line_text(tab, place.row) ~= '' then
+      tab.at[here] = { column = place.column, letters = place.letters }
+      tab.at.last = tab.at[here]
+    end
+    arrange(here, tab, true)
     bar.redraw()
   end,
 })
@@ -2499,7 +2600,7 @@ vim.paste = function(lines, phase)
       cell.paste(vim.split(text, '\n', { plain = true }))
       return true
     end
-    text = util.one_pasted_line(text)
+    text = util.without_last_break(text)
     -- The row is the one of this moment, whatever is typed before the text goes in.
     local place = edit.place_for(M.selected_rows())
     vim.schedule(function()

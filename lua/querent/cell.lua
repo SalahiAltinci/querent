@@ -545,12 +545,8 @@ function M.edit(options)
   end, 'Put in a register')
   for key, is_behind in pairs({ p = true, P = false }) do
     map('n', key, function()
-      local text_there = util.one_pasted_line(vim.fn.getreg(vim.v.register))
-      if text_there:find('\n$') then
-        vim.api.nvim_feedkeys('"' .. vim.v.register .. key, 'ni', false)
-      else
-        vim.api.nvim_put(vim.split(text_there, '\n', { plain = true }), 'c', is_behind, true)
-      end
+      local text_there = util.without_last_break(vim.fn.getreg(vim.v.register))
+      vim.api.nvim_put(vim.split(text_there, '\n', { plain = true }), 'c', is_behind, true)
     end, 'Put in what was copied')
   end
   for _, key in ipairs({ '<CR>', '<Esc>', 'q' }) do
@@ -736,13 +732,12 @@ vim.api.nvim_create_autocmd('CmdlineLeave', {
   end,
 })
 
---- Puts a text into the open value, at the cursor. A single line comes without the line break at its
---- end. Returns whether somebody is typing in one.
+--- Puts a text into the open value, at the cursor, without the line break at its end. Returns whether somebody is typing in one.
 function M.paste(lines)
   if not open or not open.is_here() then
     return false
   end
-  open.paste(vim.split(util.one_pasted_line(table.concat(lines, '\n')), '\n', { plain = true }))
+  open.paste(vim.split(util.without_last_break(table.concat(lines, '\n')), '\n', { plain = true }))
   return true
 end
 
