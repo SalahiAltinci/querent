@@ -416,12 +416,11 @@ fn a_function_cannot_write_in_an_export() {
         } else {
             format!("{name}-root")
         };
-        let made = home.run(&["run", &creator, &create, "--yes"]);
+        sql(&home, &creator, &create);
         let output = home.run(&["export", name, &filled(call)]);
         let count = sql(&home, name, &format!("select count(*) from {table}"));
-        home.run(&["run", name, &filled("drop function {f}"), "--yes"]);
+        sql(&home, &creator, &filled("drop function {f}"));
         sql(&home, name, &format!("drop table {table}"));
-        good(&made);
         let said = bad(&output);
         assert!(said.contains(reason), "{name}: {said}");
         assert_eq!(count, "0", "{name}");
