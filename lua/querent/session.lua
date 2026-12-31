@@ -210,8 +210,7 @@ local function execute(order, statement, options)
       if before == 'open' then
         session.lost, session.ended = true, 'lost'
       end
-      err.message = err.message
-        .. '\nThe open transaction is lost with it: the database undoes its changes.'
+      err.advice = 'The open transaction is lost with it: the database undoes its changes.'
     end
   end
   order.running, order.request = nil, nil

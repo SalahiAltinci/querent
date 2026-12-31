@@ -153,7 +153,6 @@ return {
       local editor = world.editor({
         file = world.file('bars.sql', 'select 1;\n'),
         before = 'vim.o.winbar = "GLOBAL" vim.o.laststatus = 3 vim.o.statusline = "MY STATUS"',
-        setup = { hints = false },
       })
       editor:sees('GLOBAL')
       editor:command('setlocal winbar=LOCAL')

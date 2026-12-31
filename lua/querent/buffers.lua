@@ -70,7 +70,8 @@ local function show_bar(buffer)
   for _, window in ipairs(vim.fn.win_findbuf(buffer)) do
     if not util.is_float(window) and not util.role(window) then
       local before = vim.wo[window].winbar
-      if before ~= BAR then
+      -- Without a connection there is nothing that has to be there, so a bar of the user stays.
+      if before ~= BAR and (before == '' or not bare[buffer]) then
         -- Neovim gives the global one back by itself, but not one of this window.
         vim.w[window].querent_winbar = before ~= vim.go.winbar and { buffer, before } or nil
         vim.api.nvim_set_option_value('winbar', BAR, { win = window, scope = 'local' })

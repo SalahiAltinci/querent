@@ -16,6 +16,22 @@ local function stop_recording(register)
   vim.fn.setreg(register:lower(), '')
 end
 
+--- The user doesn't expect that their recording is over. The `q` with which they want to end it
+--- would begin another one.
+local function swallow_last_q()
+  if vim.fn.maparg('q', 'n') ~= '' then
+    return
+  end
+  local function restore()
+    pcall(vim.keymap.del, 'n', 'q')
+  end
+  vim.keymap.set('n', 'q', function()
+    restore()
+    util.say('the recording has ended already')
+  end, { desc = 'Querent: Nothing' })
+  vim.defer_fn(restore, 60000)
+end
+
 --- Runs a command and waits until the user has closed the window. Returns whether it worked. Has
 --- to be called with `async.go`.
 ---
@@ -33,6 +49,7 @@ function M.run(command, options)
   if recorded ~= '' then
     -- Whatever is typed below would end up in this register, and from there in the shada file.
     stop_recording(recorded)
+    swallow_last_q()
     util.warn(('the recording into register %s has ended, because this may ask for a password'):format(recorded))
   end
   return async.wait(function(done)

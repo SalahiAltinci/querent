@@ -164,6 +164,7 @@ end
 local function show_error(order, statement, err, options)
   local buffer = options.buffer
   local data = type(err.data) == 'table' and err.data or {}
+  options.advice = err.advice
   if may_write(statement) and order.rules.access == 'read-only' and err.code == client.DATABASE then
     options.advice = ('`%s` is set to read-only. `:Querent edit %s` changes that.'):format(
       order.connection,

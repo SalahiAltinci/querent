@@ -364,7 +364,7 @@ local function add_hints()
       table.insert(hints, { key, hint[2], hint[1] })
     end
   end
-  table.insert(hints, { 'Ctrl-W l', 'to the right' })
+  table.insert(hints, { 'Ctrl-W l', 'right' })
   local width = M.window() and vim.api.nvim_win_get_width(M.window()) or 34
   local text, list, places = ' ', {}, {}
   local function flush()

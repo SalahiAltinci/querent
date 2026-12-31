@@ -155,6 +155,9 @@ return {
       editor:keys('secret42<CR>')
       editor:sees_no('Passphrase')
       equal(editor:lua([[return { vim.fn.reg_recording(), vim.fn.getreg('q'), vim.fn.getreg('w') }]]), { '', '', '' })
+      -- The one that the user believes to need for the end of theirs.
+      editor:keys('q')
+      editor:sees('the recording has ended already')
       editor:keys('qa')
       editor:sees('recording @a')
       editor:command('Querent add hidden')
