@@ -47,10 +47,11 @@ fn shown(seen: &str, columns: u16) -> String {
 }
 
 /// Questions whose words don't depend on the width: the start of each is enough.
-const REST: [(&str, &str); 4] = [
+const REST: [(&str, &str); 5] = [
     ("Your own", ""),
     ("AI agents see", ""),
     ("Another user", ""),
+    ("Agents may ask", ""),
     ("Production", ""),
 ];
 
@@ -394,7 +395,7 @@ fn a_new_connection_is_tested_when_the_person_wants() {
             &mut terminal,
             &[("Database (", "sqlite"), ("File", file.to_str().unwrap())],
         );
-        answer(&mut terminal, &[REST[0], REST[1], REST[3]]);
+        answer(&mut terminal, &[REST[0], REST[1], REST[3], REST[4]]);
         answer(&mut terminal, &[("Test it now?", "")]);
         let text = finish(terminal, columns);
         assert!(text.contains("Connected to `shop`"), "{text}");
@@ -921,6 +922,7 @@ fn a_failed_test_of_a_change_offers_to_put_the_old_values_back() {
                 ("File", &missing),
                 ("Your own", ""),
                 ("AI agents", ""),
+                ("Agents may ask", ""),
                 ("Production", ""),
                 ("Test it now?", ""),
             ],
@@ -943,6 +945,7 @@ fn a_failed_test_of_a_change_offers_to_put_the_old_values_back() {
             ("File", &missing),
             ("Your own", ""),
             ("AI agents", ""),
+            ("Agents may ask", ""),
             ("Production", ""),
             ("Test it now?", ""),
         ],
@@ -962,6 +965,7 @@ fn a_failed_test_of_a_change_offers_to_put_the_old_values_back() {
             ("File", &missing),
             ("Your own", ""),
             ("AI agents", ""),
+            ("Agents may ask", ""),
             ("Production", ""),
             ("Test it now?", ""),
             ("[back]", "change"),
@@ -987,6 +991,7 @@ fn a_failed_test_of_a_change_offers_to_put_the_old_values_back() {
             ("File", &gone),
             ("Your own", ""),
             ("AI agents", ""),
+            ("Agents may ask", ""),
             ("Production", ""),
             ("Test it now?", ""),
             ("[back]", "change"),
@@ -994,6 +999,7 @@ fn a_failed_test_of_a_change_offers_to_put_the_old_values_back() {
             ("File", &other),
             ("Your own", ""),
             ("AI agents", ""),
+            ("Agents may ask", ""),
             ("Production", ""),
             ("Test it now?", ""),
         ],
@@ -1049,6 +1055,7 @@ fn a_refused_line_is_blanked_before_anything_is_said_about_it() {
                 ("File", &file),
                 ("Your own", ""),
                 ("AI agents see", ""),
+                ("Agents may ask", ""),
                 ("Production", ""),
             ],
             "Test it now?",
@@ -1169,6 +1176,7 @@ fn a_test_that_never_reached_the_database_offers_to_keep_the_new_values() {
             ("File", &new),
             ("Your own", ""),
             ("AI agents", ""),
+            ("Agents may ask", ""),
             ("Production", ""),
             ("Test it now?", ""),
             ("Passphrase", "wrong"),
@@ -1180,4 +1188,43 @@ fn a_test_that_never_reached_the_database_offers_to_keep_the_new_values() {
     answer(&mut terminal, &[("[keep]", "")]);
     let text = finish(terminal, 100);
     assert!(text.contains("has the new values"), "{text}");
+}
+
+/// The permission to ask for changes goes with the question about it: whoever takes the connection
+/// away from agents, or makes it read-only, takes the permission too.
+#[test]
+fn agents_may_ask_for_changes_only_after_somebody_has_said_so() {
+    let home = Home::new("");
+    let file = home.path("x.db").display().to_string();
+    fs::write(&file, "").unwrap();
+    good(&home.add("shop", &format!("kind = \"sqlite\"\ndatabase = \"{file}\"")));
+    assert!(!home.plain("shop").contains("agent-changes"));
+    let change = |answers: &[(&str, &str)]| {
+        let mut terminal = Terminal::sized(home.command(&["connection", "edit", "shop"]), 100);
+        answer(&mut terminal, &[("Database (", ""), ("File", "")]);
+        answer(&mut terminal, answers);
+        answer(&mut terminal, &[("Production", ""), ("Test it now?", "n")]);
+        finish(terminal, 100)
+    };
+    let text = change(&[
+        ("Your own", ""),
+        ("AI agents see", ""),
+        ("Agents may ask", "ask"),
+    ]);
+    assert!(text.contains("Changed `shop`: agent-changes."), "{text}");
+    assert!(home.plain("shop").contains("agent-changes = \"ask\""));
+    let shown = good(&home.run(&["connection", "show", "shop"]));
+    assert!(shown.contains("agent-changes = \"ask\""), "{shown}");
+    for answers in [
+        [("Your own", "read-only"), ("AI agents see", "")],
+        [("Your own", "read-write"), ("AI agents see", "none")],
+    ] {
+        good(&home.run_with(
+            &["connection", "edit", "shop", "--stdin"],
+            &format!("kind = \"sqlite\"\ndatabase = \"{file}\"\nagent-changes = \"ask\""),
+        ));
+        assert!(home.plain("shop").contains("agent-changes"));
+        change(&answers);
+        assert!(!home.plain("shop").contains("agent-changes"));
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use querent_core::{DatabaseKind, Profile};
+use querent_core::{AgentChanges, DatabaseKind, Profile};
 use querent_vault::check_host;
 
 use super::questions::{self, name_of};
@@ -66,6 +66,7 @@ pub fn toml(name: &str, profile: &Profile) -> String {
         ca_file,
         access,
         agents,
+        agent_changes,
         production,
         agent_login,
         ssh,
@@ -92,6 +93,7 @@ pub fn toml(name: &str, profile: &Profile) -> String {
         line("ca-file", ca_file.as_deref()),
         line("access", Some(name_of(&questions::ACCESS, *access))),
         line("agents", Some(name_of(&questions::AGENTS, *agents))),
+        (*agent_changes == AgentChanges::Ask).then(|| "agent-changes = \"ask\"".to_owned()),
         Some(format!("production = {production}")),
         options_line(profile),
     ];

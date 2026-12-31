@@ -172,6 +172,7 @@ fn expected(key: &str) -> Option<&'static str> {
         "tls" => "\"disable\", \"prefer\", \"require\", \"verify-ca\" or \"verify-full\"",
         "access" => "\"read-write\" or \"read-only\"",
         "agents" => "\"none\", \"schema\" or \"rows\"",
+        "agent-changes" => "\"never\" or \"ask\"",
         "production" => "true or false",
         "port" | "ssh.port" => "a number from 0 to 65535, without quotes",
         "host"
