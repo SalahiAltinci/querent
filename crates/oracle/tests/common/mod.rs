@@ -80,6 +80,32 @@ pub async fn admin() -> Box<dyn Session> {
     connect(&as_user(login), Purpose::User).await
 }
 
+/// Whatever ends at once on a quiet server ends within this time on a busy one. The tests of several
+/// worktrees share one, so a limit says no more than that nobody has waited for something endless.
+pub const SOON: Duration = Duration::from_secs(60);
+
+/// What other sessions with this user are doing.
+async fn is_running(admin: &mut dyn Session, user: &str) -> bool {
+    let sql = format!(
+        "select count(*) from v$session where username = upper('{user}') and status = 'ACTIVE'"
+    );
+    value(admin, &sql).await != "0"
+}
+
+/// Waits until another session with this user runs a statement, or until none does any more.
+pub async fn until_running(admin: &mut dyn Session, user: &str, running: bool) {
+    let started = Instant::now();
+    while is_running(admin, user).await != running {
+        let what = if running {
+            "has not begun"
+        } else {
+            "still runs"
+        };
+        assert!(started.elapsed() < SOON, "the statement {what}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 pub fn as_user(login: Login) -> Profile {
     Profile {
         user: Some(login.user),
@@ -122,10 +148,10 @@ pub async fn with_user(
 }
 
 /// Sessions of the user need a moment until they are gone.
-async fn drop_user(name: &str) {
+pub async fn drop_user(name: &str) {
     let mut admin = admin().await;
     let drop = format!("drop user {name} cascade");
-    for _ in 0..100 {
+    for _ in 0..600 {
         match run_with(&mut *admin, &drop, Limits::default()).await.0 {
             Ok(_) => return admin.close().await,
             Err(error) if error.code.as_deref() == Some("ORA-01940") => {
@@ -277,6 +303,8 @@ pub struct Proxy {
     pub port: u16,
     /// From the clients to the server.
     pub bytes: Arc<AtomicUsize>,
+    /// From the server to the clients.
+    pub received: Arc<AtomicUsize>,
     task: AbortHandle,
     connections: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
 }
@@ -291,18 +319,20 @@ impl Proxy {
     pub async fn with_delay(delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let bytes = Arc::<AtomicUsize>::default();
+        let (bytes, received) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
         let connections = Arc::<std::sync::Mutex<Vec<AbortHandle>>>::default();
-        let (counter, handles) = (Arc::clone(&bytes), Arc::clone(&connections));
+        let counters = [Arc::clone(&bytes), Arc::clone(&received)];
+        let handles = Arc::clone(&connections);
         let accept = async move {
             while let Ok((client, _)) = listener.accept().await {
-                let task = tokio::spawn(serve(client, Arc::clone(&counter), delay));
+                let task = tokio::spawn(serve(client, counters.clone(), delay));
                 handles.lock().unwrap().push(task.abort_handle());
             }
         };
         Self {
             port,
             bytes,
+            received,
             task: tokio::spawn(accept).abort_handle(),
             connections,
         }
@@ -331,42 +361,43 @@ impl Drop for Proxy {
     }
 }
 
-async fn serve(client: TcpStream, bytes: Arc<AtomicUsize>, delay: Duration) {
+async fn serve(client: TcpStream, [bytes, received]: [Arc<AtomicUsize>; 2], delay: Duration) {
     let server = TcpStream::connect(("127.0.0.1", port())).await.unwrap();
     client.set_nodelay(true).unwrap();
     server.set_nodelay(true).unwrap();
     let (from_client, to_client) = client.into_split();
     let (from_server, to_server) = server.into_split();
-    let sent = async {
-        let sent = pass_on(from_client, to_server, delay).await;
-        bytes.fetch_add(sent, Ordering::SeqCst);
-    };
-    tokio::join!(sent, pass_on(from_server, to_client, delay));
+    tokio::join!(
+        pass_on(from_client, to_server, bytes, delay),
+        pass_on(from_server, to_client, received, delay)
+    );
 }
 
-/// Tells how many bytes there were.
-async fn pass_on(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, delay: Duration) -> usize {
+async fn pass_on(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    count: Arc<AtomicUsize>,
+    delay: Duration,
+) {
     let (sender, mut receiver) = mpsc::channel(1024);
     let read = async move {
         let mut buffer = vec![0; 64 * 1024];
-        while let Ok(count @ 1..) = from.read(&mut buffer).await {
-            let part = (Instant::now() + delay, buffer[..count].to_vec());
+        while let Ok(size @ 1..) = from.read(&mut buffer).await {
+            let part = (Instant::now() + delay, buffer[..size].to_vec());
             if sender.send(part).await.is_err() {
                 return;
             }
         }
     };
     let write = async move {
-        let mut count = 0;
         while let Some((due, part)) = receiver.recv().await {
             sleep_until(due).await;
             if to.write_all(&part).await.is_err() {
                 break;
             }
-            count += part.len();
+            count.fetch_add(part.len(), Ordering::SeqCst);
         }
         let _ = to.shutdown().await;
-        count
     };
-    tokio::join!(read, write).1
+    tokio::join!(read, write);
 }

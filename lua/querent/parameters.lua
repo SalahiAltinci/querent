@@ -107,6 +107,10 @@ vim.paste = function(lines, phase)
   if not open_input or vim.api.nvim_get_current_buf() ~= open_input then
     return paste(lines, phase)
   end
+  if util.swallows_paste() then
+    -- It was meant for the file, like the keys at this moment.
+    return true
+  end
   if phase < 2 then
     pasted = { '' }
   end

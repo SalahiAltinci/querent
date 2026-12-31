@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    DEVELOPER, agent_as, as_user, connect, fail, profile, run, run_with, value, with_agent,
-    with_user,
+    DEVELOPER, agent_as, as_user, connect, drop_user, fail, profile, run, run_with, value,
+    with_agent, with_user,
 };
 use querent_core::{
     Access, Error, ErrorKind, Limits, Login, Profile, Purpose, Session, TransactionState,
@@ -261,17 +261,20 @@ async fn an_agent_whose_login_may_change_something_runs_nothing() {
         let error = attempt(&login).await.unwrap_err();
         assert!(error.message.contains("isn't enabled"), "{error}");
         run(admin, &format!("drop role {role}")).await;
-        let acl = |verb: &str| {
+        // An address of its own: two rights for the same one at the same time are too much for Oracle.
+        let host = format!("{}.example.com", user.to_lowercase().replace('_', "-"));
+        let acl = |verb: &str, rest: &str| {
             format!(
-                "begin dbms_network_acl_admin.{verb}_host_ace(host => 'example.com', ace => \
+                "begin dbms_network_acl_admin.{verb}_host_ace(host => '{host}', ace => \
                  xs$ace_type(privilege_list => xs$name_list('connect'), principal_name => \
-                 upper('{user}'), principal_type => xs_acl.ptype_db)); end;"
+                 upper('{user}'), principal_type => xs_acl.ptype_db){rest}); end;"
             )
         };
-        run(admin, &acl("append")).await;
+        run(admin, &acl("append", "")).await;
         let error = attempt(&login).await;
-        run(admin, &acl("remove")).await;
-        assert!(error.unwrap_err().message.contains("host example.com"));
+        run(admin, &acl("remove", ", remove_empty_acl => true")).await;
+        let error = error.unwrap_err().message;
+        assert!(error.contains(&format!("host {host}")), "{error}");
         // What only lets it read is fine.
         for grant in [
             "select any table",
@@ -324,8 +327,7 @@ async fn the_example_in_the_refusal_works() {
         let sql = format!("select count(*) from {schema}.t");
         let result = run_with(&mut *session, &sql, Limits::default()).await;
         session.close().await;
-        sleep(Duration::from_millis(500)).await;
-        run(admin, &format!("drop user {agent}")).await;
+        drop_user(&agent).await;
         assert_eq!(result.1.texts(), [["1"]]);
     })
     .await;

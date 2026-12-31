@@ -471,16 +471,17 @@ function M.with(connection, text, options)
   return editor, name
 end
 
-function M.close_all()
+--- Ends all Neovims, but `kept`.
+function M.close_all(kept)
   for _, editor in ipairs(open) do
-    if not editor.ended then
+    if editor ~= kept and not editor.ended then
       vim.fn.jobstop(editor.job)
       vim.wait(5000, function()
         return editor.ended == true
       end, 10)
     end
   end
-  open = {}
+  open = { kept }
 end
 
 return M

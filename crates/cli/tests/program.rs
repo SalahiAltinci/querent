@@ -240,6 +240,21 @@ fn a_signal_ends_the_engine_politely() {
 }
 
 #[test]
+fn stop_ends_an_engine_that_says_nothing() {
+    let home = Home::new();
+    home.run(&["run", "demo", "select 1"]);
+    let engine = home.engine();
+    // Paused, it neither answers nor acts on a polite signal.
+    send_signal(engine, libc::SIGSTOP);
+    let output = home.run(&["stop"]);
+    assert_eq!(
+        text(&output.stdout),
+        "The engine did not answer for 10 seconds and was ended by a signal.\nStopped.\n"
+    );
+    wait_until("the end", || !is_alive(engine));
+}
+
+#[test]
 fn a_million_rows_need_no_more_memory_than_the_limit() {
     let home = Home::new();
     home.run(&["run", "demo", "select 1"]);

@@ -153,16 +153,37 @@ end
 --- What is mapped in a buffer as a part of a sequence, by the buffer and the keys.
 local sequences = {}
 
+--- Whether the next key of a sequence is awaited at this moment.
+local is_reading = false
+
+--- Ends the wait for the rest of a sequence, because the selection that it was for has ended. Otherwise
+--- it would take the next key, however late that comes and whatever it is for.
+function M.stop_reading()
+  if is_reading then
+    vim.api.nvim_feedkeys(require('querent.util').WAKE, 'ni', false)
+  end
+end
+
 --- Reads the rest of keys such as `yc` after their first letter. Neovim's own way waits for a second,
 --- then takes the first letter alone, and gives a letter that doesn't belong to it to the table. Here
 --- nothing depends on the time, and what doesn't belong together does nothing and says what does.
 local function read_sequence(first, list, explain)
   local util = require('querent.util')
   local typed = first
+  local mode = vim.fn.mode()
   util.clear_message()
   while true do
+    is_reading = true
     local ok, key = pcall(vim.fn.getcharstr, -1, { cursor = 'keep' })
-    if not ok or key == vim.keycode('<Esc>') or key == vim.keycode('<C-c>') then
+    is_reading = false
+    if key == util.WAKE then
+      -- What is typed right behind the end of the selection is ignored already.
+      return
+    elseif vim.fn.mode() ~= mode then
+      -- The rows have changed, and the selection that this was for has ended.
+      util.swallow()
+      return
+    elseif not ok or key == vim.keycode('<Esc>') or key == vim.keycode('<C-c>') then
       return
     elseif key:byte() == 0x80 then
       -- The mouse, or an arrow. In front of what was typed behind it.

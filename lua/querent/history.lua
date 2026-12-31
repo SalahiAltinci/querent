@@ -283,7 +283,7 @@ local function put(entry, window, buffer, row)
     local found = not has_lines
       and client.request('querent/statements', { connection = entry.connection, text = text }, { quiet = true })
     statements = found and found.statements
-    if not vim.api.nvim_buf_is_valid(buffer) or not vim.api.nvim_win_is_valid(window) then
+    if not vim.api.nvim_buf_is_loaded(buffer) or not vim.api.nvim_win_is_valid(window) then
       return
     elseif tick == vim.b[buffer].changedtick then
       break

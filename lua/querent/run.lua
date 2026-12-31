@@ -113,7 +113,7 @@ end
 
 --- Marks the lines of a statement while it runs, and says at its end what became of it.
 local function mark(buffer, statement, text, group)
-  if not (buffer and vim.api.nvim_buf_is_valid(buffer)) then
+  if not (buffer and vim.api.nvim_buf_is_loaded(buffer)) then
     return
   end
   local range = statement.range
@@ -478,7 +478,7 @@ local function carry_out(order, what, options)
   end
   local buffer = options.buffer
   if buffer then
-    if not vim.api.nvim_buf_is_valid(buffer) or vim.b[buffer].changedtick ~= options.tick then
+    if not vim.api.nvim_buf_is_loaded(buffer) or vim.b[buffer].changedtick ~= options.tick then
       -- The order stays as it was, but its places in the text are wrong now.
       options.buffer = nil
     else

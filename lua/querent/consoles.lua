@@ -260,7 +260,7 @@ function M.set_up(buffer)
     group = group,
     buffer = buffer,
     callback = vim.schedule_wrap(function()
-      if vim.api.nvim_buf_is_valid(buffer) then
+      if vim.api.nvim_buf_is_loaded(buffer) then
         show_hint()
       end
     end),
@@ -333,7 +333,7 @@ local function move(from, to)
     vim.api.nvim_buf_set_name(buffer, to)
     -- Neovim takes a new name for another file and refuses to write to it. Text that couldn't be
     -- saved, because another Neovim has changed the file, stays as it is.
-    if not vim.bo[buffer].modified then
+    if vim.api.nvim_buf_is_loaded(buffer) and not vim.bo[buffer].modified then
       vim.api.nvim_buf_call(buffer, function()
         vim.cmd('silent! edit!')
       end)

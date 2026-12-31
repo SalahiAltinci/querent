@@ -27,6 +27,21 @@ local KINDS = {
   demo = 'demo',
 }
 
+local told_about_demo = false
+
+--- Somebody who sets `QUERENT_DEMO` to look around finds an engine from before, without it.
+local function check_demo()
+  local wanted = vim.env.QUERENT_DEMO
+  if (wanted ~= '1' and wanted ~= 'test') or told_about_demo or M.get('demo') then
+    return
+  end
+  told_about_demo = true
+  util.warn(
+    '`QUERENT_DEMO` is set, but the engine that runs was started without it, so there is no connection '
+      .. '`demo`. `:Querent stop` ends it, then `:Querent refresh` starts one with the demo.'
+  )
+end
+
 --- Asks the engine for the list. Has to be called with `async.go`, like everything here that
 --- isn't about what is known already.
 function M.load()
@@ -50,6 +65,9 @@ function M.load()
     M.problem = client.describe(err)
   end
   events.emit('connections')
+  if answer then
+    check_demo()
+  end
   return M.list, M.problem
 end
 

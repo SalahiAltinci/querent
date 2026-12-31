@@ -18,16 +18,6 @@ local function wait_for(work)
   return unpack(result or { nil, { message = 'no answer within 10 seconds' } })
 end
 
---- What this version of the plugin was made with.
-local function own_version()
-  for line in io.lines(program.root .. '/Cargo.toml') do
-    local version = line:match('^version = "(.-)"')
-    if version then
-      return version
-    end
-  end
-end
-
 local function check_program()
   vim.health.start('The program')
   local path, problem = program.find()
@@ -41,11 +31,12 @@ local function check_program()
     vim.health.error(('`%s --version` does not work: %s'):format(path, answer.stderr or ''))
     return false
   end
-  local ok, own = pcall(own_version)
-  if ok and own and own ~= version then
+  -- One that was built from a newer state of the repository is fine.
+  local release = require('querent.install').release().version
+  if release and vim.version.lt(version, release) then
     vim.health.warn(
-      ('`%s` has version %s and the plugin %s'):format(path, version, own),
-      { '`:Querent build` builds the program again', 'then run `querent stop` in a terminal' }
+      ('`%s` has version %s, and the release of the plugin is %s'):format(path, version, release),
+      { '`:Querent install` gets the new program', 'then `:Querent stop` ends the old engine' }
     )
   else
     vim.health.ok(('`%s`, version %s'):format(path, version))
@@ -67,7 +58,7 @@ local function check_engine(version)
   elseif status.version ~= version then
     vim.health.warn(
       ('the engine that runs has version %s, the program %s'):format(status.version, version),
-      'run `querent stop` in a terminal. The next command starts the new one'
+      '`:Querent stop` ends it. The next command starts the new one'
     )
   else
     vim.health.ok(

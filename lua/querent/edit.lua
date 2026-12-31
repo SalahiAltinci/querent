@@ -1608,7 +1608,7 @@ local function carry_out(order, tab)
       clear(tab)
       tab.unsure = nil
       refresh(tab)
-      util.say('the database has these values by now, so there is nothing left to save.' .. lost)
+      util.say(results().with_selection('the database has these values by now, so there is nothing left to save.' .. lost))
       return true
     end
     -- Without those of rows that need no change any more.
@@ -1619,13 +1619,18 @@ local function carry_out(order, tab)
     end, answer.problems or {})
     if #(answer.problems or {}) > 0 then
       local reason = note_problems(tab, answer.problems, rows)
-      if lost == '' then
-        warn_briefly('not saved: ' .. reason)
+      local whole = 'not saved: ' .. reason
+      local text = results().with_selection(whole)
+      if lost ~= '' then
+        util.warn((text == whole and whole .. '.' or text) .. lost)
+      elseif text ~= whole then
+        -- Both together would cover the reason, which stands at the row.
+        warn_briefly('not saved. Please select again')
       else
-        util.warn(('not saved: %s.%s'):format(reason, lost))
+        warn_briefly(whole)
       end
     elseif had_problems then
-      util.warn('not saved yet: somebody else has written some of these values meanwhile. Save once more for the others.' .. lost)
+      util.warn(results().with_selection('not saved yet: somebody else has written some of these values meanwhile. Save once more for the others.' .. lost))
     else
       local text = answer.error and client.describe({ message = answer.error.message, data = answer.error })
       util.warn(('not saved: %s. %s.%s'):format(text or 'the engine doesn\'t say why', STILL_HERE, lost))
@@ -1649,7 +1654,7 @@ local function carry_out(order, tab)
   if answer.incomplete and tab.class ~= 'read' then
     text = text .. '. Values from elsewhere are as they were: run the statement again to see them'
   end
-  util.say(text)
+  util.say(results().with_selection(text))
   return true, answer.incomplete and tab.class == 'read'
 end
 

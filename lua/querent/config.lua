@@ -3,8 +3,8 @@ local M = {}
 
 --- A key is a text, a list of texts, or false for none.
 M.options = {
-  --- The `querent` program. Without it: the one on the PATH, then the one that
-  --- `cargo build --release` has built in the plugin's own folder.
+  --- The `querent` program. Without it: `bin/querent` in the plugin's folder, the one on the
+  --- PATH, then the one that `cargo build --release` has built in the plugin's folder.
   program = nil,
   --- How many rows of a statement the engine keeps.
   max_rows = 5000,

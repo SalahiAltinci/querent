@@ -274,7 +274,7 @@ function M.pick(options, done)
     for key, command in pairs({ ['<C-f>'] = '<C-d>', ['<C-b>'] = '<C-u>' }) do
       map({ key }, function()
         vim.api.nvim_win_call(windows[4], function()
-          vim.cmd.normal({ vim.keycode(command), bang = true })
+          util.normal(command)
         end)
       end)
     end

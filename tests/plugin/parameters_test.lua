@@ -8,6 +8,32 @@ local function sql_of(editor)
   return result and result.sql
 end
 
+--- The lines of a connection to one of the servers for tests.
+local function server(kind, port)
+  return {
+    ('kind = "%s"'):format(kind),
+    'host = "127.0.0.1"',
+    'port = ' .. port,
+    'database = "querent"',
+    'user = "querent"',
+    'password = "querent"',
+  }
+end
+
+--- Runs a statement with a number and a text for its two parameters.
+local function takes_values(name, lines, statement)
+  world.add_lines(name, lines)
+  local editor = world.with(name, statement, { env = world.fresh_home() })
+  editor:type('<CR>')
+  editor:sees('Values for ' .. name)
+  vim.wait(400)
+  editor:type('41<CR>it\'s a \\<CR>')
+  editor:sees('1 row,')
+  editor:is_done()
+  equal(editor:result().row, { '42', 'it\'s a \\' }, name)
+  return editor
+end
+
 return {
   {
     'one window asks for all values and shows the statement as it will run',
@@ -89,6 +115,34 @@ return {
       editor:type('<Esc>')
       editor:sees('nothing was run')
       equal(world.count(), 9)
+    end,
+  },
+  {
+    'a file can be closed while its window of the values or the history is open',
+    function()
+      local editor, name = world.with('shop', 'select :id + 1 as n;\n', { env = world.fresh_home() })
+      local close = 'for _, b in ipairs(vim.api.nvim_list_bufs()) do'
+        .. ' if vim.b[b].querent then vim.cmd.bdelete({ b, bang = true }) end end'
+      for _, keys in ipairs({ '1<CR>', '<Esc>' }) do
+        editor:type('<CR>')
+        editor:sees('Values for shop')
+        vim.wait(400)
+        editor:lua(close)
+        editor:type(keys)
+        editor:sees_no('Values for shop')
+        vim.wait(400)
+        equal(editor:lua('return vim.api.nvim_get_mode().mode'), 'n')
+        editor:command('edit ' .. world.folder .. '/files/' .. name)
+        editor:sees('select :id')
+        editor:is_done()
+      end
+      editor:type('gh')
+      editor:sees('Type to search')
+      editor:lua(close)
+      editor:type('<Esc>')
+      editor:sees_no('Type to search')
+      local messages = editor:lua('return vim.fn.execute("messages")')
+      equal(messages:find('Invalid') or messages:find('Error'), nil, messages)
     end,
   },
   {
@@ -255,16 +309,9 @@ return {
     end,
   },
   {
-    'a backslash is refused where the server would keep two of them',
+    'a backslash is refused where a server of mysql would keep two of them',
     function()
-      world.add_lines('slash', {
-        'kind = "mysql"',
-        'host = "127.0.0.1"',
-        'port = 33069',
-        'database = "querent"',
-        'user = "querent"',
-        'password = "querent"',
-      })
+      world.add_lines('slash', server('mysql', 33069))
       local text = 'select :a as a;\nset sql_mode = \'NO_BACKSLASH_ESCAPES\';\n'
       local editor = world.with('slash', text, { env = world.fresh_home() })
       local function run(outcome)
@@ -365,43 +412,28 @@ return {
     end,
   },
   {
-    'each database has its own parameters and gets its own texts',
+    'sqlite has its own parameters and gets its own texts',
     function()
-      local function server(kind, port)
-        return {
-          ('kind = "%s"'):format(kind),
-          'host = "127.0.0.1"',
-          'port = ' .. port,
-          'database = "querent"',
-          'user = "querent"',
-          'password = "querent"',
-        }
-      end
-      world.add_lines('lite', { 'kind = "sqlite"', ('database = "%s/p.db"'):format(world.folder), '[options]', 'create = "true"' })
-      world.add_lines('my', server('mysql', 33069))
-      world.add_lines('ora', server('oracle', 15219))
-      for name, statement in pairs({
-        lite = 'select @a + 1 as n, $b as w',
-        my = 'select ? + 1 as n, :b as w',
-        ora = 'select :a + 1 as n, :B as w from dual',
-      }) do
-        local editor = world.with(name, statement .. ';\n', { env = world.fresh_home() })
-        editor:type('<CR>')
-        editor:sees('Values for ' .. name)
-        vim.wait(400)
-        editor:type('41<CR>it\'s a \\<CR>')
-        editor:sees('1 row,')
-        editor:is_done()
-        equal(editor:result().row, { '42', 'it\'s a \\' }, name)
-        if name == 'ora' then
-          editor:type('<CR>')
-          editor:sees('Values for ora')
-          vim.wait(400)
-          editor:type('2026-01-15')
-          editor:sees('=date \'2026-01-15\' is a date.')
-          editor:type('<Esc>')
-        end
-      end
+      local lines = { 'kind = "sqlite"', ('database = "%s/p.db"'):format(world.folder), '[options]', 'create = "true"' }
+      takes_values('lite', lines, 'select @a + 1 as n, $b as w;\n')
+    end,
+  },
+  {
+    'mysql has its own parameters and gets its own texts',
+    function()
+      takes_values('my', server('mysql', 33069), 'select ? + 1 as n, :b as w;\n')
+    end,
+  },
+  {
+    'oracle has its own parameters, gets its own texts and a hint for a date',
+    function()
+      local editor = takes_values('ora', server('oracle', 15219), 'select :a + 1 as n, :B as w from dual;\n')
+      editor:type('<CR>')
+      editor:sees('Values for ora')
+      vim.wait(400)
+      editor:type('2026-01-15')
+      editor:sees('=date \'2026-01-15\' is a date.')
+      editor:type('<Esc>')
     end,
   },
   {

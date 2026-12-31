@@ -663,7 +663,8 @@ async fn many_tables_need_no_more_time_for_each() {
         let started = Instant::now();
         let catalog = session.catalog().await.unwrap();
         println!("{count} tables: {:?}", started.elapsed());
-        assert!(started.elapsed() < Duration::from_secs(60));
+        // On a quiet server it is a few seconds. A query for each table takes an hour with 5,000.
+        assert!(started.elapsed() < Duration::from_secs(300));
         let schema = schema_of(&catalog, schema);
         assert_eq!(schema.relations.len(), count);
         for table in &schema.relations {
