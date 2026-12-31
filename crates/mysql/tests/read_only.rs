@@ -128,6 +128,10 @@ async fn nothing_of_a_statement_of_an_agent_stays() {
             for sql in [
                 "set session transaction read write",
                 "set @@session.transaction_read_only = 0",
+            ] {
+                assert_eq!(fail(agent, sql).await.kind, ErrorKind::ReadOnly, "{sql}");
+            }
+            for sql in [
                 "set autocommit = 0",
                 "set session sql_mode = 'ANSI'",
                 "set names latin1",
@@ -346,6 +350,50 @@ async fn a_read_only_connection_changes_nothing_also_as_root() {
         assert_eq!(value(&mut *user, "select @kept").await, "5");
         run(&mut *user, "show tables").await;
         run(&mut *user, "explain select * from t").await;
+        untouched(s, database).await;
+    })
+    .await;
+}
+
+/// The server takes these for blanks, the last two also between the words of what follows.
+const BLANKS: [&str; 6] = [" ", "\t", "\n", "\r", "\u{b}", "\u{c}"];
+
+/// MariaDB runs a whole program as one statement, which can leave the read-only transaction.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn no_kind_of_blank_or_comment_gets_a_block_through_a_read_only_connection() {
+    in_database(async |s, database| {
+        setup(s).await;
+        let mut user = connect(&read_only(database), Purpose::User).await;
+        let write = "start transaction read write; insert into t values (201); commit";
+        let comments = [
+            "/**/",
+            "/*!*/",
+            "/*!100000 */",
+            "/*M! */",
+            "#\n",
+            "-- \n",
+            "--\u{1}\n",
+        ];
+        for blank in BLANKS.into_iter().chain(comments) {
+            for sql in [
+                format!("begin{blank}not atomic {write}; end"),
+                format!(
+                    "set{blank}statement max_statement_time=0 for begin not atomic {write}; end"
+                ),
+                format!("set{blank}statement max_statement_time=0 for call escape_by_beginning()"),
+                format!("{blank}begin not atomic {write}; end"),
+                format!("start{blank}transaction read write"),
+            ] {
+                let error = fail(&mut *user, &sql).await;
+                assert!(!user.is_lost(), "{sql:?}: {error:?}");
+                assert_eq!(
+                    user.transaction(),
+                    TransactionState::Idle,
+                    "{sql:?}: {error:?}"
+                );
+            }
+        }
         untouched(s, database).await;
     })
     .await;

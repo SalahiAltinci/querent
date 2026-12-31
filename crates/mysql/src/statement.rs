@@ -8,7 +8,7 @@ use crate::{
     error::{INTERRUPTED, TOO_LONG, locate, server_error},
     value::{Field, field},
     wire::{MORE_RESULTS, QUERY, Reader, Wire},
-    words::first_words,
+    words::first_word,
 };
 
 const BATCH_ROWS: usize = 500;
@@ -81,9 +81,8 @@ pub async fn run(
 
 /// Whether the number of rows says something, also when it is zero.
 fn changes_rows(statement: &str) -> bool {
-    first_words(statement, 1)
-        .first()
-        .is_some_and(|word| matches!(&**word, "insert" | "update" | "delete" | "replace" | "load"))
+    first_word(statement)
+        .is_some_and(|word| matches!(&*word, "insert" | "update" | "delete" | "replace" | "load"))
 }
 
 async fn columns(wire: &mut Wire, first: &[u8]) -> Result<Vec<Field>, Error> {

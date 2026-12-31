@@ -238,7 +238,7 @@ create user 'querent_agent'@'%' identified by '...';
 grant select, show view on your_database.* to 'querent_agent'@'%';
 ```
 
-The rights are read before every statement, with all roles switched on. The statement runs after `set session transaction read only` and `start transaction read only`, with `max_execution_time` (MariaDB: `max_statement_time`) as a second limit, and then the connection is reset, which rolls back and releases locks, variables, temporary tables and prepared statements. As a second line, agents can only run statements that begin with a usual word, as described below for read-only connections.
+The rights are read before every statement, with all roles switched on. The statement runs after `set session transaction read only` and `start transaction read only`, with `max_execution_time` (MariaDB: `max_statement_time`) as a second limit, and then the connection is reset, which rolls back and releases locks, variables, temporary tables and prepared statements. As a second line, agents can only run what a read-only connection runs, described below.
 
 What an agent can still do:
 
@@ -248,7 +248,7 @@ What an agent can still do:
 - Whatever a loadable function does that the administrator has installed, such as one that runs programs. No right controls who may call it.
 - Read all that `select` covers, which includes what other users run if it has `select` on `performance_schema` or `*.*`, and password hashes with `select` on `mysql`.
 
-With `access = "read-only"` the user's statements also run in a read-only transaction, which is committed. Since that doesn't hold what can leave it, only statements that begin with a usual word run there (`select`, `show`, `set`, `explain` and so on, not `call`, `prepare` or MariaDB's blocks), and a read-write transaction that shows up is rolled back. It is no protection against a login with the `file` right, which can still write files of the server with `select ... into outfile`, and it doesn't stop what `kill` or `flush` do. For that, the login itself has to be limited.
+With `access = "read-only"` the user's statements also run in a read-only transaction, which is committed. Since that doesn't hold what can leave it, only statements that are known to stay in it run there: those that begin with `select`, `show`, `explain` and a few other words, and of `begin`, `start` and `set` only the forms that are known. So `call`, `prepare`, MariaDB's blocks and `set statement` don't run, and `set` changes the session alone, not `global` or `persist` settings, passwords or default roles. The driver reads these parts of a statement strictly: a comment that the server may run (`/*!`), a character that may be a blank in some character set, or a backslash in quotes refuses it. A read-write transaction that shows up all the same is rolled back. It is no protection against a login with the `file` right, which can still write files of the server with `select ... into outfile`, and it doesn't stop what `kill` or `flush` do. For that, the login itself has to be limited.
 
 ## Catalog
 

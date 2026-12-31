@@ -36,7 +36,7 @@ use crate::{
     grants,
     statement::{self, Ran},
     wire::{IN_READ_ONLY_TRANSACTION, IN_TRANSACTION, INIT_DB, PING, RESET_CONNECTION, Wire},
-    words::{RUNS_MAYBE, first_words},
+    words::{first_word, only_reads},
 };
 
 /// Time between two requests to cancel a statement that has taken too long.
@@ -104,21 +104,21 @@ impl MysqlSession {
         limits: Limits,
         output: &mpsc::Sender<Output>,
     ) -> Result<Summary, Error> {
-        let words = first_words(text, 3);
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let word = first_word(text);
+        let word = word.as_deref();
         match self.mode {
             Mode::ReadWrite => {
                 let result = self.statement(text, limits, output).await;
-                self.restore_encoding(&words).await;
+                self.restore_encoding(word).await;
                 result
             }
             Mode::Agent => {
-                refuse_for_agents(&words)?;
+                refuse_for_agents(text, word)?;
                 self.check_powers().await?;
                 self.begin_agent(limits.time).await?;
                 let result = self.statement(text, limits, output).await;
                 self.reset().await;
-                if result.is_ok() && matches!(words.first(), Some(&("set" | "use"))) {
+                if result.is_ok() && matches!(word, Some("set" | "use")) {
                     let _ = output
                         .send(Output::Notice(notice(
                             "WARNING",
@@ -128,26 +128,29 @@ impl MysqlSession {
                 }
                 result
             }
-            Mode::ReadOnly => self.read_only(text, &words, limits, output).await,
+            Mode::ReadOnly => self.read_only(text, word, limits, output).await,
         }
     }
 
     async fn read_only(
         &mut self,
         text: &str,
-        words: &[&str],
+        word: Option<&str>,
         limits: Limits,
         output: &mpsc::Sender<Output>,
     ) -> Result<Summary, Error> {
-        refuse_for_read_only(words)?;
-        // The statement before may have made the session read-write.
-        self.wire
-            .execute("set session transaction read only")
-            .await
-            .map_err(not_run)?;
+        refuse_unless_it_reads(text)?;
+        // The statement before may have made the session read-write. A function may have changed
+        // how the server reads the next one.
+        for set in [
+            "set session transaction read only",
+            "set character_set_client = utf8mb4",
+        ] {
+            self.wire.execute(set).await.map_err(not_run)?;
+        }
         // `begin` has to stay open.
-        let wrap = self.wire.status & IN_TRANSACTION == 0
-            && !matches!(words.first(), Some(&("begin" | "start")));
+        let wrap =
+            self.wire.status & IN_TRANSACTION == 0 && !matches!(word, Some("begin" | "start"));
         if wrap {
             self.wire
                 .execute("start transaction read only")
@@ -155,7 +158,7 @@ impl MysqlSession {
                 .map_err(not_run)?;
         }
         let mut result = self.statement(text, limits, output).await;
-        self.restore_encoding(words).await;
+        self.restore_encoding(word).await;
         if self.wire.status & IN_TRANSACTION == 0 {
             return result;
         }
@@ -339,8 +342,8 @@ impl MysqlSession {
 
     /// Texts are read and written as UTF-8 here. After `set names latin1` the server would take
     /// them for something else, and nobody would notice that they are wrong.
-    async fn restore_encoding(&mut self, words: &[&str]) {
-        if self.wire.lost || !matches!(words.first(), Some(&("set" | "call" | RUNS_MAYBE))) {
+    async fn restore_encoding(&mut self, word: Option<&str>) {
+        if self.wire.lost || !matches!(word, None | Some("set" | "call")) {
             return;
         }
         let ask = "select @@character_set_client, @@character_set_results";
@@ -387,72 +390,32 @@ fn notice(severity: &str, message: &str) -> Notice {
 /// The first statements would only confuse an agent, whose transactions the driver controls.
 /// `kill` needs no right for one's own user, who may be the person at the other end. To refuse it
 /// prevents accidents and is no protection.
-fn refuse_for_agents(words: &[&str]) -> Result<(), Error> {
-    let message = match words.first() {
-        Some(&("begin" | "start" | "commit" | "rollback" | "savepoint" | "release" | "xa")) => {
+fn refuse_for_agents(text: &str, word: Option<&str>) -> Result<(), Error> {
+    let message = match word {
+        Some("begin" | "start" | "commit" | "rollback" | "savepoint" | "release" | "xa") => {
             "sessions of agents have no transactions of their own: every statement runs in a \
              read-only transaction that is rolled back"
         }
-        Some(&"kill") => "agents can only read, and `kill` ends what others are doing",
+        Some("kill") => "agents can only read, and `kill` ends what others are doing",
         // The login can't write anyway. This also holds for what `show grants` doesn't list.
-        _ => return refuse_for_read_only(words),
+        _ => return refuse_unless_it_reads(text),
     };
     Err(Error::new(ErrorKind::ReadOnly, message))
 }
 
-/// What can run in a transaction of the driver without getting out of it. A list of what is
-/// allowed, because MariaDB runs whole programs as one statement, which can begin with `if`,
-/// `while` or a label.
-fn refuse_for_read_only(words: &[&str]) -> Result<(), Error> {
-    const ALLOWED: [&str; 30] = [
-        "select",
-        "with",
-        "values",
-        "table",
-        "show",
-        "describe",
-        "desc",
-        "explain",
-        "analyze",
-        "set",
-        "use",
-        "begin",
-        "start",
-        "commit",
-        "rollback",
-        "savepoint",
-        "release",
-        "insert",
-        "update",
-        "delete",
-        "replace",
-        "create",
-        "alter",
-        "drop",
-        "do",
-        "help",
-        "kill",
-        "handler",
-        "check",
-        "checksum",
-    ];
-    let first = words.first().copied().unwrap_or_default();
-    let second = words.get(1).copied();
-    let allowed = ALLOWED.contains(&first)
-        && match first {
-            "begin" => matches!(second, None | Some("work")),
-            "start" => second == Some("transaction"),
-            "set" => !matches!(second, Some("statement" | RUNS_MAYBE)),
-            _ => true,
-        };
-    if allowed {
+fn refuse_unless_it_reads(text: &str) -> Result<(), Error> {
+    if only_reads(text) {
         return Ok(());
     }
     Err(Error::new(
         ErrorKind::ReadOnly,
-        "only reading is allowed here, and a statement like this one could write all the same",
+        "only reading is allowed here, and a statement like this one could write or change the \
+         server all the same",
     )
-    .hint("Start it with the word that says what it does, such as `select` or `show`."))
+    .hint(
+        "Start it with the word that says what it does, such as `select` or `show`, without \
+         `/*! */`. `set` may only change the session.",
+    ))
 }
 
 /// Waits for the end of a statement and cancels it when the time is up. Nothing comes back when
