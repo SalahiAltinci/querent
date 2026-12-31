@@ -327,7 +327,10 @@ async fn rows_arrive_while_the_statement_still_runs() {
         };
         let (result, first) = tokio::join!(session.run(sql, Limits::default(), sender), watch);
         result.unwrap();
-        assert!(first < started.elapsed() / 2, "{first:?} of {:?}", started.elapsed());
+        // Not a part of the whole time: a busy server can take a while to begin. From the first
+        // portion of 100 rows to the end, it takes 4 seconds.
+        let total = started.elapsed();
+        assert!(total - first > Duration::from_secs(2), "{first:?} of {total:?}");
     })
     .await;
 }
