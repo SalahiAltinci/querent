@@ -53,6 +53,9 @@ const FRESH: Duration = Duration::from_secs(300);
 /// A window for more than this would fill the screen.
 const HOVER_LINES: usize = 60;
 
+/// Nobody reads more marks in one buffer.
+const MOST_MARKS: usize = 500;
+
 /// What the language servers of all clients have in common.
 #[derive(Default)]
 pub struct Shared {
@@ -918,6 +921,9 @@ impl Inner {
                     }
                     if !confirmed && mark.kind != MarkKind::Syntax {
                         held_back = true;
+                        continue;
+                    }
+                    if marks.len() == MOST_MARKS {
                         continue;
                     }
                     let start = numbered.piece.body.start;

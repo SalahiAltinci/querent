@@ -374,6 +374,15 @@ async fn a_table_that_only_one_session_can_see_is_not_missing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_buffer_gets_only_as_many_marks_as_somebody_can_read() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("demo").await;
+    editor.open(&"select * form orders;\n".repeat(600)).await;
+    assert_eq!(messages(&editor.marks().await).len(), 500);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_table_is_called_missing_only_after_another_look() {
     let engine = TestEngine::start();
     let mut editor = Editor::start(&engine).await;
