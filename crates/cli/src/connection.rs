@@ -5,6 +5,7 @@
 //! `list` and `test` ask the engine, because they are about what it can use.
 
 mod changes;
+mod login;
 mod questions;
 mod shown;
 
@@ -29,7 +30,7 @@ use crate::{
     client::{self, block_on},
     hidden::Hidden,
     memory,
-    run::{describe, set_apart},
+    run::describe,
     terminal::{self, note, out, printable, printable_lines, quoted},
 };
 
@@ -524,24 +525,25 @@ fn login(name: String) -> Result<(), Failure> {
             name.as_str() != "DISPLAY" || std::env::var_os("DISPLAY").is_none_or(|it| it.is_empty())
         });
         // It goes on in the background once it is connected.
-        let status = std::process::Command::new(&command.program)
+        let mut program = std::process::Command::new(&command.program);
+        program
             .args(&command.arguments)
             .envs(environment)
-            .current_dir(&command.folder)
-            .status()?;
-        if !status.success() {
-            let log = std::fs::read(command.folder.join("log")).unwrap_or_default();
-            let log = String::from_utf8_lossy(&log);
-            return Err(format!(
-                "there is no connection to the SSH server `{server}`. ssh says:\n{}",
-                set_apart(log.trim())
-            )
-            .into());
+            .current_dir(&command.folder);
+        if !login::run(&mut program, &command.folder.join("log"))?.success() {
+            return Err(format!("there is no connection to the SSH server `{server}`").into());
         }
         let done = SshLoginDoneParams {
             login: command.login,
         };
-        client.request::<SshLoginDone>(done)?.await?;
+        let taken = async { client.request::<SshLoginDone>(done)?.await }.await;
+        if let Err(error) = taken {
+            // Nobody else knows of this `ssh` if the engine is gone.
+            if !matches!(error, ClientError::Rpc(_)) {
+                querent_engine::end_login(&command.folder);
+            }
+            return Err(error.into());
+        }
         out!(
             "Connected to the SSH server `{server}`. The connection stays open while a database is \
              in use, and 30 minutes longer."

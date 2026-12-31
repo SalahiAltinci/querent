@@ -63,7 +63,7 @@ cargo run -- run shop "select version()"
 
 ## Reach a database through SSH
 
-For a database that only another machine can reach, answer the question of `connection add` for an SSH server. It takes what you would type after `ssh`, also a name from your `~/.ssh/config`. The host of the database is meant as that machine sees it: for a database on the SSH server itself, it is `localhost`.
+For a database that only another machine can reach, answer the question of `connection add` for an SSH server. It takes what you would type after `ssh`, such as `me@server`, `server:2222` or a name from your `~/.ssh/config`. The host of the database is meant as that machine sees it: for a database on the SSH server itself, it is `localhost`.
 
 Querent uses the `ssh` of your system, with your configuration, your keys and your ssh-agent. It never asks in the background. When the server is new to you, or wants a password, a code or the passphrase of a key that isn't in your ssh-agent, sign in at a terminal:
 
@@ -71,7 +71,7 @@ Querent uses the `ssh` of your system, with your configuration, your keys and yo
 cargo run -- connection login shop
 ```
 
-The connection to the server then stays open while you use a database behind it, and 30 minutes longer.
+The connection to the server then stays open while you use a database behind it, and 30 minutes longer. When your computer has slept, the next statement makes a new connection to the server. Only if the server wants a password or a code, you have to sign in again.
 
 The encryption of SSH ends at the SSH server. If you don't trust the way from there to the database, or that server itself, set `tls` to `verify-full`.
 

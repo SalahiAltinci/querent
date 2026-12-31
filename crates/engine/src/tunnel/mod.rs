@@ -30,7 +30,7 @@ use self::{
 };
 
 pub use session::Tunneled;
-pub use ssh::{Files, askpass};
+pub use ssh::{Files, askpass, end_login};
 
 /// In the state folder.
 const FOLDER: &str = "ssh";

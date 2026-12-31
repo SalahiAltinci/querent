@@ -180,7 +180,7 @@ fn add_details(text: &mut String, detail: &Option<String>, hint: &Option<String>
 
 /// Puts a margin in front of each line. What a database says can come from anybody, and must not
 /// look like a line of Querent's own, for example one that asks to run something with `--yes`.
-pub fn set_apart(text: &str) -> String {
+fn set_apart(text: &str) -> String {
     let lines: Vec<String> = text.split('\n').map(|line| margin("") + line).collect();
     lines.join("\n")
 }

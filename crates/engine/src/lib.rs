@@ -53,6 +53,7 @@ use self::{
 pub use origin::Origin;
 pub use startup::{StartError, is_engine_of};
 pub use temporary::is_temporary;
+pub use tunnel::end_login;
 
 pub const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
 

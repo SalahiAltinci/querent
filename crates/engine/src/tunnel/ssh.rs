@@ -677,6 +677,14 @@ fn process_behind(control: &Path) -> Option<i32> {
     rest.split(')').next()?.parse().ok()
 }
 
+/// Ends the `ssh` of a sign-in at a terminal when the engine has gone away in the meantime.
+pub fn end_login(folder: &Path) {
+    let folder = Folder(folder.to_owned());
+    if let Some(process) = process_behind(&folder.control()) {
+        end_group(process, libc::SIGTERM);
+    }
+}
+
 /// What went wrong, from what `ssh` has printed. Its words go into the details, because some of
 /// them come from the server.
 pub fn explain(ssh: &SshTunnel, printed: &str) -> Error {
@@ -774,8 +782,10 @@ fn said(printed: &str) -> String {
 pub fn refused_forwarding(printed: &str) -> Option<&str> {
     printed
         .lines()
-        .find_map(|line| line.split_once("open failed: "))
+        .filter_map(|line| line.split_once("open failed: "))
         .map(|(_, reason)| reason.trim())
+        // The answer when the engine asks whether the server is alive.
+        .find(|reason| *reason != "connect failed: open failed")
 }
 
 /// The last thing that `ssh` has said before it ended.

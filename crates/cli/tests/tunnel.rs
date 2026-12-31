@@ -107,10 +107,6 @@ impl Home {
         line.unwrap().trim().parse().unwrap()
     }
 
-    fn engine_starts(&self) {
-        good(&self.run(&["connection", "list"]));
-    }
-
     fn assert_nothing_is_left(&self, tunnels: &[i32]) {
         wait_until("ssh ends", || {
             !tunnels.iter().any(|process| is_alive(*process))
@@ -326,7 +322,7 @@ fn a_tunnel_that_died_without_a_word_is_replaced_quickly() {
     let started = Instant::now();
     assert_eq!(home.select("shop", "select 1 as one"), "one\n1\n");
     assert!(started.elapsed() < Duration::from_secs(8));
-    wait_until("the old one is gone", || !is_alive(old[0]));
+    wait_until("the old one is gone", || !home.tunnels().contains(&old[0]));
     assert_eq!(home.tunnels().len(), 1);
 }
 
@@ -343,7 +339,7 @@ fn an_ssh_that_hangs_holds_up_nobody() {
     let started = Instant::now();
     home.select("other", "select 1");
     assert!(started.elapsed() < Duration::from_secs(10));
-    wait_until("the old one is gone", || !is_alive(old[0]));
+    wait_until("the old one is gone", || !home.tunnels().contains(&old[0]));
 
     let new = home.tunnels();
     assert_eq!(new.len(), 1);
@@ -475,7 +471,10 @@ fn a_new_server_that_wants_a_password_is_reached_with_a_login_at_a_terminal() {
     home.assert_nothing_is_left(&tunnels);
 
     let mut terminal = login();
-    for _ in 0..3 {
+    terminal.answer("password: ", "wrong");
+    // Otherwise only the same question would appear again.
+    terminal.wait_for("ssh: Permission denied, please try again.");
+    for _ in 0..2 {
         terminal.answer("password: ", "wrong");
     }
     let (status, seen) = terminal.end();
@@ -488,7 +487,7 @@ fn a_new_server_that_wants_a_password_is_reached_with_a_login_at_a_terminal() {
 
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
-fn an_engine_ends_the_ssh_of_a_login_that_the_one_before_did_not_live_to_see() {
+fn a_login_that_the_engine_does_not_live_to_see_leaves_no_ssh_behind() {
     let home = Home::new();
     home.add("typed", "host = \"localhost\"", &server("typed"));
     let mut terminal = Terminal::start(home.command(&["connection", "login", "typed"]));
@@ -497,12 +496,6 @@ fn an_engine_ends_the_ssh_of_a_login_that_the_one_before_did_not_live_to_see() {
     terminal.press(b"querent\n");
     let (status, seen) = terminal.end();
     assert!(!status.success(), "{seen}");
-    let folder = fs::read_dir(home.path("state/ssh")).unwrap().next();
-    let control = folder.unwrap().unwrap().path().join("c");
-    let is_there = || std::os::unix::net::UnixStream::connect(&control).is_ok();
-    assert!(is_there(), "ssh has to be in the background by now");
-    home.engine_starts();
-    wait_until("ssh ends", || !is_there());
     home.assert_nothing_is_left(&[]);
 }
 
