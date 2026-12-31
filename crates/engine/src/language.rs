@@ -21,8 +21,9 @@ use querent_protocol::{
     },
 };
 use querent_sql::{
-    Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind,
-    changes_every_row, check, classify, complete, hover, may_commit, touched, transaction_step,
+    Completions, Dialect, Document, Edit, Encoding, Index, Item, ItemKind, KeywordCase, Mark,
+    MarkKind, Style, changes_every_row, check, classify, complete, hover, may_commit, touched,
+    transaction_step,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{
@@ -211,6 +212,8 @@ impl Language {
                 "textDocumentSync": {"openClose": true, "change": 2},
                 "completionProvider": {"triggerCharacters": ["."]},
                 "hoverProvider": true,
+                "documentFormattingProvider": true,
+                "documentRangeFormattingProvider": true,
             }),
         };
         let inner = Inner {
@@ -295,6 +298,11 @@ impl Language {
                 let snapshot = read(params).and_then(|params| inner.snapshot(&params));
                 let inner = Arc::clone(inner);
                 Box::pin(async move { inner.hover(snapshot?).await })
+            }
+            "textDocument/formatting" | "textDocument/rangeFormatting" => {
+                let request = read(params).and_then(|params| inner.to_format(params));
+                let inner = Arc::clone(inner);
+                Box::pin(async move { inner.format(request?).await })
             }
             _ => return None,
         };
@@ -1226,4 +1234,131 @@ fn shorten(text: &str) -> String {
         short.push("```");
     }
     format!("{}\n\n… {more} more lines", short.join("\n"))
+}
+
+// Formatting
+
+/// A larger document would take too much memory of the engine, which everybody shares.
+const LARGEST_FORMATTED: usize = 16 << 20;
+
+/// More single changes than this become one, which an editor applies much faster.
+const MOST_EDITS: usize = 5000;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormatParams {
+    text_document: DocumentId,
+    /// Missing for the whole document.
+    range: Option<Range>,
+    options: FormatOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormatOptions {
+    tab_size: u32,
+    insert_spaces: bool,
+    /// Querent's plugin adds these two: the protocol has no place for them.
+    text_width: Option<u32>,
+    keyword_case: Option<String>,
+}
+
+/// A document to format, as it was when the request came.
+struct ToFormat {
+    connection: Option<String>,
+    text: String,
+    range: Option<Range>,
+    style: Style,
+}
+
+impl Inner {
+    fn to_format(&self, params: FormatParams) -> Result<ToFormat, RpcError> {
+        let state = self.state();
+        let uri = &params.text_document.uri;
+        let options = params.options;
+        let keywords = match options.keyword_case.as_deref() {
+            None | Some("keep") => KeywordCase::Keep,
+            Some("upper") => KeywordCase::Upper,
+            Some("lower") => KeywordCase::Lower,
+            Some(_) => {
+                let message = "`keywordCase` is `keep`, `upper` or `lower`";
+                return Err(RpcError::new(code::INVALID_PARAMS, message));
+            }
+        };
+        let document = &state.document(uri)?.document;
+        if document.text().len() > LARGEST_FORMATTED {
+            let message = "this document is too large to format. `querent format` has no limit";
+            return Err(RpcError::new(code::INVALID_PARAMS, message));
+        }
+        let width = options.text_width.filter(|&width| width > 0);
+        let style = Style {
+            width: width.map_or(Style::default().width, |width| width as usize),
+            tab_size: options.tab_size as usize,
+            spaces: options.insert_spaces,
+            keywords,
+        };
+        Ok(ToFormat {
+            connection: state.attached.get(uri).cloned(),
+            text: document.text().to_owned(),
+            range: params.range,
+            style,
+        })
+    }
+
+    async fn format(self: Arc<Self>, request: ToFormat) -> Answer {
+        // Without the kind of the database, only what means the same to all of them changes.
+        let kind = match &request.connection {
+            Some(name) => self.learn_kind(name).await.ok(),
+            None => None,
+        };
+        let dialect = match kind {
+            Some(kind) => match Dialect::of(kind) {
+                Some(dialect) => dialect,
+                // Redis has no SQL.
+                None => return raw(&Vec::<Value>::new()),
+            },
+            None => Dialect::Postgres,
+        };
+        let encoding = self.encoding;
+        let work = move || format_edits(request, dialect, kind.is_some(), encoding);
+        let edits = tokio::task::spawn_blocking(work).await;
+        let failed = |_| RpcError::new(code::INTERNAL_ERROR, "formatting has failed");
+        raw(&edits.map_err(failed)?)
+    }
+}
+
+/// The changes that format a document, as the protocol wants them.
+fn format_edits(
+    request: ToFormat,
+    dialect: Dialect,
+    known: bool,
+    encoding: Encoding,
+) -> Vec<Value> {
+    let text = request.text;
+    // Only for the positions.
+    let document = Document::new(text.clone(), None);
+    let range = request.range.map(|range| {
+        offset(&document, range.start, encoding)..offset(&document, range.end, encoding)
+    });
+    let mut edits = querent_sql::format(&text, dialect, known, range, &request.style).edits;
+    if edits.len() > MOST_EDITS
+        && let (Some(first), Some(last)) = (edits.first(), edits.last())
+    {
+        let changed = first.range.start..last.range.end;
+        let new = querent_sql::apply(&text, &edits);
+        let end = new.len() - (text.len() - changed.end);
+        edits = vec![Edit {
+            range: changed.clone(),
+            text: new[changed.start..end].to_owned(),
+        }];
+    }
+    let place = |at| position(document.position(at, encoding));
+    let edits = edits.into_iter().map(|edit| {
+        let range = Range {
+            start: place(edit.range.start),
+            end: place(edit.range.end),
+        };
+        json!({"range": range, "newText": edit.text})
+    });
+    edits.collect()
 }

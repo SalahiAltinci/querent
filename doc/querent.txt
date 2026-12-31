@@ -19,6 +19,7 @@ CONTENTS                                                  *querent-contents*
    13. Options ............................... |querent-options|
    14. Colors ................................ |querent-colors|
    15. When something doesn't work ........... |querent-problems|
+   16. Formatting SQL ........................ |querent-format|
 
 ==============================================================================
 1. INSTALL                                                 *querent-install*
@@ -363,6 +364,8 @@ Everything works without this. To change something: >lua
       ask_without_where = true,
       -- `:quit` in a file closes its tab when there are others.
       quit_closes_tab = true,
+      -- The case of keywords after formatting: 'keep', 'upper' or 'lower'.
+      keyword_case = 'keep',
       -- Other keys. A list gives several, `false` none.
       keys = {
         sql = { run = '<leader>r', next = false },
@@ -407,5 +410,31 @@ do. Some things it can tell:
   A key does something else ~
     `g?` shows which keys Querent has in this window. Those that a mapping of
     yours has taken are missing there.
+
+==============================================================================
+16. FORMATTING SQL                                          *querent-format*
+
+In a file with a connection, `gq` formats what you name: `gqq` the statement of
+this line, `gqip` a paragraph, `gggqG` the whole file, and `gq` a selection. A
+statement that has a line in it is formatted as a whole. To format the whole
+file and keep the cursor on its word: >vim
+
+    :lua vim.lsp.buf.format()
+<
+To have a key for it, as `Cmd-Alt-L` in DataGrip: >lua
+
+    vim.keymap.set('n', '<leader>f', vim.lsp.buf.format)
+<
+Only blanks and line breaks change, and the case of keywords if you set the
+option `keyword_case`. Comments stay. A statement that Querent doesn't
+understand stays as it is: one with a mistake, a procedure or function, PL/SQL,
+commands of `psql` or SQL*Plus, and what follows `delimiter`. `u` takes it all
+back at once.
+
+The longest line is 'textwidth', or 100 when that is 0. The indentation is
+yours: 'shiftwidth' and 'expandtab'. Neovim's own `gw` doesn't ask Querent.
+
+In a shell, `querent format file.sql` prints the formatted file, `-w` writes
+it, and `--dialect mysql` says for which database it is.
 
  vim:tw=78:ts=8:noet:ft=help:norl:

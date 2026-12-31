@@ -17,6 +17,8 @@ M.options = {
   ask_without_where = true,
   --- `:quit` in a file closes its tab when there are others, instead of leaving Neovim.
   quit_closes_tab = true,
+  --- The case of keywords after formatting: `keep`, `upper` or `lower`.
+  keyword_case = 'keep',
   keys = {
     --- In SQL buffers with a connection. A mapping of the user always wins there.
     sql = {
