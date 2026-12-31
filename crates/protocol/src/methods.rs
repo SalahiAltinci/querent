@@ -531,6 +531,10 @@ pub struct StatementAtResult {
     /// It has a `truncate`, or an `update` or `delete` without a `where`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub every_row: bool,
+    /// It could commit the open transaction or a part of it. When nobody hears how it has ended,
+    /// nobody knows whether the changes before it are kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_commit: bool,
     /// What it does to the transaction as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<TransactionStep>,
@@ -566,7 +570,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (2, "c8fff3eb12daa325"),
+            (2, "92eef87dcb9c9674"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

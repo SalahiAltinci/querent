@@ -14,7 +14,7 @@ return {
       world.querent('stop')
       editor:sees('the engine has ended. The open transaction is undone')
       editor:sees('transaction lost')
-      editor:sees('The transaction was lost with its connection. The database has undone its changes.')
+      editor:sees('The transaction was lost. The database has undone its changes.')
       editor:sees('and undone again')
       -- A commit that would commit nothing must not look like one.
       editor:keys('<Esc>3G<CR>')
@@ -55,7 +55,8 @@ return {
       editor:is_done()
       world.disconnect_all()
       editor:keys('<CR>')
-      editor:sees('failed')
+      -- Here nothing has happened, but the connection doesn't tell.
+      editor:sees('nobody knows whether it worked')
       editor:is_done()
       equal(world.count(), 11)
       -- A read is, and says so.
@@ -241,22 +242,22 @@ return {
         vim.wait(300)
         if how == 'engine' then
           world.kill_engine()
-          editor:sees('Look whether the last commit has worked')
+          editor:sees('Look whether the last changes are kept')
         else
           world.disconnect_all()
           editor:sees(how == 'key' and 'Nobody knows whether the changes' or 'took effect is unknown')
         end
         if how == 'command' then
           -- Below the result of the `delete`, which stays on the screen.
-          editor:sees('The connection ended during a commit')
+          editor:sees('Nobody knows whether its changes are kept')
         end
         editor:sees('transaction lost')
         equal(editor:screen():find('undone', 1, true), nil, how)
         editor:keys('2G<CR>')
-        editor:sees('look first whether the changes are there')
+        editor:sees('Nobody knows whether its changes are kept, so look first')
         editor:answers('n')
         editor:command('Querent commit')
-        editor:sees('Look whether it has worked')
+        editor:sees('Look whether its changes are kept')
         equal(editor:screen():find('undone', 1, true), nil, how)
         world.close_all()
         world.disconnect_all()
@@ -308,6 +309,105 @@ return {
       editor:keys('<Esc>')
       editor:until_true('return _G.ended')
       equal(editor:lua('return _G.worked'), true)
+    end,
+  },
+  {
+    'stopping the engine during a write in a transaction counts as lost',
+    function()
+      -- Whether the answer or the end of the engine comes first is a matter of luck.
+      for _ = 1, 4 do
+        world.fill()
+        local editor = world.with('shop', 'begin;\ndelete from t where id = 1;\ninsert into t select 50 from pg_sleep(3);\ncommit;\n')
+        editor:keys('Vj<CR>')
+        editor:sees('1 row changed')
+        editor:is_done()
+        editor:keys('<Esc>3G<CR>')
+        editor:sees('running')
+        vim.wait(300)
+        world.querent('stop')
+        editor:is_done()
+        editor:sees('transaction lost')
+        editor:keys('2G<CR>')
+        editor:sees('The database has undone its changes')
+        editor:answers('n')
+        editor:sees('nothing was run')
+        editor:keys('4G<CR>')
+        editor:sees('the transaction was lost, its changes are undone')
+        world.close_all()
+        world.disconnect_all()
+        equal(world.count(), 10)
+      end
+    end,
+  },
+  {
+    'nobody knows whether a write has worked whose answer never came',
+    function()
+      world.fill()
+      local port, arm = world.dropping_port(54329, { answer = 'insert 0' })
+      world.add_connection('drops', 'tls = "disable"', { port = port })
+      for _, how in ipairs({ 'answer', 'engine' }) do
+        local editor = world.with(
+          how == 'answer' and 'drops' or 'shop',
+          how == 'answer' and 'insert into t values (99);\n' or 'insert into t select 98 from pg_sleep(1);\n',
+          { width = 120 }
+        )
+        arm()
+        editor:keys('<CR>')
+        if how == 'engine' then
+          editor:sees('running')
+          vim.wait(400)
+          world.kill_engine()
+        end
+        editor:sees('Nobody knows whether it took effect. Look before you run it again.')
+        editor:sees(';   nobody knows whether it worked')
+        equal(editor:screen():find('failed', 1, true), nil, how)
+        world.close_all()
+      end
+      -- Both are there.
+      vim.wait(1200)
+      equal(world.count(), 12)
+    end,
+  },
+  {
+    'the rest of a file says that it was not run after a lost transaction',
+    function()
+      world.fill()
+      local editor = world.with('shop', 'begin;\ndelete from t where id = 1;\ncommit;\ninsert into t values (77);\n')
+      editor:keys('Vj<CR>')
+      editor:sees('1 row changed')
+      editor:is_done()
+      world.kill_engine()
+      editor:sees('transaction lost')
+      editor:keys('<Esc>3GVj<CR>')
+      editor:sees('its changes are undone. Nothing was run')
+      equal(world.count(), 10)
+    end,
+  },
+  {
+    'what a savepoint has undone is not called kept',
+    function()
+      world.fill()
+      local editor = world.with(
+        'shop',
+        'begin;\nsavepoint a;\ndelete from t where id = 1;\nrollback to a;\nselect 1 / 0;\nrollback to a;\n'
+      )
+      editor:keys('V2j<CR>')
+      editor:sees('1 row changed')
+      editor:is_done()
+      editor:keys('<Esc><C-w>jp')
+      editor:sees('•')
+      editor:keys('<C-w>k4GV2j<CR>')
+      editor:sees('division by zero')
+      editor:is_done()
+      editor:keys('<Esc>6G<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      editor:command('Querent commit')
+      editor:sees('the transaction is committed')
+      editor:keys('<C-w>jH')
+      editor:sees('The transaction has been committed.')
+      equal(editor:screen():find('kept', 1, true), nil)
+      equal(world.count(), 10)
     end,
   },
 }

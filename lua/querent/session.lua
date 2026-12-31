@@ -24,9 +24,12 @@ local confirm = client.take_confirm()
 --- - `id` and `version`: of the session in the engine, once it is open, and of the connection file
 ---   that it was opened with
 --- - `transaction`: `idle`, `open` or `failed`
---- - `lost`: a transaction ended without the user, who doesn't know yet what that means
---- - `ended`: how the last transaction ended: `commit`, `rollback` or `lost`. Nothing when that
----   isn't certain: some databases end one by themselves before a `create table`
+--- - `mixed`: something ran in this transaction that could commit or undo a part of it, so an end
+---   doesn't say what became of all changes: a second `begin` in MySQL, `rollback to a`, `call p()`
+--- - `lost`: a transaction ended without the user, who doesn't know yet what that means: `undone`,
+---   or `unsure` when nobody knows
+--- - `ended`: how the last transaction ended, one of the keys of `ENDED` in `results.lua`, or
+---   nothing when only that it has ended is certain
 --- - `order`: what runs or is about to
 --- - `closed`: nothing may run here any more, and `successor` has its tabs
 --- - `tabs` and `current`: results, see `results.lua`
@@ -46,8 +49,8 @@ end
 
 local function set_transaction(session, state)
   if state and state ~= session.transaction then
-    if state == 'open' then
-      session.ended = nil
+    if session.transaction == 'idle' then
+      session.ended, session.lost, session.mixed = nil, nil, nil
     end
     session.transaction = state
     events.emit('sessions')
@@ -75,23 +78,52 @@ local function end_in_engine(id)
   end
 end
 
---- What a lost transaction means. `unsure` when the connection ended while something was on its way
---- that can commit: whoever believes that it is undone would do everything twice.
+--- What a lost transaction means. `unsure` when something could have committed it: whoever believes
+--- that it is undone would do everything twice.
 M.LOST = {
   undone = 'the transaction was lost, its changes are undone',
-  unsure = 'the connection ended during a commit. Look whether it has worked',
+  unsure = 'the transaction was lost. Look whether its changes are kept',
 }
 
+--- An open or failed transaction has ended without a `commit` or `rollback` that was answered. `may_commit`
+--- says that something was on its way that could commit.
 local function lose(session)
-  session.lost = session.may_commit and 'unsure' or 'undone'
-  session.ended = session.may_commit and 'unsure' or 'lost'
+  session.lost = (session.may_commit or session.mixed) and 'unsure' or 'undone'
+  session.ended = session.lost == 'unsure' and 'unsure' or 'lost'
   session.may_commit = nil
+end
+
+--- Whether the database has something to say that casts doubt on a success.
+function M.warns(answer)
+  return vim.iter(answer.notices or {}):any(function(notice)
+    return notice.severity == 'WARNING' or notice.severity == 'ERROR'
+  end)
+end
+
+--- Notes what became of a transaction that was `before` and isn't there any more. `answer` is
+--- nothing after an error.
+local function settle(session, statement, before, answer)
+  local how = statement.how or statement.step
+  local ends = how == 'commit' or how == 'rollback'
+  if not ends and (not answer or not statement.mayCommit) then
+    -- The database has ended it with an error, or while the statement ran.
+    lose(session)
+  elseif not ends or not answer then
+    session.ended = nil
+  elseif before == 'failed' then
+    -- Whatever was asked for, there was nothing to keep.
+    session.ended = 'rollback'
+  elseif session.mixed or M.warns(answer) then
+    session.ended = how == 'commit' and 'committed' or 'rolled_back'
+  else
+    session.ended = how
+  end
 end
 
 table.insert(client.when_gone, function()
   local lost, unsure = 0, false
   for _, session in ipairs(M.all) do
-    if session.transaction == 'open' then
+    if session.transaction ~= 'idle' then
       lose(session)
       unsure = unsure or session.lost == 'unsure'
       lost = lost + 1
@@ -101,7 +133,7 @@ table.insert(client.when_gone, function()
   if lost > 0 then
     -- Short, because Neovim waits for Enter after a longer one. The files say the rest.
     util.warn(
-      unsure and 'the engine has ended. Look whether the last commit has worked'
+      unsure and 'the engine has ended. Look whether the last changes are kept'
         or lost == 1 and 'the engine has ended. The open transaction is undone'
         or ('the engine has ended. %d open transactions are undone'):format(lost)
     )
@@ -188,7 +220,9 @@ end
 local function execute(order, statement, options)
   local session = order.session
   local before = session.transaction
+  local sent = false
   local function once()
+    order.request = nil
     local is_open, problem = open(order)
     if not is_open then
       return nil, problem
@@ -206,7 +240,7 @@ local function execute(order, statement, options)
     if options.confirmed then
       confirm(params)
     end
-    return async.wait(function(done)
+    local result, err = async.wait(function(done)
       if M.stopped(order) then
         done(nil, CANCELLED)
       elseif statement.how then
@@ -216,37 +250,39 @@ local function execute(order, statement, options)
         order.request = client.send('querent/run', params, {}, done)
       end
     end)
+    sent = order.request ~= nil
+    return result, err
   end
   order.running = { started = vim.uv.hrtime(), sql = statement.text or statement.how, class = statement.class }
-  -- Some databases commit by themselves before they create something or when another transaction
-  -- begins, and a procedure can too. Stays until the database has answered.
-  session.may_commit = before == 'open'
-    and (
-      statement.class == 'schema'
-      or statement.class == 'unknown'
-      or statement.class == 'transaction' and (statement.how or statement.step) ~= 'rollback'
-    )
+  -- Stays until the database has answered.
+  session.may_commit = before == 'open' and (statement.how == 'commit' or statement.mayCommit)
   events.emit('sessions')
   local answer, err = once()
+  local is_gone = err and err.code == client.GONE and sent
   local is_lost = err
     and (
-      err.code == client.NOT_FOUND and session.id
+      is_gone
+      or err.code == client.NOT_FOUND and session.id
       or err.code == client.DATABASE and err.data.kind == 'lost'
     )
   if is_lost and not session.closed then
-    if before == 'open' then
+    if before ~= 'idle' and not session.lost then
       -- First, because the results say what became of it as soon as it is over.
       lose(session)
     end
     forget(session)
     -- A server or a firewall closes a connection that nobody has used for a while. Whatever
     -- certainly only reads can run again, if there is nothing that the old session knew.
-    if before == 'idle' and statement.class == 'read' and not order.cancelled then
+    if before == 'idle' and statement.class == 'read' and not order.cancelled and not is_gone then
       answer, err = once()
+    elseif before == 'idle' and statement.class ~= 'read' and statement.step ~= 'begin' then
+      err.is_unknown = true
+      err.advice = 'Nobody knows whether it took effect. Look before you run it again.'
+    elseif before ~= 'idle' and session.lost == 'unsure' then
+      err.is_unknown = true
+      err.advice = 'Nobody knows whether the changes of the transaction are kept. Look before you run it again.'
     elseif before ~= 'idle' then
-      err.advice = session.lost == 'unsure'
-          and 'Nobody knows whether the changes of the transaction are kept. Look before you run it again.'
-        or 'The open transaction is lost with it: the database undoes its changes.'
+      err.advice = 'The open transaction is lost with it: the database undoes its changes.'
     end
   end
   order.running, order.request = nil, nil
@@ -254,21 +290,20 @@ local function execute(order, statement, options)
     if session.id then
       (answer or err).renewed, session.renewed = session.renewed, nil
     end
-    if answer or type(err.data) == 'table' and err.data.transaction then
-      session.may_commit = nil
-    end
-    if answer then
-      if answer.transaction == 'idle' and before ~= 'idle' then
-        local how = statement.how or statement.step
-        if before == 'failed' and how then
-          -- Whatever was asked for, there was nothing to keep.
-          how = 'rollback'
+    local state = answer and answer.transaction or type(err.data) == 'table' and err.data.transaction or nil
+    if state and not is_lost then
+      if state == 'idle' and before ~= 'idle' then
+        settle(session, statement, before, answer)
+        if err then
+          err.advice = session.lost and util.sentence(M.LOST[session.lost]) or 'The transaction has ended with this error.'
         end
-        session.ended = (how == 'commit' or how == 'rollback') and how or nil
+      elseif state ~= 'idle' and before ~= 'idle' and statement.mayCommit then
+        session.mixed = true
       end
-      set_transaction(session, answer.transaction)
-    elseif type(err.data) == 'table' then
-      set_transaction(session, err.data.transaction)
+    end
+    if state then
+      session.may_commit = nil
+      set_transaction(session, state)
     end
   end
   events.emit('sessions')

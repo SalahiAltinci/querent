@@ -97,6 +97,11 @@ function M.clear_message(number)
   end
 end
 
+--- A message as a sentence of its own.
+function M.sentence(text)
+  return text:sub(1, 1):upper() .. text:sub(2) .. '.'
+end
+
 --- `5,000`
 function M.count(number)
   local text = ('%d'):format(number):reverse():gsub('(%d%d%d)', '%1,'):reverse()

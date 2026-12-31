@@ -325,4 +325,189 @@ return vim.list_extend(tests, {
       end
     end,
   },
+  {
+    'redis says when exec has done nothing or a command in it has failed',
+    function()
+      world.add_lines('keys', REDIS)
+      local key = own('w')
+      for _, how in ipairs({ 'text', 'command', 'leaving' }) do
+        world.querent('run', 'keys', ('set %s 1'):format(key))
+        local editor = world.with('keys', ('watch %s\nmulti\nset %s 2\nexec\n'):format(key, key))
+        editor:keys('V2j<CR>')
+        editor:sees('transaction open')
+        editor:is_done()
+        world.querent('run', 'keys', ('set %s other'):format(key))
+        if how == 'text' then
+          editor:keys('<Esc>4G<CR>')
+        elseif how == 'command' then
+          editor:command('Querent commit')
+        else
+          editor:command('qa')
+          editor:sees('Leave Neovim')
+          editor:answers('c')
+        end
+        editor:sees('the transaction did nothing')
+        assert(not editor:has_ended(), 'Neovim has ended')
+        equal(editor:screen():find('are kept', 1, true), nil, how)
+        world.close_all()
+      end
+      local editor = world.with('keys', ('multi\nincr %s\nset %s_b 1\n'):format(key, key))
+      editor:keys('V2j<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      editor:command('Querent commit')
+      editor:sees('1 command of the transaction failed')
+      editor:sees('not an integer')
+      equal(editor:screen():find('are kept', 1, true), nil)
+      world.querent('run', 'keys', ('del %s %s_b'):format(key, key))
+      world.querent('connection', 'remove', 'keys', '--yes')
+    end,
+  },
+  {
+    'nobody claims to know what mysql has done before a truncate or a second begin',
+    function()
+      add(KINDS[3])
+      local t = own('u')
+      world.querent('run', 'my', ('create table %s (id int)'):format(t))
+      world.querent('run', 'my', ('create table %s_b (id int)'):format(t))
+      local ok, problem = xpcall(function()
+        for _, last in ipairs({ ('truncate %s_b'):format(t), 'begin' }) do
+          world.querent('run', 'my', ('insert into %s values (1)'):format(t))
+          local port, arm = world.dropping_port(33069, { request = last })
+          local lines = vim.deepcopy(KINDS[3][2])
+          lines[3] = 'port = ' .. port
+          table.insert(lines, 'tls = "disable"')
+          world.add_lines('mydrop', lines)
+          local editor = world.with('mydrop', ('begin;\ndelete from %s where id = 1;\n%s;\n'):format(t, last), { width = 120 })
+          editor:keys('Vj<CR>')
+          editor:sees('row')
+          editor:sees('transaction open')
+          editor:is_done()
+          arm()
+          editor:keys('<Esc>3G<CR>')
+          if last ~= 'begin' then
+            editor:sees('It deletes every row')
+            editor:answers('y')
+          end
+          editor:sees('Nobody knows whether the changes of the transaction are kept')
+          editor:sees('transaction lost')
+          equal(editor:screen():find('undo', 1, true), nil, last)
+          equal(number(world.querent('run', 'my', 'select count(*) from ' .. t)), 0, 'the server has kept it')
+          world.close_all()
+          world.querent('connection', 'remove', 'mydrop', '--yes')
+        end
+        -- The second `begin` arrives, and the end is only that of the second part.
+        local editor = world.with('my', ('begin;\ninsert into %s values (5);\nbegin;\n'):format(t))
+        editor:keys('V2j<CR>')
+        editor:sees('transaction open')
+        editor:is_done()
+        editor:command('Querent rollback')
+        editor:sees('the transaction is rolled back')
+        equal(editor:screen():find('undone', 1, true), nil)
+        equal(number(world.querent('run', 'my', 'select count(*) from ' .. t)), 1)
+      end, debug.traceback)
+      world.querent('run', 'my', ('drop table %s, %s_b'):format(t, t))
+      world.querent('connection', 'remove', 'my', '--yes')
+      if not ok then
+        error(problem, 0)
+      end
+    end,
+  },
+  {
+    'a deadlock in mysql loses the transaction',
+    function()
+      add(KINDS[3])
+      local t = own('d')
+      world.querent('run', 'my', ('create table %s (id int primary key, n int)'):format(t))
+      world.querent('run', 'my', ('insert into %s values (1, 0), (2, 0)'):format(t))
+      local ok, problem = xpcall(function()
+        local editors = {}
+        for index = 1, 2 do
+          editors[index] = world.with(
+            'my',
+            ('begin;\nupdate %s set n = %d where id = %d;\nupdate %s set n = %d where id = %d;\n'):format(
+              t, index, index, t, index, 3 - index
+            )
+          )
+          editors[index]:keys('Vj<CR>')
+          editors[index]:sees('1 row changed')
+          editors[index]:is_done()
+          editors[index]:keys('<Esc>')
+        end
+        editors[1]:keys('3G<CR>')
+        editors[1]:sees('running')
+        vim.wait(300)
+        editors[2]:keys('3G<CR>')
+        local victim
+        vim.wait(8000, function()
+          for _, editor in ipairs(editors) do
+            victim = editor:screen():find('Deadlock found', 1, true) and editor or victim
+          end
+          return victim ~= nil
+        end, 30)
+        assert(victim, 'no deadlock')
+        victim:sees('transaction lost')
+        victim:sees('The transaction was lost, its changes are undone.')
+        for _, editor in ipairs(editors) do
+          editor:is_done()
+          if editor ~= victim then
+            editor:command('Querent rollback')
+            editor:sees('the changes are undone')
+          end
+        end
+        world.close_all()
+      end, debug.traceback)
+      world.querent('run', 'my', 'drop table ' .. t)
+      world.querent('connection', 'remove', 'my', '--yes')
+      if not ok then
+        error(problem, 0)
+      end
+    end,
+  },
+  {
+    'an error that makes sqlite roll back loses the transaction',
+    function()
+      add(KINDS[2])
+      world.querent('run', 'lite', 'create table t (id int primary key)')
+      world.querent('run', 'lite', 'insert into t values (1)')
+      local editor = world.with('lite', 'begin;\ninsert into t values (2);\ninsert or rollback into t values (1);\n')
+      editor:keys('Vj<CR>')
+      editor:sees('transaction open')
+      editor:is_done()
+      editor:keys('<Esc>3G<CR>')
+      editor:sees('transaction lost')
+      editor:sees('The transaction was lost, its changes are undone.')
+      equal(number(world.querent('run', 'lite', 'select count(*) from t')), 1)
+      world.querent('connection', 'remove', 'lite', '--yes')
+    end,
+  },
+  {
+    'a commit that oracle refuses ends the transaction and nothing is called kept',
+    function()
+      add(KINDS[5])
+      local t = own('o')
+      world.querent('run', 'ora', ('create table %s (id number unique deferrable initially deferred)'):format(t))
+      local ok, problem = xpcall(function()
+        local editor = world.with(
+          'ora',
+          ('set transaction read write;\ninsert into %s values (1);\ninsert into %s values (1);\ncommit;\n'):format(t, t),
+          { width = 120 }
+        )
+        editor:keys('V2j<CR>')
+        editor:sees('transaction open')
+        editor:is_done()
+        editor:keys('<Esc>4G<CR>')
+        editor:sees('ORA-02091')
+        editor:sees('The transaction has ended with this error.')
+        equal(editor:screen():find('kept', 1, true), nil)
+        equal(editor:screen():find('transaction lost', 1, true), nil)
+        equal(number(world.querent('run', 'ora', 'select count(*) from ' .. t)), 0)
+      end, debug.traceback)
+      world.querent('run', 'ora', 'drop table ' .. t)
+      world.querent('connection', 'remove', 'ora', '--yes')
+      if not ok then
+        error(problem, 0)
+      end
+    end,
+  },
 })

@@ -22,7 +22,7 @@ use querent_protocol::{
 };
 use querent_sql::{
     Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind,
-    changes_every_row, check, classify, complete, hover, touched, transaction_step,
+    changes_every_row, check, classify, complete, hover, may_commit, touched, transaction_step,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{
@@ -1136,6 +1136,7 @@ fn statement_at(
         text: text.to_owned(),
         class: classify(text, kind),
         every_row: changes_every_row(text, kind),
+        may_commit: may_commit(text, kind),
         step: transaction_step(text, kind),
     })
 }
@@ -1185,6 +1186,7 @@ pub fn statements(
             text: text.to_owned(),
             class: classify(text, kind),
             every_row: changes_every_row(text, kind),
+            may_commit: may_commit(text, kind),
             step: transaction_step(text, kind),
         }
     });

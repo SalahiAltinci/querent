@@ -228,12 +228,13 @@ local function start(attempt)
           return
         end
         client = nil
+        -- First, so that whoever waits finds the sessions as they are now.
+        for _, callback in ipairs(M.when_gone) do
+          callback()
+        end
         -- Each takes itself out of the table, and does nothing when it isn't there any more.
         for _, done in ipairs(vim.tbl_keys(pending)) do
           done(nil, gone('the engine has ended. The next command starts it again'))
-        end
-        for _, callback in ipairs(M.when_gone) do
-          callback()
         end
       end)
     end,

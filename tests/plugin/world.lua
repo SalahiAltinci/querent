@@ -98,6 +98,52 @@ function M.count()
   return tonumber(M.querent('run', 'shop', 'select count(*) from t'):match('%d+'))
 end
 
+--- A port that leads to another one, and a function that arms it. Then the next answer with the
+--- text `answer` is thrown away, or the one to a `request` with that text, and the connection ends:
+--- the server has done its work, and nobody hears of it.
+function M.dropping_port(target, wanted)
+  local server = assert(vim.uv.new_tcp())
+  assert(server:bind('127.0.0.1', 0))
+  local armed = false
+  local function has(data, text)
+    return text ~= nil and data:lower():find(text, 1, true) ~= nil
+  end
+  server:listen(16, function()
+    local client, database = vim.uv.new_tcp(), vim.uv.new_tcp()
+    server:accept(client)
+    local function close()
+      for _, side in ipairs({ client, database }) do
+        if not side:is_closing() then
+          side:close()
+        end
+      end
+    end
+    database:connect('127.0.0.1', target, function()
+      local was_asked = false
+      client:read_start(function(_, data)
+        if data then
+          was_asked = was_asked or armed and has(data, wanted.request)
+          database:write(data)
+        else
+          close()
+        end
+      end)
+      database:read_start(function(_, data)
+        local is_it = data and armed and (was_asked or has(data, wanted.answer))
+        if data and not is_it then
+          client:write(data)
+        else
+          armed = armed and not is_it
+          close()
+        end
+      end)
+    end)
+  end)
+  return server:getsockname().port, function()
+    armed = true
+  end
+end
+
 --- Ends the engine of these tests at once, by its number, as a crash would.
 function M.kill_engine()
   local process = tonumber(M.querent('status'):match('process%s+(%d+)'))

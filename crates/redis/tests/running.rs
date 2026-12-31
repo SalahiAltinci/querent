@@ -124,6 +124,45 @@ async fn multi_keeps_the_state_of_the_transaction() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
+async fn exec_says_when_it_or_a_command_in_it_did_nothing() {
+    with_keys(async |s, p| {
+        let mut other = user().await;
+        run(s, &format!("set {p}:k 1")).await;
+        run(s, &format!("watch {p}:k")).await;
+        run(s, "multi").await;
+        run(s, &format!("set {p}:k 2")).await;
+        run(&mut *other, &format!("set {p}:k other")).await;
+        let error = refusal(s, "exec").await;
+        assert!(error.message.contains("did nothing"), "{error:?}");
+        assert_eq!(s.transaction(), TransactionState::Idle);
+        assert_eq!(value(s, &format!("get {p}:k")).await, "other");
+
+        // The last one fails, behind the rows that anybody wants to see.
+        run(s, "multi").await;
+        run(s, &format!("set {p}:v 1")).await;
+        run(s, &format!("get {p}:v")).await;
+        run(s, &format!("incr {p}:k")).await;
+        let limits = Limits {
+            rows: 1,
+            ..Limits::default()
+        };
+        let done = run_with(s, "exec", limits).await.unwrap();
+        assert_eq!(done.texts(), [["OK"]]);
+        assert_eq!(done.notices.len(), 1, "{:?}", done.notices);
+        assert_eq!(done.notices[0].severity, "WARNING");
+        assert!(
+            done.notices[0]
+                .message
+                .starts_with("1 command of the transaction failed")
+        );
+        assert!(done.notices[0].message.contains("not an integer"));
+        assert_eq!(value(s, &format!("get {p}:v")).await, "1");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
 async fn a_long_answer_is_read_without_keeping_it() {
     with_keys(async |s, p| {
         let values: Vec<String> = (0..1000).map(|n| n.to_string()).collect();

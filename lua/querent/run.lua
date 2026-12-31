@@ -170,7 +170,7 @@ local function show_error(order, statement, err, options)
   local buffer = options.buffer
   local data = type(err.data) == 'table' and err.data or {}
   options.advice = err.advice
-  if may_write(statement) and order.rules.access == 'read-only' and err.code == client.DATABASE then
+  if not err.advice and may_write(statement) and order.rules.access == 'read-only' and err.code == client.DATABASE then
     options.advice = ('`%s` is set to read-only. `:Querent edit %s` changes that.'):format(
       order.connection,
       order.connection
@@ -180,45 +180,66 @@ local function show_error(order, statement, err, options)
     M.clear(buffer)
   elseif buffer then
     local cancelled = data.kind == 'cancelled'
+    local became = cancelled and 'cancelled' or err.is_unknown and 'nobody knows whether it worked' or 'failed'
     if data.position and data.position ~= vim.NIL and not cancelled then
       local line, column = place(statement, data.position)
       err.line, err.column = line, column
       problems.set(buffer, { line = line, column = column, message = util.one_line(err.message) })
       mark_end(buffer, statement, '', 'QuerentError')
     else
-      mark_end(buffer, statement, cancelled and 'cancelled' or 'failed', 'QuerentError')
+      mark_end(buffer, statement, became, 'QuerentError')
     end
   end
   results.add_error(order, statement, err, options)
 end
 
+--- Sends `commit` or `rollback`. Returns whether that did what was asked for, and what to say.
+local function finish(order, how)
+  local session = order.session
+  local answer, err = execute(order, { how = how, class = 'transaction' }, {})
+  if not answer then
+    return false, client.describe(err) .. (err.advice and '\n' .. err.advice or '')
+  elseif session.transaction ~= 'idle' then
+    return false, 'the transaction is still open'
+  end
+  local text = ({
+    commit = 'the changes are kept',
+    committed = 'the transaction is committed',
+    rollback = 'the changes are undone',
+    rolled_back = 'the transaction is rolled back',
+  })[session.ended] or 'the transaction has ended'
+  if sessions.warns(answer) then
+    for _, notice in ipairs(answer.notices) do
+      text = text .. '\n' .. notice.message
+    end
+    return how == 'rollback', text
+  end
+  return true, text
+end
+
 --- Ends the transaction of a session with `commit` or `rollback`. Returns whether that worked.
 function M.end_transaction(session, how)
   if session.transaction == 'idle' then
-    util.say(
-      session.lost and sessions.LOST[session.lost]
-        or 'there is no open transaction'
-    )
+    local lost = session.lost
+    util.say(lost and sessions.LOST[lost] or 'there is no open transaction')
     session.lost = nil
-    return true
+    -- Whoever wanted to keep it has to see this before Neovim ends.
+    return not (lost and how == 'commit')
   end
   local order = sessions.begin(session)
   if not order then
     util.warn('a statement is still running')
     return false
   end
-  local before = session.transaction
-  local answer, err = execute(order, { how = how, class = 'transaction' }, {})
+  local worked, text = finish(order, how)
   sessions.finish(order)
-  if not answer then
-    util.warn(client.describe(err))
-    return false
+  if worked then
+    util.say(text)
+  else
+    util.warn(text)
   end
-  util.say(
-    how == 'commit' and before == 'open' and 'the changes are kept' or 'the changes are undone'
-  )
   events.emit('catalog', session.connection)
-  return true
+  return worked
 end
 
 --- Asks everything that has to be known before the first statement runs. Returns whether to go on,
@@ -240,15 +261,16 @@ local function prepare(order, statements)
     if first == 'commit' or first == 'rollback' then
       local message = sessions.LOST[session.lost]
       session.lost = nil
-      return false, message
+      return false, #statements > 1 and message .. '. Nothing was run' or message
     elseif #writes > 0 and first ~= 'begin' then
       local go_on = put_question({
         title = 'The transaction is lost',
         lines = {
-          ('The connection to %s was lost, and the open transaction with it.'):format(order.connection),
+          ('The open transaction on %s has ended without you.'):format(order.connection),
           session.lost == 'unsure'
-              and 'It ended during a commit, so look first whether the changes are there.'
-            or 'The database has undone its changes. What runs now is kept at once.',
+              and 'Nobody knows whether its changes are kept, so look first.'
+            or 'The database has undone its changes.',
+          'What runs now is kept at once.',
         },
         choices = { { key = 'y', text = 'Run it without a transaction', value = true } },
         no = 'Don\'t run it',
@@ -293,9 +315,9 @@ local function prepare(order, statements)
     end
     -- In the old session, so without the version of the new settings.
     local old = { session = session, connection = order.connection }
-    local answer, err = execute(old, { how = how, class = 'transaction' }, {})
-    if not answer then
-      return false, client.describe(err)
+    local worked, text = finish(old, how)
+    if not worked then
+      return false, text .. '\nNothing was run after that.'
     end
   end
   return true, agreed
@@ -305,11 +327,13 @@ end
 local function run_all(order, statements, agreed, options)
   local buffer = options.buffer
   local shown, totals, schema_changed = nil, { affected = 0, elapsed = 0 }, false
-  local function give_up(why, left)
-    util.warn(
-      left == #statements and why .. ', so nothing was run'
-        or ('%s, so the last %d of %d statements were not run'):format(why, left, #statements)
-    )
+  --- `is_cancelled`: the one before these had begun, and what a cancelled one has done depends on
+  --- the database.
+  local function give_up(why, left, is_cancelled)
+    local text = left == #statements and why .. ', so nothing was run'
+      or left > 0 and ('%s, so the last %d of %d statements were not run'):format(why, left, #statements)
+      or why
+    util.warn(is_cancelled and text .. '. The one that ran was cancelled' or text)
     return false
   end
   for number, statement in ipairs(statements) do
@@ -321,6 +345,7 @@ local function run_all(order, statements, agreed, options)
     if buffer then
       mark(buffer, statement)
     end
+    local before = order.session.transaction
     local answer, err = execute(order, statement, {
       confirmed = agreed[statement],
       max_rows = options.max_rows,
@@ -337,7 +362,8 @@ local function run_all(order, statements, agreed, options)
       local is_cancelled = err.code == 'stopped'
         or (type(err.data) == 'table' and err.data.kind == 'cancelled')
       if is_cancelled and order.session.closed then
-        return give_up(stopped(order), #statements - number + 1)
+        local had_begun = err.code ~= 'stopped'
+        return give_up(stopped(order), #statements - number + (had_begun and 0 or 1), had_begun)
       elseif err.code == client.OUTDATED or err.code == client.NEEDS_CONFIRMATION then
         -- Somebody has changed the connection within this very moment.
         if buffer and vim.api.nvim_buf_is_valid(buffer) then
@@ -353,6 +379,7 @@ local function run_all(order, statements, agreed, options)
       return false
     end
     mark_end(buffer, statement, outcome(answer), 'QuerentOutcome')
+    local lost = before == 'open' and order.session.lost
     totals.affected = totals.affected + (answer.affected or 0)
     totals.elapsed = totals.elapsed + answer.elapsedMs
     if answer.columns then
@@ -363,6 +390,10 @@ local function run_all(order, statements, agreed, options)
     end
     if statement.class ~= 'read' then
       schema_changed = true
+    end
+    if lost and number < #statements then
+      -- The others were meant for the transaction.
+      return give_up(sessions.LOST[lost], #statements - number)
     end
   end
   -- The engine knows whether its catalog is still right, and answers from memory if so.

@@ -88,7 +88,7 @@ end
 local function info(tab)
   local parts = {}
   if tab.kind == 'error' then
-    table.insert(parts, tab.cancelled and 'cancelled' or 'failed')
+    table.insert(parts, tab.cancelled and 'cancelled' or tab.is_unknown and 'nobody knows whether it worked' or 'failed')
   elseif tab.kind == 'rows' then
     if tab.truncated then
       local key = tab.class == 'read' and not tab.many and keys.first('results', 'more')
@@ -708,6 +708,10 @@ local function new_tab(order, statement, options)
   }
 end
 
+local OPEN = ' The transaction is open. `:Querent commit` keeps the changes, `:Querent rollback` undoes them.'
+--- When a part of it may be kept or undone already, neither is true for everything.
+local OPEN_MIXED = ' The transaction is open. `:Querent commit` or `:Querent rollback` ends it.'
+
 --- Adds and shows the answer to a statement of an order.
 ---
 --- - `of`: the number of the statement in a file and how many there are
@@ -741,7 +745,8 @@ function M.add(order, statement, answer, options)
     local lines = { info(tab), '' }
     if session.transaction == 'open' then
       tab.advice = #lines
-      table.insert(lines, ' The transaction is open. `:Querent commit` keeps the changes, `:Querent rollback` undoes them.')
+      tab.is_mixed = session.mixed
+      table.insert(lines, session.mixed and OPEN_MIXED or OPEN)
       table.insert(lines, '')
     end
     vim.list_extend(lines, notice_lines(tab.notices))
@@ -808,6 +813,7 @@ function M.add_error(order, statement, err, options)
     notices = data.notices or {},
     kind = 'error',
     cancelled = data.kind == 'cancelled',
+    is_unknown = err.is_unknown,
     renewed = err.renewed,
     source = options.buffer,
     line = err.line,
@@ -1016,7 +1022,7 @@ function M.pick(place)
         { ('%2d '):format(index), 'QuerentDim' },
         { other.kept and '• ' or '  ' },
         { util.shorten(util.one_line(other.sql), 60) },
-        { '  ' .. (other.kind == 'rows' and util.many(other.count, 'row') or other.kind == 'error' and 'failed' or 'done'), 'QuerentDim' },
+        { '  ' .. (other.kind == 'rows' and util.many(other.count, 'row') or other.is_unknown and 'unknown' or other.cancelled and 'cancelled' or other.kind == 'error' and 'failed' or 'done'), 'QuerentDim' },
       },
     })
   end
@@ -1477,8 +1483,10 @@ end
 local ENDED = {
   commit = ' The transaction has ended, and its changes are kept.',
   rollback = ' The transaction has ended, and its changes are undone.',
-  lost = ' The transaction was lost with its connection. The database has undone its changes.',
-  unsure = ' The connection ended during a commit. Look whether the changes are there.',
+  committed = ' The transaction has been committed.',
+  rolled_back = ' The transaction has been rolled back.',
+  lost = ' The transaction was lost. The database has undone its changes.',
+  unsure = ' The transaction was lost. Nobody knows whether its changes are kept, so look first.',
 }
 
 events.on('sessions', function()
@@ -1492,6 +1500,9 @@ events.on('sessions', function()
       tab.advice = nil
       tab.undone = session.ended == 'rollback' or session.ended == 'lost'
       show_info(tab)
+    elseif tab.advice and session.transaction == 'open' and session.mixed and not tab.is_mixed then
+      tab.is_mixed = true
+      util.set_lines(tab.buffer, tab.advice, tab.advice + 1, { OPEN_MIXED })
     end
   end
 end)

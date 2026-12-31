@@ -339,7 +339,7 @@ function M.settle(session, what)
       title = what,
       lines = {
         ('%s has an open transaction on %s.'):format(session.label:gsub('^the ', 'The '), session.connection),
-        'Its changes aren\'t kept yet.',
+        session.mixed and 'Some of its changes may be kept already.' or 'Its changes aren\'t kept yet.',
       },
       choices = {
         { key = 'c', text = 'Commit: keep the changes', value = 'commit' },

@@ -43,6 +43,29 @@ pub fn transaction_step(statement: &str, kind: DatabaseKind) -> Option<Transacti
     }
 }
 
+/// Whether a statement could commit the open transaction, or a part of it, or undo a part. `false`
+/// is a promise: whoever hears nothing more of the statement still knows that nothing before it
+/// was saved. MySQL and Oracle commit before `create table`, `truncate` and more, MySQL also before
+/// a second `begin`, and a procedure can do anything. So only what is known not to is let through.
+pub fn may_commit(statement: &str, kind: DatabaseKind) -> bool {
+    if kind == DatabaseKind::Redis {
+        // All others wait in the queue of `multi`.
+        return transaction_step(statement, kind) == Some(TransactionStep::Commit);
+    }
+    match classify(statement, kind) {
+        StatementClass::Read => false,
+        StatementClass::Write => {
+            let words = words(statement, kind);
+            let first = words.first().map(String::as_str);
+            !matches!(first, Some("insert" | "update" | "delete" | "merge"))
+        }
+        StatementClass::Transaction => {
+            transaction_step(statement, kind) != Some(TransactionStep::Rollback)
+        }
+        StatementClass::Schema | StatementClass::Unknown => true,
+    }
+}
+
 fn words(statement: &str, kind: DatabaseKind) -> Vec<String> {
     let Some(dialect) = Dialect::of(kind) else {
         let lines = statement.lines().map(str::trim);
@@ -79,6 +102,47 @@ mod tests {
             }
         }
         assert_eq!(ending(Redis, TransactionEnd::Commit), "exec");
+    }
+
+    #[test]
+    fn only_plain_changes_certainly_commit_nothing() {
+        for statement in [
+            "select 1",
+            "insert into t values (1)",
+            "/* a */ UPDATE t set a = 1",
+            "delete from t",
+            "merge into t using u on (t.a = u.a) when matched then update set a = 1",
+            "rollback",
+        ] {
+            for kind in [Mysql, Oracle, Postgres] {
+                assert!(!may_commit(statement, kind), "{kind}: {statement}");
+            }
+        }
+        for statement in [
+            "truncate t",
+            "truncate table t",
+            "create table u (a int)",
+            "alter table t add b int",
+            "begin",
+            "commit",
+            "savepoint a",
+            "rollback to a",
+            "call p()",
+            "lock tables t read",
+            "set autocommit = 1",
+            "analyze table t",
+            "replace into t values (1)",
+            "/*!50000 truncate t */",
+            "insert into t values (1); commit",
+        ] {
+            for kind in [Mysql, Oracle, Postgres, Sqlite] {
+                assert!(may_commit(statement, kind), "{kind}: {statement}");
+            }
+        }
+        assert!(may_commit("exec", Redis));
+        for statement in ["set a 1", "eval 'return 1' 0", "discard", "flushdb"] {
+            assert!(!may_commit(statement, Redis), "{statement}");
+        }
     }
 
     #[test]

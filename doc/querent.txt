@@ -184,9 +184,13 @@ error PostgreSQL accepts nothing more until you roll back, and the bar says
 `transaction failed`. MySQL, MariaDB and Oracle end a transaction by
 themselves before statements such as `create table`, and keep its changes.
 
-If the connection to the database or the engine ends, the transaction is lost:
-the database undoes its changes. The bar says `transaction lost`, and before
-the next change you are asked whether it should run without one.
+If the connection to the database or the engine ends, or an error makes the
+database roll back, the transaction is lost. The bar says `transaction lost`,
+and before the next change you are asked whether it should run without one.
+The database undoes the changes of a lost transaction, unless something was on
+its way that commits. Then nobody knows, and Querent says so: look whether the
+changes are there before you run anything again. The same goes for a single
+change whose answer never came.
 
 Leaving Neovim, closing the tab, and choosing another connection ask first
 what should become of an open transaction. `:qa!` doesn't ask, and the

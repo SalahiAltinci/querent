@@ -303,7 +303,12 @@ impl Worker {
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let rows = collector.rows.len();
         let usable = !matches!(ended, Ended::GivenUp) && !database.is_lost();
-        let transaction = database.transaction();
+        // Without a connection there is none, whatever the driver has seen last.
+        let transaction = if usable {
+            database.transaction()
+        } else {
+            TransactionState::Idle
+        };
         let error = match ended {
             Ended::Normally(Ok(summary)) => {
                 info!(session = self.session, elapsed_ms, rows, "statement done");
