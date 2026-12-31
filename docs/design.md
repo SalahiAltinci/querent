@@ -26,6 +26,7 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
+| `crates/oracle` | `querent-oracle` | Oracle driver, with the protocol. |
 | `crates/tls` | `querent-tls` | What the TLS modes mean, for all drivers. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
@@ -214,6 +215,58 @@ What an agent can still do, because a rollback doesn't undo it or it isn't a wri
 - Whatever functions were written for that are in other languages than SQL and PL/pgSQL, or that run with the rights of their owner (`security definer`). Such a function of a superuser can also write files and run programs.
 
 So the login of agents should only be able to read. That also keeps them away from the user's sessions.
+
+### Oracle
+
+**The protocol.** The driver speaks it itself and needs no client libraries. What it knows comes mostly from Oracle's own crate `oracledb` (see `THIRD_PARTY.md`), which didn't fit as a dependency: version 26.0.0-beta.7 can't cancel a statement, blocks its thread, panics on unexpected data, loses the zone of a `timestamp with time zone`, and hides whether a transaction is open. The other crates need Oracle's client libraries, or are much younger. Everything that a server sends is checked: a message has at most 64 KB before the login and 256 MB after it, and what the driver collects at once at most 512 MB. The oldest version that it speaks to is 12.1. The tests run with 26ai; nothing older was tried yet.
+
+**Connecting.** `database` is the name of a service. An old SID goes into `options.sid`, the only option there is. TLS begins with the first byte, so there is no asking whether the server has it. With `prefer` the driver tries without TLS first and takes TLS when the port speaks nothing else; the usual port for it is 2484. A listener may send the client on to another address, whose certificate is then checked against the name that the listener has given.
+
+The password never travels as such, and the server has to prove that it knows it. But whoever answers instead of the server, or reads along without TLS, can afterwards try passwords on what they got, as fast as their computers allow. So `verify-full` matters here too.
+
+**One statement.** The server itself takes only one at a time. The driver cuts off a `;` at the end of SQL, keeps it in PL/SQL, and lets a `/` alone in its line end both. When `create` compiles with errors, `run` fails with the first of them and its place, although the object exists then, as the server has it. `exec` and `set serveroutput` belong to SQL*Plus and get an error with advice. What `dbms_output` prints comes as notices with the severity `OUTPUT`. `explain plan for` shows the plan as its result. Results from `dbms_sql.return_result` aren't supported and fail.
+
+**Transactions.** Oracle has no autocommit, but Querent works like the other databases: a statement commits by itself, in the same request. A transaction of the user begins with `set transaction`, `savepoint` or `lock table` and ends with `commit`, `rollback` or a statement that commits by itself, such as `create table`. So the locks of a `select ... for update` outside of a transaction are gone at once.
+
+**Cancelling.** A request to cancel goes over the same connection, between two packets. The server looks for it while it computes and ends the statement within milliseconds, and the session goes on. It doesn't look while it waits for a lock or in `dbms_session.sleep`. For these there is an urgent byte of TCP, which the driver uses when the server listens for it and has confirmed at the login that such a byte arrives. It doesn't with `DISABLE_OOB=ON` in its `sqlnet.ora`, as in the image for the tests, nor do older versions, which confirm nothing. Over TLS there is no such byte. Some port forwarding stops forever at such a byte, that of Docker for example. The login then begins again without it after 2 seconds, and the engine remembers the address. Without the byte, a statement that only waits ends by itself, or its connection is given up after 30 seconds. `alter system cancel sql` would need a right that few have.
+
+- What a cancelled statement has changed is undone. What a block, or `drop user ... cascade`, had committed until then stays, and the error says so.
+- The server sends rows in portions and only when a portion is complete. So the driver asks for exactly as many as wanted, and then for one more only to see whether there is one. If that takes longer than half a second, the statement is cancelled and the result counts as cut.
+- When the engine dies, the server ends the statement within seconds, except while it only waits.
+
+**Error kinds.** PL/SQL can `raise` every number and text of the server. So a number says nothing by itself: `cancelled` needs a request to cancel, `readOnly` a session that only reads, and before the driver takes a session for lost it asks the server for a sign of life.
+
+**Values.** They look like in SQL*Plus with these differences: numbers have all their digits and a zero in front (`0.5`), and dates and times have one fixed format, whatever the `nls` settings say. `timestamp with time zone` shows the offset, and the region if it has one. Objects and collections are written as SQL*Plus does, cursors inside of rows as `{<A=1,B=x>}` with at most 100 rows, and what can't be read as its type in parentheses, such as `(ANYDATA)`. Large values are read only as far as `limits.cell` goes. An empty text is NULL, because it is for Oracle. The server doesn't say from which table a column comes, so `source` is always empty.
+
+**Catalog.** It comes from the views `all_*` with a fixed number of queries, so everybody sees what they may see. Schemas that Oracle has brought along are left out, unless one is the current schema. A package is a type with the comment `a package`, and its members are routines with `package`, because a call names both. A synonym is a copy of what it stands for, with a comment that says so; public ones are in the schema `PUBLIC`.
+
+**Definitions** come from `dbms_metadata`, without storage. It needs to write, so it doesn't work for agents, for read-only users, and for objects of others without the role `select_catalog_role`. Then the driver puts the definition together from the catalog, and a comment in its first line says so. Partitions, `deferrable` and descending indexes are missing there.
+
+**Planted names.** In PL/SQL even `sys.dbms_output` is looked up in the current schema first, where a package can have the name `SYS`. So the current schema is `SYS` for all statements of the driver itself, and goes back to that of the user with the next statement. When the user's current schema has been dropped, the session goes back to that of the login and says so.
+
+**Agents and `read-only`.** `set transaction read only` stops only DML: `create table` commits it and runs, and PL/SQL opens a transaction next to it. Since version 23, `alter session set read_only = true` stops these too, but PL/SQL can switch it off, and it doesn't stop sequences, jobs, pipes, files and the network. So several things come together:
+
+1. Agents and connections with `access = "read-only"` only run queries and `explain plan for`. Refused are PL/SQL, also inside of `with`, and links to other databases (`@`). A read-only connection of the user also takes `alter session`, `set transaction read only`, `commit` and `rollback`.
+2. This looks at words, so it reads them as the server does: the characters 0, 9 to 13, 32 and U+3000 are spaces, only a line feed ends a `--` comment, and any other character outside of quotes that isn't known is refused. A database that doesn't store Unicode could replace a character with one that means something. There, the driver first lets the server send such characters back, and refuses the statement if they have changed.
+3. Each query runs in a read-only transaction that is rolled back, in a read-only session where there is one.
+4. For agents, the login must have no right to change anything. The driver looks at its system privileges, its roles, its rights on objects, also those that everybody has (`public`) on objects that aren't Oracle's own, its own objects, and the hosts it may connect to, again every minute. Otherwise `run` refuses with `profile`, names the first right it has found, and shows this:
+
+```sql
+create user querent_agent identified by "..." read only;  -- `read only` since version 23
+grant create session to querent_agent;
+grant read any table on schema app to querent_agent;      -- before 23: grant read on each table
+```
+
+A user who was created as `read only` can't write whatever rights it has, and no code can switch that off. So it may own tables and have rights to change some, but no sequences, links or jobs. **This is the login to use wherever the version allows it.** Its rights are the protection; the check of the words is there for what they don't cover.
+
+What an agent can still do:
+
+- Write through code that others have put behind something it may read. A view can call a function, which then runs with the rights of its owner. The driver can't see that. Before version 23, such a function can write in a transaction of its own (`pragma autonomous_transaction`). Since 23 the read-only session stops this, unless the function itself switches it off. With a `read only` user, nothing in the database can be written this way.
+- In every version, such a function can use up numbers of a sequence, write files, send mail, start jobs or wait, as far as its owner may.
+- Read everything that `public` may read, which is a lot in Oracle, such as the names of all users.
+- Reach another database through a view or synonym over a link, with the rights of the link. The other side doesn't know that the session is read-only.
+- Keep the server busy up to its time limit. A query can use much temporary space and many processors; a profile of the resource manager limits that.
+- Leave values in packages of its own session. Every session of an agent belongs to one client.
 
 ## Catalog
 

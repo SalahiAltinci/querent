@@ -47,7 +47,7 @@ pub fn name_of<T: PartialEq>(names: &[(&'static str, T)], value: T) -> &'static 
 }
 
 /// Asks for a new connection, or for what to change in an old one. Values that have no
-/// question, such as `options`, stay as they are.
+/// question, such as most `options`, stay as they are.
 pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
     note!("Enter takes the value in brackets, `-` stands for no value, Ctrl-C ends this.");
     let mut new = old.cloned().unwrap_or_else(|| Profile {
@@ -100,8 +100,22 @@ pub fn ask(old: Option<&Profile>) -> Result<Profile, Failure> {
 fn ask_server(new: &mut Profile) -> Result<(), Failure> {
     new.host = ask_text("Host", new.host.as_deref(), Needed::Yes, check_host)?;
     new.port = ask_port(new.port, new.kind.default_port())?;
-    let database = new.database.as_deref();
-    new.database = ask_text("Name of the database", database, Needed::No, anything)?;
+    let is_oracle = new.kind == DatabaseKind::Oracle;
+    let label = if is_oracle {
+        "Service name of the database, or `-` for one that has a SID"
+    } else {
+        "Name of the database"
+    };
+    new.database = ask_text(label, new.database.as_deref(), Needed::No, anything)?;
+    if is_oracle {
+        // Only one of the two can name the database.
+        let sid = new.options.remove("sid");
+        if new.database.is_none()
+            && let Some(sid) = ask_text("SID", sid.as_deref(), Needed::Yes, anything)?
+        {
+            new.options.insert("sid".to_owned(), sid);
+        }
+    }
     new.user = ask_text("User", new.user.as_deref(), Needed::No, anything)?;
     let host = new.host.as_deref().unwrap_or("this server");
     new.password = ask_password(new.user.as_deref(), host, new.password.take())?;

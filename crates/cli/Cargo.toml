@@ -21,6 +21,7 @@ libc.workspace = true
 querent-core.workspace = true
 querent-engine.workspace = true
 querent-mcp.workspace = true
+querent-oracle.workspace = true
 querent-postgres.workspace = true
 querent-protocol.workspace = true
 querent-vault.workspace = true
