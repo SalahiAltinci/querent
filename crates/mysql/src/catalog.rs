@@ -371,6 +371,7 @@ async fn routines(wire: &mut Wire, schemas: &mut BTreeMap<String, Schema>) -> Re
             _ => continue,
         };
         found.routines.push(Routine {
+            package: None,
             arguments: arguments
                 .remove(&(schema, name.clone(), kind.clone()))
                 .unwrap_or_default(),

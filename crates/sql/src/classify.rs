@@ -25,37 +25,50 @@ use StatementClass::{Read, Schema, Transaction, Unknown, Write};
 
 /// Says what a single statement does. A text with several is `Unknown`.
 pub fn classify(statement: &str, kind: DatabaseKind) -> StatementClass {
+    look(statement, kind).0
+}
+
+/// The name that keeps an otherwise harmless statement from being a `Read`, because it could be
+/// a function: Oracle calls them without parentheses. If it is a column, writing its table in
+/// front of it helps.
+pub fn possible_call(statement: &str, kind: DatabaseKind) -> Option<String> {
+    look(statement, kind).1
+}
+
+fn look(statement: &str, kind: DatabaseKind) -> (StatementClass, Option<String>) {
     if kind == DatabaseKind::Redis {
-        return redis::classify(statement);
+        return (redis::classify(statement), None);
     }
     let Some(dialect) = Dialect::of(kind) else {
-        return Unknown;
+        return (Unknown, None);
     };
     // Databases disagree on where such a text ends.
     if statement.contains('\0') {
-        return Unknown;
+        return (Unknown, None);
     }
     let mut statements = split(statement, Some(dialect));
     statements.retain(|piece| !piece.is_empty());
     if statements.len() != 1 {
-        return Unknown;
+        return (Unknown, None);
     }
     let demo = kind == DatabaseKind::Demo;
     let mut readings = readings(dialect).into_iter();
     let words = |reading| Words::new(statement, dialect, demo, reading);
     let class = match readings.next().map(words) {
         Some(Ok(words)) => words.statement(),
-        _ => return Unknown,
+        _ => return (Unknown, None),
     };
     if class != Read {
-        return class;
+        return (class, None);
     }
-    if dialect == Dialect::Oracle && has_hidden_call(statement) {
-        return Unknown;
+    if dialect == Dialect::Oracle
+        && let Some(name) = hidden_call(statement)
+    {
+        return (Unknown, Some(name).filter(|name| !name.is_empty()));
     }
     // They differ in nothing else.
     if !statement.contains('\\') {
-        return Read;
+        return (Read, None);
     }
     let harmless = readings.all(|reading| match words(reading) {
         Ok(words) => words.statement() == Read,
@@ -63,7 +76,7 @@ pub fn classify(statement: &str, kind: DatabaseKind) -> StatementClass {
         Err(Oddity::OpenQuote) => true,
         Err(Oddity::Other) => false,
     });
-    if harmless { Read } else { Unknown }
+    (if harmless { Read } else { Unknown }, None)
 }
 
 /// How a server reads quotes, which its settings decide.
@@ -102,25 +115,26 @@ enum Oddity {
     Other,
 }
 
-/// Whether a name can only be a function: `select wipe from dual` calls one in Oracle.
-fn has_hidden_call(text: &str) -> bool {
+/// A name that can only be a function: `select wipe from dual` calls one in Oracle. It is empty
+/// when there may be one, but nobody knows where.
+fn hidden_call(text: &str) -> Option<String> {
     let mut lexer = Lexer::new(text, 0, Dialect::Oracle);
     let tokens = std::iter::from_fn(|| lexer.next()).filter(|token| !token.is_comment());
     let parsed = parse(text, tokens.collect(), Dialect::Oracle);
     // Whatever the parser stepped over could be one.
     if parsed.unread {
-        return true;
+        return Some(String::new());
     }
     let resolver = Resolver::new(&parsed, None, Dialect::Oracle);
     // Whether a source could have the column. Tables can have any.
-    let has = |scope: usize, number: usize, name: &Name| {
+    let has = |scope: usize, number: usize, name: &Name, rare: bool| {
         if is_dual(&parsed.scopes[scope].sources[number].from) {
             return name.key == "DUMMY";
         }
         let columns = resolver.columns(scope, number);
-        !columns.is_known() || columns.find(&name.key).is_some()
+        (!rare && !columns.is_known()) || columns.find(&name.key).is_some()
     };
-    let hidden = parsed.columns.iter().any(|column| {
+    let hidden = parsed.columns.iter().find(|column| {
         const HARMLESS: [&str; 3] = ["DBTIMEZONE", "SESSIONTIMEZONE", "UID"];
         match column.path.as_slice() {
             [] => false,
@@ -132,7 +146,7 @@ fn has_hidden_call(text: &str) -> bool {
                             .filter(|number| {
                                 scope != column.scope || column.visible.contains(number)
                             })
-                            .any(|number| has(scope, number, name))
+                            .any(|number| has(scope, number, name, column.rare))
                     });
                 !is_column
             }
@@ -144,13 +158,19 @@ fn has_hidden_call(text: &str) -> bool {
                     resolver
                         .source(column.scope, None, qualifier)
                         .is_some_and(|(scope, number)| {
-                            resolver.is_hidden(&path[at + 1]) || has(scope, number, &path[at + 1])
+                            resolver.is_hidden(&path[at + 1])
+                                || has(scope, number, &path[at + 1], false)
                         })
                 }),
         }
     });
-    // What wasn't looked at could be one, too.
-    hidden || resolver.is_limited()
+    match hidden.map(|column| column.path.as_slice()) {
+        Some([first, .., last]) => Some(text[first.at.start..last.at.end].to_owned()),
+        Some([only]) => Some(text[only.at.clone()].to_owned()),
+        Some([]) => None,
+        // What wasn't looked at could be one, too.
+        None => resolver.is_limited().then(String::new),
+    }
 }
 
 /// The scopes whose tables a column can belong to. A subquery in `from` sees no others.
@@ -1282,6 +1302,9 @@ mod tests {
                 "select x.a from t, xmltable('/a' passing t.doc columns a varchar2(10) path '.', \
                  n for ordinality) x",
                 "select t.a from t, table(t.items) i",
+                "select t.a from t cross join table(t.items) i",
+                "with q as (select a, items from t) select a from q, table(items)",
+                "select a from t offset 5 rows fetch next :n rows only",
                 "select a from t as of scn 100 x where x.a = 1",
                 "select a from t as of timestamp (systimestamp - interval '10' minute)",
                 "select a from t versions between scn minvalue and maxvalue",
@@ -1352,6 +1375,26 @@ mod tests {
                 // Names that the parser has to look for, or that it steps over.
                 "select a from table(pkg.wipe)",
                 "select a from table(wipe)",
+                // A table could have the column, but where such a thing is usual, it isn't one.
+                "select a from t cross join table(wipe)",
+                "select a from t, table(wipe)",
+                "select a from t left join table((wipe)) x on 1 = 1",
+                "select a from (t cross join table(wipe))",
+                "select a from t cross apply table(wipe)",
+                "select a from t cross apply (select b from table(wipe))",
+                "select a from t, lateral (select b from table(wipe))",
+                "select (select count(*) from table(wipe)) from t",
+                "select a from t, table(cast(wipe as numbers))",
+                "select a from t, json_table(wipe, '$' columns (b number path '$')) x",
+                "select a from t, xmltable('a' passing wipe columns b number path 'a') x",
+                "select a from t, u as of scn wipe",
+                "select a from t, u versions between scn wipe and maxvalue",
+                "select a from t, u sample (wipe)",
+                "select a from t, u partition for (wipe)",
+                "select a from t fetch first wipe rows only",
+                "select a from t offset wipe rows",
+                "select a from external ((a number) type oracle_loader default directory d \
+                 location ('f'))",
                 "select a from t cross apply table(pkg.wipe)",
                 "select x.a from json_table(pkg.wipe, '$' columns (a number path 'a')) x",
                 "select x.a from t, json_table(t.a, '$' columns (a number default wipe on error)) x",
@@ -1460,5 +1503,27 @@ mod tests {
             Unknown,
             &["select 1;get a\nx", "\"get\" a"],
         );
+    }
+
+    #[test]
+    fn a_name_that_could_be_a_function_is_told() {
+        let name = |sql: &str| possible_call(sql, DatabaseKind::Oracle);
+        let document = "select * from orders o, json_table(doc, '$' columns (a number path '$'))";
+        assert_eq!(name(document).as_deref(), Some("doc"));
+        let qualified = document.replace("(doc", "(o.doc");
+        assert_eq!(classify(&qualified, DatabaseKind::Oracle), Read);
+        for sql in [
+            &qualified,
+            "delete from t",
+            "select f(1) from t",
+            "select 1; select 2",
+        ] {
+            assert_eq!(name(sql), None, "{sql}");
+        }
+        assert_eq!(
+            name("select kit.wipe from dual").as_deref(),
+            Some("kit.wipe")
+        );
+        assert_eq!(possible_call(document, DatabaseKind::Postgres), None);
     }
 }

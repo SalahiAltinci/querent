@@ -2,12 +2,12 @@
 
 use std::{collections::HashSet, ops::Range};
 
-use querent_core::catalog::{Relation, RelationKind};
+use querent_core::catalog::{Relation, RelationKind, Routine, Schema};
 
 use crate::{
     Dialect,
     index::Index,
-    parse::{Clause, From, Parsed, Place, PlaceKind, Source, around, parse},
+    parse::{Clause, From, Name, Parsed, Place, PlaceKind, Source, around, parse},
     resolve::{Column, Resolver, joins},
     token::{Kind, Token},
 };
@@ -664,16 +664,36 @@ impl Finder<'_> {
             return;
         }
         let Some(index) = self.index else { return };
+        self.members(index, schema, name);
         let Some(schema) = index.find_schema(&name.key).filter(|_| schema.is_none()) else {
             return;
         };
-        for (at, routine) in schema.routines.iter().enumerate() {
+        let alone = |(_, routine): &(usize, &Routine)| routine.package.is_none();
+        for (at, routine) in schema.routines.iter().enumerate().filter(alone) {
             let insert = self.write(&routine.name);
             let returns = routine.returns.as_deref();
             self.function(Group::Near, at, &routine.name, insert, returns);
         }
         for (at, relation) in schema.relations.iter().enumerate() {
             self.relation(relation, None, Group::Far, at);
+        }
+    }
+
+    /// Behind `package.` or `schema.package.`.
+    fn members(&mut self, index: &Index, schema: Option<&Name>, package: &Name) {
+        let is_searched = |found: &Schema| match schema {
+            Some(name) => index.dialect.catalog_key(&found.name) == name.key,
+            None => true,
+        };
+        for found in index.catalog().schemas.iter().filter(|s| is_searched(s)) {
+            for (at, routine) in found.routines.iter().enumerate() {
+                let own = routine.package.as_deref();
+                if own.is_some_and(|own| index.dialect.catalog_key(own) == package.key) {
+                    let insert = self.write(&routine.name);
+                    let returns = routine.returns.as_deref();
+                    self.function(Group::Near, at, &routine.name, insert, returns);
+                }
+            }
         }
     }
 
@@ -702,17 +722,23 @@ impl Finder<'_> {
         for schema in schemas.filter(|schema| !schema.system) {
             let visible = index.is_searched(schema);
             for (at, routine) in schema.routines.iter().enumerate() {
-                if !self.fits(&routine.name) {
+                let package = routine.package.as_deref();
+                if !self.fits(&routine.name) && !package.is_some_and(|name| self.fits(name)) {
                     continue;
                 }
                 let mut insert = self.write(&routine.name);
+                let mut label = routine.name.clone();
+                if let Some(package) = package {
+                    insert = format!("{}.{insert}", self.write(package));
+                    label = format!("{package}.{label}");
+                }
                 let mut group = group;
                 if !visible {
                     insert = format!("{}.{insert}", self.write(&schema.name));
                     group = group.max(Group::OtherSchema);
                 }
                 let returns = routine.returns.as_deref();
-                self.function(group, at, &routine.name, insert, returns);
+                self.function(group, at, &label, insert, returns);
             }
         }
     }
