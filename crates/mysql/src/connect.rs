@@ -15,7 +15,6 @@ use tokio_rustls::TlsConnector;
 
 use crate::{
     error::server_error,
-    tls,
     wire::{Io, QUERY, Reader, Wire},
 };
 
@@ -252,9 +251,10 @@ async fn prepare_tls(host: &str, profile: &Profile) -> Result<Tls, Error> {
     })?;
     let (mode, ca_file) = (profile.tls, profile.ca_file.clone());
     // It reads files.
-    let connector = tokio::task::spawn_blocking(move || tls::connector(mode, ca_file.as_deref()))
-        .await
-        .map_err(|_| Error::new(ErrorKind::Internal, "preparing TLS failed"))??;
+    let connector =
+        tokio::task::spawn_blocking(move || querent_tls::connector(mode, ca_file.as_deref()))
+            .await
+            .map_err(|_| Error::new(ErrorKind::Internal, "preparing TLS failed"))??;
     Ok(Tls {
         connector,
         host: host.to_owned(),
@@ -378,7 +378,7 @@ async fn sign_in(
                 .connector
                 .connect(tls.name.clone(), wire.into_stream())
                 .await
-                .map_err(|error| tls::handshake_error(&error, &tls.host))?;
+                .map_err(|error| querent_tls::handshake_error(&error, &tls.host))?;
             wire = Wire::new(Box::new(stream));
             (wire.mariadb, wire.version, wire.connection_id) = (mariadb, version, id);
             wire.set_sequence(sequence);

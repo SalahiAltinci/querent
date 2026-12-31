@@ -58,6 +58,9 @@ case $command in
                 sh /tmp/rustup.sh -y -q --profile minimal --default-toolchain "$1" \
                     -c rustfmt -c clippy
             fi
+            # The disk is small, and each worktree builds its own `target`.
+            printf "[build]\nincremental = false\n[profile.dev]\ndebug = \"line-tables-only\"\n" \
+                >~/.cargo/config.toml
         ' "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
         ;;
     run)

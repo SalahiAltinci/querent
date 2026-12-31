@@ -11,11 +11,6 @@ mod error;
 mod grants;
 mod session;
 mod statement;
-// The meaning of the TLS modes is the same for every database, so this is the PostgreSQL
-// driver's file. It belongs in a shared crate.
-#[path = "../../postgres/src/tls.rs"]
-#[allow(dead_code, reason = "PostgreSQL also needs a hash of the certificate")]
-mod tls;
 mod value;
 mod wire;
 mod words;

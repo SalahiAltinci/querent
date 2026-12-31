@@ -84,4 +84,20 @@ impl Error {
         self.position = Some(position);
         self
     }
+
+    /// For what a session reports, which is there and signed in. A function in the database can
+    /// fail with any code and a text of its own. If a driver takes the kind from the code, that
+    /// text would look like an explanation of Querent why there is no connection.
+    pub fn while_connected(mut self) -> Self {
+        if matches!(
+            self.kind,
+            ErrorKind::Unreachable
+                | ErrorKind::Authentication
+                | ErrorKind::Tls
+                | ErrorKind::NoDatabase
+        ) {
+            self.kind = ErrorKind::Statement;
+        }
+        self
+    }
 }

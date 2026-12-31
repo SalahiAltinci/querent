@@ -1687,14 +1687,12 @@ dependencies = [
  "async-trait",
  "futures-util",
  "querent-core",
+ "querent-tls",
  "ring",
  "rustls",
- "rustls-native-certs",
- "sha2",
  "tempfile",
  "tokio",
  "tokio-rustls",
- "x509-cert",
 ]
 
 [[package]]
@@ -1707,15 +1705,13 @@ dependencies = [
  "futures-util",
  "postgres-protocol",
  "querent-core",
+ "querent-tls",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "tokio-rustls",
- "x509-cert",
 ]
 
 [[package]]
@@ -1741,6 +1737,18 @@ dependencies = [
  "querent-postgres",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "querent-tls"
+version = "0.1.0"
+dependencies = [
+ "querent-core",
+ "rustls",
+ "rustls-native-certs",
+ "sha2",
+ "tokio-rustls",
+ "x509-cert",
 ]
 
 [[package]]

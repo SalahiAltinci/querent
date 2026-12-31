@@ -19,6 +19,7 @@ querent-mysql = { path = "crates/mysql" }
 querent-postgres = { path = "crates/postgres" }
 querent-protocol = { path = "crates/protocol" }
 querent-sql = { path = "crates/sql" }
+querent-tls = { path = "crates/tls" }
 querent-vault = { path = "crates/vault" }
 
 # "legacy" is what age calls recipients that a quantum computer could break, SSH keys among them.

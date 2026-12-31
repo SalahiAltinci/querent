@@ -7,7 +7,6 @@ mod error;
 mod names;
 mod session;
 mod statement;
-mod tls;
 mod wire;
 mod words;
 

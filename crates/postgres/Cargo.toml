@@ -13,14 +13,12 @@ bytes.workspace = true
 fallible-iterator.workspace = true
 postgres-protocol.workspace = true
 querent-core.workspace = true
+querent-tls.workspace = true
 rustls.workspace = true
-rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
-x509-cert.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
