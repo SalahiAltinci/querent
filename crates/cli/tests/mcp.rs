@@ -874,8 +874,20 @@ fn explains_and_changes_nothing(
     let sum_before = scratch.value(admin, &sum);
     for sql in escapes(table) {
         let explained = json!({"connection": connection, "sql": sql});
-        // Some of these have a plan, and none of them does anything.
-        let _ = agent.call("explain", explained);
+        // None of them has a plan for an agent: it is refused before it is sent, or the
+        // database refuses the write to the login.
+        let refused = agent.call("explain", explained).unwrap_err();
+        let known = [
+            "Nothing was run",
+            "Nothing was changed. Agents can only read",
+            "The database reports an error",
+            // The engine, on a production database.
+            "Querent says:",
+        ];
+        assert!(
+            known.iter().any(|words| refused.starts_with(words)),
+            "{sql}: {refused}"
+        );
         assert_eq!(scratch.value(admin, &count), before, "{sql}");
         assert_eq!(scratch.value(admin, &sum), sum_before, "{sql}");
     }

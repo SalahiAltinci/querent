@@ -172,46 +172,6 @@ fn a_plan_on_production_asks_when_planning_could_change_something() {
     assert!(status.success() && seen.contains("Seq Scan"), "{seen}");
 }
 
-/// MariaDB runs functions while it plans, also those that write. MySQL doesn't, and both refuse
-/// them in the read-only transaction that `explain` puts around a plan.
-/// `QUERENT_TEST_MYSQL_PORT=33079` runs this against MariaDB.
-#[test]
-#[ignore = "needs scripts/test-db.sh up"]
-fn planning_in_mysql_cannot_write() {
-    let home = Home::new("");
-    let port = std::env::var("QUERENT_TEST_MYSQL_PORT").unwrap_or("33069".to_owned());
-    let profile = format!(
-        "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"root\"\n\
-         password = \"querent\"\n"
-    );
-    good(&home.add("root", &profile));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let name = format!("querent_explain_{:x}", now.as_nanos());
-    let run = |sql: &str| home.run(&["run", "root", sql, "--yes"]);
-    good(&run(&format!("create database {name}")));
-    let drop = Dropped(&home, format!("drop database {name}"));
-    good(&run(&format!(
-        "create table {name}.t (id int primary key auto_increment, n int)"
-    )));
-    good(&run(&format!(
-        "create function {name}.f() returns int deterministic modifies sql data begin \
-         insert into {name}.t (n) values (1); return 1; end"
-    )));
-    let sql = format!("select * from (select {name}.f() as x) a");
-    let error = bad(&home.run(&["explain", "root", &sql]));
-    assert!(error.contains("READ ONLY"), "{error}");
-    assert_eq!(count(&home, "root", &format!("{name}.t")), "0");
-    drop.0.run(&["connection", "list"]);
-}
-
-struct Dropped<'a>(&'a Home, String);
-
-impl Drop for Dropped<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.run(&["run", "root", &self.1, "--yes"]);
-    }
-}
-
 /// The planner computes immutable and stable functions, and those can call one that writes. A
 /// view hides the call, so nothing is asked, also on production.
 #[test]
@@ -289,6 +249,18 @@ fn planning_in_oracle_cannot_write_through_a_macro() {
         let said = String::from_utf8_lossy(&output.stderr);
         assert_eq!(count(&home, "shop", "log"), before, "{connection}: {said}");
     }
+    // The plan of a change of rows is shown, and nothing changes.
+    run("insert into t values (1)");
+    for sql in ["update t set a = 2", "delete from t"] {
+        let plan = good(&home.run(&["explain", "shop", sql]));
+        assert!(plan.contains("STATEMENT"), "{plan}");
+    }
+    assert_eq!(count(&home, "shop", "t where a = 1"), "1");
+    // On production only a change of rows asks: a query is harmless where nothing can write.
+    let plan = good(&home.run(&["explain", "live", "select * from t"]));
+    assert!(plan.contains("TABLE ACCESS"), "{plan}");
+    let error = bad(&home.run(&["explain", "live", "update t set a = 2"]));
+    assert!(error.contains("Say --yes"), "{error}");
     drop.0.run(&["connection", "list"]);
 }
 
@@ -337,4 +309,83 @@ fn a_text_in_the_statement_does_not_say_that_it_did_not_run() {
     assert!(said.contains("did not run"), "{said}");
     assert_eq!(count(&home, "root", &format!("{name}.t")), "1");
     drop.0.run(&["connection", "list"]);
+}
+
+/// A login of the administrator and a database of its own on MySQL, or on MariaDB with
+/// `QUERENT_TEST_MYSQL_PORT=33079`, with a function that writes into the table `log`.
+fn with_mysql(test: impl FnOnce(&Home, &str)) {
+    let home = Home::new("");
+    let port = std::env::var("QUERENT_TEST_MYSQL_PORT").unwrap_or("33069".to_owned());
+    let profile = format!(
+        "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"root\"\n\
+         password = \"querent\"\n"
+    );
+    good(&home.add("root", &profile));
+    good(&home.add("live", &format!("{profile}production = true\n")));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let name = format!("querent_explain_{:x}", now.as_nanos());
+    let run = |sql: &str| good(&home.run(&["run", "root", sql, "--yes"]));
+    run(&format!("create database {name}"));
+    let drop = DroppedBy(&home, "root", format!("drop database {name}"));
+    run(&format!(
+        "create table {name}.t (id int primary key auto_increment, n int)"
+    ));
+    run(&format!("insert into {name}.t values (1, 1)"));
+    run(&format!(
+        "create table {name}.log (id int primary key auto_increment, n int)"
+    ));
+    run(&format!(
+        "create function {name}.f() returns int deterministic modifies sql data begin \
+         insert into {name}.log (n) values (1); return 1; end"
+    ));
+    run(&format!(
+        "create view {name}.v as select * from {name}.t where n = {name}.f()"
+    ));
+    test(&home, &name);
+    drop.0.run(&["connection", "list"]);
+}
+
+/// The plan of a write runs in a transaction that is rolled back, also when a function writes
+/// while MariaDB plans.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_plan_of_a_write_in_mysql_leaves_nothing_behind() {
+    with_mysql(|home, name| {
+        for sql in [
+            format!("update {name}.t set n = 2 where id = 1"),
+            format!("delete from {name}.t where id = 1"),
+            format!("insert into {name}.t (n) values (3)"),
+            format!("update {name}.t set n = {name}.f() where id = 1"),
+            // Not certainly a read, so not in a read-only transaction.
+            format!("select * from (select {name}.f() as x) a"),
+        ] {
+            for connection in ["root", "live"] {
+                let output = home.run(&["explain", connection, &sql, "--yes"]);
+                let plan = good(&output);
+                assert!(
+                    plan.contains("SIMPLE")
+                        || plan.contains("PRIMARY")
+                        || plan.contains("UPDATE")
+                        || plan.contains("DELETE")
+                        || plan.contains("INSERT"),
+                    "{sql}: {plan}"
+                );
+            }
+        }
+        let count = |table: &str| count(home, "root", &format!("{name}.{table}"));
+        assert_eq!(count("log"), "0");
+        assert_eq!(count("t"), "1");
+        let n = good(&home.run(&["run", "root", &format!("select n from {name}.t")]));
+        assert_eq!(n.lines().nth(1), Some("1"), "{n}");
+        // What certainly reads can't write, also when a view hides the function. MariaDB runs it
+        // while it plans, MySQL doesn't and shows the plan.
+        let view = format!("select * from {name}.v");
+        let output = home.run(&["explain", "root", &view]);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() || said.contains("READ ONLY"),
+            "{said}"
+        );
+        assert_eq!(count("log"), "0");
+    });
 }

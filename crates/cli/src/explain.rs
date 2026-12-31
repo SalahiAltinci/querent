@@ -4,7 +4,7 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 
-use querent_core::DatabaseKind;
+use querent_core::{Access, DatabaseKind, StatementClass};
 use querent_mcp::plan;
 use querent_protocol::{
     Client, ClientError, code,
@@ -95,7 +95,8 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
              follow them."
         );
     }
-    let may_write = querent_sql::classify(&sql, kind).may_write();
+    let class = querent_sql::classify(&sql, kind);
+    let may_write = class.may_write();
     if args.analyze && (may_write || rules.production) && !args.yes {
         let what = if rules.production {
             format!(
@@ -120,34 +121,45 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
     };
     // A plan runs nothing, but a database computes some of a statement while it plans it, also
     // functions that write, and a view can hide them. So a plan for a person is made where
-    // nothing can be written. What agents do is made that way by their driver, which refuses
-    // these statements of them.
+    // nothing that is written stays. What agents do is made that way by their driver, which
+    // refuses these statements of them.
     let is_agent =
         caller::sign().is_some() || client.request::<Status>(Empty {})?.await?.agent.is_some();
-    let guard = (!args.analyze && !is_agent).then(|| guard(kind)).flatten();
+    let guard = (!args.analyze && !is_agent)
+        .then(|| guard(kind, class, rules.access))
+        .flatten();
+    let mut is_guarded = guard.is_some();
     if let Some(guard) = &guard {
         for statement in guard.before {
             // It only restricts, so there is nothing to ask about on production.
             match send(&client, params(statement, true)).await {
                 Ok(_) => {}
-                Err(error) if is_too_old(&error) => break,
+                Err(error) if is_too_old(&error) => {
+                    is_guarded = false;
+                    break;
+                }
                 Err(error) => return Err(describe(error, statement)),
             }
         }
     }
-    let mut request = params(&statement, args.analyze || args.yes);
+    // The engine takes every plan of Oracle for a write, because it goes into a table. In a
+    // read-only session the plan of a query is certainly harmless.
+    let is_harmless = kind == DatabaseKind::Oracle && is_guarded && !may_write;
+    let mut request = params(&statement, args.analyze || args.yes || is_harmless);
     let mut result = execute(&client, request.clone()).await;
     if let Err(ClientError::Rpc(error)) = &result
         && error.code == code::NEEDS_CONFIRMATION
-        && terminal::can_ask()
     {
         // Planning can compute functions, which Querent can't tell apart from writing.
-        let question = format!(
+        let doubt = format!(
             "`{}` is a production database, and Querent isn't certain that planning this \
-             statement changes nothing. Explain it?",
+             statement changes nothing",
             args.connection
         );
-        if !terminal::confirm(&question)? {
+        if !terminal::can_ask() {
+            return Err(format!("{doubt}. Say --yes to explain it").into());
+        }
+        if !terminal::confirm(&format!("{doubt}. Explain it?"))? {
             return Err("nothing was run".into());
         }
         request.confirmed = true;
@@ -188,21 +200,32 @@ async fn send(client: &Client, params: RunParams) -> Result<RunResult, ClientErr
     client.request::<Run>(params)?.await
 }
 
-/// What a database needs so that planning can't write, run on the session of the plan.
+/// What a database needs so that planning leaves nothing behind, run on the session of the plan.
 struct Guard {
     before: &'static [&'static str],
     /// Ends a transaction, and with it whatever was written all the same.
     after: Option<&'static str>,
 }
 
-fn guard(kind: DatabaseKind) -> Option<Guard> {
+fn guard(kind: DatabaseKind, class: StatementClass, access: Access) -> Option<Guard> {
+    // A read-only connection can't begin any other transaction, and refuses the plan of a write.
+    let is_read_only = access == Access::ReadOnly;
     let (before, after): (&[&str], _) = match kind {
         // After a query, nothing can make the transaction read-write again.
         DatabaseKind::Postgres => (
             &["begin transaction read only", "select 1"],
             Some("rollback"),
         ),
-        DatabaseKind::Mysql => (&["start transaction read only"], Some("rollback")),
+        // MySQL and MariaDB refuse the plan of a write in a read-only transaction. So only what
+        // certainly reads gets one, and the rest a transaction that is rolled back.
+        DatabaseKind::Mysql if is_read_only || !class.may_write() => {
+            (&["start transaction read only"], Some("rollback"))
+        }
+        DatabaseKind::Mysql => (&["start transaction"], Some("rollback")),
+        // Oracle refuses the plan of a change of rows in a read-only session.
+        DatabaseKind::Oracle if !is_read_only && class == StatementClass::Write => {
+            (&["set transaction read write"], Some("rollback"))
+        }
         // Not a read-only transaction: the plan is written into a temporary table, which only a
         // read-only session allows.
         DatabaseKind::Oracle => (&["alter session set read_only = true"], None),
