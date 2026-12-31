@@ -437,3 +437,20 @@ fn keywords_change_their_case_and_names_never_do() {
         assert_eq!(new, wanted, "{dialect:?}");
     }
 }
+
+#[test]
+fn a_statement_that_moves_to_its_own_line_is_measured_there() {
+    let narrow = Style {
+        width: 30,
+        ..Style::default()
+    };
+    for text in [
+        ";select aaaa, bbbb, cccc from t",
+        "select 1; select aaaa, bbbb from t",
+        "copy t to stdout; select aaaa, bbbb from t",
+        "\n; select aaaa, bbbb from t",
+        "; /* x */ select aaaa, bbbb from t",
+    ] {
+        check(text, Dialect::Postgres, &narrow, true);
+    }
+}

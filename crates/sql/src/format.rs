@@ -116,12 +116,19 @@ pub fn format(
         let gap_start = before.unwrap_or(if at_start { 0 } else { piece.start });
         let gap = gap_start..piece.body.start;
         // Whether the statement begins a line, or will after the edits of the gap. Only what
-        // stands in the gap is looked at: a line can be the whole file.
+        // stands in the gap is looked at: a line can be the whole file. This has to agree with
+        // `gap_edits`, or the next run would measure the width from another column.
         let gap_text = &text[gap.clone()];
         let after_line = gap_text.trim_end_matches([' ', '\t', '\r']);
-        let indented = after_line.ends_with('\n') || after_line.is_empty() && gap_start == 0;
         // `;` puts it on a line of its own.
-        let indented = indented || before.is_some() && after_line.ends_with(';');
+        let moves = (before.is_some() || at_start)
+            && !data_follows
+            && !delimiter
+            && after_line.ends_with(';')
+            && !gap_text.contains('\n')
+            && !gap_text.contains("/*");
+        let indented =
+            moves || after_line.ends_with('\n') || after_line.is_empty() && gap_start == 0;
         let column = match gap_text.rfind('\n') {
             _ if indented => 0,
             Some(at) => gap_text[at + 1..].chars().count(),
