@@ -7,6 +7,7 @@ local events = require('querent.events')
 local edit = require('querent.edit')
 local float = require('querent.float')
 local history = require('querent.history')
+local parameters = require('querent.parameters')
 local problems = require('querent.problems')
 local results = require('querent.results')
 local sessions = require('querent.session')
@@ -90,7 +91,8 @@ end
 --- Where a position in the statement is in the buffer: line and byte, from 0. `position` counts
 --- characters from 0.
 local function place(statement, position)
-  local before = vim.fn.strcharpart(statement.text, 0, position)
+  position = parameters.source_position(statement, position)
+  local before = vim.fn.strcharpart(statement.source or statement.text, 0, position)
   local _, breaks = before:gsub('\n', '')
   local start = statement.range.start
   if breaks == 0 then
@@ -444,6 +446,16 @@ local function carry_out(order, what, options)
   if #statements == 0 then
     util.say('there is no statement here')
     return false
+  end
+  if options.is_from_file and config.options.ask_parameters then
+    -- First, so that every question and the history have the statement that runs.
+    local why
+    statements, why = parameters.fill(order, statements)
+    why = why or stopped(order)
+    if not statements or why then
+      util.say(why)
+      return false
+    end
   end
   local buffer = options.buffer
   if buffer then

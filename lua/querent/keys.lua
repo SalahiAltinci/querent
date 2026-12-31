@@ -9,6 +9,8 @@ M.places = {
     title = 'SQL with a connection',
     { 'run', 'Run the statement under the cursor, or the selection', 'run' },
     { 'run_file', 'Run the whole file, one statement after the other', 'file' },
+    { 'run_always', 'The same, also while typing, if the terminal sends it' },
+    { 'run_typing', 'While typing: run the statement' },
     { 'cancel', 'Cancel what is running', 'cancel' },
     { 'connection', 'Use another connection for this file', 'connect' },
     { 'next', 'Go to the next tab', 'next' },
@@ -16,6 +18,7 @@ M.places = {
     { 'tabs', 'Pick a tab from a list; 3gb goes to the third', 'tabs' },
     { 'close', 'Close this tab', 'close' },
     { 'history', 'Show what has run before, and put one of it here', 'history' },
+    { 'table', 'Show the table under the cursor at the left' },
     { 'help', 'Show these keys', 'keys' },
     extra = {
       { 'K', 'Show how the table under the cursor is built' },
@@ -108,6 +111,7 @@ end
 
 local NAMES = {
   ['<CR>'] = 'Enter',
+  ['<C-CR>'] = 'Ctrl-Enter',
   ['<Tab>'] = 'Tab',
   ['<S-Tab>'] = 'Shift-Tab',
   ['<2-LeftRelease>'] = 'double click',
@@ -193,8 +197,10 @@ function M.help(place)
         break
       end
       local mapping = vim.fn.maparg(key, 'n', false, true)
-      if vim.tbl_isempty(mapping) then
-        mapping = vim.fn.maparg(key, 'x', false, true)
+      for _, mode in ipairs({ 'x', 'i' }) do
+        if vim.tbl_isempty(mapping) then
+          mapping = vim.fn.maparg(key, mode, false, true)
+        end
       end
       -- Otherwise the user has a mapping of their own here.
       if not has_keys or (mapping.desc or ''):find('^Querent: ') then

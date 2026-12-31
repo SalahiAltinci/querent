@@ -216,6 +216,22 @@ local function map(buffer)
     run_file = function()
       M.run_file(buffer)
     end,
+    run_always = {
+      n = function()
+        M.run_statement(buffer)
+      end,
+      x = function()
+        M.run_selection(buffer)
+      end,
+      i = function()
+        M.run_while_typing(buffer)
+      end,
+    },
+    run_typing = {
+      i = function()
+        M.run_while_typing(buffer)
+      end,
+    },
     cancel = {
       n = function()
         M.cancel()
@@ -244,6 +260,9 @@ local function map(buffer)
     end,
     history = function()
       require('querent.history').show()
+    end,
+    table = function()
+      M.go_to_table(buffer)
     end,
     help = function()
       keys.help('sql')
@@ -516,6 +535,15 @@ function M.run_statement(buffer)
   order_now(buffer, { position = { line = cursor[1] - 1, character = cursor[2] } })
 end
 
+--- Runs the statement at the cursor and stays in insert mode.
+function M.run_while_typing(buffer)
+  M.run_statement(buffer)
+  if vim.fn.pumvisible() == 1 then
+    -- Closes the list and leaves the text as it was when the key came.
+    vim.api.nvim_feedkeys(vim.keycode('<C-e>'), 'n', false)
+  end
+end
+
 function M.run_file(buffer)
   order_now(buffer, {})
 end
@@ -580,6 +608,37 @@ function M.run_selection(buffer)
   order_now(buffer, {
     text = table.concat(lines, vim.bo[buffer].fileformat == 'dos' and '\r\n' or '\n'),
   })
+end
+
+--- Shows the table or view under the cursor in the list of connections. On everything else, the key
+--- does what it does in Neovim.
+function M.go_to_table(buffer)
+  local state, window = M.state[buffer], vim.api.nvim_get_current_win()
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local function as_usual()
+    vim.api.nvim_feedkeys('gd', 'n', false)
+  end
+  if not state or state.problem or not client.is_running() then
+    as_usual()
+    return
+  end
+  client.send('querent/tableAt', {
+    uri = vim.uri_from_bufnr(buffer),
+    position = { line = cursor[1] - 1, character = cursor[2] },
+  }, { buffer = buffer }, function(found)
+    if
+      vim.api.nvim_get_current_win() ~= window
+      or vim.api.nvim_win_get_buf(window) ~= buffer
+      or not vim.deep_equal(vim.api.nvim_win_get_cursor(window), cursor)
+    then
+      -- The user has gone on.
+      return
+    elseif found and found.name then
+      require('querent.sidebar').show_table(state.session.connection, found.schema, found.name)
+    else
+      as_usual()
+    end
+  end)
 end
 
 --- The session that a command means: the one of the buffer, or of the results on the screen.

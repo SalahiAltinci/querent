@@ -15,6 +15,8 @@ M.options = {
   --- Ask before an `update` or `delete` without a `where` changes every row. On a production
   --- database every change asks, whatever this says.
   ask_without_where = true,
+  --- Ask for the values of parameters such as `:id`, `?` and `$1` before a statement runs.
+  ask_parameters = true,
   --- `:quit` in a file closes its tab when there are others, instead of leaving Neovim.
   quit_closes_tab = true,
   --- Write down what runs in a file, for `:Querent history`.
@@ -24,6 +26,8 @@ M.options = {
     sql = {
       run = '<CR>',
       run_file = 'g<CR>',
+      run_always = '<C-CR>',
+      run_typing = '<C-j>',
       cancel = '<C-c>',
       connection = 'gs',
       next = 'L',
@@ -31,6 +35,7 @@ M.options = {
       tabs = 'gb',
       close = 'gX',
       history = 'gh',
+      table = 'gd',
       help = 'g?',
     },
     results = {

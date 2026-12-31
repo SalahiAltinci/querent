@@ -22,6 +22,8 @@ local FILES = {
   'writing',
   'databases',
   'history',
+  'reopening',
+  'parameters',
 }
 
 --- Runs the tests of one file. Returns how many there were and how many have failed.

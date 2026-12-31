@@ -111,7 +111,8 @@ local function check_keys()
   local list = require('querent.keys')
   for _, action in ipairs(list.places.sql) do
     for _, key in ipairs(list.of('sql', action[1])) do
-      local mapping = vim.fn.maparg(key, 'n', false, true)
+      local mode = action[1] == 'run_typing' and 'i' or 'n'
+      local mapping = vim.fn.maparg(key, mode, false, true)
       if not vim.tbl_isempty(mapping) and not (mapping.desc or ''):find('^Querent: ') then
         table.insert(taken, ('`%s` stays yours, so it does not do this: %s'):format(list.readable(key), action[2]))
       end
