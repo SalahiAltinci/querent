@@ -1,5 +1,6 @@
 //! Databases behind the SSH server of `scripts/test-db.sh`. Its `localhost:5432` is the test
-//! database, and no port of that is open under this name anywhere else.
+//! database, and no port of that is open under this name anywhere else. The others it reaches by
+//! the names of their services.
 //!
 //! `ssh` reads only the folder `config/ssh` of each test, see `Files` in the engine.
 #![allow(clippy::unwrap_used)]
@@ -267,6 +268,62 @@ fn redis_behind_a_tunnel_runs_cancels_and_says_why_it_cannot_be_reached() {
     ] {
         let closed = format!("host = \"redis\"\nport = 1\ntls = \"{tls}\"");
         home.add_kind("redis", name, &closed, &server("querent"));
+        let error = bad(&home.run(&["connection", "test", name]));
+        let expected = "works, but it can't reach the database";
+        assert!(error.contains(expected), "{tls}: {error}");
+    }
+}
+
+/// `mysql` is its name as the SSH server knows it.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn mysql_behind_a_tunnel_runs_and_cancels() {
+    let home = Home::new();
+    let database = "host = \"mysql\"\ndatabase = \"querent\"";
+    home.add_kind("mysql", "shop", database, &server("querent"));
+    // `prefer` uses TLS through a tunnel, which is also how the password gets there.
+    let status = home.select("shop", "show status like 'Ssl_version'");
+    assert!(status.contains("TLSv1"), "{status}");
+    assert_eq!(home.tunnels().len(), 1);
+
+    // A read that goes on for hours and ends with an error when it is stopped.
+    let endless = "select count(*) from information_schema.columns a, \
+                   information_schema.columns b, information_schema.columns c";
+    let started = Instant::now();
+    let mut terminal = Terminal::start(home.command(&["run", "shop", endless]));
+    sleep(Duration::from_secs(1));
+    terminal.press(CTRL_C);
+    let (_, seen) = terminal.end();
+    assert!(seen.contains("the statement was cancelled"), "{seen}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// `oracle` is its name as the SSH server knows it.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn oracle_behind_a_tunnel_runs_cancels_and_says_why_it_cannot_be_reached() {
+    let home = Home::new();
+    let database = "host = \"oracle\"\ndatabase = \"querent\"";
+    home.add_kind("oracle", "shop", database, &server("querent"));
+    let output = home.run(&["run", "shop", "select 'far away' a from dual"]);
+    assert_eq!(good(&output), "A\nfar away\n");
+    // `prefer` found no TLS, and the server is another machine than the SSH server.
+    let notices = text(&output.stderr);
+    assert!(notices.contains("from the SSH server"), "{notices}");
+    assert_eq!(home.tunnels().len(), 1);
+
+    let started = Instant::now();
+    let endless = "begin loop null; end loop; end;";
+    let mut terminal = Terminal::start(home.command(&["run", "shop", endless]));
+    sleep(Duration::from_secs(1));
+    terminal.press(CTRL_C);
+    let (_, seen) = terminal.end();
+    assert!(seen.contains("the statement was cancelled"), "{seen}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    for (name, tls) in [("closed", "prefer"), ("closed-tls", "require")] {
+        let closed = format!("host = \"oracle\"\nport = 1\ndatabase = \"x\"\ntls = \"{tls}\"");
+        home.add_kind("oracle", name, &closed, &server("querent"));
         let error = bad(&home.run(&["connection", "test", name]));
         let expected = "works, but it can't reach the database";
         assert!(error.contains(expected), "{tls}: {error}");
