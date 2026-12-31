@@ -329,6 +329,12 @@ impl Engine {
             return driver.connect(profile, purpose).await;
         };
         // From here on, connecting without the tunnel would send the password somewhere else.
+        if !driver.knows_tunnels() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("this version of Querent can't reach {kind} databases through SSH yet"),
+            ));
+        }
         let port = profile.port.or(kind.default_port());
         let (Some(host), Some(port)) = (&profile.host, port) else {
             return Err(Error::new(

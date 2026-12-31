@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use common::{CTRL_C, Terminal};
 use querent_core::{
     Cancel, DatabaseKind, Driver, Error, ErrorKind, Limits, Output, Profile, ProfileStore, Purpose,
-    Secret, Session, StoreError, Summary, TransactionState,
+    Secret, Session, SshTunnel, StoreError, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
     demo::{self, DemoDriver},
 };
@@ -45,6 +45,16 @@ impl ProfileStore for Store {
         }
         Ok(match name {
             "stuck" => Profile::new(DatabaseKind::Sqlite),
+            "careless" => Profile {
+                host: Some("localhost".to_owned()),
+                port: Some(1),
+                ssh: Some(SshTunnel {
+                    host: "jump".to_owned(),
+                    port: None,
+                    user: None,
+                }),
+                ..Profile::new(DatabaseKind::Sqlite)
+            },
             _ => Profile {
                 production: true,
                 ..demo::profile()
@@ -161,6 +171,15 @@ impl Engine {
             .env("QUERENT_SSH_KEY", self.folder.path().join("key"));
         Terminal::start(command)
     }
+}
+
+/// It would connect from here, and send the password to whoever answers.
+#[test]
+fn a_driver_that_knows_no_tunnels_gets_no_connection_that_needs_one() {
+    let engine = Engine::start();
+    let (status, seen) = engine.command(&["connection", "test", "careless"]).end();
+    assert!(!status.success(), "{seen}");
+    assert!(seen.contains("through SSH yet"), "{seen}");
 }
 
 /// Somebody on a server can answer in place of the engine, and say what they like. This one says
