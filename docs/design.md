@@ -28,12 +28,13 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
 | `crates/sqlite` | `querent-sqlite` | SQLite driver. |
 | `crates/redis` | `querent-redis` | Redis driver. |
+| `crates/tls` | `querent-tls` | What the TLS modes mean, for all drivers. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
 | `nvim` | | The Neovim plugin. |
 
-`core` depends on no other crate here. Drivers, `vault` and `sql` depend only on `core`. `mcp` depends on `core` and `protocol`, never on `engine`.
+`core` depends on no other crate here. `vault`, `sql` and `tls` depend only on `core`, drivers on `core` and `tls`. `mcp` depends on `core` and `protocol`, never on `engine`.
 
 ## Connection profiles
 
@@ -244,7 +245,7 @@ What an agent can still do:
 - A statement is one command on one line, with the quotes and escapes of `redis-cli`. Lines that begin with `#` are comments. A semicolon is part of an argument. The arguments go to the server one by one, so a text can't hide a second command.
 - An answer becomes a table: one column, or two for hashes, sorted sets with scores and other pairs. A `scan` shows what it found and says the next cursor in a notice. Lists inside of lists are written like `["a", [1, null]]`. What isn't plain text is shown in quotes with escapes, as `redis-cli` does.
 - `database` is the number of the database, 0 by default. There are no options.
-- Redis has no way to ask for TLS on a port. So `prefer`, the default, first sends a `ping` in the clear, which tells nothing: an answer of Redis means that this port has no TLS, and the user gets a notice unless the server is on this computer. Otherwise it connects with TLS and accepts any certificate. `require`, `verify-ca` and `verify-full` are as for PostgreSQL, but the finer points of its certificate checks aren't copied.
+- Redis has no way to ask for TLS on a port. So `prefer`, the default, first sends a `ping` in the clear, which tells nothing: an answer of Redis means that this port has no TLS, and the user gets a notice unless the server is on this computer. Otherwise it connects with TLS and accepts any certificate. `require`, `verify-ca` and `verify-full` mean the same as for PostgreSQL, through `querent-tls`.
 - `subscribe`, `monitor`, `sync` and the like never end, and `hello`, `auth`, `reset`, `quit` and `client reply` would change the connection behind the driver's back. Nobody can run them.
 - A cancelled or late command that waits for data is woken with `client unblock` from a second connection. Any other one gets 2 seconds to end. Then its connection is dropped, and the error says that the command may still take effect.
 - `multi` shows as an open transaction, and as a failed one after a command that the server didn't take.

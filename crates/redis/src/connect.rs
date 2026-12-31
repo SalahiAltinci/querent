@@ -3,6 +3,7 @@
 use std::{net::IpAddr, time::Duration};
 
 use querent_core::{Error, ErrorKind, Profile, Purpose, Secret, TlsMode};
+use querent_tls::{connector, handshake_error};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -13,7 +14,6 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use crate::{
     error::{lost, protocol, server},
     resp::{self, Budget, Head, Value},
-    tls,
 };
 
 const CONNECT: Duration = Duration::from_secs(15);
@@ -152,22 +152,22 @@ async fn transport(endpoint: &Endpoint) -> Result<Box<dyn Stream>, Error> {
 }
 
 async fn encrypted(target: &Target) -> Result<Box<dyn Stream>, Error> {
-    let connector = tls::connector(target.tls, target.ca_file.as_deref())?;
+    let (mode, ca_file) = (target.tls, target.ca_file.clone());
+    // It reads the certificates from files.
+    let connector = tokio::task::spawn_blocking(move || connector(mode, ca_file.as_deref()))
+        .await
+        .map_err(|_| Error::new(ErrorKind::Internal, "setting up TLS crashed"))??;
     let name = ServerName::try_from(target.endpoint.name.clone())
         .map_err(|_| Error::new(ErrorKind::Profile, "`host` is no name that TLS can check"))?;
     let stream = transport(&target.endpoint).await?;
-    let failed = |what: String| {
-        Error::new(
-            ErrorKind::Tls,
-            format!("there is no safe connection to the server: {what}"),
-        )
-    };
+    let silent = "there is no safe connection to the server: it doesn't answer, maybe this \
+                  port doesn't use TLS";
     // A server that doesn't speak TLS can wait forever for the rest of what it takes for a
     // line.
     let stream = timeout(HANDSHAKE, connector.connect(name, stream))
         .await
-        .map_err(|_| failed("it doesn't answer, maybe this port doesn't use TLS".to_owned()))?
-        .map_err(|e| failed(e.to_string()))?;
+        .map_err(|_| Error::new(ErrorKind::Tls, silent))?
+        .map_err(|e| handshake_error(&e, &target.endpoint.name))?;
     Ok(Box::new(stream))
 }
 

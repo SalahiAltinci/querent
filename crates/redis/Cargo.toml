@@ -10,9 +10,8 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 querent-core.workspace = true
-rustls.workspace = true
-rustls-native-certs.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "macros"] }
+querent-tls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 
 [dev-dependencies]

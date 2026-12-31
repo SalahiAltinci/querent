@@ -9,7 +9,6 @@ mod error;
 mod reply;
 mod resp;
 mod session;
-mod tls;
 
 use async_trait::async_trait;
 use querent_core::{DatabaseKind, Driver, Error, Profile, Purpose, Session};

@@ -20,6 +20,7 @@ querent-protocol = { path = "crates/protocol" }
 querent-redis = { path = "crates/redis" }
 querent-sql = { path = "crates/sql" }
 querent-sqlite = { path = "crates/sqlite" }
+querent-tls = { path = "crates/tls" }
 querent-vault = { path = "crates/vault" }
 
 # "legacy" is what age calls recipients that a quantum computer could break, SSH keys among them.
