@@ -96,11 +96,24 @@ pub fn confirm(question: &str) -> io::Result<bool> {
         Some(width) => wrap(&question, width),
         None => question,
     };
+    let answer = ask(&format!("{question} "))?.unwrap_or_default();
+    Ok(matches!(answer.as_str(), "y" | "Y" | "yes"))
+}
+
+/// Asks for a line, without the blanks around it. `None` at the end of the input. What was typed
+/// before the question was there is thrown away: nobody can have meant it as the answer.
+pub fn ask(question: &str) -> io::Result<Option<String>> {
     blank_now();
-    write!(io::stderr(), "{question} ")?;
+    // SAFETY: only takes numbers. For anything but a terminal it fails and changes nothing.
+    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+    write!(io::stderr(), "{question}")?;
     let mut answer = Vec::new();
-    io::stdin().lock().read_until(b'\n', &mut answer)?;
-    Ok(matches!(answer.trim_ascii(), b"y" | b"Y" | b"yes"))
+    if io::stdin().lock().read_until(b'\n', &mut answer)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        String::from_utf8_lossy(answer.trim_ascii()).into_owned(),
+    ))
 }
 
 /// Shows characters that nobody can see instead of sending them: control characters, which could
