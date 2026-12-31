@@ -345,6 +345,8 @@ pub struct Done {
     pub in_transaction: bool,
     /// A function or the like was created, but it can't run.
     pub with_errors: bool,
+    /// Where the row is that was written last.
+    pub row_id: Option<String>,
 }
 
 pub enum Message {
@@ -488,7 +490,7 @@ impl Answer {
                 reader.skip_numbers(4)?;
                 let changed = read_changed(reader)?;
                 if reader.number()? > 0 {
-                    skip_row_id(reader)?;
+                    read_row_id(reader)?;
                 }
                 /// The variable only goes in.
                 const IN: u8 = 32;
@@ -539,10 +541,21 @@ fn read_changed(reader: &mut Reader<'_>) -> Read<Option<Vec<u8>>> {
     Ok(Some(bytes.into_owned()).filter(|bytes| !bytes.is_empty()))
 }
 
-fn skip_row_id(reader: &mut Reader<'_>) -> Read<()> {
-    reader.skip_numbers(2)?;
+/// Zeros mean that there is no row.
+fn read_row_id(reader: &mut Reader<'_>) -> Read<Option<String>> {
+    let object = reader.number()?;
+    let file = reader.number()?;
     reader.u8()?;
-    reader.skip_numbers(2)
+    let (block, row) = (reader.number()?, reader.number()?);
+    let known = u32::try_from(object).ok().filter(|object| *object > 0);
+    Ok(known.and_then(|object| {
+        Some(value::row_id(
+            object,
+            u16::try_from(file).ok()?,
+            u32::try_from(block).ok()?,
+            u16::try_from(row).ok()?,
+        ))
+    }))
 }
 
 fn read_done(reader: &mut Reader<'_>, fields: u8) -> Read<Done> {
@@ -552,7 +565,7 @@ fn read_done(reader: &mut Reader<'_>, fields: u8) -> Read<Done> {
     let offset = usize::from(reader.number16()?);
     reader.skip(5)?;
     let flags = reader.u8()?;
-    skip_row_id(reader)?;
+    let row_id = read_row_id(reader)?;
     reader.skip_number()?;
     reader.skip(2)?;
     reader.skip_numbers(2)?;
@@ -582,6 +595,7 @@ fn read_done(reader: &mut Reader<'_>, fields: u8) -> Read<Done> {
         rows,
         in_transaction: is_in_transaction(status),
         with_errors: flags & 0x20 != 0,
+        row_id,
     })
 }
 

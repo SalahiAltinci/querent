@@ -428,6 +428,11 @@ end
 
 --- The window with the list in this tab page.
 function M.window()
+  -- Somebody can have split it, and a key belongs to the window with the cursor.
+  local here = vim.api.nvim_get_current_win()
+  if buffer and vim.api.nvim_win_get_buf(here) == buffer then
+    return here
+  end
   for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     -- For a moment there can be a file in it, see `buffers.lua`.
     if util.role(window) == 'sidebar' and vim.api.nvim_win_get_buf(window) == buffer then
@@ -879,6 +884,11 @@ local function set_up()
     hide = M.hide,
     help = function()
       keys.help('sidebar')
+    end,
+  }, false, {
+    g = function()
+      local key = keys.first('sidebar', 'help')
+      return key and key .. ' shows all keys' or 'nothing begins with this key here'
     end,
   })
   local actions = {

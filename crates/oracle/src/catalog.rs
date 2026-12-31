@@ -75,7 +75,7 @@ where comments is not null and {only}";
 
 const CONSTRAINTS: &str = "\
 select owner, constraint_name, constraint_type, table_name, r_owner, r_constraint_name, \
-delete_rule, search_condition \
+delete_rule, status, search_condition \
 from sys.all_constraints where constraint_type in ('P', 'U', 'R', 'C') and {only} \
 order by constraint_name";
 
@@ -428,6 +428,7 @@ async fn load_constraints(
             other_owner,
             other,
             on_delete,
+            status,
             condition,
         ] = row_of(row)?;
         let path = path_of([owner, name]);
@@ -459,7 +460,10 @@ async fn load_constraints(
                 }
             }
             _ => {
-                let expression = text(condition).trim().to_owned();
+                let mut expression = text(condition).trim().to_owned();
+                if text(status) == "DISABLED" {
+                    expression.push_str(" disable");
+                }
                 if !only_forbids_null(&expression) {
                     relation.checks.push(Check {
                         name: key.name,

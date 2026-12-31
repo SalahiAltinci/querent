@@ -3,7 +3,7 @@
 Safe access to databases for Neovim, AI agents and the shell.
 
 > [!WARNING]
-> This is early work. So far it works with PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis: in Neovim, from the shell, and for AI agents that read. Editing rows in Neovim is still missing.
+> This is early work. So far it works with PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis: in Neovim, from the shell, and for AI agents that read.
 
 Querent is a Neovim plugin and a background program, the engine. The engine holds the connections and the passwords. Neovim, Claude Code and your shell all go through it, so you unlock your passwords once, and the rules for AI agents are kept in a place that the agent doesn't control. The name means "one who asks".
 
@@ -25,7 +25,7 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 3. PostgreSQL. Done.
 4. SQL language server. Done.
 5. Read-only tools for agents. Done.
-6. Neovim plugin. Connections, running and results are done, editing rows and approving the writes of agents are not.
+6. Neovim plugin. Connections, running, results and editing rows are done, approving the writes of agents is not.
 7. Oracle. Done.
 8. MySQL, SQLite and Redis. Done.
 9. SSH tunnels, and use from servers. Done.
@@ -133,7 +133,7 @@ vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
 
 Then run `:Querent build` once, which takes some minutes. With a copy of the repository instead, `vim.opt.runtimepath:prepend('/path/to/querent')` does the same.
 
-`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
+`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
 
 ## Let an AI agent look into a database
 
