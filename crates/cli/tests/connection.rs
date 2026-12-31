@@ -163,6 +163,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     assert!(status.success() && seen.contains("Added `shop`."), "{seen}");
     assert!(!seen.contains("hunter"), "{seen}");
     assert!(!seen.contains("no passphrase"), "{seen}");
+    assert!(seen.contains("some data is part of a schema"), "{seen}");
 
     let error = bad(&home.run(&["connection", "show", "shop"]));
     assert!(error.contains("the SSH key is locked"), "{error}");

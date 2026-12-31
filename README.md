@@ -75,7 +75,7 @@ claude mcp add --scope user querent -- "$PWD/target/release/querent" mcp
 The agent can list connections and tables, run statements that read, and look at query plans. For each connection you decide with `querent connection edit <name>` what agents may see:
 
 - `none`: the connection doesn't exist for them.
-- `schema`: tables, columns and the code of views and functions, but no rows. This is the default.
+- `schema`: tables, columns and the code of views and functions, but no rows. This is the default. Some data can be part of that: default values, the values of enums, conditions in checks, views and indexes, the bounds of partitions, comments, and about how many rows a table has. If there is a partition for each customer, the agent sees the names of your customers.
 - `rows`: rows too.
 
 Agents never get a password. Errors from connecting don't tell them the host or the user either, but with `rows` they can ask the database itself for that. A change takes effect at once. If your SSH key has a passphrase, you have to run `querent unlock` in a terminal first; an agent can't do it.
@@ -97,7 +97,7 @@ Querent sees an agent only when the agent, or something that it has started, run
 This protects you even then:
 
 - **A passphrase on your SSH key.** Without one, every program that you run can decrypt the connection files, with or without Querent. `ssh-keygen -p -f ~/.ssh/id_ed25519` adds one. The engine keeps the key open after `querent unlock`, until it ends.
-- **`access = "read-only"`** for connections where a mistake would be bad. The database then refuses writes from everybody, also from you.
+- **`access = "read-only"`** for connections where a mistake would be bad. The database then refuses writes from everybody, also from you. To change it back, one needs your SSH key, and its passphrase if it has one.
 - **A login of its own for agents that can only read.** It doesn't help against an agent that Querent doesn't recognize, but for all others the database itself is the limit.
 
 ## Development

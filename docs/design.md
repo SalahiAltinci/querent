@@ -80,7 +80,7 @@ Host, user and password always travel together. No code path combines a password
   - `querent stop` always works for a person: when the engine refuses because it takes them for an agent, the program ends it with a signal. Before that, it looks at itself, and makes sure that the process at the other end of the socket is called `querent engine` and that the lock of the state folder is taken. It never does this behind `QUERENT_SOCKET`.
 - A client that finds no engine starts `querent engine` detached and waits for the socket. Two clients that start at the same time end up with one engine; the lock file decides. The lock file stays when the engine ends.
 - macOS allows 104 bytes for the path of a socket. A longer path is an error that says so and names `QUERENT_STATE_DIR`.
-- The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates, because some database libraries log every statement.
+- The log holds no SQL, no rows and no texts of database errors, because all of them can contain secrets. It takes only messages from Querent's own crates, because some database libraries log every statement. It does name connections, also those with `agents = "none"` once the user opens them, and an agent that can read the user's files can read that.
 - The engine accepts only peers with its own user id, and clients refuse an engine of another user.
 - Each session belongs to one client. When the client goes away, its running statement is cancelled, its transaction rolled back and its sessions closed.
 - A statement that ignores cancelling for 30 seconds loses its connection.
@@ -240,7 +240,7 @@ An agent is a client that says so, or one that the engine recognizes. The rules 
 **What an agent sees**
 
 - It depends on `agents` in the profile. With `none` the connection doesn't exist for it. An agent can't tell such a connection from a missing one by any answer: while the key is locked every name is answered with `-32002`, and a file that can't be read counts as missing. Decrypting takes time, so a refusal and the list of connections come after a multiple of 100 ms. Agents read at most four files at the same time, and one that is refused keeps its place until the answer goes out, so many requests at once don't tell it either.
-- `schema` covers the catalog and definitions. The bodies of functions and views are part of that, so a password that somebody has written into a function is visible.
+- `schema` covers the catalog and definitions. The bodies of functions and views are part of that, so a password that somebody has written into a function is visible. So is the data that a schema is made of: defaults, checks, enum values, conditions of views and indexes, bounds of partitions, comments, and estimated numbers of rows. They can name customers. Leaving them out would take away what an agent needs to write a correct statement, so the README and the question of `connection add` say it instead, and `none` is there for such a database.
 - `rows` is needed for every statement, also for `explain`: PostgreSQL runs some functions while it plans, and their errors can quote rows.
 - When connecting fails, an agent gets a general text for the kind of error and the code of the database. The drivers name hosts, users and files in these errors. This is about not handing them out by accident: with `rows`, an agent can ask the database who and where it is, and the refusal of a login that is too powerful names that login, because the user has to know which.
 
