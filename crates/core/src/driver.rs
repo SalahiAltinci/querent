@@ -60,6 +60,18 @@ pub trait Session: Send {
     /// the session.
     fn is_lost(&self) -> bool;
 
+    /// The schema of tables that a statement names without one. Only for a database that doesn't
+    /// tell which table a column comes from, see [`Column::source`](crate::Column).
+    fn current_schema(&self) -> Option<String> {
+        None
+    }
+
+    /// A condition that finds the row which the last `insert` has written, for a database that has
+    /// no other way to tell its key.
+    fn last_row(&self) -> Option<String> {
+        None
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error>;
 
     /// SQL that would create the object again.

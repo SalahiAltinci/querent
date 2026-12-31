@@ -143,6 +143,17 @@ local function activity(session)
   elseif session.lost then
     table.insert(parts, { ' transaction lost ', 'QuerentTransaction' })
   end
+  local unsaved = 0
+  local results = require('querent.results')
+  local window = results.window()
+  local shown = window and results.tab_of(vim.api.nvim_win_get_buf(window))
+  for _, tab in ipairs(session.tabs) do
+    -- The one on the screen says it itself.
+    unsaved = unsaved + (tab == shown and 0 or tab.unsaved)
+  end
+  if unsaved > 0 then
+    table.insert(parts, { (' %s not saved '):format(util.many(unsaved, 'row')), 'QuerentTransaction' })
+  end
   return parts
 end
 
@@ -192,7 +203,9 @@ function M.sql()
     -- `Tx` as in DataGrip: this one has changes that aren't kept yet.
     local open = buffers.state[other].session.transaction ~= 'idle' and { ' Tx', 'QuerentTabOpen' }
     local title = buffers.title(other)
-    local changed = vim.bo[other].modified and '+' or ''
+    -- Also for rows that aren't saved yet: they belong to this file.
+    local has_rows = #require('querent.session').unsaved(buffers.state[other].session) > 0
+    local changed = (vim.bo[other].modified or has_rows) and '+' or ''
     local connected = {
       (its_production and ' !' or ' ') .. its,
       its_production and 'QuerentTabProduction' or 'QuerentTabDim',
@@ -257,12 +270,15 @@ function M.results()
       number = other.number,
       parts = {
         { index .. ' ', 'QuerentTabDim' },
-        { (other.kept and '• ' or '') .. other.title, other.kind == 'error' and 'QuerentTabError' or nil },
+        { (other.kept and '• ' or '') .. other.title .. (other.unsaved > 0 and ' +' or ''), other.kind == 'error' and 'QuerentTabError' or nil },
       },
     })
   end
   local right = results.position(window, tab)
   if util.width(right) > width - 40 then
+    right = results.position(window, tab, true)
+  end
+  if util.width(right) > width - 20 then
     right = ''
   end
   return tabs(list, current, width - util.width(right) - 1, 'click_result', 'close_result')

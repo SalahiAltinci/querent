@@ -48,6 +48,8 @@ pub struct Ran {
     pub truncated: bool,
     /// Something was created, but it can't run.
     pub with_errors: bool,
+    /// Where the row is that was written last.
+    pub row_id: Option<String>,
 }
 
 pub async fn run(
@@ -84,6 +86,8 @@ pub async fn run(
     server.close_later(cursor);
     result
 }
+
+const TWICE: &str = "the server described the columns of one result twice";
 
 struct Running<'a> {
     server: &'a mut Server,
@@ -153,6 +157,7 @@ impl Running<'_> {
                     rows: done.rows,
                     truncated: self.truncated,
                     with_errors: done.with_errors,
+                    row_id: done.row_id,
                 });
             }
             if self.server.wire.is_cancel_wanted() && !self.stopped {
@@ -204,6 +209,10 @@ impl Running<'_> {
             let message = self.next(answer).await?;
             match message {
                 Message::Columns(columns) => {
+                    // The rows before it would stand under columns that aren't theirs.
+                    if !answer.columns.is_empty() {
+                        return Err(self.server.wire.broken(TWICE));
+                    }
                     let shown = columns.iter().map(show).collect();
                     self.server.has_answered = true;
                     // If nobody listens any more, `next` notices it.

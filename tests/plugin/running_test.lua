@@ -132,6 +132,25 @@ return {
     end,
   },
   {
+    'a file can be closed while its statement runs and right after its end',
+    function()
+      for _, seconds in ipairs({ '0.6', '0' }) do
+        local editor = with('shop', ('select 7 as seven, pg_sleep(%s);\n'):format(seconds))
+        editor:keys('<CR>')
+        editor:until_true([[
+          local session = require('querent.buffers').current_session()
+          return session and session.current and session.current.sql ~= nil
+        ]])
+        editor:command('bdelete')
+        editor:sees(' seven ')
+        -- What became of it is written into the file only some time after its end.
+        vim.wait(400)
+        equal(editor:lua([[return vim.fn.execute('messages')]]):find('Invalid'), nil, seconds)
+        world.close_all()
+      end
+    end,
+  },
+  {
     'production asks before a write and enter means no',
     function()
       local editor = with('live', 'select 1;\nupdate customers set name = \'Eve\' where id = 1;\n')

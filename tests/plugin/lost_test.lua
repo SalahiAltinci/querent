@@ -293,7 +293,7 @@ return {
         require('querent.async').go(function()
           -- Shows what it gets, letter by letter, and ends after five.
           _G.worked = require('querent.terminal').run(
-            { 'sh', '-c', 'stty raw -echo; echo ready; dd bs=1 count=5 2>/dev/null | od -An -tx1' },
+            { 'sh', '-c', 'stty raw -echo; echo ready; dd bs=1 count=5 2>/dev/null | od -An -tx1 | tr -s " "' },
             { title = 'Keys' }
           )
           _G.ended = true
@@ -304,7 +304,7 @@ return {
       vim.wait(100)
       equal(editor:lua('return vim.api.nvim_get_mode().mode'), 't')
       editor:keys('<Up>q')
-      editor:sees('1b  1b  5b  41  71')
+      editor:sees('1b 1b 5b 41 71')
       editor:sees('Enter closes this')
       -- Only now it closes the window.
       editor:keys('<Esc>')
@@ -395,7 +395,7 @@ return {
       editor:keys('V2j<CR>')
       editor:sees('1 row changed')
       editor:is_done()
-      editor:keys('<Esc><C-w>jp')
+      editor:keys('<Esc><C-w>jgp')
       editor:sees('•')
       editor:keys('<C-w>k4GV2j<CR>')
       editor:sees('division by zero')

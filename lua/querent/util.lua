@@ -294,10 +294,116 @@ function M.quoted(text)
   return lines
 end
 
+--- Whether Querent itself runs keys at this moment. `swallow` lets these through.
+local are_own = false
+
+--- Runs keys of Querent's own at once, without any mapping.
+function M.normal(keys)
+  local before = are_own
+  are_own = true
+  local ok, reason = pcall(vim.cmd.normal, { vim.keycode(keys), bang = true })
+  are_own = before
+  if not ok then
+    error(reason, 0)
+  end
+end
+
+--- A key that nobody has. It ends the wait for the next one, see `stop_reading` in `keys.lua`.
+M.WAKE = vim.keycode('<F37>')
+
 --- Leaves the selection at once. Not with `nvim_feedkeys` and its `x`: that also runs all the keys
 --- that are waiting already, before whoever has called this has looked at the text.
 function M.leave_selection()
-  vim.cmd.normal({ vim.keycode('<Esc>'), bang = true })
+  M.normal('<Esc>')
+end
+
+--- Lets the engine answer before the next key counts, so that what somebody types without waiting
+--- lands where it belongs. Neovim keeps the keys meanwhile. Returns whether `is_done` came true.
+function M.hold(is_done, milliseconds)
+  if is_done() then
+    return true
+  end
+  M.holds = (M.holds or 0) + 1
+  local worked = vim.wait(milliseconds or 2000, is_done, 5)
+  M.holds = M.holds - 1
+  if M.holds == 0 and M.when_released then
+    vim.schedule(M.when_released)
+  end
+  return worked == true
+end
+
+--- Called some time after the last key was held back.
+M.when_released = nil
+
+--- Whether a key is held back at this moment.
+function M.is_holding()
+  return (M.holds or 0) > 0
+end
+
+--- A text without one line break at its end. Whoever copies whole lines gets that break too and
+--- doesn't mean it. A line break alone is one.
+function M.without_last_break(text)
+  local short = text:gsub('\r?\n$', '')
+  return short ~= '' and short or text
+end
+
+--- As long as somebody types on without a break, in nanoseconds.
+M.PAUSE = 300000000
+
+--- What the last call of `swallow` ignores: in which `window`, the time of the `last` key, and how to
+--- `explain` it.
+local ignored = nil
+
+local function stop_ignoring(its)
+  vim.on_key(nil, its.watching)
+  if ignored == its then
+    ignored = nil
+  end
+end
+
+--- Whether something that comes now was typed on without a break.
+local function goes_on(its)
+  local now = vim.uv.hrtime()
+  -- In another window, keys mean something else.
+  if now - its.last > M.PAUSE or vim.api.nvim_get_current_win() ~= its.window then
+    return false
+  end
+  its.last = now
+  if its.explain then
+    vim.schedule(its.explain)
+    its.explain = nil
+  end
+  return true
+end
+
+--- Ignores what somebody types on, after a key that would have begun a text and couldn't. In a table
+--- these letters are keys that do something else. `explain` says why, with the first of them.
+function M.swallow(explain)
+  local its = {
+    window = vim.api.nvim_get_current_win(),
+    last = vim.uv.hrtime(),
+    explain = explain,
+    watching = vim.api.nvim_create_namespace(''),
+  }
+  ignored = its
+  vim.on_key(function(key, typed)
+    if are_own or key == M.WAKE or (key == '' and typed == '') then
+      return
+    end
+    if typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>') or not goes_on(its) then
+      stop_ignoring(its)
+      return
+    end
+    return ''
+  end, its.watching)
+end
+
+--- Whether a paste of the terminal belongs to what is ignored. `vim.on_key` doesn't see it.
+function M.swallows_paste()
+  if ignored and not goes_on(ignored) then
+    stop_ignoring(ignored)
+  end
+  return ignored ~= nil
 end
 
 --- For a window that closes with `q`: another `q` right after it would begin to record a macro in

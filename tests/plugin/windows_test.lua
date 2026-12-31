@@ -117,6 +117,62 @@ return {
     end,
   },
   {
+    'the cursor stays on its statement when another connection was chosen or not',
+    function()
+      local editor = world.with('shop', 'select 1 as one; select 2 as two; select 3 as three;\n')
+      local function column()
+        return editor:lua([[return vim.api.nvim_get_mode().mode .. vim.api.nvim_win_get_cursor(0)[2] ]])
+      end
+      editor:keys('17|l')
+      equal(column(), 'n17')
+      -- At both ends of a line, and next to a letter of two bytes.
+      local other = world.with('shop', "select 'äöü';\n")
+      for _, place in ipairs({ '0', '$', '9|', '10|' }) do
+        other:keys(place)
+        local at = other:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]])
+        other:keys('gs')
+        other:sees('Connection for')
+        other:keys('<Esc>')
+        other:sees_no('Connection for')
+        other:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+        equal(other:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]]), at, place)
+      end
+      for _, key in ipairs({ '<Esc>', '<C-c>', '<Esc>', '<CR>' }) do
+        editor:keys('gs')
+        editor:sees('Connection for')
+        editor:keys(key)
+        editor:sees_no('Connection for')
+        editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
+        equal(column(), 'n17', key)
+      end
+      -- Also when the next key is there before the list has closed. Esc and a letter at once would be
+      -- one key for a terminal.
+      for _, key in ipairs({ '<C-c>', '<CR>' }) do
+        world.close_all()
+        editor = world.with('shop', 'select 1 as one; select 2 as two; select 3 as three;\nselect 4 as four;\n')
+        editor:keys('17|l')
+        for _, behind in ipairs({ 'jk', 'j', '<CR>' }) do
+          editor:keys('gs')
+          editor:sees('Connection for')
+          -- The names have come.
+          editor:sees('live')
+          editor:keys(key .. behind)
+          editor:sees_no('Connection for')
+          if behind == 'j' then
+            editor:until_true([[return vim.api.nvim_win_get_cursor(0)[1] == 2]])
+            editor:keys('k')
+          end
+        end
+        editor:until_true([[
+          local session = require('querent.buffers').current_session()
+          return session and session.current and session.current.sql ~= nil and not session.order
+        ]])
+        equal(editor:lua([[return require('querent.buffers').current_session().current.sql]]), 'select 2 as two', key)
+        equal(column(), 'n17', key)
+      end
+    end,
+  },
+  {
     'a file of another type remembers its connection',
     function()
       local notes = world.file('notes.txt', 'select 6 as six;\n')
@@ -273,6 +329,8 @@ return {
       editor:sees('    2.50')
       editor:keys('q')
       editor:sees_no('    2.50')
+      -- The hints change once Neovim has noticed that the cursor is back.
+      editor:sees('Y copy')
       editor:click('Y copy')
       editor:sees('All 1 row as CSV')
       editor:keys('<Esc>')

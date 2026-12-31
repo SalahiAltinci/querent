@@ -111,6 +111,7 @@ async fn describe(wire: &mut Wire, text: &str) -> Result<Option<Vec<Field>>, Err
     let mut failure = None;
     loop {
         match wire.receive().await? {
+            Message::RowDescription(_) if fields.is_some() => return Err(wire.broken(TWICE)),
             Message::RowDescription(body) => {
                 fields = Some(names::fields(&body).inspect_err(|_| wire.lost = true)?);
             }
@@ -191,6 +192,8 @@ struct Running<'a> {
     synced: bool,
 }
 
+const TWICE: &str = "the server described the columns of one result twice";
+
 /// `copy` wants to exchange data in a way that `run` has no place for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Copy {
@@ -214,9 +217,13 @@ impl Running<'_> {
         let mut copy = None;
         // After a failed `copy`, answers come until this one, see `refuse_copy_in`.
         let mut wait_for_close = false;
+        let mut is_described = false;
         loop {
             match self.next().await? {
+                // The rows before it would stand under columns that aren't theirs.
+                Message::RowDescription(_) if is_described => return Err(self.wire.broken(TWICE)),
                 Message::RowDescription(body) => {
+                    is_described = true;
                     let now = names::fields(&body).inspect_err(|_| self.wire.lost = true)?;
                     let columns = match &columns {
                         Some(columns) if fields.as_ref() == Some(&now) => columns.clone(),

@@ -106,6 +106,8 @@ pub struct OracleSession {
     /// Whether a session can be made read-only here, once it is known.
     has_read_only: Option<bool>,
     rights_checked: Option<Clock>,
+    /// Where the row is that the last statement has written.
+    last_row: Option<String>,
 }
 
 impl OracleSession {
@@ -133,6 +135,7 @@ impl OracleSession {
             busy: false,
             has_read_only: None,
             rights_checked: None,
+            last_row: None,
         };
         // Turns `dbms_output` on, and tells the current schema.
         session.read_output(None).await?;
@@ -145,6 +148,7 @@ impl OracleSession {
         limits: Limits,
         output: &mpsc::Sender<Output>,
     ) -> Result<Summary, Error> {
+        self.last_row = None;
         let Some(statement) = Statement::read(text)? else {
             return Ok(Summary::default());
         };
@@ -300,7 +304,9 @@ impl OracleSession {
             rows,
             mut truncated,
             with_errors,
+            row_id,
         } = ran.map_err(|error| what_stays(error, statement.kind))?;
+        self.last_row = row_id.filter(|_| statement.kind == Kind::Change);
         if with_errors {
             return Err(self.compile_error(statement).await?);
         }
@@ -600,6 +606,15 @@ impl Session for OracleSession {
 
     fn is_lost(&self) -> bool {
         self.server.wire.lost
+    }
+
+    fn current_schema(&self) -> Option<String> {
+        Some(self.server.schema.clone()).filter(|schema| !schema.is_empty())
+    }
+
+    fn last_row(&self) -> Option<String> {
+        let row = self.last_row.as_ref()?;
+        Some(format!("rowid = '{row}'"))
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {

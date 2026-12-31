@@ -10,15 +10,16 @@ CONTENTS                                                  *querent-contents*
     4. Files and consoles .................... |querent-files|
     5. Running statements .................... |querent-run|
     6. Results ............................... |querent-results|
-    7. Transactions .......................... |querent-transactions|
-    8. Production databases .................. |querent-production|
-    9. Completion ............................ |querent-completion|
-   10. The SSH key ........................... |querent-key|
-   11. Commands .............................. |querent-commands|
-   12. Keys .................................. |querent-keys|
-   13. Options ............................... |querent-options|
-   14. Colors ................................ |querent-colors|
-   15. When something doesn't work ........... |querent-problems|
+    7. Changing rows ......................... |querent-editing|
+    8. Transactions .......................... |querent-transactions|
+    9. Production databases .................. |querent-production|
+   10. Completion ............................ |querent-completion|
+   11. The SSH key ........................... |querent-key|
+   12. Commands .............................. |querent-commands|
+   13. Keys .................................. |querent-keys|
+   14. Options ............................... |querent-options|
+   15. Colors ................................ |querent-colors|
+   16. When something doesn't work ........... |querent-problems|
 
 ==============================================================================
 1. INSTALL                                                 *querent-install*
@@ -28,12 +29,41 @@ own plugin manager, in your `init.lua`: >lua
 
     vim.pack.add({ 'https://github.com/SalahiAltinci/querent' })
 <
-Then build the program once, which needs Rust from https://rustup.rs: >vim
+Then get the program once, for macOS or Linux: >vim
+
+    :Querent install
+<
+This downloads the program of the last release with `curl`, checks it against
+the SHA-256 sum that came with the plugin, and keeps it as `bin/querent` in the
+folder of the plugin. A program with another sum is deleted and never started.
+It needs `curl`, `tar`, and `sha256sum` or `shasum`. `:Querent install cancel`
+stops a download.
+
+Where there is no finished program, for another system or a plugin that is
+newer than the last release, it says so, and you build it, which needs Rust
+from https://rustup.rs: >vim
 
     :Querent build
 <
-The program stays in the folder of the plugin. Another one that is on your
-PATH comes first, and the option `program` names one directly.
+It puts the program into the same place. The option `program` names one
+directly and comes first. Then `bin/querent`, then one on your PATH, then one
+that you have built with `cargo` yourself in `target/release`.
+
+                                                        *querent-releases*
+Once there is a release, you can keep to releases, each of which has its
+finished program: >lua
+
+    vim.pack.add({
+      { src = 'https://github.com/SalahiAltinci/querent',
+        version = vim.version.range('*') },
+    })
+<
+                                                          *querent-update*
+To update, run `:lua vim.pack.update({ 'querent' })`, `:write` in the window
+that opens, start Neovim again, and run `:Querent install` or `:Querent build`.
+A program from before keeps running in the background until `:Querent stop`,
+which says what ends with it and asks: its sessions, and the open transactions
+of everybody who uses it, which are rolled back.
 
 There is nothing to set up. `:checkhealth querent` says what is missing.
 
@@ -141,9 +171,9 @@ production databases.
 
 Every run adds a tab to the window below the SQL. Its name comes from the
 statement. The same statement again takes the place of its last tab. Querent
-holds the last 10 for each file, and those that you keep with `p`, up to 9,
-which have a `•`. A run without rows, such as an `update` or an error, gives
-its tab to the next one.
+holds the last 10 for each file, and those that you keep with `gp`, up to 9,
+which have a `•`. `gX` closes one. A run without rows, such as an `update` or
+an error, gives its tab to the next one.
 
 The names of the columns stay at the top while you scroll. Numbers are at the
 right of their column. A null is `<null>` in another color, so it differs from
@@ -184,7 +214,134 @@ Both work with any number of rows. The import shows what it will do and asks
 first. `--help` behind either tells the formats and options.
 
 ==============================================================================
-7. TRANSACTIONS                                       *querent-transactions*
+7. CHANGING ROWS                                           *querent-editing*
+
+You change the rows of a result as text, and `Ctrl-S` or `:w` saves them: >
+
+    i, a        change the value, at the letter under the cursor or behind it
+    A           the same, at the end of the value
+    s           write a new value
+    p           put in what was copied, here or elsewhere
+    gn          set it to null
+    o           add a row, and write its first value
+    yp          add a row like this one
+    dd          delete the row; `3dd` deletes three
+    u, Ctrl-R   undo and redo, step by step
+    U           take back all changes of the row
+    Ctrl-S, :w  show what this means as SQL, and save it after a yes
+<
+Several rows at once: select them with `V` and the arrows, with `Shift-Down`,
+or by dragging with the mouse. Then `s`, `p` and `gn` set the column under the
+cursor in all of them, `d` deletes the rows, and `U` takes their changes back.
+
+Nothing reaches the database before the yes. Until then a row with changes has
+a mark in front, also when you scroll to the side: >
+
+     shop  3 rows · 1 changed, 1 new, 1 deleted, not saved    Ctrl-S saves
+           id │ name │ email
+    ~       1 │*Ida  │ ada@example.com         changed, `*` at each new value
+    ×       2 │ Eva  │ <null>                  deleted
+    + <default> │ Bo   │ <null>                new
+<
+A small window opens for the value. The first line says what the keys do: >
+
+    Enter       take the value. With several lines or JSON, a new line
+    Tab         take it and go to the next column; `Shift-Tab` goes back.
+                There, what you type replaces the value, `Backspace` empties
+                it, and an arrow key keeps it
+    Esc         end typing. `Esc` again takes the value, and so does `Enter`;
+                `Up` and `Down` take it and go to another row
+    Ctrl-U      empty the value, up to the cursor
+    Ctrl-J      a new line in any value
+    Ctrl-C      leave the value as it was
+<
+The word null is a text here, and so is a value with nothing in it. Only `gn`
+sets no value at all. In a new row, `<default>` is what the database fills in,
+and `<needed>` has to be filled in by you.
+
+Saving ~
+
+The question shows the statements, one for each row, with your new values in
+color. `y` runs them, all or none. If you have begun a transaction, they run in
+it, and only `:Querent commit` keeps them. Afterwards the rows are as the
+database has them now, with defaults, new numbers, and what triggers have
+changed.
+
+If somebody else has changed such a row since you have read it, nothing is
+saved. The row then has a `!`, and a line below it says what is different. Your
+change is still there. Saving again writes it over theirs, after a question
+that names what gets lost, and `U` takes theirs. If the row is gone, all that
+is left is `U`. The same mark stands at a row that the database refuses, with
+its reason.
+
+"Saved" and "not saved" are certain. If the connection ends in the moment in
+which the changes are being kept, Querent says that nobody knows.
+
+Nothing that you have typed goes away without a question, but with `:qa!`.
+
+What can be changed ~
+
+Querent must find each row again. So the result needs the primary key of its
+table, or a unique key whose columns can't be null. A plain `select` from one
+table works, with any condition and order. In a join, you can change the values
+of one table, but not add or delete rows. When something can't be changed, the
+first key says why, and often what helps: a view, a column that the statement
+computes, a `union`, a `group by`, a table without a key, a connection that is
+read-only, a value so long that only its beginning is here, or a temporary
+table. To a table without a key you can add rows. Redis has no rows; a command
+such as `set` changes a value there.
+
+A date in PostgreSQL has to be written as `2024-01-31`, with a time as
+`2024-01-31 12:30:00`. Any other way can mean another day, as `datestyle` says.
+
+SQLite looks after foreign keys only when it is told to, with the option
+`foreign-keys = true` of the connection or `pragma foreign_keys = on`. Without
+that, it saves an order of a customer who doesn't exist, and the question says
+that nobody checks.
+
+Details ~
+
+- `C` writes a new value too. `c` does so only for selected rows: for a single
+  value it only says what to press, because in `cc` and `cw` the second letter
+  could as well be the first one of the value.
+- `:e!` takes back all changes, after a question, and keeps the rows. `:q`,
+  `:q!` and `ZQ` in the results only hide them. In an open value, `:q!` and `ZQ`
+  leave it as it was.
+- `p` takes what was copied last, also in another program, but nothing that was
+  only deleted. `"ap` takes the register a. A paste of the terminal, such as
+  Cmd-V, does the same as `p`. A copied line comes without the line break at its
+  end. If you have copied as many lines as rows are selected, each row gets its
+  line. With another number, Querent asks.
+- What you type is stored as it is: settings such as 'textwidth' and
+  'expandtab', abbreviations and your own mappings do nothing in an open value,
+  but for a mapping that is only `Esc`. A blank or a line break at the end of a
+  value shows as `␣`, `⇥` or `↵`.
+- An old value that is long is shortened in the question, around the place that
+  is different. It says so, and `f` shows all of it. Above many statements
+  stands what each column gets, and in how many rows. Below a statement stands
+  what you could overlook: a few values of a row that goes, a blank at the end
+  of a new value, and what you would overwrite.
+- The `!` stays until its row is saved, changed or taken back. `u` only goes
+  back one step, which may have been in another row.
+- When a statement runs again, your changes go only once its new rows are
+  there, and only those that you have given up. If you have changed something
+  meanwhile, the new rows come in the next tab.
+- A key that you press during a save waits for its end and then finds its own
+  row again. If that isn't certain, it does nothing and says so.
+- A selection ends when its rows change, for example after a save. Querent says
+  so and ignores what you type right behind it. Then select again.
+- If the connection has ended before a save, Querent opens it again. It asks
+  once more if you had set something in the old session, such as a time zone,
+  or if a value, such as a time without its zone, depends on such a setting.
+- You can move keys: from 1, 2, 3 to 2, 3, 4 at once, for example. Two rows
+  can't trade a key or another unique value in one save, because Querent
+  changes one row after the other and checks each. Give one of them another
+  value first.
+- `x` closes no tab, because in a file it deletes a letter. `gX` does, and `gp`
+  keeps one.
+
+==============================================================================
+8. TRANSACTIONS                                       *querent-transactions*
 
 After `begin`, the bar shows `transaction open` until you commit or roll back,
 by a statement or with `:Querent commit` and `:Querent rollback`. These two
@@ -202,13 +359,13 @@ changes are there before you run anything again. The same goes for a single
 change whose answer never came.
 
 Leaving Neovim, closing the tab, and choosing another connection ask first
-what should become of an open transaction. `:qa!` doesn't ask, and the
-database then undoes the changes. `:bdelete` can't be stopped: it keeps the
-transaction, and opening the file again brings it back. For a buffer without a
-name there is a question.
+what should become of an open transaction, and of rows with changes. `:qa!`
+doesn't ask, and the database then undoes the changes. `:bdelete` can't be
+stopped: it keeps the transaction and the rows, and opening the file again
+brings them back. For a buffer without a name there is a question.
 
 ==============================================================================
-8. PRODUCTION DATABASES                                 *querent-production*
+9. PRODUCTION DATABASES                                 *querent-production*
 
 A connection can be marked as production when you add or change it. The bar of
 its files is red then and says `PRODUCTION`. Each statement that may change
@@ -222,7 +379,7 @@ Querent remembers it from the last time, and says `maybe production` for one
 that it doesn't know yet.
 
 ==============================================================================
-9. COMPLETION                                           *querent-completion*
+10. COMPLETION                                           *querent-completion*
 
 While you type, a list offers tables, columns, conditions for joins, and more.
 With the first letter the best one is chosen, and `Tab` or `Enter` takes it.
@@ -238,7 +395,7 @@ nvim-cmp, blink.cmp, mini.completion or coq_nvim, it does this instead and
 Querent's own list stays away.
 
 ==============================================================================
-10. THE SSH KEY                                                *querent-key*
+11. THE SSH KEY                                                *querent-key*
 
 A macro that you are recording ends when a window asks for a password, and its
 register keeps what it had before: it would hold the password otherwise, and
@@ -250,7 +407,7 @@ you wanted to do goes on afterwards. The engine keeps the key open until it
 ends, for all Neovims, shells and agents.
 
 ==============================================================================
-11. COMMANDS                                              *querent-commands*
+12. COMMANDS                                              *querent-commands*
 
 `:Querent` alone shows or hides the connections. `Tab` completes what may
 follow.
@@ -293,12 +450,14 @@ follow.
   Other ~
     :Querent keys                    show the keys of this window
     :Querent build                   build the program
+    :Querent install [cancel]        download the finished program
+    :Querent stop                    end the engine, after asking
 
 `next`, `previous`, `tabs` and `close` mean the results when the cursor is
 there.
 
 ==============================================================================
-12. KEYS                                                      *querent-keys*
+13. KEYS                                                      *querent-keys*
 
 Keys exist only in Querent's own windows and in files with a connection. In
 your files a mapping of yours always wins, also a global one;
@@ -320,6 +479,23 @@ your files a mapping of yours always wins, also a global one;
     open             `<CR>`      show the whole value, or go to the error
     next_cell        `<Tab>`     next column
     previous_cell    `<S-Tab>`   previous column
+    edit             `i` `e`     change the value, see |querent-editing|
+    append           `a`         change it, behind the letter
+    append_end       `A`         change it, at its end
+    replace          `s` `C`     write a new value
+    replace_rows     `s` `c`     in a selection: into this column of all rows
+    paste            `p` `P`     put in what was copied
+    null             `gn`        set it to null
+    new_row          `o`         add a row
+    copy_to_new      `yp`        add a row like this one
+    delete_row       `dd`        delete the row, or don't any more
+    delete_rows      `d`         in a selection: delete these rows
+    undo             `u`         undo a change that isn't saved
+    redo             `<C-r>`     do it again
+    revert           `U`         take back all changes of the row
+    save             `<C-s>`     show the changes as SQL, then save them
+    select_down      `<S-Down>`  select this row and the next ones
+    select_up        `<S-Up>`    the same upwards
     copy_cell        `yc`        copy the value
     copy_row         `yy`        copy the row as CSV
     copy_selection   `y`         in a selection: copy the rows, or the text
@@ -329,8 +505,8 @@ your files a mapping of yours always wins, also a global one;
     next             `L`         next tab
     previous         `H`         previous tab
     tabs             `gb`        list of tabs; `3gb` goes to the third
-    keep             `p`         keep this tab, or don't any more
-    close            `x` `gX`    close this tab, unless you keep it
+    keep             `gp`        keep this tab, or don't any more
+    close            `gX`        close this tab, unless you keep it
     cancel           `<C-c>`     cancel what runs
     hide             `q`         hide the window
     help             `g?`        show the keys
@@ -354,7 +530,7 @@ your files a mapping of yours always wins, also a global one;
     help             `g?`        show the keys
 
 ==============================================================================
-13. OPTIONS                                                *querent-options*
+14. OPTIONS                                                *querent-options*
 
 Everything works without this. To change something: >lua
 
@@ -375,13 +551,13 @@ Everything works without this. To change something: >lua
       -- Other keys. A list gives several, `false` none.
       keys = {
         sql = { run = '<leader>r', next = false },
-        results = { close = 'x' },
+        results = { close = { 'gX', 'x' } },
         sidebar = {},
       },
     })
 <
 ==============================================================================
-14. COLORS                                                  *querent-colors*
+15. COLORS                                                  *querent-colors*
 
 The colors come from your color scheme, except for the red of a production
 database. Those that couldn't be read on their background are made lighter or
@@ -394,12 +570,15 @@ darker. To change one, set the group after the color scheme.
     QuerentTab                a tab, and QuerentTabCurrent the current one
     QuerentHeader             names of columns
     QuerentNull               a null
+    QuerentChanged            a changed value, with QuerentNew for a new row
+                              and QuerentDeleted for one that will go
+    QuerentEditing            the small window in which you change a value
     QuerentRunning            the statement that runs, in the SQL
     QuerentOutcome            what became of it
     QuerentError              an error
 
 ==============================================================================
-15. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
+16. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
 
 `:checkhealth querent` looks for the program and the engine, and says what to
 do. Some things it can tell:
@@ -410,7 +589,8 @@ do. Some things it can tell:
     anything. Start Neovim in your own terminal.
 
   The program is older than the plugin ~
-    `:Querent build` builds it again. Then run `querent stop` in a terminal, so
+    `:Querent install` or `:Querent build` gets the new one. Then run
+    `:Querent stop`, so
     that the next command starts the new one.
 
   A key does something else ~

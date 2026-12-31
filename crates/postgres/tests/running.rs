@@ -2,16 +2,24 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use common::{
-    Proxy, Tls, connect, fail, in_database, in_schema, run, run_with, user, value, with_agent,
+    Proxy, Tls, connect, fail, in_database, in_schema, port, run, run_with, user, value, with_agent,
 };
 use querent_core::{
-    Cell, ColumnSource, ErrorKind, Limits, Output, Profile, Purpose, Session, TransactionState,
-    ValueKind,
+    Cell, ColumnSource, ErrorKind, Limits, Output, Profile, Purpose, Session, TlsMode,
+    TransactionState, ValueKind,
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     sync::mpsc,
     time::{Instant, sleep, timeout},
 };
@@ -853,4 +861,54 @@ async fn a_notification_that_arrives_between_statements_comes_with_the_next_one(
     assert_eq!(ran.notices.len(), 1);
     let (_, ran) = run(&mut *listener, "select 1").await;
     assert_eq!(ran.notices, []);
+}
+
+/// Passes everything on between one client and the test database. The description of the columns
+/// at which `countdown` ends goes to the client twice.
+#[allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
+async fn repeat_a_description(listener: TcpListener, countdown: Arc<AtomicU64>) {
+    let (mut client, _) = listener.accept().await.unwrap();
+    let mut server = TcpStream::connect(("127.0.0.1", port())).await.unwrap();
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_server, mut to_server) = server.split();
+    let answers = async {
+        while let Ok(kind) = from_server.read_u8().await {
+            let length = from_server.read_u32().await.unwrap();
+            let mut message = vec![kind];
+            message.extend(length.to_be_bytes());
+            message.resize(length as usize + 1, 0);
+            from_server.read_exact(&mut message[5..]).await.unwrap();
+            let ends = |left: u64| left.checked_sub(1);
+            let is_it = kind == b'T'
+                && countdown.try_update(Ordering::SeqCst, Ordering::SeqCst, ends) == Ok(1);
+            for _ in 0..1 + usize::from(is_it) {
+                let _ = to_client.write_all(&message).await;
+            }
+        }
+    };
+    tokio::select! { () = answers => {}, _ = tokio::io::copy(&mut from_client, &mut to_server) => {} }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_server_that_describes_a_result_twice_is_not_trusted_any_more() {
+    // Once before the statement runs, and once with its rows.
+    for description in [1, 2] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = Profile {
+            port: Some(listener.local_addr().unwrap().port()),
+            tls: TlsMode::Disable,
+            ..common::profile()
+        };
+        let countdown = Arc::new(AtomicU64::new(0));
+        let between = tokio::spawn(repeat_a_description(listener, Arc::clone(&countdown)));
+        let mut session = connect(&profile, Purpose::User).await;
+        assert_eq!(value(&mut *session, "select 1").await, "1");
+        countdown.store(description, Ordering::SeqCst);
+        let error = fail(&mut *session, "select 1 as a, 2 as b").await;
+        assert_eq!(error.kind, ErrorKind::Lost, "{error}");
+        assert!(error.message.contains("described"), "{error}");
+        assert!(session.is_lost());
+        between.abort();
+    }
 }

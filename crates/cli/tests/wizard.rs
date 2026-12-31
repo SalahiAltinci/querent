@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::fs;
+use std::{fs, process::Command};
 
 use common::{
     CTRL_C, Terminal,
@@ -381,6 +381,15 @@ fn what_a_connection_cannot_work_without_is_asked_again() {
     answer(&mut terminal, &[("Test it now?", "n")]);
     finish(terminal, 100);
     assert!(home.plain("ora").contains("sid = \"XE\""));
+}
+
+/// Of the terminal of these tests, which made three wrong characters of one that came in two pieces.
+#[test]
+fn a_character_that_comes_in_two_pieces_is_one() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", r"printf 'a\342'; sleep 0.3; printf '\200\246b'"]);
+    let (_, seen) = Terminal::start(command).end();
+    assert_eq!(seen, "a…b");
 }
 
 #[test]

@@ -3,8 +3,8 @@ local M = {}
 
 --- A key is a text, a list of texts, or false for none.
 M.options = {
-  --- The `querent` program. Without it: the one on the PATH, then the one that
-  --- `cargo build --release` has built in the plugin's own folder.
+  --- The `querent` program. Without it: `bin/querent` in the plugin's folder, the one on the
+  --- PATH, then the one that `cargo build --release` has built in the plugin's folder.
   program = nil,
   --- How many rows of a statement the engine keeps.
   max_rows = 5000,
@@ -38,11 +38,28 @@ M.options = {
       copy_selection = 'y',
       next_cell = '<Tab>',
       previous_cell = '<S-Tab>',
+      edit = { 'i', 'e' },
+      append = 'a',
+      append_end = 'A',
+      replace = { 's', 'C' },
+      replace_rows = { 's', 'c' },
+      paste = { 'p', 'P' },
+      null = 'gn',
+      new_row = 'o',
+      copy_to_new = 'yp',
+      delete_row = 'dd',
+      delete_rows = 'd',
+      undo = 'u',
+      redo = '<C-r>',
+      revert = 'U',
+      save = '<C-s>',
+      select_down = '<S-Down>',
+      select_up = '<S-Up>',
       next = 'L',
       previous = 'H',
       tabs = 'gb',
-      keep = 'p',
-      close = { 'x', 'gX' },
+      keep = 'gp',
+      close = 'gX',
       more = 'M',
       messages = 'm',
       cancel = '<C-c>',

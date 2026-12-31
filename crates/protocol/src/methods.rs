@@ -3,8 +3,9 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, Column, Converted, DatabaseKind, Error, Notice, Row, Secret,
-    StatementClass, TransactionEnd, TransactionState, TransactionStep,
+    Access, AgentAccess, Cell, ChangeProblem, Column, Converted, DatabaseKind, Error, Notice,
+    Origin, Row, RowChange, Secret, Span, StatementClass, TransactionEnd, TransactionState,
+    TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -47,6 +48,14 @@ methods! {
     /// Rows as a text that other programs understand.
     Export = "querent/export", ExportParams => ExportResult;
     Release = "querent/release", ReleaseParams => Empty;
+    /// Which table the rows of a result belong to, and what of them can be changed.
+    GetOrigin = "querent/origin", OriginParams => Origin;
+    /// The values of a row that the result shows only rounded, for a copy of the row.
+    GetExact = "querent/exact", ExactParams => ExactResult;
+    /// The statements that changes of rows mean, for the user to read. Nothing runs.
+    Changes = "querent/changes", ChangesParams => ChangesResult;
+    /// Runs these statements, all of them or none.
+    Save = "querent/save", SaveParams => SaveResult;
     GetCatalog = "querent/catalog", CatalogParams => Catalog;
     /// The catalog with only the names of its objects, for a tree that shows them. What each
     /// relation has inside comes with `querent/relation`.
@@ -435,6 +444,142 @@ pub struct ReleaseParams {
     pub result: u64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginParams {
+    pub result: u64,
+    /// Somebody is about to change rows, so newer results don't push this one out.
+    #[serde(default)]
+    pub hold: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactParams {
+    pub result: u64,
+    /// From 0.
+    pub row: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactResult {
+    /// None for most rows. All others are exact as they are.
+    pub values: Vec<ExactValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactValue {
+    /// The number of the column in the result, from 0.
+    pub column: usize,
+    /// `None` when the database doesn't say, because the row has changed since for example.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangesParams {
+    pub result: u64,
+    pub changes: Vec<RowChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangesResult {
+    /// In the order in which they run.
+    pub statements: Vec<ChangeStatement>,
+    /// If there are any, nothing can be saved, and there are no statements.
+    pub problems: Vec<ChangeProblem>,
+    /// What else the database will change, in words for people.
+    pub notes: Vec<String>,
+    /// As the connection file is at this moment.
+    pub rules: ConnectionRules,
+    pub version: ProfileVersion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeStatement {
+    pub text: String,
+    /// The number of the change that it is for, from 0.
+    pub change: usize,
+    /// Where the values stand in the text.
+    pub spans: Vec<Span>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveParams {
+    /// It can be another one than that of the result, which may have lost its connection.
+    pub session: u64,
+    pub result: u64,
+    pub changes: Vec<RowChange>,
+    /// Those that the user has seen, from `querent/changes`. If the changes mean anything else by
+    /// now, nothing runs and the error is `code::OUTDATED`.
+    pub statements: Vec<String>,
+    /// The user has agreed to them. Only a production database insists on it.
+    #[serde(default)]
+    pub confirmed: bool,
+    /// The user has agreed although some values, such as a time without its zone, mean what the
+    /// settings of this session say, and they can be others than when the rows were read.
+    #[serde(default)]
+    pub any_settings: bool,
+    /// As in [`RunParams`], but nobody can leave them out.
+    pub connection: String,
+    pub version: ProfileVersion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SaveOutcome {
+    /// For good.
+    Saved,
+    /// In the transaction of the user, which is still open.
+    Open,
+    /// Nothing has changed, and what the transaction of the user had done before is still there.
+    /// If `transaction` is idle although one was open, that one is undone as a whole.
+    NotSaved,
+    /// The connection ended while the changes were being kept. Nobody knows.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveResult {
+    pub outcome: SaveOutcome,
+    /// Why single changes weren't saved. The others weren't either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<ChangeProblem>,
+    /// What the database has said, if it was about none of the changes alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+    /// Takes the place of the old result, which is gone then: the same rows as they are in the
+    /// database now, without those that are deleted, and new ones at the end. After a refusal, the
+    /// rows that somebody else has changed are as they are now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<u64>,
+    /// Of the new result, as in [`RunResult`].
+    pub rows: Vec<Row>,
+    pub row_count: usize,
+    /// Some values couldn't be read again, because the statement computes them or takes them from
+    /// another table. Only running it again shows them.
+    pub incomplete: bool,
+    /// Where the database has stored something else than it was given, in words for people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    pub elapsed_ms: u64,
+    pub notices: Vec<Notice>,
+    pub transaction: TransactionState,
+    /// The session has lost its connection.
+    pub lost: bool,
+    /// Nothing has run, only because the settings can be others. The `problems` say where that
+    /// matters. The user can agree to it with `any_settings`.
+    #[serde(default)]
+    pub needs_settings: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogParams {
@@ -775,7 +920,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "47120fa254a991f2"),
+            (4, "02a20419a89973a3"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

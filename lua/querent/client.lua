@@ -9,7 +9,7 @@ local M = {}
 
 local PROTOCOL = 1
 --- The number of the requests that this plugin needs, `REQUESTS` in crates/protocol.
-M.REQUESTS = 3
+M.REQUESTS = 4
 
 --- Codes of errors, see "Protocol" in docs/design.md.
 M.DATABASE = -32001
@@ -27,28 +27,39 @@ local waiting
 --- Requests without an answer. Neovim forgets them when the program ends.
 local pending = {}
 local told_about_agent = false
---- What the user has just agreed to: this statement in this session. By the table of parameters.
+--- What the user has just agreed to: this in this session. By the table of parameters.
 local agreed = setmetatable({}, { __mode = 'k' })
 
---- Marks the parameters of a `querent/run` as something that the user has agreed to. Only for
---- `session.lua`, which takes this once and gives it to `run.lua`, the one that asks.
-local function confirm(params)
+--- The requests that can change data, and what the user has seen of each.
+local WRITES = {
+  ['querent/run'] = function(params)
+    return params.sql
+  end,
+  ['querent/save'] = function(params)
+    return table.concat(params.statements, '\0') .. (params.anySettings and '\0with any settings' or '')
+  end,
+}
+
+--- Marks the parameters of a request as something that the user has agreed to. Only for
+--- `session.lua`, which takes this once and gives it to `run.lua` and `edit.lua`, which ask.
+local function confirm(method, params)
   agreed[params] = {
+    method = method,
     session = params.session,
     connection = params.connection,
     version = params.version,
-    sql = params.sql,
+    text = WRITES[method](params),
   }
 end
 
 --- Whether somebody has agreed to exactly this. Each agreement is good for one time.
-local function take_agreement(params)
+local function take_agreement(method, params)
   local its = agreed[params]
   agreed[params] = nil
-  if not its then
+  if not its or its.method ~= method or its.text ~= WRITES[method](params) then
     return false
   end
-  for _, name in ipairs({ 'session', 'connection', 'version', 'sql' }) do
+  for _, name in ipairs({ 'session', 'connection', 'version' }) do
     if params[name] ~= its[name] then
       return false
     end
@@ -157,10 +168,10 @@ local function start(attempt)
       local rpc = vim.lsp.rpc.start({ path, 'lsp' }, dispatchers)
       -- Every request goes through here, whoever sends it: this plugin, or something that has
       -- found the client with `vim.lsp.get_clients`. So nothing returned below leads past it, and
-      -- nobody but `run.lua` can say that the user has agreed.
+      -- nobody but `run.lua` and `edit.lua` can say that the user has agreed.
       local function request(method, params, callback, ...)
-        if method == 'querent/run' and type(params) == 'table' then
-          params = vim.tbl_extend('force', params, { confirmed = take_agreement(params) })
+        if WRITES[method] and type(params) == 'table' then
+          params = vim.tbl_extend('force', params, { confirmed = take_agreement(method, params) })
         end
         if method == 'textDocument/completion' and type(params) == 'table' and params.context then
           -- For the list. The plugin's own question whether something is chosen has no context.
@@ -183,7 +194,7 @@ local function start(attempt)
       return {
         request = request,
         notify = function(method, params)
-          return method ~= 'querent/run' and rpc.notify(method, params)
+          return not WRITES[method] and rpc.notify(method, params)
         end,
         is_closing = function()
           return rpc.is_closing()
@@ -304,8 +315,8 @@ function M.send(method, params, options, done)
 end
 
 function M.outdated()
-  return 'the program or the engine that runs is older than the plugin. `:Querent build` builds the '
-    .. 'program again, then run `querent stop` in a terminal'
+  return 'the program or the engine that runs is older than the plugin. `:Querent install` or '
+    .. '`:Querent build` gets the new program, then `:Querent stop` ends the old engine'
 end
 
 --- Sends a request and waits. Starts the engine, and when the SSH key is locked, lets the user

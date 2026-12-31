@@ -161,8 +161,13 @@ function M.pick(options, done)
     end
     if vim.api.nvim_win_is_valid(before) then
       vim.api.nvim_set_current_win(before)
+      -- Insert mode ends only behind this, and Neovim moves the cursor to the left for that.
+      if vim.api.nvim_get_mode().mode:find('^i') then
+        local cursor = vim.api.nvim_win_get_cursor(before)
+        local letter = vim.fn.matchstr(vim.api.nvim_get_current_line(), '.', cursor[2])
+        vim.api.nvim_win_set_cursor(before, { cursor[1], cursor[2] + #letter })
+      end
     end
-    -- Insert mode ends only after this.
     vim.schedule(function()
       done(item)
     end)

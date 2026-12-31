@@ -1,10 +1,13 @@
 //! `querent status`, `querent stop` and `querent unlock`.
 
+use std::time::Duration;
+
 use querent_engine::is_engine_of;
 use querent_protocol::{
-    Client, ClientError, ClientKind, ConnectError, Connector, RpcError,
+    Client, ClientError, ClientKind, ConnectError, Connector,
     methods::{Empty, Shutdown, Status},
 };
+use tokio::time::timeout;
 
 use crate::{
     Failure, caller,
@@ -64,11 +67,25 @@ pub fn stop() -> Result<(), Failure> {
         let process = stream.peer_cred()?.pid();
         // Without `initialize`, which an engine of another version might refuse.
         let client = Client::raw(stream);
-        match client.request::<Shutdown>(Empty {})?.await {
-            Ok(_) => {}
+        match timeout(SILENT, client.request::<Shutdown>(Empty {})?).await {
+            Ok(Ok(_)) => {}
             // It takes everybody for an agent when it lives in a sandbox.
-            Err(ClientError::Rpc(error)) => end(&connector, process, &error)?,
-            Err(error) => return Err(error.into()),
+            Ok(Err(ClientError::Rpc(error))) => {
+                let why = format!("the engine refuses to stop: {error}");
+                end(&connector, process, &why, libc::SIGTERM)?;
+            }
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {
+                end(&connector, process, SILENT_ENGINE, libc::SIGTERM)?;
+                // One that hangs, or is paused, doesn't act on that.
+                if timeout(PATIENCE, client.closed()).await.is_err() {
+                    end(&connector, process, SILENT_ENGINE, libc::SIGKILL)?;
+                }
+                out!(
+                    "The engine did not answer for {} seconds and was ended by a signal.",
+                    SILENT.as_secs()
+                )?;
+            }
         }
         // Its sessions may take some seconds to roll back.
         client.closed().await;
@@ -77,12 +94,24 @@ pub fn stop() -> Result<(), Failure> {
     })?
 }
 
-/// Ends an engine that refuses to end. This program has made sure that the user has asked for it.
-fn end(connector: &Connector, process: Option<i32>, error: &RpcError) -> Result<(), Failure> {
+/// How long an engine may say nothing to `stop` before a signal ends it.
+const SILENT: Duration = Duration::from_secs(10);
+/// How long it then has to end by itself.
+const PATIENCE: Duration = Duration::from_secs(5);
+const SILENT_ENGINE: &str = "the engine does not answer";
+
+/// Ends an engine that doesn't end when it is asked. This program has made sure that the user has
+/// asked for it.
+fn end(
+    connector: &Connector,
+    process: Option<i32>,
+    why: &str,
+    signal: libc::c_int,
+) -> Result<(), Failure> {
     if connector.foreign {
         return Err(format!(
-            "the engine refuses to stop: {error}. `QUERENT_SOCKET` leads to it, so it can run on \
-             another machine. Run `querent stop` there"
+            "{why}. `QUERENT_SOCKET` leads to it, so it can run on another machine. Run \
+             `querent stop` there"
         )
         .into());
     }
@@ -91,14 +120,14 @@ fn end(connector: &Connector, process: Option<i32>, error: &RpcError) -> Result<
     let Some(engine) = engine else {
         let process = process.map_or("unknown".to_owned(), |id| id.to_string());
         return Err(format!(
-            "the engine refuses to stop: {error}. It may be process {process}, but Querent isn't \
-             sure, so you have to end it yourself"
+            "{why}. It may be process {process}, but Querent isn't sure, so you have to end it \
+             yourself"
         )
         .into());
     };
     // SAFETY: takes no pointers. The connection to this process is still open, so its number
     // doesn't belong to another one by now.
-    if unsafe { libc::kill(engine, libc::SIGTERM) } != 0 {
+    if unsafe { libc::kill(engine, signal) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())

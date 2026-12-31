@@ -90,7 +90,7 @@ return {
         lines[number] = ('select %d as n%d;'):format(number, number)
       end
       local editor = rows_of(table.concat(lines, '\n') .. '\n', { width = 200 })
-      editor:keys('p')
+      editor:keys('gp')
       editor:sees('1 • select 1 as n1')
       editor:keys('<C-w>k')
       editor:keys('g<CR>')
@@ -116,9 +116,9 @@ return {
       editor:sees('statement 12 of 13')
       editor:keys('1gb')
       editor:sees(' n1  ')
-      editor:keys('x')
+      editor:keys('gX')
       editor:sees('you keep this result')
-      editor:keys('px')
+      editor:keys('gpgX')
       editor:sees_no('• select 1')
     end,
   },
@@ -127,7 +127,7 @@ return {
     function()
       local editor = rows_of('select 1;\n')
       local id = editor:lua([[return require('querent.buffers').current_session().tabs[1].id]])
-      editor:keys('x')
+      editor:keys('gX')
       editor:sees_no('row 1 ')
       editor:lua(
         [[
@@ -181,7 +181,7 @@ return {
       end
       equal(titles(), { 'select 1 as one', 'select 2 as two' })
       editor:keys('<C-w>j')
-      editor:keys('p')
+      editor:keys('gp')
       editor:sees('• select 1')
       editor:keys('<C-w>k')
       editor:keys('1G<CR>')
@@ -261,9 +261,9 @@ return {
         -- As if only the first rows were here yet.
         tab.lines = 1000
         results.go_to_row(tab, 450000)
-        _G.early = { vim.api.nvim_win_get_cursor(0)[1], tab.wanted }
+        _G.early = { vim.api.nvim_win_get_cursor(0)[1], tab.wanted.row }
         tab.lines = 500000
-        results.go_to_row(tab, tab.wanted)
+        results.go_to_row(tab, tab.wanted.row)
       ]])
       equal(editor:lua('return _G.early'), { 1002, 450000 })
       editor:sees('row 450,000 ')
@@ -291,11 +291,16 @@ return {
     end,
   },
   {
-    'keys that change text say that rows can not be changed yet',
+    'keys that change text in a file name the right ones and close nothing',
     function()
       local editor = rows_of('select 1 as one;\n')
-      editor:keys('dd')
-      editor:sees('rows can\'t be changed here yet')
+      for _, key in ipairs({ 'x', 'D', 'R', 'S' }) do
+        editor:keys(key)
+        editor:sees('i changes a value')
+        editor:sees(' one ')
+        editor:lua([[require('querent.util').clear_message()]])
+        editor:sees_no('i changes a value')
+      end
     end,
   },
   {
