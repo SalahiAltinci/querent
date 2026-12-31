@@ -23,7 +23,7 @@ The rules for agents stop accidents, and agents that behave. They don't stop a p
 1. Foundation: the engine, the protocol and the `querent` command. Done.
 2. Connection files. Done.
 3. PostgreSQL. Done.
-4. SQL language server. In progress.
+4. SQL language server. Done.
 5. Read-only tools for agents. In progress.
 6. Neovim plugin
 7. Oracle
@@ -63,7 +63,7 @@ cargo run -- run shop "select version()"
 
 ## Development
 
-`scripts/test-db.sh up` starts PostgreSQL in Docker for the tests, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
+`scripts/test-db.sh up` starts PostgreSQL, MySQL and Oracle in Docker for the tests, which downloads about 1.6 GB the first time, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
 
 ## License
 

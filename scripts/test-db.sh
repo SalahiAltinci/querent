@@ -1,8 +1,8 @@
 #!/bin/sh
 # Starts and stops the databases for the live tests. All worktrees share them.
 #
-#   scripts/test-db.sh up              PostgreSQL
-#   scripts/test-db.sh up mysql redis  other databases by name: mysql, redis, oracle
+#   scripts/test-db.sh up              what scripts/check.sh needs: PostgreSQL, MySQL and Oracle
+#   scripts/test-db.sh up redis        databases by name: postgres, mysql, oracle, redis
 #   scripts/test-db.sh down [names]    these, or all of them
 #   scripts/test-db.sh status
 set -eu
@@ -43,7 +43,7 @@ fi
 
 case $command in
     up)
-        [ $# -gt 0 ] || set -- postgres
+        [ $# -gt 0 ] || set -- postgres mysql oracle
         for name in "$@"; do
             size=$(size "$name")
             image=$(sed -n "/^  $name:/,/image:/s/.*image: *//p" compose.yaml)

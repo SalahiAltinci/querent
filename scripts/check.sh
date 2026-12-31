@@ -1,6 +1,5 @@
 #!/bin/sh
-# Everything that must pass before a commit. The live tests need
-# scripts/test-db.sh up postgres mysql oracle
+# Everything that must pass before a commit. The live tests need scripts/test-db.sh up.
 set -eu
 
 cd "$(dirname "$0")/.."
