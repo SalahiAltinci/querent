@@ -300,6 +300,36 @@ fn a_result_that_cannot_be_changed_says_why() {
     let statement = "with orders as (select * from customers) select id from orders";
     let hidden = origin_of(Mysql, "orders.id", statement);
     assert!(hidden.table.is_none(), "{hidden:?}");
+    // Both name aliases inside of a subquery, here one that is also the name of another table.
+    let statement = "select id, name from (select orders.id, orders.name from orders a \
+                     join customers orders on true) x";
+    let columns = shown(Mysql, "orders.id customers.name");
+    let hidden = origin(&columns, statement, &shop(Mysql), true, |_| true);
+    assert_ne!(
+        hidden.table.map(|table| table.relation).as_deref(),
+        Some("orders")
+    );
+    // MariaDB names the subquery itself, so the statement tells the table.
+    for (list, statement) in [
+        (
+            "x.id x.name x.email x.weight",
+            "select * from (select * from customers) x order by 2",
+        ),
+        (
+            "x.id x.name x.email x.weight",
+            "with x as (select * from customers) select * from x",
+        ),
+        (
+            "i=x.i x.name",
+            "select * from (select id as i, name from customers) x",
+        ),
+    ] {
+        let found = origin_of(Mysql, list, statement);
+        assert_eq!(found.table.unwrap().relation, "customers", "{statement}");
+    }
+    let computed = "select * from (select id, upper(name) as name from customers) x";
+    let found = origin_of(Mysql, "x.id name", computed);
+    assert!(found.columns[1].problem.is_some());
     // SQLite names a column for a subquery.
     let statement = "select id, (select name from customers limit 1) as name from customers";
     let one = origin_of(Sqlite, "customers.id customers.name", statement);

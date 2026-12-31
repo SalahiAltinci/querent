@@ -3,8 +3,8 @@
 //!
 //! PostgreSQL, MySQL and SQLite say which column a value is from, but none says which use of the
 //! table: in `emp a join emp b`, `a.id` and `b.name` look like one row. SQLite also names a column
-//! for `(select name from t)` and for the rows of a `union`, MariaDB takes the name of a common
-//! table expression for that of a table, and Oracle says nothing at all. So the statement has to
+//! for `(select name from t)` and for the rows of a `union`, MySQL and MariaDB name the alias of a
+//! subquery or of a table in it as if it was a table, and Oracle says nothing at all. So the statement has to
 //! agree. Where it isn't certain, nothing can be changed: a wrong answer changes a wrong row.
 
 use std::collections::HashMap;
@@ -186,7 +186,7 @@ fn sources(
             found.unwrap_or_else(|| Source::Strange(source.clone()))
         }
     };
-    if !matches!(dialect, Dialect::Oracle | Dialect::Sqlite) {
+    if dialect == Dialect::Postgres {
         return Ok(columns.iter().map(told).collect());
     }
     // From the statement alone, by the names of the catalog.
@@ -194,6 +194,49 @@ fn sources(
     let is_whole = outputs.complete
         && outputs.list.len() == columns.len()
         && !parsed.scopes.iter().any(|scope| scope.merges);
+    let is_named_in_full = parsed
+        .relations
+        .iter()
+        .all(|(path, scope)| path.len() > 1 || is_cte(resolver, *scope, path));
+    if dialect == Dialect::Mysql {
+        let is_nested = parsed.scopes[query].sources.iter().any(|source| {
+            !matches!(&source.from, From::Relation(path) if !is_cte(resolver, query, path))
+        });
+        let agree = |at: usize, column: &Column| {
+            let read = outputs.list.get(at).and_then(|output| output.origin);
+            match (told(column), read.filter(|_| is_whole)) {
+                (Source::Known(id, own), Some(origin)) if origin == (id, own) => {
+                    Source::Known(id, own)
+                }
+                // For what comes out of a subquery, the servers often name its alias or that of
+                // a table in it, which can also be the name of another table. But they name the
+                // right schema, or none.
+                (Source::Strange(source), Some((id, own)))
+                    if source.schema == index.schema(id).name
+                        || (source.schema.is_empty() && is_named_in_full) =>
+                {
+                    Source::Known(id, own)
+                }
+                (Source::Expression, _) | (Source::Known(..), Some(_)) => Source::Expression,
+                _ if is_nested => Source::Expression,
+                (source, _) => source,
+            }
+        };
+        let found: Vec<Source> = columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| agree(at, column))
+            .collect();
+        let is_lost = found.iter().all(|source| *source == Source::Expression);
+        if is_lost && columns.iter().any(|column| column.source.is_some()) {
+            return Err(
+                "the server doesn't say which table these rows are from, because they come out \
+                 of a subquery. Read from the table itself, or write its schema in front of it"
+                    .to_owned(),
+            );
+        }
+        return Ok(found);
+    }
     if dialect == Dialect::Sqlite {
         return Ok(columns
             .iter()
@@ -213,11 +256,7 @@ fn sources(
             })
             .collect());
     }
-    if !knows_schema
-        && parsed.relations.iter().any(|(path, scope)| {
-            matches!(path.as_slice(), [name] if resolver.cte(*scope, name).is_none())
-        })
-    {
+    if !knows_schema && !is_named_in_full {
         return Err(
             "nobody can tell which schema this table was in. Write it in front of the name, such as \
              `app.orders`"
@@ -241,6 +280,10 @@ fn sources(
             None => Source::Expression,
         })
         .collect())
+}
+
+fn is_cte(resolver: &Resolver<'_>, scope: usize, path: &[Name]) -> bool {
+    matches!(path, [name] if resolver.cte(scope, name).is_some())
 }
 
 /// Names of columns for a sentence: `a`, `a` and `b`.
