@@ -15,6 +15,7 @@ use querent_core::{DatabaseKind, StatementClass};
 use crate::{
     Dialect,
     parse::{From, Name, Parsed, parse},
+    redis,
     resolve::Resolver,
     split,
     token::{Kind, Lexer, Token},
@@ -24,6 +25,9 @@ use StatementClass::{Read, Schema, Transaction, Unknown, Write};
 
 /// Says what a single statement does. A text with several is `Unknown`.
 pub fn classify(statement: &str, kind: DatabaseKind) -> StatementClass {
+    if kind == DatabaseKind::Redis {
+        return redis::classify(statement);
+    }
     let Some(dialect) = Dialect::of(kind) else {
         return Unknown;
     };
@@ -1451,6 +1455,10 @@ mod tests {
             ],
         );
         check(kind, Unknown, &["select disconnect()", "select fail('x')"]);
-        check(DatabaseKind::Redis, Unknown, &["get a", "select 1"]);
+        check(
+            DatabaseKind::Redis,
+            Unknown,
+            &["select 1;get a\nx", "\"get\" a"],
+        );
     }
 }

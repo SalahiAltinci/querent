@@ -142,6 +142,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     for (question, answer) in [
         ("Database", "x"),
         ("one of", ""),
+        ("SSH server", ""),
         ("Host [localhost]:", "postgres://app:oops@db/shop"),
         ("not a URL", "db.example.com"),
         ("Port [5432]:", "0"),
@@ -198,6 +199,7 @@ fn a_connection_is_added_shown_and_edited_in_a_terminal() {
     for (question, answer) in [
         ("Is all of this right?", "y"),
         ("Database", ""),
+        ("SSH server", ""),
         ("Host [db.example.com]:", "db2.example.com"),
         ("Port [5433]:", "-"),
         ("Name of the database [shop]:", ""),
@@ -644,6 +646,7 @@ fn edit(home: &Home, name: &str, answers: &[(&str, &str)]) -> String {
     let mut terminal = home.terminal(&["connection", "edit", name]);
     for question in [
         "Database (",
+        "SSH server",
         "Host",
         "Port",
         "Name of the database",
@@ -698,6 +701,137 @@ fn a_dash_removes_a_password_and_edit_tells_what_became_of_each() {
     );
     let seen = edit(&home, "shop", &[("Password for app", "hunter5")]);
     assert!(seen.contains("The password was added."), "{seen}");
+}
+
+#[test]
+fn an_ssh_server_can_be_typed_as_after_the_command() {
+    let home = Home::new(PASSPHRASE);
+    let mut terminal = home.terminal(&["connection", "add", "shop"]);
+    for (question, answer) in [
+        ("Database", ""),
+        ("SSH server", "-oProxyCommand=x@y"),
+        ("SSH server", "me@jump:2222"),
+        ("SSH port, if not the usual one [2222]", ""),
+        ("SSH user, if not the usual one [me]", ""),
+        ("Host, as the SSH server sees it [localhost]", ""),
+        ("Port", ""),
+        ("Name", ""),
+        ("User", "app"),
+        ("Password for app at localhost behind jump", ""),
+    ] {
+        terminal.answer(question, answer);
+    }
+    terminal.press(CTRL_C);
+    terminal.end();
+
+    let output = home.add(
+        "other",
+        "kind = \"postgres\"\n[ssh]\nhost = \"me@jump:2222\"",
+    );
+    let seen = String::from_utf8(output.stderr.clone()).unwrap();
+    good(&output);
+    let expected = "The SSH server is `jump`, port 2222, user `me`.";
+    assert!(seen.contains(expected), "{seen}");
+}
+
+#[test]
+fn a_password_does_not_move_to_a_machine_behind_another_ssh_server() {
+    let home = Home::new("");
+    let profile = |ssh: &str, password: &str| {
+        format!(
+            "kind = \"postgres\"\nhost = \"localhost\"\nuser = \"app\"\n{password}\n\
+             agent-login = {{ user = \"reader\" }}\nssh.host = \"{ssh}\""
+        )
+    };
+    let secret = "password = \"hunter2\"";
+    let first = profile("jump", secret).replace("\"reader\"", "\"reader\", password = \"hunter3\"");
+    good(&home.add("shop", &first));
+
+    let edit = |toml: &str, more: &[&str]| {
+        let arguments = [&["connection", "edit", "shop", "--stdin"], more].concat();
+        home.run_with(&arguments, toml)
+    };
+    // The file names an SSH server, so it always needs --yes for that. Without one it doesn't.
+    good(&home.run_with(
+        &["connection", "add", "near", "--stdin"],
+        &first.replace("ssh.host = \"jump\"", ""),
+    ));
+    let near = ["connection", "edit", "near", "--stdin"];
+    let error = bad(&home.run_with(&near, &profile("other", "")));
+    assert!(
+        error.contains("another machine") && error.contains("the password"),
+        "{error}"
+    );
+    assert!(home.plain("near").contains("hunter2") && !home.plain("near").contains("other"));
+    good(&edit(&profile("other", ""), &["--yes"]));
+    assert!(home.plain("shop").contains("hunter2"));
+
+    let mut terminal = home.terminal(&["connection", "edit", "shop"]);
+    for (question, answer) in [
+        ("Is all of this right?", "y"),
+        ("Database", ""),
+        ("SSH server", "third"),
+        ("SSH port", ""),
+        ("SSH user", ""),
+        ("Host", ""),
+        ("Port", ""),
+        ("Name", ""),
+        ("User", ""),
+        (
+            "Password for app at localhost behind third (Enter or `-` for none)",
+            "",
+        ),
+        ("TLS", ""),
+        ("Your own", ""),
+        ("AI agents see", ""),
+        ("Another user", ""),
+        (
+            "Password for reader at localhost behind third (Enter or `-` for none)",
+            "",
+        ),
+        ("Production", ""),
+    ] {
+        terminal.answer(question, answer);
+    }
+    let (status, seen) = terminal.end();
+    assert!(
+        status.success() && seen.contains("type the password again"),
+        "{seen}"
+    );
+    assert!(!home.plain("shop").contains("hunter"));
+}
+
+#[test]
+fn redis_is_asked_for_a_number_and_a_missing_sqlite_file_is_mentioned() {
+    let home = Home::new("");
+    let mut terminal = home.terminal(&["connection", "add", "cache"]);
+    for (question, answer) in [
+        ("Database (", "redis"),
+        ("SSH server", ""),
+        ("Host", ""),
+        ("Port [6379]:", ""),
+        ("Number of the database [0]:", "shop"),
+        ("is a number", "3"),
+        ("User:", ""),
+        ("Password", ""),
+        ("TLS", ""),
+        ("Your own access", ""),
+        ("AI agents see", "none"),
+        ("Production", ""),
+    ] {
+        terminal.answer(question, answer);
+    }
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    assert!(seen.contains("names of keys begin"), "{seen}");
+    assert!(home.plain("cache").contains("database = \"3\""));
+
+    let mut terminal = home.terminal(&["connection", "add", "lite"]);
+    terminal.answer("Database (", "sqlite");
+    terminal.answer("File:", "nowhere.db");
+    terminal.wait_for("There is no file");
+    terminal.press(CTRL_C);
+    terminal.end();
 }
 
 #[test]
@@ -830,6 +964,7 @@ fn keys_that_are_no_text_do_not_end_up_in_a_value() {
     let mut terminal = home.terminal(&["connection", "add", "shop"]);
     for (question, answer) in [
         ("Database", ""),
+        ("SSH server", ""),
         ("Host", "d\u{1b}[Db"),
         ("arrow key. Please type it again", "db"),
         ("Port", ""),
@@ -950,6 +1085,7 @@ fn a_url_as_host_is_not_shown_and_has_to_be_corrected() {
     assert!(error.contains("not a URL"), "{error}");
     let mut terminal = home.terminal(&["connection", "edit", "shop"]);
     terminal.answer("Database (", "");
+    terminal.answer("SSH server", "");
     terminal.answer("Host [not shown", "");
     terminal.answer("not a URL", "db.example.com");
     terminal.wait_for("Port");

@@ -11,6 +11,8 @@ use std::{
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use crate::group;
+
 /// Who may be able to change a file that is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
@@ -270,7 +272,8 @@ fn check_owner(found: &Metadata, path: &Path) -> io::Result<()> {
             "`{shown}` belongs to another user"
         )));
     }
-    if found.mode() & 0o022 != 0 {
+    let is_open_to_group = found.mode() & 0o020 != 0 && !group::is_private(found.gid(), own);
+    if found.mode() & 0o002 != 0 || is_open_to_group {
         let what = if found.is_dir() {
             "who could have put files there. Look whether all of them are yours"
         } else {

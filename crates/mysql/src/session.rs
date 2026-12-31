@@ -85,11 +85,11 @@ impl MysqlSession {
         }
         let mut notices = Vec::new();
         // An agent could do nothing about it.
-        if mode != Mode::Agent && canceler.is_unencrypted_in_the_open() {
-            notices.push(notice(
-                "WARNING",
-                "the server doesn't offer TLS, so this connection is not encrypted",
-            ));
+        if mode != Mode::Agent
+            && let Some(way) = canceler.open_without_tls()
+        {
+            let message = format!("the server doesn't offer TLS, so {way} is not encrypted");
+            notices.push(notice("WARNING", &message));
         }
         Ok(Self {
             wire,

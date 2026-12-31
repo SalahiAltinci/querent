@@ -28,6 +28,10 @@ impl Driver for MysqlDriver {
         DatabaseKind::Mysql
     }
 
+    fn knows_tunnels(&self) -> bool {
+        true
+    }
+
     async fn connect(
         &self,
         profile: &Profile,

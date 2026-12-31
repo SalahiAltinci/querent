@@ -2,7 +2,7 @@
 //! and the second connection that a request to cancel needs.
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc,
@@ -63,6 +63,14 @@ const CACHING: &str = "caching_sha2_password";
 enum Address {
     Tcp(SocketAddr),
     Unix(PathBuf),
+    /// Through a tunnel that somebody else has made, which arrives at a Unix socket. Unlike a
+    /// local one, it is an open network: whoever runs the SSH server can read along.
+    Tunnel {
+        socket: PathBuf,
+        /// Of the profile. The machine at the end of the tunnel looks them up.
+        host: String,
+        port: u16,
+    },
 }
 
 impl std::fmt::Display for Address {
@@ -70,6 +78,7 @@ impl std::fmt::Display for Address {
         match self {
             Self::Tcp(address) => address.fmt(f),
             Self::Unix(path) => path.display().fmt(f),
+            Self::Tunnel { host, port, .. } => write!(f, "{host}:{port} through SSH"),
         }
     }
 }
@@ -148,9 +157,21 @@ impl Canceler {
         self.login.database.as_deref()
     }
 
-    /// Over a network without TLS.
-    pub fn is_unencrypted_in_the_open(&self) -> bool {
-        self.unencrypted && matches!(self.address, Address::Tcp(a) if !a.ip().is_loopback())
+    /// Which way goes over a network without TLS, if one does.
+    pub fn open_without_tls(&self) -> Option<&'static str> {
+        let (is_near, way) = match &self.address {
+            Address::Tcp(address) => (address.ip().is_loopback(), "this connection"),
+            Address::Unix(_) => return None,
+            // Seen from the end of the tunnel.
+            Address::Tunnel { host, .. } => (
+                host == "localhost"
+                    || host
+                        .parse::<IpAddr>()
+                        .is_ok_and(|address| address.to_canonical().is_loopback()),
+                "the way from the SSH server to the database",
+            ),
+        };
+        (self.unencrypted && !is_near).then_some(way)
     }
 
     /// Returns when the server has marked the statement, which it forgets when the next command
@@ -231,10 +252,17 @@ async fn connect_slowly(profile: &Profile, purpose: Purpose) -> Result<(Wire, Ca
         .port
         .or(DatabaseKind::Mysql.default_port())
         .unwrap_or_default();
-    let addresses = addresses(host, port).await?;
+    let addresses = match &profile.tunnel_socket {
+        Some(socket) => vec![Address::Tunnel {
+            socket: socket.clone(),
+            host: host.to_owned(),
+            port,
+        }],
+        None => addresses(host, port).await?,
+    };
     // A Unix socket needs no encryption.
     let tls = match addresses.first() {
-        Some(Address::Tcp(_)) if profile.tls != TlsMode::Disable => {
+        Some(Address::Tcp(_) | Address::Tunnel { .. }) if profile.tls != TlsMode::Disable => {
             Some(prepare_tls(host, profile).await?)
         }
         _ => None,
@@ -286,10 +314,11 @@ fn too_slow(time: Duration) -> Error {
 }
 
 fn login(profile: &Profile, purpose: Purpose) -> Result<Login, Error> {
-    if profile.ssh.is_some() {
+    // To connect directly would send the password somewhere else.
+    if profile.ssh.is_some() && profile.tunnel_socket.is_none() {
         return Err(Error::new(
-            ErrorKind::Unsupported,
-            "SSH tunnels don't work yet",
+            ErrorKind::Internal,
+            "the connection needs an SSH tunnel, and nobody has made one",
         ));
     }
     if let Some(option) = profile.options.keys().next() {
@@ -432,6 +461,9 @@ async fn open(address: &Address) -> Result<Box<dyn Io>, Error> {
             Box::new(stream)
         }
         Address::Unix(path) => Box::new(UnixStream::connect(path).await.map_err(failed)?),
+        Address::Tunnel { socket, .. } => {
+            Box::new(UnixStream::connect(socket).await.map_err(failed)?)
+        }
     })
 }
 
@@ -637,9 +669,137 @@ fn proof(plugin: &str, password: &str, nonce: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use querent_core::SshTunnel;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UnixListener},
+    };
 
     use super::*;
+
+    /// What a server says first, with everything that the driver needs, and `more`.
+    fn first_words_of_a_server(more: u32, plugin: &str) -> Vec<u8> {
+        let mut greeting = vec![10];
+        greeting.extend_from_slice(b"8.4.0\0\x01\0\0\x0012345678\0");
+        let capabilities = PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH | DEPRECATE_EOF | more;
+        let [a, b, c, d] = capabilities.to_le_bytes();
+        greeting.extend_from_slice(&[a, b, UTF8MB4, 2, 0, c, d, 21]);
+        greeting.extend_from_slice(&[0; 10]);
+        greeting.extend_from_slice(b"123456789012\0");
+        greeting.extend_from_slice(plugin.as_bytes());
+        greeting.push(0);
+        greeting
+    }
+
+    /// A profile that leads through a tunnel, and what arrives at its far end: the driver's
+    /// packets, up to the first that `answers` has nothing for.
+    fn tunnel(
+        tls: TlsMode,
+        greeting: Vec<u8>,
+        answers: Vec<Vec<u8>>,
+    ) -> (Profile, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::SeqCst);
+        let socket = PathBuf::from(format!("/tmp/q-my-{}-{number}", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let profile = Profile {
+            host: Some("database.internal".to_owned()),
+            user: Some("test".to_owned()),
+            password: Some(Secret::new("not-for-the-wire".to_owned())),
+            tls,
+            ssh: Some(SshTunnel {
+                host: "gate.internal".to_owned(),
+                port: None,
+                user: None,
+            }),
+            tunnel_socket: Some(socket.clone()),
+            ..Profile::new(DatabaseKind::Mysql)
+        };
+        let server = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            std::fs::remove_file(socket).unwrap();
+            let mut arrived = Vec::new();
+            let mut answers = answers.into_iter();
+            let mut send = Some(greeting);
+            let mut number = 0;
+            while let Some(packet) = send {
+                let header = [packet.len() as u8, 0, 0, number];
+                client.write_all(&header).await.unwrap();
+                client.write_all(&packet).await.unwrap();
+                let mut header = [0; 4];
+                if client.read_exact(&mut header).await.is_err() {
+                    break;
+                }
+                number = header[3] + 1;
+                let mut packet = vec![0; usize::from(header[0])];
+                client.read_exact(&mut packet).await.unwrap();
+                arrived.push(packet);
+                send = answers.next();
+            }
+            arrived
+        });
+        (profile, server)
+    }
+
+    #[tokio::test]
+    async fn a_password_never_leaves_in_clear_text_through_a_tunnel_without_tls() {
+        for mode in [TlsMode::Disable, TlsMode::Prefer] {
+            let greeting = first_words_of_a_server(0, CACHING);
+            // "I don't know this password, send it to me."
+            let (profile, server) = tunnel(mode, greeting, vec![vec![1, 4]]);
+            let Err(error) = connect(&profile, Purpose::User).await else {
+                panic!("the driver went on");
+            };
+            assert_eq!(error.kind, ErrorKind::Tls, "{error:?}");
+            let arrived = server.await.unwrap().concat();
+            assert!(
+                !arrived.windows(16).any(|w| w == b"not-for-the-wire"),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_uses_tls_through_a_tunnel() {
+        let greeting = first_words_of_a_server(SSL, CACHING);
+        let (profile, server) = tunnel(TlsMode::Prefer, greeting, Vec::new());
+        // The server hangs up in place of the handshake.
+        assert!(connect(&profile, Purpose::User).await.is_err());
+        let arrived = server.await.unwrap();
+        // The request for TLS, which says nothing about the user.
+        assert_eq!(arrived[0].len(), 32);
+        assert_ne!(
+            u32::from_le_bytes(arrived[0][..4].try_into().unwrap()) & SSL,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_without_tls_is_named_unless_the_database_is_behind_it() {
+        for (host, is_open) in [
+            ("database.internal", true),
+            ("localhost", false),
+            ("127.0.0.1", false),
+        ] {
+            let mut canceler = Canceler::unencrypted_at("127.0.0.1:1");
+            canceler.address = Address::Tunnel {
+                socket: PathBuf::from("/nowhere"),
+                host: host.to_owned(),
+                port: 3306,
+            };
+            assert_eq!(canceler.open_without_tls().is_some(), is_open, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_with_ssh_and_no_tunnel_connects_nowhere() {
+        let (mut profile, _) = tunnel(TlsMode::Prefer, Vec::new(), Vec::new());
+        profile.tunnel_socket = None;
+        let Err(error) = connect(&profile, Purpose::User).await else {
+            panic!("the driver went on");
+        };
+        assert_eq!(error.kind, ErrorKind::Internal, "{error:?}");
+    }
 
     #[tokio::test]
     async fn require_does_not_go_on_with_a_server_without_tls() {

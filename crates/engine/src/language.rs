@@ -694,15 +694,15 @@ impl Inner {
 
     async fn completion(self: Arc<Self>, snapshot: Snapshot) -> Answer {
         let known = self.known(snapshot.connection.as_deref()).await;
-        let Some(dialect) = Dialect::of(known.kind.unwrap_or(WITHOUT_CONNECTION)) else {
-            return raw(&json!({"isIncomplete": false, "items": []}));
-        };
         let index = known.index.as_deref();
         let Completions {
             items,
             replace,
             incomplete,
-        } = complete(&snapshot.text, snapshot.offset, dialect, index);
+        } = match Dialect::of(known.kind.unwrap_or(WITHOUT_CONNECTION)) {
+            Some(dialect) => complete(&snapshot.text, snapshot.offset, dialect, index),
+            None => querent_sql::redis::complete(&snapshot.text, snapshot.offset),
+        };
         let range = self.range(&snapshot, replace);
         let items: Vec<Value> = items
             .iter()
@@ -710,7 +710,10 @@ impl Inner {
             .map(|(order, item)| self.item(order, item, range))
             .collect();
         // The catalog may be there when the next letter comes.
-        let waiting = snapshot.connection.is_some() && index.is_none();
+        let waiting = snapshot.connection.is_some()
+            && index.is_none()
+            // Redis has no catalog for completion. An unknown kind may still turn out to.
+            && known.kind != Some(DatabaseKind::Redis);
         raw(&json!({"isIncomplete": incomplete || waiting, "items": items}))
     }
 
