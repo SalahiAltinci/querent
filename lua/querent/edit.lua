@@ -1621,12 +1621,13 @@ local function carry_out(order, tab)
       local reason = note_problems(tab, answer.problems, rows)
       local whole = 'not saved: ' .. reason
       local text = results().with_selection(whole)
-      if text ~= whole then
-        util.warn(text .. lost)
-      elseif lost == '' then
-        warn_briefly(whole)
+      if lost ~= '' then
+        util.warn((text == whole and whole .. '.' or text) .. lost)
+      elseif text ~= whole then
+        -- Both together would cover the reason, which stands at the row.
+        warn_briefly('not saved. Please select again')
       else
-        util.warn(('not saved: %s.%s'):format(reason, lost))
+        warn_briefly(whole)
       end
     elseif had_problems then
       util.warn(results().with_selection('not saved yet: somebody else has written some of these values meanwhile. Save once more for the others.' .. lost))

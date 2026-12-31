@@ -294,10 +294,27 @@ function M.quoted(text)
   return lines
 end
 
+--- Whether Querent itself runs keys at this moment. `swallow` lets these through.
+local are_own = false
+
+--- Runs keys of Querent's own at once, without any mapping.
+function M.normal(keys)
+  local before = are_own
+  are_own = true
+  local ok, reason = pcall(vim.cmd.normal, { vim.keycode(keys), bang = true })
+  are_own = before
+  if not ok then
+    error(reason, 0)
+  end
+end
+
+--- A key that nobody has. It ends the wait for the next one, see `stop_reading` in `keys.lua`.
+M.WAKE = vim.keycode('<F37>')
+
 --- Leaves the selection at once. Not with `nvim_feedkeys` and its `x`: that also runs all the keys
 --- that are waiting already, before whoever has called this has looked at the text.
 function M.leave_selection()
-  vim.cmd.normal({ vim.keycode('<Esc>'), bang = true })
+  M.normal('<Esc>')
 end
 
 --- Lets the engine answer before the next key counts, so that what somebody types without waiting
@@ -370,7 +387,7 @@ function M.swallow(explain)
   }
   ignored = its
   vim.on_key(function(key, typed)
-    if key == '' and typed == '' then
+    if are_own or key == M.WAKE or (key == '' and typed == '') then
       return
     end
     if typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>') or not goes_on(its) then

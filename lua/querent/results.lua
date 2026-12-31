@@ -644,6 +644,7 @@ local function end_selection(tab)
   end
   util.leave_selection()
   util.swallow()
+  keys.stop_reading()
   has_ended = true
   vim.schedule(function()
     -- Unless `with_selection` has said it together with something else.
@@ -2368,7 +2369,7 @@ function M.make_room(tab, lines)
   vim.api.nvim_win_call(window, function()
     local below = vim.fn.winheight(0) - vim.fn.winline()
     if below < lines then
-      vim.cmd.normal({ (lines - below) .. vim.keycode('<C-e>'), bang = true })
+      util.normal((lines - below) .. '<C-e>')
     end
   end)
 end
