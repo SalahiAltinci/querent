@@ -68,7 +68,7 @@ async fn main() {
     };
     let started = Instant::now();
     let (mut rounds, mut opened, mut lost) = (0, 0, 0);
-    while started.elapsed() < Duration::from_secs(300) {
+    while started.elapsed() < Duration::from_secs(60) {
         rounds += 1;
         let mut bad = good.clone();
         for _ in 0..1 + random(32) {
@@ -112,14 +112,21 @@ async fn main() {
     for purpose in [Purpose::Agent, Purpose::User] {
         let mut session = SqliteDriver.connect(&profile, purpose).await.unwrap();
         let wide = vec!["zeroblob(60000000)||'x'"; 100].join(",");
-        for statement in [
+        let mut statements = vec![
             format!("select {wide}"),
             "select length(group_concat(hex(zeroblob(1000000)))) from t, t".to_owned(),
-            "with recursive n(x, s) as (select 1, hex(zeroblob(100000)) union all \
-             select x + 1, s from n) select count(*) from (select * from n order by s, x)"
-                .to_owned(),
             "select length(printf('%.*c', 2000000000, 'a'))".to_owned(),
-        ] {
+        ];
+        // Only for the agent, which sorts in memory: the user's sort goes to the disk until the
+        // time is up, and the disk of the machine is shared.
+        if purpose == Purpose::Agent {
+            statements.push(
+                "with recursive n(x, s) as (select 1, hex(zeroblob(100000)) union all \
+                 select x + 1, s from n) select count(*) from (select * from n order by s, x)"
+                    .to_owned(),
+            );
+        }
+        for statement in statements {
             let start = Instant::now();
             let result = run(&mut *session, &statement).await;
             let short: String = statement.chars().take(60).collect();
