@@ -44,6 +44,8 @@ pub struct Wire {
     pub lost: bool,
     /// No packet may be longer. Small until the sign-in is over.
     largest: usize,
+    /// See `MOST_OF_A_QUERY`. Smaller in tests.
+    most_of_a_query: usize,
     pub mariadb: bool,
     /// As in `8.4.1`, without what MariaDB puts around it.
     pub version: String,
@@ -86,6 +88,7 @@ impl Wire {
             changed: false,
             lost: false,
             largest: SMALL,
+            most_of_a_query: MOST_OF_A_QUERY,
             mariadb: false,
             version: String::new(),
             connection_id: 0,
@@ -362,7 +365,7 @@ impl Wire {
             self.read_small().await?;
         }
         let mut rows = Vec::new();
-        let mut left = MOST_OF_A_QUERY;
+        let mut left = self.most_of_a_query;
         loop {
             let packet = self.read_up_to(left.min(self.largest)).await?;
             // Also what a row costs apart from its text.
@@ -510,12 +513,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_rows_of_a_query_of_the_driver_have_a_limit_together() {
-        let mut row = vec![0xfd, 0, 0, 0xf0];
-        row.resize(4 + 0xf0_0000, b'x');
+        // A row of one value of 1,000 bytes.
+        let mut row = vec![0xfc, 0xe8, 0x03];
+        row.resize(1_003, b'x');
         let mut packets = vec![vec![1], vec![0]];
-        packets.extend(std::iter::repeat_n(row, 10));
+        packets.extend(std::iter::repeat_n(row, 20));
         let mut wire = server(packets);
         wire.signed_in();
+        wire.most_of_a_query = 10_000;
         let error = wire.query("select 1").await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Lost, "{error:?}");
         assert!(error.message.contains("at once"), "{error:?}");
