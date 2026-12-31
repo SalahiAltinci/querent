@@ -211,7 +211,13 @@ impl Line<'_> {
         let text = Zeroizing::new(self.text.iter().collect::<String>());
         if let Some(masked) = mask(&text) {
             self.text = Zeroizing::new(printable(&masked).chars().collect());
-            self.cursor = self.text.len();
+            // Of a long one the beginning says most: the kind and the user.
+            let width: usize = self.text.iter().map(|c| c.width().unwrap_or(0)).sum();
+            self.cursor = if width <= self.room {
+                self.text.len()
+            } else {
+                0
+            };
             self.draw()?;
         }
         Ok(())
