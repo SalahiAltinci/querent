@@ -13,6 +13,10 @@ pub struct Catalog {
     pub server: String,
     /// Schemas in which the database looks for a name without a schema, in this order.
     pub default_schemas: Vec<String>,
+    /// What this database user may not read, in words for people, for example `triggers`. The
+    /// catalog has nothing of these kinds, although there may be some.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     pub schemas: Vec<Schema>,
 }
 
