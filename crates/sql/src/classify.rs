@@ -340,6 +340,11 @@ impl<'a> Words<'a> {
             {
                 return Err(Oddity::Other);
             }
+            // MariaDB with `sql_mode = 'MSSQL'` reads `[f](1)` as a call. Nothing else in MySQL
+            // has a bracket outside of quotes.
+            if dialect == Dialect::Mysql && token.is(b'[') {
+                return Err(Oddity::Other);
+            }
             if !token.is_comment() {
                 tokens.push(token);
             }
@@ -1240,6 +1245,10 @@ mod tests {
                 "select count (*) from t",
                 "select \"wipe\"(1)",
                 "select `wipe`(1)",
+                // MariaDB with `sql_mode = 'MSSQL'`, and its sequences.
+                "select [wipe](1)",
+                "select 1 from t where a = [wipe](1)",
+                "select next value for s",
                 "handler t open",
                 "use other",
                 "start replica",
