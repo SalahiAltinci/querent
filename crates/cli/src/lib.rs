@@ -66,8 +66,11 @@ pub fn main(trust_clients: bool) -> ExitCode {
                 Ok(error) => run::describe(*error, ""),
                 Err(other) => other,
             };
-            // The text can quote a database, which may contain anything.
-            terminal::note!("querent: {}", terminal::printable_lines(&error.to_string()));
+            // The text can quote a database, which may contain anything. First what can't be
+            // seen is made visible, then the lines are broken: the other way round they would
+            // grow again, and the terminal would break them without their margin.
+            let text = terminal::printable_lines(&format!("querent: {error}"));
+            terminal::note_wrapped(&text);
             ExitCode::FAILURE
         }
     }

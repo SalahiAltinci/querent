@@ -296,7 +296,10 @@ fn a_shared_connection_opens_with_the_other_key_until_it_is_taken_back() {
         printed[start..].matches("SHA256:").count()
     };
     let shared = good(&share(&server));
-    assert!(shared.contains("Shared `shop` with SHA256:"), "{shared}");
+    assert!(
+        shared.contains("Shared `shop` with:\n  SHA256:"),
+        "{shared}"
+    );
     assert_eq!(list(&shared), 2, "{shared}");
     assert!(good(&share(&server)).contains("already"));
     let shown = good(&as_server(&show));

@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     address,
-    console::{self, Console, say},
+    console::{Console, say},
     datagrip::{self, Found, Source, SshConfig},
     note_missing_passphrase,
     questions::{
@@ -26,7 +26,10 @@ use super::{
     shown::has_server,
     tell,
 };
-use crate::{Failure, terminal, terminal::printable};
+use crate::{
+    Failure, terminal,
+    terminal::{printable, width},
+};
 
 /// Names, hosts and users beyond this are not real.
 const LONGEST: usize = 253;
@@ -182,7 +185,7 @@ fn list(drafts: &[Draft], refused: &[(String, String)]) {
             count => format!("{count} data sources"),
         }
     ));
-    let width = console::width().unwrap_or(80);
+    let width = width().unwrap_or(80);
     let rows: Vec<[String; 5]> = drafts
         .iter()
         .enumerate()

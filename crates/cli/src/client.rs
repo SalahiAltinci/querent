@@ -109,7 +109,7 @@ pub async fn unlock(client: &Client) -> Result<(), Failure> {
         let passphrase = terminal.ask(ASK_PASSPHRASE)?;
         match client.request::<Unlock>(UnlockParams { passphrase })?.await {
             Err(ClientError::Rpc(error)) if error.code == code::REFUSED && attempts > 0 => {
-                terminal.say(&format!("{error}, try again"))?;
+                terminal.say(&terminal::printable(&format!("{error}, try again")))?;
             }
             result => return Ok(result.map(|_| ())?),
         }

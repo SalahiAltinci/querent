@@ -513,9 +513,9 @@ fn a_file_that_leads_elsewhere_or_could_grow_is_not_read() {
     let empty = home.path("empty");
     fs::create_dir_all(&empty).unwrap();
     for (folder, expected) in [
-        (&linked, "link to a file outside"),
+        (&linked, "link to one outside"),
         (&entities, "is not XML"),
-        (&broken, "line 2 is not XML"),
+        (&broken, "not XML that Querent reads, at line 2"),
         (&large, "larger than 8 MB"),
         (&empty, "no data sources"),
     ] {

@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     hidden::Hidden,
-    terminal::{end_of_input, printable},
+    terminal::{end_of_input, note_wrapped, printable, width, wrap_label},
 };
 
 /// The room that an answer needs next to its question, or it goes into the line below: a free
@@ -36,110 +36,9 @@ pub struct Console {
     terminal: Hidden,
 }
 
-/// The width of the terminal in columns, or `None` when there is no terminal to ask.
-pub fn width() -> Option<usize> {
-    let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
-    // SAFETY: the pointer is valid for writing one `winsize`, and it is read only when the call
-    // has worked. All zeros is a valid `winsize`.
-    let size = unsafe {
-        if libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, size.as_mut_ptr()) != 0 {
-            return None;
-        }
-        size.assume_init()
-    };
-    (size.ws_col > 0).then_some(usize::from(size.ws_col))
-}
-
-/// Breaks text between words, to lines of at most `width` columns. A line that begins with a
-/// margin keeps it on every row, so that text of a database can't pose as the words of Querent.
-/// A word that is longer than a line stays in one piece, except behind a margin.
-pub fn wrap(text: &str, width: usize) -> String {
-    text.split('\n')
-        .map(|line| wrap_line(line, width))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The margin that `querent run` puts in front of what a database says, such as `   2 | `.
-fn margin_of(line: &str) -> Option<&str> {
-    let at = line.find("| ")?;
-    let before = &line[..at];
-    let is_margin = before.len() <= 6 && before.chars().all(|c| c == ' ' || c.is_ascii_digit());
-    is_margin.then(|| &line[..at + 2])
-}
-
-fn wrap_line(line: &str, width: usize) -> String {
-    if line.width() <= width {
-        return line.to_owned();
-    }
-    let margin = margin_of(line);
-    let (first, rest) = match margin {
-        Some(margin) => (margin.to_owned(), &line[margin.len()..]),
-        None => {
-            let indent = line.len() - line.trim_start_matches(' ').len();
-            (
-                " ".repeat(indent.min(width / 2)),
-                line.trim_start_matches(' '),
-            )
-        }
-    };
-    // Behind a margin, the rows below have the same one without a line number.
-    let next = match margin {
-        Some(margin) => format!("{}| ", " ".repeat(margin.len() - 2)),
-        None => first.clone(),
-    };
-    let mut lines = Vec::new();
-    let mut current = first.clone();
-    let mut is_empty = true;
-    let room = width.saturating_sub(first.width());
-    let words = rest.split(' ').filter(|word| !word.is_empty());
-    for (word, is_part) in words.flat_map(|word| parts(word, margin.is_none(), room)) {
-        let space = usize::from(!is_empty && !is_part);
-        if current.width() + space + word.width() > width && !is_empty {
-            lines.push(std::mem::replace(&mut current, next.clone()));
-            is_empty = true;
-        }
-        if !is_empty && !is_part {
-            current.push(' ');
-        }
-        current += word;
-        is_empty = false;
-        // A database could otherwise begin a row without the margin.
-        while margin.is_some() && current.width() > width && width > next.width() {
-            let mut used = 0;
-            let cut = current
-                .char_indices()
-                .find(|(_, c)| {
-                    used += c.width().unwrap_or(0);
-                    used > width
-                })
-                .map_or(current.len(), |(at, _)| at);
-            let tail = current.split_off(cut);
-            lines.push(std::mem::replace(&mut current, next.clone() + &tail));
-        }
-    }
-    lines.push(current);
-    lines.join("\n")
-}
-
-/// A path or a name that is longer than a line is broken behind its `/`, or its `.`, so that the
-/// terminal doesn't break inside of a name. The flag says that a part goes on the one before.
-fn parts(word: &str, may_split: bool, room: usize) -> Vec<(&str, bool)> {
-    if !may_split || word.width() <= room {
-        return vec![(word, false)];
-    }
-    let mark = if word.contains('/') { '/' } else { '.' };
-    let pieces = word.split_inclusive(mark).enumerate();
-    pieces.map(|(at, piece)| (piece, at > 0)).collect()
-}
-
 /// Prints to stderr, broken between words.
 pub fn say(text: &str) {
-    let text = match width() {
-        Some(width) => wrap(text, width),
-        None => text.to_owned(),
-    };
-    let _ = writeln!(io::stderr(), "{text}");
+    note_wrapped(text);
 }
 
 /// The line that is being typed.
@@ -357,7 +256,7 @@ impl Console {
         };
         let (above, prefix) = match width {
             Some(width) => {
-                let wrapped = wrap(&label, width);
+                let wrapped = wrap_label(&label, width);
                 let (above, last) = match wrapped.rsplit_once('\n') {
                     Some((above, last)) => (Some(above.to_owned()), last.to_owned()),
                     None => (None, wrapped.clone()),
@@ -528,21 +427,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lines_break_between_words_and_margins_stay() {
-        assert_eq!(wrap("one two three", 7), "one two\nthree");
-        assert_eq!(wrap("  one two three", 9), "  one two\n  three");
-        assert_eq!(
-            wrap("see /a/long/path/to/it now", 10),
-            "see /a/\nlong/path/\nto/it now"
-        );
-        // What a database says keeps its margin on every row, also within a word.
-        assert_eq!(
-            wrap("   2 | abc defghijklmnop", 12),
-            "   2 | abc\n     | defgh\n     | ijklm\n     | nop"
-        );
-    }
-
-    #[test]
     fn a_long_answer_is_shown_around_the_cursor() {
         let text: Vec<char> = "abcdefghij".chars().collect();
         assert_eq!(window(&text, 10, 20), ("abcdefghij".to_owned(), 0));
@@ -561,18 +445,6 @@ mod tests {
             let (part, behind) = window(&text, cursor, room);
             prop_assert!(part.width() <= room, "{part}");
             prop_assert!(behind <= part.width());
-        }
-
-        /// Also the text of a hostile database, which must never begin a row without the margin.
-        #[test]
-        fn wrapped_lines_fit_and_keep_their_margin(
-            text in "[a-z/. 漢é]{0,80}", width in 10usize..60,
-        ) {
-            let line = format!("     | {text}");
-            for row in wrap(&line, width).split('\n') {
-                prop_assert!(row.width() <= width.max(line.width().min(width)), "{row}");
-                prop_assert!(row.starts_with("     | "), "{row}");
-            }
         }
     }
 }

@@ -37,6 +37,28 @@ pub fn person() -> &'static str {
 
 pub const CTRL_C: &[u8] = b"\x03";
 
+/// The text with each line break, and the indent of the row after it, as one blank, and for each
+/// of its bytes where that byte ends in the original.
+fn joined(text: &str) -> (String, Vec<usize>) {
+    let mut joined = String::new();
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if let Some(after) = rest.strip_prefix("\r\n") {
+            let indent = after.len() - after.trim_start_matches(' ').len();
+            at += 2 + indent;
+            joined.push(' ');
+            ends.push(at);
+        } else if let Some(c) = rest.chars().next() {
+            at += c.len_utf8();
+            joined.push(c);
+            ends.extend(std::iter::repeat_n(at, c.len_utf8()));
+        }
+    }
+    (joined, ends)
+}
+
 /// A program with a terminal of its own, seen from the side of the person.
 pub struct Terminal {
     keyboard_and_screen: File,
@@ -170,29 +192,15 @@ impl Terminal {
     /// Waits for a new question, which a key is then pressed at. In a narrow terminal the words
     /// of a question are on several lines, so the line breaks count as blanks.
     pub fn expect(&mut self, question: &str) {
-        let question = &question.replace("\r\n", " ");
-        let end = loop {
-            let rest = self.seen[self.answered..].replace("\r\n", " ");
-            if let Some(at) = rest.find(question) {
-                break at + question.len();
+        let question = &joined(question).0;
+        loop {
+            let (rest, ends) = joined(&self.seen[self.answered..]);
+            if let Some(at) = rest.find(question.as_str()) {
+                self.answered += ends[at + question.len() - 1];
+                return;
             }
             assert!(self.read(), "no `{question}` in `{}`", self.seen);
-        };
-        // A `\r\n` that counts as one blank stands for two bytes.
-        let mut left = end;
-        let mut at = self.answered;
-        while left > 0 {
-            let rest = &self.seen[at..];
-            if rest.starts_with("\r\n") {
-                at += 2;
-                left -= 1;
-            } else {
-                let width = rest.chars().next().map_or(1, char::len_utf8);
-                at += width;
-                left = left.saturating_sub(width);
-            }
         }
-        self.answered = at;
     }
 
     /// Everything that has been on the terminal so far.

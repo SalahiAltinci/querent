@@ -14,7 +14,7 @@ use crate::{
     Failure, caller,
     client::{self, block_on},
     interrupt::Caught,
-    terminal::{self, note, printable, printable_lines},
+    terminal::{self, note, note_wrapped, printable, set_apart},
 };
 
 /// Longer cells are shortened in a table, to keep it readable.
@@ -166,7 +166,7 @@ pub(crate) fn print_notices(notices: &[Notice]) {
     for notice in notices {
         let mut text = format!("{}: {}", notice.severity, notice.message);
         add_details(&mut text, &notice.detail, &notice.hint);
-        note!("{}", printable_lines(&set_apart(&text)));
+        note_wrapped(&set_apart(&text));
     }
 }
 
@@ -176,13 +176,6 @@ fn add_details(text: &mut String, detail: &Option<String>, hint: &Option<String>
             *text += &format!("\n{name}: {more}");
         }
     }
-}
-
-/// Puts a margin in front of each line. What a database says can come from anybody, and must not
-/// look like a line of Querent's own, for example one that asks to run something with `--yes`.
-fn set_apart(text: &str) -> String {
-    let lines: Vec<String> = text.split('\n').map(|line| margin("") + line).collect();
-    lines.join("\n")
 }
 
 fn margin(number: &str) -> String {

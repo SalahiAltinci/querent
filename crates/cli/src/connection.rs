@@ -15,7 +15,7 @@ mod shown;
 
 use std::{
     fs::File,
-    io::{self, IsTerminal, Read},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -36,7 +36,9 @@ use crate::{
     hidden::Hidden,
     memory,
     run::describe,
-    terminal::{self, note, out, printable, printable_lines, quoted},
+    terminal::{
+        self, note, note_wrapped, out, out_wrapped, printable, printable_lines, quoted, set_apart,
+    },
 };
 
 #[derive(clap::Args)]
@@ -120,16 +122,6 @@ enum From {
     },
 }
 
-pub fn run(args: Args) -> Result<(), Failure> {
-    // A person reads the errors, perhaps in the small window of an editor.
-    command(args).map_err(|error| match console::width() {
-        Some(width) if width > "querent: ".len() => {
-            console::wrap(&message(error), width - "querent: ".len()).into()
-        }
-        _ => error,
-    })
-}
-
 /// An error as text, with everything that a database has said about it.
 fn message(error: Failure) -> String {
     match error.downcast::<ClientError>() {
@@ -138,7 +130,7 @@ fn message(error: Failure) -> String {
     }
 }
 
-fn command(args: Args) -> Result<(), Failure> {
+pub fn run(args: Args) -> Result<(), Failure> {
     // These work on the files, where no rule holds back an agent. The others ask the engine.
     let own_work = match args.command {
         Command::List | Command::Test { .. } | Command::Login { .. } => None,
@@ -200,6 +192,7 @@ fn list() -> Result<(), Failure> {
         note!("There are no connections. `querent connection add <name>` adds one.");
         return Ok(());
     }
+    // Behind `QUERENT_SOCKET` anybody can answer, so the names are texts from outside too.
     let header = ["NAME", "KIND", "ACCESS", "AGENTS SEE", "PRODUCTION"];
     let mut rows = vec![header.map(ToOwned::to_owned)];
     let mut problems = Vec::new();
@@ -211,7 +204,7 @@ fn list() -> Result<(), Failure> {
     } in answer.connections
     {
         let mut row = [
-            name,
+            printable(&name),
             String::new(),
             String::new(),
             String::new(),
@@ -239,7 +232,7 @@ fn list() -> Result<(), Failure> {
         out!("{}", cells.join("  ").trim_end())?;
     }
     for problem in problems {
-        note!("{}", printable_lines(&problem));
+        note_wrapped(&set_apart(&problem));
     }
     if answer.locked && !is_agent {
         note!("The SSH key is locked. After `querent unlock` this shows more than names.");
@@ -265,7 +258,7 @@ fn add(vault: &Vault, name: &str, from_stdin: bool) -> Result<(), Failure> {
     let file = vault.create_file(name, &profile, readers)?;
     tell(&format!("Added `{name}`."))?;
     if file.readers.len() > 1 {
-        out!("{}", list_readers(name, &file.readers, &own.public))?;
+        tell(&list_readers(name, &file.readers, &own.public))?;
     }
     if !own.has_passphrase {
         note_missing_passphrase()?;
@@ -288,10 +281,7 @@ fn note_missing_passphrase() -> Result<(), Failure> {
 
 /// Prints to stdout, broken between words when that is a terminal.
 fn tell(text: &str) -> io::Result<()> {
-    match console::width().filter(|_| io::stdout().is_terminal()) {
-        Some(width) => out!("{}", console::wrap(text, width)),
-        None => out!("{text}"),
-    }
+    out_wrapped(text)
 }
 
 /// Offers to try a new or changed connection, and to change the answers when it doesn't work.
@@ -521,10 +511,10 @@ fn rename(vault: &Vault, old: &str, new: &str) -> Result<(), Failure> {
 /// Tells that something is left when a link was deleted.
 fn print_target(target: Option<PathBuf>) {
     if let Some(target) = target {
-        note!(
-            "It was a link. The file that it pointed to is still there: {}",
-            printable(&target.display().to_string())
-        );
+        note_wrapped(&format!(
+            "It was a link. The file that it pointed to is still there:\n{}",
+            set_apart(&target.display().to_string())
+        ));
     }
 }
 
@@ -552,25 +542,27 @@ fn share(vault: &Vault, name: &str, key: &str, yes: bool) -> Result<(), Failure>
     let mut file = read_for_writing(vault, name)?;
     let own = vault.own_key()?.public;
     if file.readers.contains(&key) {
-        out!("This key opens `{name}` already.")?;
-        return Ok(out!("{}", list_readers(name, &file.readers, &own))?);
+        tell(&format!("This key opens `{name}` already."))?;
+        return Ok(tell(&list_readers(name, &file.readers, &own))?);
     }
+    // With its comment, which whoever made the key has written, on an indented line of its own.
     let added = describe_key(&key, &own);
-    note!("`{name}` is:\n{}", shown::summary(&file.profile));
+    say(&format!("`{name}` is:\n{}", shown::summary(&file.profile)));
     if !yes {
-        note!("{}", list_readers(name, &file.readers, &own));
+        say(&list_readers(name, &file.readers, &own));
         if !terminal::can_ask() {
             return Err("this hands out the passwords in it. Say --yes to do it".into());
         }
-        let question = format!("Let {added} read it too, with its passwords?");
-        if !terminal::confirm(&question)? {
+        say(&format!("The new key:\n  {added}"));
+        let question = "Let this key read it too, with its passwords?";
+        if !terminal::confirm(question)? {
             return Err("nothing was changed".into());
         }
     }
     file.readers.push(key);
     vault.update(name, &file)?;
-    out!("Shared `{name}` with {added}.")?;
-    Ok(out!("{}", list_readers(name, &file.readers, &own))?)
+    tell(&format!("Shared `{name}` with:\n  {added}"))?;
+    Ok(tell(&list_readers(name, &file.readers, &own))?)
 }
 
 fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
@@ -597,8 +589,11 @@ fn unshare(vault: &Vault, name: &str, key: &str) -> Result<(), Failure> {
     };
     let removed = file.readers.remove(at);
     vault.update(name, &file)?;
-    out!("Took `{name}` away from {}.", describe_key(&removed, &own))?;
-    out!("{}", list_readers(name, &file.readers, &own))?;
+    tell(&format!(
+        "Took `{name}` away from:\n  {}",
+        describe_key(&removed, &own)
+    ))?;
+    tell(&list_readers(name, &file.readers, &own))?;
     note!(
         "\nOld copies of the file still open with that key, for example in a backup or a Git \
          history.\nChange the password in the database, then tell Querent with `querent \
@@ -654,7 +649,10 @@ fn login(name: String) -> Result<(), Failure> {
         let SshLoginResult { server, command } =
             client::request::<SshLogin>(&client, params).await?;
         let Some(command) = command else {
-            out!("The connection to the SSH server `{server}` is open already.")?;
+            let server = printable(&server);
+            tell(&format!(
+                "The connection to the SSH server `{server}` is open already."
+            ))?;
             return Ok(());
         };
         // A program that the user's configuration names may need the real display.
@@ -668,6 +666,7 @@ fn login(name: String) -> Result<(), Failure> {
             .envs(environment)
             .current_dir(&command.folder);
         if !login::run(&mut program, &command.folder.join("log"))?.success() {
+            let server = printable(&server);
             return Err(format!("there is no connection to the SSH server `{server}`").into());
         }
         let done = SshLoginDoneParams {
@@ -681,10 +680,11 @@ fn login(name: String) -> Result<(), Failure> {
             }
             return Err(error.into());
         }
-        out!(
-            "Connected to the SSH server `{server}`. The connection stays open while a database is \
-             in use, and 30 minutes longer."
-        )?;
+        let server = printable(&server);
+        tell(&format!(
+            "Connected to the SSH server `{server}`. The connection stays open while a database \
+             is in use, and 30 minutes longer."
+        ))?;
         Ok(())
     })?
 }
@@ -748,7 +748,7 @@ fn unlock(vault: &Vault) -> Result<(), Failure> {
         attempts -= 1;
         match vault.unlock(&terminal.ask(client::ASK_PASSPHRASE)?) {
             Err(error @ StoreError::WrongPassphrase) if attempts > 0 => {
-                terminal.say(&format!("{error}, try again"))?;
+                terminal.say(&printable(&format!("{error}, try again")))?;
             }
             result => return Ok(result?),
         }

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use crate::terminal::{self, note, printable_lines};
+use crate::terminal::{self, SSH_MARGIN, note, note_wrapped, set_behind};
 
 const POLL: Duration = Duration::from_millis(20);
 
@@ -42,16 +42,14 @@ pub fn run(command: &mut Command, log: &Path) -> io::Result<ExitStatus> {
 
 /// The server decides about some of this text.
 fn show(text: &str, is_running: bool) {
-    let lines: Vec<String> = text
-        .lines()
-        .map(|line| format!("  ssh: {}", printable_lines(line.trim_end())))
-        .collect();
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let lines = set_behind(SSH_MARGIN, &lines.join("\n"));
     // `ssh` writes this right before the next question, which is then on the screen already.
     if is_running {
         sleep(POLL);
     }
     let is_asked = is_running && terminal::is_asking_for_secret();
-    note!("{}{}", if is_asked { "\n" } else { "" }, lines.join("\n"));
+    note_wrapped(&format!("{}{lines}", if is_asked { "\n" } else { "" }));
     if is_asked {
         note!("ssh waits for your answer to the question above.");
     }

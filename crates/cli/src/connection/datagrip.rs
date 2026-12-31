@@ -22,6 +22,8 @@ use std::{
 
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::terminal::{printable, set_apart};
+
 /// Real files have some kilobytes, and `workspace.xml` some more.
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 const MAX_NODES: u32 = 500_000;
@@ -187,8 +189,9 @@ pub fn read(paths: &[PathBuf]) -> Result<Found, String> {
 
 /// The folders of XML files below a path that the user has named.
 fn locate(path: &Path) -> Result<Vec<Folder>, String> {
-    let shown = path.display();
-    let named = fs::canonicalize(path).map_err(|error| format!("cannot open {shown}: {error}"))?;
+    let shown = shown(path);
+    let named = fs::canonicalize(path)
+        .map_err(|error| format!("cannot open this path: {error}\n{shown}"))?;
     let folder = |files: PathBuf, project: &Path| Folder {
         files,
         project: project.to_path_buf(),
@@ -201,7 +204,8 @@ fn locate(path: &Path) -> Result<Vec<Folder>, String> {
             .is_none_or(|name| name != "dataSources.xml")
         {
             return Err(format!(
-                "{shown} is not a `dataSources.xml`. Name that file or the folder of the project"
+                "this file is not a `dataSources.xml`. Name that file or the folder of the \
+                 project:\n{shown}"
             ));
         }
         let project = project_of(parent);
@@ -247,11 +251,17 @@ fn locate(path: &Path) -> Result<Vec<Folder>, String> {
             .any(|folder| folder.files.join("sshConfigs.xml").exists())
     {
         return Err(format!(
-            "there are no data sources in {shown}. Querent looks for `.idea/dataSources.xml`, \
-             `dataSources.xml`, `options/dataSources.xml` and `projects/*/.idea/dataSources.xml`"
+            "there are no data sources in this folder. Querent looks for \
+             `.idea/dataSources.xml`, `dataSources.xml`, `options/dataSources.xml` and \
+             `projects/*/.idea/dataSources.xml`:\n{shown}"
         ));
     }
     Ok(folders)
+}
+
+/// A path for an error. Its names are a stranger's where the folder is a repository.
+fn shown(path: &Path) -> String {
+    set_apart(&printable(&path.display().to_string()))
 }
 
 /// The project that a folder of XML files belongs to.
@@ -265,8 +275,8 @@ fn project_of(files: &Path) -> &Path {
 /// The content of a file, or `None` when there is none.
 fn text_of(folder: &Folder, name: &str) -> Result<Option<String>, String> {
     let path = folder.files.join(name);
-    let shown = path.display().to_string();
-    let failed = |error: io::Error| format!("cannot read {shown}: {error}");
+    let shown = shown(&path);
+    let failed = |error: io::Error| format!("cannot read this file: {error}\n{shown}");
     let real = match fs::canonicalize(&path) {
         Ok(real) => real,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -275,13 +285,13 @@ fn text_of(folder: &Folder, name: &str) -> Result<Option<String>, String> {
     // A link in a repository could lead anywhere, such as to a key.
     if !real.starts_with(&folder.named) {
         return Err(format!(
-            "{shown} is a link to a file outside of the folder that you have named, so Querent \
-             doesn't read it"
+            "this file is a link to one outside of the folder that you have named, so Querent \
+             doesn't read it:\n{shown}"
         ));
     }
     let metadata = fs::metadata(&real).map_err(failed)?;
     if !metadata.is_file() {
-        return Err(format!("{shown} is not a file"));
+        return Err(format!("this is not a file:\n{shown}"));
     }
     let mut bytes = Vec::new();
     File::open(&real)
@@ -290,9 +300,10 @@ fn text_of(folder: &Folder, name: &str) -> Result<Option<String>, String> {
         .read_to_end(&mut bytes)
         .map_err(failed)?;
     if bytes.len() as u64 > MAX_FILE {
-        return Err(format!("{shown} is larger than 8 MB"));
+        return Err(format!("this file is larger than 8 MB:\n{shown}"));
     }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{shown} is not UTF-8 text"))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("this file is not UTF-8 text:\n{shown}"))?;
     Ok(Some(
         text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
     ))
@@ -307,9 +318,9 @@ fn parse<'a>(path: &Path, text: &'a str) -> Result<Document<'a>, String> {
     };
     Document::parse_with_options(text, options).map_err(|error| {
         format!(
-            "{}: line {} is not XML that Querent reads",
-            path.display(),
-            error.pos().row
+            "this file is not XML that Querent reads, at line {}:\n{}",
+            error.pos().row,
+            shown(path)
         )
     })
 }

@@ -17,7 +17,7 @@ use crate::{
     Failure, caller,
     client::{self, block_on},
     run::{describe, execute, print_notices, write_table},
-    terminal::{self, note, out, printable_lines},
+    terminal::{self, note, out_wrapped, set_apart},
 };
 
 /// All that MySQL answers about a change of one table that it was asked to measure, and didn't
@@ -269,8 +269,9 @@ fn print(kind: DatabaseKind, result: &RunResult) -> Result<(), Failure> {
     let Some(columns) = &result.columns else {
         return Ok(());
     };
+    // A plan holds names that others have chosen, so every line of it has the margin.
     match plan::lines(kind, &result.rows) {
-        Some(lines) => out!("{}", printable_lines(&lines))?,
+        Some(lines) => out_wrapped(&set_apart(&lines))?,
         // MySQL and MariaDB: a table, or the one long text of `explain analyze`.
         None if columns.len() == 1 => {
             let lines = result
@@ -278,15 +279,16 @@ fn print(kind: DatabaseKind, result: &RunResult) -> Result<(), Failure> {
                 .iter()
                 .flatten()
                 .filter_map(|cell| cell.as_str());
-            out!("{}", printable_lines(&lines.collect::<Vec<_>>().join("\n")))?;
+            out_wrapped(&set_apart(&lines.collect::<Vec<_>>().join("\n")))?;
+        }
+        None if io::stdout().is_terminal() => {
+            let mut table = Vec::new();
+            write_table(&mut table, columns, &result.rows)?;
+            out_wrapped(&set_apart(String::from_utf8_lossy(&table).trim_end()))?;
         }
         None => {
             let mut output = io::stdout().lock();
-            if io::stdout().is_terminal() {
-                write_table(&mut output, columns, &result.rows)?;
-            } else {
-                crate::run::write_tabs(&mut output, columns, &result.rows)?;
-            }
+            crate::run::write_tabs(&mut output, columns, &result.rows)?;
             output.flush()?;
         }
     }
