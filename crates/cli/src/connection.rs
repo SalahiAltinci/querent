@@ -463,13 +463,7 @@ fn test(name: String) -> Result<(), Failure> {
         let params = OpenParams {
             connection: name.clone(),
         };
-        let (opened, elapsed) = client::timed_request::<Open>(&client, params)
-            .await
-            .map_err(|error| match error.downcast::<ClientError>() {
-                // With the hints of the database.
-                Ok(error) => describe(*error, ""),
-                Err(other) => other,
-            })?;
+        let (opened, elapsed) = client::timed_request::<Open>(&client, params).await?;
         let elapsed = elapsed.as_millis();
         let session = opened.session;
         // It works, whatever becomes of this.
@@ -495,8 +489,10 @@ async fn test_agent_login(client: &Client, name: String) -> Result<(), Failure> 
         // The engine takes the user for an agent, and has just tried that login.
         Err(ClientError::Rpc(error)) if error.code == code::REFUSED => Ok(()),
         Err(error) => {
-            let error = describe(error, "");
-            Err(format!("the login for AI agents doesn't work: {error}").into())
+            let text = describe(error, "").to_string();
+            // Without the line that says that it doesn't work.
+            let text = text.split_once('\n').map_or(&*text, |(_, reason)| reason);
+            Err(format!("the login for AI agents doesn't work:\n{text}").into())
         }
     }
 }

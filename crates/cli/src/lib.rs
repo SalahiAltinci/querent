@@ -17,6 +17,7 @@ mod terminal;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use querent_protocol::ClientError;
 
 /// Safe access to databases for Neovim, AI agents and the shell.
 #[derive(Parser)]
@@ -57,6 +58,11 @@ pub fn main(trust_clients: bool) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // Wherever it comes from, what a database says must not look like Querent's words.
+            let error = match error.downcast::<ClientError>() {
+                Ok(error) => run::describe(*error, ""),
+                Err(other) => other,
+            };
             // The text can quote a database, which may contain anything.
             terminal::note!("querent: {}", terminal::printable_lines(&error.to_string()));
             ExitCode::FAILURE
