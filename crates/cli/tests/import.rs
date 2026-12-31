@@ -252,6 +252,7 @@ fn several_data_sources_are_taken_over_with_their_passwords() {
             "no driver for SQL Server",
             "no driver for Snowflake",
             "tnsnames.ora",
+            "`querent connection add` asks for the host",
             "settings of DataGrip",
             "Added 7:",
             "No password yet: Musteri-Odeme.",
@@ -701,6 +702,15 @@ fn values_from_a_file_are_quoted_and_the_way_stands_above_the_password() {
     .concat();
     let user = "app at db.corp.example (Enter: later, `-`: none):";
     let locals = [local("a", "app", ""), local("b", user, "")].concat();
+    // Many long names of parameters make one short note.
+    let properties: String = (0..12)
+        .map(|n| format!("<property name=\"a-rather-long-name-of-a-setting-{n:02}\" value=\"1\"/>"))
+        .collect();
+    let sources = sources.replacen(
+        "</data-source>",
+        &format!("<driver-properties>{properties}</driver-properties></data-source>"),
+        1,
+    );
     write_project(&root.join(".idea"), &sources, &locals);
     let path = root.display().to_string();
     for columns in [44, 80] {
@@ -725,6 +735,10 @@ fn values_from_a_file_are_quoted_and_the_way_stands_above_the_password() {
             "{text}"
         );
         assert!(!words(&text).contains("bastion"), "{text}");
+        assert!(
+            words(&text).contains("Left out: a-rather-long-name-of-a-setting-00 and 11 more."),
+            "{text}"
+        );
     }
 }
 

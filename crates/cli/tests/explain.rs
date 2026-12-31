@@ -5,13 +5,25 @@ mod common;
 
 use std::{
     fs,
+    sync::atomic::{AtomicU32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use common::{
     Terminal,
     home::{Home, bad, good},
+    screen::screen,
 };
+
+/// A name of its own for what a test makes on a shared server. The clock alone repeats between
+/// threads that ask it at the same moment.
+fn unique(start: &str) -> String {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let number = LAST.fetch_add(1, Ordering::Relaxed);
+    // Short enough for a user of any of them.
+    format!("{start}{:x}{number}", now.as_nanos() % (1 << 48))
+}
 
 fn sqlite(home: &Home, name: &str, more: &str) {
     let file = home.path("shop.db");
@@ -75,8 +87,7 @@ struct Schema<'a> {
 
 impl<'a> Schema<'a> {
     fn new(home: &'a Home) -> Self {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let name = format!("querent_explain_{:x}", now.as_nanos());
+        let name = unique("querent_explain_");
         let port = std::env::var("QUERENT_TEST_POSTGRES_PORT").unwrap_or("54329".to_owned());
         let profile = format!(
             "kind = \"postgres\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"querent\"\n\
@@ -219,8 +230,7 @@ fn planning_in_oracle_cannot_write_through_a_macro() {
         )
     };
     good(&home.add("system", &profile("system", "querent")));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let owner = format!("q10am{:x}", now.as_nanos() % (1 << 48));
+    let owner = unique("q10am");
     let system = |sql: &str| home.run(&["run", "system", sql, "--yes"]);
     good(&system(&format!(
         "create user {owner} identified by \"only-a-test\" quota unlimited on users"
@@ -291,8 +301,7 @@ fn a_text_in_the_statement_does_not_say_that_it_did_not_run() {
         "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = 33069\nuser = \"root\"\n\
          password = \"querent\"\n",
     ));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let name = format!("querent_explain_{:x}", now.as_nanos());
+    let name = unique("querent_explain_");
     let run = |sql: &str| home.run(&["run", "root", sql, "--yes"]);
     good(&run(&format!("create database {name}")));
     let drop = DroppedBy(&home, "root", format!("drop database {name}"));
@@ -322,8 +331,7 @@ fn with_mysql(test: impl FnOnce(&Home, &str)) {
     );
     good(&home.add("root", &profile));
     good(&home.add("live", &format!("{profile}production = true\n")));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let name = format!("querent_explain_{:x}", now.as_nanos());
+    let name = unique("querent_explain_");
     let run = |sql: &str| good(&home.run(&["run", "root", sql, "--yes"]));
     run(&format!("create database {name}"));
     let drop = DroppedBy(&home, "root", format!("drop database {name}"));
@@ -416,4 +424,21 @@ fn a_person_may_put_a_comment_in_front() {
         .output()
         .unwrap();
     assert!(bad(&output).contains("no comment"), "{output:?}");
+}
+
+/// The question of `explain` breaks between words in a narrow window.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_question_of_explain_breaks_between_words() {
+    let home = Home::new("");
+    let schema = Schema::new(&home);
+    let sql = format!("select * from {}.t", schema.name);
+    for columns in [40, 60] {
+        let arguments = ["explain", "live", "--analyze", &sql];
+        let mut terminal = Terminal::sized(home.command(&arguments), columns);
+        terminal.answer("[y/N]", "n");
+        let (_, seen) = terminal.end();
+        let shown = screen(&seen, columns);
+        assert_eq!(shown.wrapped, 0, "{}", shown.text);
+    }
 }
