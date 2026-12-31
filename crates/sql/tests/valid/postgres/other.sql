@@ -1,0 +1,75 @@
+-- Definitions and everything else.
+create table t1 (id int primary key, name text default 'x' check (name <> ''), other int references customers (id) on delete cascade, unique (name, other), constraint positive check (id > 0));
+create temp table t2 on commit drop as select * from orders where shipped;
+create table if not exists t3 (like orders including all);
+create table t4 as select id, note from orders with no data;
+create unlogged table t5 (a, b) as select id, note from orders;
+create table t6 (id int, at date) partition by range (at);
+create table t7 as table orders;
+create table t8 as values (1, 2);
+create view v1 as select id, note from orders where id > 0;
+create or replace view v2 (a, b) as select c.id, c.name from customers c with cascaded check option;
+create materialized view v3 as select customer_id, count(*) from orders group by customer_id;
+create recursive view v4 (n) as values (1) union all select n + 1 from v4 where n < 5;
+create view v5 with (security_barrier) as with t as (select 1 as x) select x from t;
+create index on orders (customer_id);
+create unique index if not exists i1 on customers using btree (lower(name) desc nulls last, id) where email is not null;
+create index i2 on products using gin (attributes jsonb_path_ops) with (fastupdate = off);
+create index i3 on orders (placed_at) include (note);
+create index i4 on orders ((note || 'x'));
+create sequence s1 start with 10 increment by 5 owned by orders.id;
+create type mood as enum ('good', 'bad');
+create type pair as (a int, b text);
+create domain positive as int check (value > 0);
+create function f1(a int, b int default 2) returns int language sql immutable as 'select a + b';
+create function f2(a int) returns int begin atomic select a; select a + 1; end;
+create function f3() returns trigger language plpgsql as $$
+declare
+  n int := 0;
+begin
+  select count(*) into n from orders where customer_id = new.id;
+  if n > 0 then
+    raise notice 'a; b';
+  end if;
+  return new;
+end
+$$;
+create function f4(x int) returns int return x * 2;
+create procedure p1(inout a int) language plpgsql as $$ begin a := a + 1; end $$;
+create policy only_mine on orders for select using (note = current_user);
+create rule r1 as on insert to orders do also (select 1; select 2);
+create extension if not exists plpgsql;
+create role some_role nologin;
+alter table orders add column extra int default 0, alter column note set not null, drop column shipped cascade;
+alter table orders rename column note to remark;
+alter table orders add constraint c1 foreign key (customer_id) references customers (id) not valid;
+alter table orders alter column note type varchar(100) using note::varchar(100);
+alter sequence ticket_seq restart with 5;
+drop table if exists missing_table, orders cascade;
+drop view customer_totals;
+truncate orders, order_lines restart identity cascade;
+comment on column orders.note is 'What the customer said';
+comment on table orders is null;
+grant select, insert (note) on orders to public;
+revoke all on all tables in schema public from public;
+explain select * from orders;
+explain (analyze, buffers, format json) select * from orders where id = 1;
+explain analyze verbose update orders set note = 'x' where id = 1;
+analyze orders (id, note);
+set search_path to public, archive;
+set local statement_timeout = '5s';
+reset statement_timeout;
+show search_path;
+lock table orders in share mode;
+savepoint one;
+do $$ begin perform 1; end $$;
+do language plpgsql 'begin null; end';
+prepare q (int) as select * from orders where id = $1;
+declare cur cursor for select * from orders;
+listen something;
+notify something, 'payload';
+set constraints all deferred;
+select 1 as x into temp table t9;
+select id, note into t10 from orders where id > 1;
+copy orders to stdout with (format csv, header);
+copy (select id from orders) to stdout;

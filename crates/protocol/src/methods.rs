@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use querent_core::{
-    Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, TransactionState,
+    Access, AgentAccess, Column, DatabaseKind, Notice, Row, Secret, StatementClass,
+    TransactionState,
     catalog::{Catalog, ObjectPath},
     serialize_exposed,
 };
@@ -42,6 +43,8 @@ methods! {
     GetCatalog = "querent/catalog", CatalogParams => Catalog;
     Definition = "querent/definition", DefinitionParams => DefinitionResult;
     Attach = "querent/attach", AttachParams => Empty;
+    /// `None` when there is no statement at the position.
+    StatementAt = "querent/statementAt", StatementAtParams => Option<StatementAtResult>;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
@@ -262,6 +265,36 @@ pub struct DefinitionResult {
 pub struct AttachParams {
     pub uri: String,
     pub connection: String,
+}
+
+/// As in the Language Server Protocol: both count from 0, and the units of `character` depend on
+/// the position encoding agreed on in `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Range {
+    pub start: Position,
+    pub end: Position,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementAtParams {
+    pub uri: String,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementAtResult {
+    pub range: Range,
+    /// What to send to `querent/run`: without the semicolon and the comments around it.
+    pub text: String,
+    pub class: StatementClass,
 }
 
 #[cfg(test)]

@@ -711,3 +711,26 @@ fn a_long_definition_can_be_read_in_parts() {
     }
     assert!(all.contains("return 1;"));
 }
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn on_production_an_agent_runs_only_what_certainly_reads() {
+    let home = Home::new();
+    let database = Database::new(&home);
+    let mut agent = home.agent();
+    let read = format!("select count(*) from {}.people", database.name);
+    let rows = agent.query("live", &read).unwrap();
+    assert_eq!(parts(&rows).1, "[\"count\"]\n[2]");
+    let explained = json!({"connection": "live", "sql": read});
+    agent.call("explain", explained).unwrap();
+    for sql in [
+        "select pg_terminate_backend(1)",
+        "select pg_advisory_lock(1)",
+        "do $$ begin end $$",
+        "set work_mem = '1MB'",
+        "select nextval('x')",
+    ] {
+        let error = agent.query("live", sql).unwrap_err();
+        assert!(error.contains("production database"), "{sql}: {error}");
+    }
+}

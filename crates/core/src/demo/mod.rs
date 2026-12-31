@@ -265,14 +265,16 @@ impl DemoSession {
                 self.transaction = TransactionState::Idle;
                 Ok(Summary::default())
             }
-            Statement::Write { .. } | Statement::ChangeSchema if self.read_only => {
+            Statement::Write { .. } | Statement::ChangeSchema { temporary: false }
+                if self.read_only =>
+            {
                 Err(Error::new(ErrorKind::ReadOnly, "this session is read-only").code("25006"))
             }
             Statement::Write { affected } => Ok(Summary {
                 affected: Some(affected),
                 truncated: false,
             }),
-            Statement::ChangeSchema => Ok(Summary::default()),
+            Statement::ChangeSchema { .. } => Ok(Summary::default()),
             Statement::Read { relation, limit } => {
                 let (columns, rows) = shop::rows(&relation);
                 send(output, Output::Columns(columns)).await;

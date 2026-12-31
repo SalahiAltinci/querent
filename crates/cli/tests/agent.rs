@@ -171,13 +171,19 @@ fn an_agent_that_calls_itself_an_editor_stays_an_agent() {
         r#"{"id":1,"method":"initialize","params":{"initializationOptions":{"client":"editor"}}}"#,
         r#"{"id":2,"method":"querent/unlock","params":{"passphrase":"x"}}"#,
         r#"{"id":3,"method":"querent/shutdown"}"#,
+        r#"{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.sql","languageId":"sql","version":1,"text":"select nope from orders"}}}"#,
+        r#"{"id":5,"method":"querent/attach","params":{"uri":"file:///a.sql","connection":"demo"}}"#,
+        r#"{"id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a.sql"},"position":{"line":0,"character":9}}}"#,
         r#"{"id":4,"method":"querent/status"}"#,
     ] {
         input.write_all(message(body).as_bytes()).unwrap();
     }
     let mut output = agent.stdout.take().unwrap();
     let mut answers = String::new();
-    while !answers.contains(r#""id":4"#) || !answers.contains(r#""id":3"#) {
+    while [3, 4, 5, 6]
+        .iter()
+        .any(|id| !answers.contains(&format!("\"id\":{id},")))
+    {
         let mut buffer = [0; 4096];
         let length = output.read(&mut buffer).unwrap();
         assert_ne!(length, 0, "{answers}");
@@ -186,10 +192,11 @@ fn an_agent_that_calls_itself_an_editor_stays_an_agent() {
     drop(input);
     agent.wait().unwrap();
     let refused = answers.matches("-32003").count();
-    assert_eq!(refused, 2, "{answers}");
+    assert_eq!(refused, 4, "{answers}");
+    assert!(!answers.contains("publishDiagnostics"), "{answers}");
     let process = agent.id();
     let reason = format!("it was started by codex (process {process}, ");
-    assert_eq!(answers.matches(&reason).count(), 3, "{answers}");
+    assert_eq!(answers.matches(&reason).count(), 5, "{answers}");
 }
 
 #[test]

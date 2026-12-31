@@ -8,6 +8,7 @@ mod error;
 pub mod paths;
 mod profile;
 mod secret;
+mod statement;
 pub mod text;
 mod value;
 
@@ -20,4 +21,5 @@ pub use profile::{
     StoreError, TlsMode, is_valid_name,
 };
 pub use secret::{Secret, serialize_exposed};
+pub use statement::StatementClass;
 pub use value::{Cell, Column, ColumnSource, Row, ValueKind};

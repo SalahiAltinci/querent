@@ -23,7 +23,7 @@ The rules for agents stop accidents. They aren't a wall: [some ordinary work of 
 1. Foundation: the engine, the protocol and the `querent` command. Done.
 2. Connection files. Done.
 3. PostgreSQL. Done.
-4. SQL language server. In progress.
+4. SQL language server. Done.
 5. Read-only tools for agents. Done.
 6. Neovim plugin
 7. Oracle
@@ -67,8 +67,10 @@ cargo run -- run shop "select version()"
 
 ```sh
 cargo build --release
-claude mcp add querent -- "$PWD/target/release/querent" mcp
+claude mcp add --scope user querent -- "$PWD/target/release/querent" mcp
 ```
+
+`--scope user` adds it for all your projects. Without it, only Claude Code in the current folder has it.
 
 The agent can list connections and tables, run statements that read, and look at query plans. For each connection you decide with `querent connection edit <name>` what agents may see:
 
@@ -78,7 +80,7 @@ The agent can list connections and tables, run statements that read, and look at
 
 Agents never get a password. Errors from connecting don't tell them the host or the user either, but with `rows` they can ask the database itself for that. A change takes effect at once. If your SSH key has a passphrase, you have to run `querent unlock` in a terminal first; an agent can't do it.
 
-Give agents a database login of their own that can only read; `connection edit` asks for one. Each statement of an agent runs in a read-only transaction that is rolled back, but with your own login an agent can still end your other sessions or lock tables for up to 30 seconds. Querent refuses statements of agents with a login that is a superuser. On a connection marked as production, agents can only run what Querent recognizes as a plain read. Until the SQL language server is done, that is nothing.
+Give agents a database login of their own that can only read; `connection edit` asks for one. Each statement of an agent runs in a read-only transaction that is rolled back, but with your own login an agent can still end your other sessions or lock tables for up to 30 seconds. Querent refuses statements of agents with a login that is a superuser. On a connection marked as production, agents can only run what Querent recognizes for certain as a read. It refuses the rest, also some statements that would be harmless.
 
 An agent with a shell can also start `querent` itself. Querent looks at the programs above it, and recognizes Aider, Amp, Auggie, Claude Code, Cline, Codex, Copilot CLI and the agent of VS Code, Crush, Cursor's agent, Droid, Gemini CLI, goose, Kilo Code, opencode and Qwen Code, and every agent that sets the variable `AI_AGENT`. Below one of them the same rules hold, and most commands under `querent connection` don't work. If Querent takes you for an agent by mistake, for example in a terminal that an agent has opened, the message says why. A new terminal helps.
 
@@ -100,7 +102,7 @@ This protects you even then:
 
 ## Development
 
-`scripts/test-db.sh up` starts PostgreSQL in Docker for the tests, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
+`scripts/test-db.sh up` starts PostgreSQL, MySQL and Oracle in Docker for the tests, which downloads about 1.6 GB the first time, and `scripts/check.sh` runs everything that has to pass. Tests that could harm a computer run in a virtual machine, with `scripts/vm.sh`. The rules for the code are in [CLAUDE.md](CLAUDE.md).
 
 ## License
 
