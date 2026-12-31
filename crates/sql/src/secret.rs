@@ -13,21 +13,41 @@ use crate::{
 };
 
 /// Parts of a word, see [`parts`]. An `s` behind them counts too. `auth` and `wallet` count only
-/// where [`is_secret`] says so.
-const WORDS: &str = "pass password passwd passphrase passwort pwd pw secret token credential \
-    authentication authorization bearer encrypt decrypt hmac crypt \
-    apikey privatekey accesskey \
-    requirepass masterauth userpass dbpass sshpass authtoken";
+/// where [`is_secret`] says so. Without accents, see [`plain`].
+const WORDS: &str = "pass password passwd passphrase passcode pwd pw pswd psw secret token credential \
+    authentication authorization bearer encrypt decrypt hmac crypt otp jwt \
+    apikey privatekey accesskey accountkey \
+    requirepass masterauth authtoken sshpass \
+    userpass dbpass adminpass rootpass loginpass \
+    userpwd dbpwd adminpwd rootpwd loginpwd \
+    userpw dbpw adminpw rootpw loginpw \
+    sifre parola senha motdepasse mdp";
 
-/// These say enough inside of a longer word too, such as `sslpassword`.
-const WITHIN: [&str; 4] = ["password", "passwd", "passphrase", "credential"];
+/// These say enough inside of a longer word too, such as `sslpassword` or `Benutzerkennwort`.
+const WITHIN: [&str; 7] = [
+    "password",
+    "passwd",
+    "passphrase",
+    "credential",
+    "passwort",
+    "kennwort",
+    "contrasena",
+];
 
 /// Two parts, one behind the other. `auth` alone says too little: each project with Django has a
 /// table `auth_user`, and each one with Supabase a schema `auth`.
-const PAIRS: [(&str, &str); 8] = [
+const PAIRS: [(&str, &str); 16] = [
     ("api", "key"),
     ("private", "key"),
     ("access", "key"),
+    ("encryption", "key"),
+    ("signing", "key"),
+    ("master", "key"),
+    ("ssh", "key"),
+    ("storage", "key"),
+    ("consumer", "key"),
+    ("account", "key"),
+    ("de", "passe"),
     ("auth", "key"),
     ("auth", "string"),
     ("auth", "code"),
@@ -62,7 +82,7 @@ const FILE_KEYS: &str = "key rekey hexkey hexrekey textkey textrekey sqlite3_key
 /// Whether a statement could hold a password: it has a word for one, and a value. That is any text or
 /// number, or a word right behind it, as in `password hunter2`.
 pub fn holds_password(statement: &str, kind: DatabaseKind) -> bool {
-    let plain = without_escapes(statement);
+    let plain = plain(&without_escapes(statement));
     let words = words(&plain);
     let dialect = Dialect::of(kind);
     // Oracle takes a bare word there, and a comment can stand in between.
@@ -82,7 +102,10 @@ pub fn holds_password(statement: &str, kind: DatabaseKind) -> bool {
         .filter(|&at| {
             let word = &words[at];
             let next = words.get(at + 1).and_then(|next| next.parts.first());
-            is_secret(&word.parts, next, dialect)
+            // `auth.jwt()` gets nothing, and `auth.users` is a table.
+            let behind = plain[word.end..].trim_start_matches(['"', '`']);
+            !behind.starts_with("()")
+                && is_secret(&word.parts, next, dialect, behind.starts_with('.'))
                 || is_about_keys && FILE_KEYS.split_whitespace().any(|key| key == word.lower)
         })
         .collect();
@@ -180,8 +203,13 @@ fn parts(word: &str) -> Vec<String> {
 }
 
 /// `next` is the first part of the next word, for `api key` in two words. Without a dialect it is
-/// Redis, where `auth` is the command to sign in.
-fn is_secret(parts: &[String], next: Option<&String>, dialect: Option<Dialect>) -> bool {
+/// Redis, where `auth` is the command to sign in. `is_schema` when something in it follows.
+fn is_secret(
+    parts: &[String],
+    next: Option<&String>,
+    dialect: Option<Dialect>,
+    is_schema: bool,
+) -> bool {
     // `password_changed_at` says when, not what.
     if parts.len() > 1 && parts.last().is_some_and(|last| last == "at") {
         return false;
@@ -189,10 +217,14 @@ fn is_secret(parts: &[String], next: Option<&String>, dialect: Option<Dialect>) 
     let counts_tokens = parts
         .windows(2)
         .any(|two| COUNTS.contains(&(two[0].as_str(), two[1].as_str())));
+    // As in `basic_auth`, or a column `auth`.
+    let ends_with_auth = !is_schema && parts.last().is_some_and(|last| last == "auth");
     let is_word = |part: &str| {
         match part {
             "token" | "tokens" if counts_tokens => return false,
-            "auth" => return dialect.is_none(),
+            "auth" => return dialect.is_none() || ends_with_auth,
+            // `pins` are on a board.
+            "pin" => return true,
             // Elsewhere it is what customers pay with.
             "wallet" => return dialect == Some(Dialect::Oracle),
             _ => {}
@@ -219,6 +251,22 @@ fn names_a_login(text: &str) -> bool {
             .rsplit_once('@')
             .is_some_and(|(login, _)| login.contains(':'))
     })
+}
+
+/// The letters without their accents, however they are written: `şifre` is `sifre`.
+fn plain(text: &str) -> String {
+    text.chars()
+        .filter(|char| !('\u{300}'..='\u{36f}').contains(char))
+        .map(|char| match char {
+            'ş' => 's',
+            'Ş' => 'S',
+            'ı' => 'i',
+            'İ' => 'I',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            _ => char,
+        })
+        .collect()
 }
 
 /// Letters that are written as `\x61`.
@@ -290,6 +338,40 @@ mod tests {
                     "select * from used_tokens where value = 'x'",
                     "select * from calls where max_tokens > 1 and api_token = 'x'",
                     "select * from users where password_at_work = 'x'",
+                    "update t set encryption_key = 'x'",
+                    "update t set signing_key = 'x'",
+                    "update t set \"masterKey\" = 'x'",
+                    "update t set ssh_key = 'x'",
+                    "update t set storage_key = 'x'",
+                    "update t set consumer_key = 'x'",
+                    "select 'DefaultEndpointsProtocol=https;AccountName=a;AccountKey=x'",
+                    "update t set pswd = 'x'",
+                    "update t set psw = 'x'",
+                    "update t set adminpass = 'x'",
+                    "update t set rootpw = 'x'",
+                    "update t set userpwd = 'x'",
+                    "update t set loginpw = 'x'",
+                    "update t set passcode = 'x'",
+                    "select * from t where pin = 1234",
+                    "update t set otp = 'x'",
+                    "update t set jwt = 'x'",
+                    "update t set kennwort = 'x'",
+                    "update t set benutzerkennwort = 'x'",
+                    "update t set passwort = 'x'",
+                    "update t set sifre = 'x'",
+                    "update t set şifre = 'x'",
+                    "update t set \"ŞİFRE\" = 'x'",
+                    "update t set parola = 'x'",
+                    "update t set contraseña = 'x'",
+                    "update t set contrasen\u{303}a = 'x'",
+                    "update t set contrasena = 'x'",
+                    "update t set senha = 'x'",
+                    "update t set mot_de_passe = 'x'",
+                    "update t set motdepasse = 'x'",
+                    "update t set basic_auth = 'user:x'",
+                    "update t set http_auth = 'user:x'",
+                    "update t set smtp_auth = 'user:x'",
+                    "update t set auth = 'user:x'",
                     "update users set password = 12345",
                     "select * from users where 'x' = password",
                     "select * from users where lower(password) like 'x%'",
@@ -396,6 +478,10 @@ mod tests {
                 Postgres,
                 "select * from t where user_id = auth.uid() and a = 'b'",
             ),
+            (Postgres, "select * from \"auth\".\"users\" where id = 5"),
+            (Postgres, "select auth.jwt() ->> 'email'"),
+            (Postgres, "select * from pins where user_id = 5"),
+            (Postgres, "select * from passes where user_id = 5"),
             (Mysql, "select * from auth_permission where codename = 'a'"),
             (Postgres, "select * from wallets where user_id = 5"),
             (Postgres, "select * from calls where tokens_used > 100"),
