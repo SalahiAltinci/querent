@@ -218,14 +218,13 @@ local function execute(order, statement, options)
     end)
   end
   order.running = { started = vim.uv.hrtime(), sql = statement.text or statement.how, class = statement.class }
-  -- Some databases commit by themselves before they create something, and a procedure can too. Stays
-  -- until the database has answered.
+  -- Some databases commit by themselves before they create something or when another transaction
+  -- begins, and a procedure can too. Stays until the database has answered.
   session.may_commit = before == 'open'
     and (
-      statement.how == 'commit'
-      or statement.step == 'commit'
-      or statement.class == 'schema'
+      statement.class == 'schema'
       or statement.class == 'unknown'
+      or statement.class == 'transaction' and (statement.how or statement.step) ~= 'rollback'
     )
   events.emit('sessions')
   local answer, err = once()
