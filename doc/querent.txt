@@ -169,7 +169,8 @@ another Neovim.
 After a crash, or when the window of the terminal was closed, a file can have
 text that wasn't saved, in Neovim's |swap-file|. Then a question offers to
 restore it. Until you decide, the file is in the list of `gb`, where it says
-`has unsaved text`.
+`has unsaved text`. A swap file of another computer, as in a shared folder, is
+never deleted, because the file may still be open there. A message says so.
 
 When you start `nvim orders.sql` after a crash, Neovim itself asks first, with
 a lot of text that begins with `E325: ATTENTION`. Press `R` to get the text
@@ -280,10 +281,10 @@ When a statement could hold a password, only its first word is written down,
 and the list says `not kept: it could hold a password`. That is so for every
 statement with a value in it and a word such as `password`, `pass`, `token`,
 `secret`, `basic_auth` or `api_key`, also as a part of a longer name, in a text
-or in a comment, and in some other languages. So queries on a table such as `password_resets` aren't kept
-either, but those on `auth_user` or `tokens_used` are. This is a help and no
-promise: a password that nothing around it calls one is kept. And your SQL files
-and consoles hold what you have typed anyway.
+or in a comment, and in some other languages. So queries on a table such as
+`password_resets` aren't kept either, but those on `auth_user` or `tokens_used`
+are. This is a help and no promise: a password that nothing around it calls one
+is kept. And your SQL files and consoles hold what you have typed anyway.
 
 The values of parameters are kept with the statement, to suggest them the next
 time. The option `history` turns all of it off. Renaming a connection renames
