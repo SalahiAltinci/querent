@@ -2,8 +2,6 @@
 
 use std::{
     collections::HashSet,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -151,13 +149,6 @@ fn check_file(path: &Path, create: bool) -> Result<(), Error> {
     }
 }
 
-/// Whether the header says that the database keeps its changes in a log next to it.
-fn is_wal(path: &Path) -> bool {
-    let mut header = [0; 20];
-    let read = File::open(path).and_then(|mut file| file.read_exact(&mut header));
-    read.is_ok() && header[18] == 2
-}
-
 pub fn open(
     profile: &Profile,
     purpose: Purpose,
@@ -224,19 +215,23 @@ fn shadow_tables(connection: &Connection) -> rusqlite::Result<HashSet<String>> {
         .collect()
 }
 
+/// Says why a database that is there can't be read.
+///
+/// Nothing here or anywhere else in the engine may open the file itself, only SQLite: on POSIX,
+/// closing any descriptor of a file drops all locks that the process holds on it, also those of
+/// the other sessions. Another program could then write in the middle of their transactions and
+/// destroy the database.
 fn cant_read(mut error: Error, path: &Path) -> Error {
     let name = path.display();
-    if is_wal(path)
-        && matches!(
-            error.code.as_deref(),
-            Some("SQLITE_CANTOPEN" | "SQLITE_READONLY")
-        )
-    {
+    if matches!(
+        error.code.as_deref(),
+        Some("SQLITE_CANTOPEN" | "SQLITE_READONLY")
+    ) {
         error.kind = ErrorKind::NoDatabase;
         return error.hint(format!(
-            "{name} is in WAL mode, which needs two more files next to it, `-wal` and `-shm`, \
-             also to read. Its folder has to be writable, or another program has to have the \
-             database open"
+            "If {name} is in WAL mode, it needs two more files next to it, `-wal` and `-shm`, \
+             also to read. Its folder then has to be writable, or another program has to have \
+             the database open"
         ));
     }
     if error.kind == ErrorKind::Statement && error.code.as_deref() != Some("SQLITE_BUSY") {

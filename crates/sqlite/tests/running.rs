@@ -317,3 +317,28 @@ async fn a_read_only_connection_of_the_user_writes_nothing() {
     run(&mut *session, "begin").await;
     assert_eq!(value(&mut *session, "select count(*) from t").await, "0");
 }
+
+/// On POSIX, closing any descriptor of a file drops all locks that the process holds on it. So
+/// nothing in this process may open a database but SQLite, which knows about that.
+#[tokio::test]
+async fn a_failed_connect_leaves_the_locks_of_other_sessions_alone() {
+    let file = File::new("create table t(a)");
+    let mut writer = file.user().await;
+    run(&mut *writer, "begin exclusive").await;
+    run(&mut *writer, "insert into t values (1)").await;
+    let failed = connect(&file.profile(), Purpose::User).await;
+    assert!(failed.is_err(), "the file is locked");
+    // Another process, which the locks have to keep out.
+    let outside = Command::new("sqlite3")
+        .arg(file.path())
+        .arg("insert into t values (2)")
+        .output()
+        .expect("this test needs the program sqlite3");
+    let errors = String::from_utf8_lossy(&outside.stderr);
+    assert!(
+        errors.contains("locked"),
+        "another process could write: {errors}"
+    );
+    run(&mut *writer, "commit").await;
+    assert_eq!(value(&mut *writer, "pragma integrity_check").await, "ok");
+}
