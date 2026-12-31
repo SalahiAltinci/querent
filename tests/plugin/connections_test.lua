@@ -160,6 +160,7 @@ return {
         QUERENT_SSH_KEY = folder .. '/key',
         QUERENT_DEMO = '',
       }
+      world.stop_later(env)
       local editor = world.editor({ env = env })
       editor:command('Querent')
       editor:sees('No connections yet')
@@ -191,7 +192,6 @@ return {
       editor:keys('some words<CR>')
       editor:sees('tables 2')
       equal(editor:screen():find('some words', 1, true), nil)
-      vim.system({ world.program, 'stop' }, { env = env }):wait()
     end,
   },
   {

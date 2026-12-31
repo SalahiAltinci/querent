@@ -50,6 +50,13 @@ create view cheap as select * from orders where price < 10;
 create function twice(n int) returns int language sql as 'select n * 2';
 ]]
 
+local others = {}
+
+--- Has the engine of another environment stopped at the end, also when its test fails.
+function M.stop_later(env)
+  table.insert(others, env)
+end
+
 --- Everything lives in a folder with a short name, because the path of a socket has a limit.
 function M.set_up(root)
   M.root = root
@@ -83,8 +90,11 @@ function M.set_up(root)
 end
 
 function M.tear_down()
+  -- First, because a Neovim that still runs starts the engine again.
   M.close_all()
-  pcall(M.querent, 'stop')
+  for _, env in ipairs(others) do
+    vim.system({ program, 'stop' }, { env = env }):wait()
+  end
   if M.database then
     pcall(M.querent, 'run', 'test-postgres', ('drop database if exists %s with (force)'):format(M.database))
   end
