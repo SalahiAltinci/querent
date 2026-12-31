@@ -150,8 +150,9 @@ fn takes_new_name(place: &Place, before: &[(Token, String)], dialect: Dialect) -
 }
 
 struct Found {
-    /// How well the name fits what is typed, what kind of thing it is, and its order there.
-    rank: (u8, Group, usize),
+    /// How well the name fits what is typed, what kind of thing it is, how long the name of a
+    /// table is, and its order there.
+    rank: (u8, Group, usize, usize),
     item: Item,
 }
 
@@ -1017,8 +1018,14 @@ impl Finder<'_> {
             }
             _ => insert.clone(),
         };
+        // Of `orders` and `order_items`, whoever types `ord` most likely means the shorter one.
+        // Who means the other goes on typing. Columns stay in the order of their table.
+        let length = match kind {
+            ItemKind::Table | ItemKind::View if !self.wanted.is_empty() => name.chars().count(),
+            _ => 0,
+        };
         self.found.push(Found {
-            rank: (quality, group, order),
+            rank: (quality, group, length, order),
             item: Item {
                 label,
                 kind,

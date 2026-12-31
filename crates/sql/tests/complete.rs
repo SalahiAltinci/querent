@@ -30,6 +30,22 @@ fn expect(cases: &[(&str, &[&str])], dialect: Dialect, index: &Index) {
 }
 
 #[test]
+fn the_shorter_of_two_tables_comes_first() {
+    let sql = "create table order_items (total int, tax int); create table orders (id int); \
+               create table customer_totals (id int); create table customers (id int);";
+    let index = common::index(sql, DatabaseKind::Postgres, &["public"]);
+    let cases: &[(&str, &[&str])] = &[
+        ("select * from ord|", &["orders", "order_items"]),
+        ("select * from c|", &["customers", "customer_totals"]),
+        ("select * from order_|", &["order_items"]),
+        // Without a letter, and for columns, the order is that of the database.
+        ("select * from |", &["order_items", "orders"]),
+        ("select t| from order_items", &["total", "tax"]),
+    ];
+    expect(cases, Dialect::Postgres, &index);
+}
+
+#[test]
 fn nothing_is_chosen_where_a_new_name_can_stand() {
     let shop = common::shop();
     let mut wrong = Vec::new();
