@@ -35,6 +35,8 @@ const PLUGIN_AUTH: u32 = 0x8_0000;
 const CONNECT_ATTRS: u32 = 0x10_0000;
 const LENENC_AUTH: u32 = 0x20_0000;
 const DEPRECATE_EOF: u32 = 0x100_0000;
+/// The server then says when an answer comes with a change of the session.
+const SESSION_TRACK: u32 = 0x80_0000;
 
 /// `utf8mb4_general_ci`, which MySQL and MariaDB both have.
 const UTF8MB4: u8 = 45;
@@ -357,7 +359,7 @@ async fn sign_in(
         | MULTI_RESULTS
         | PLUGIN_AUTH
         | DEPRECATE_EOF
-        | greeting.capabilities & (CONNECT_ATTRS | LENENC_AUTH);
+        | greeting.capabilities & (CONNECT_ATTRS | LENENC_AUTH | SESSION_TRACK);
     if login.database.is_some() {
         capabilities |= CONNECT_WITH_DB;
     }

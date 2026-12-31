@@ -497,11 +497,65 @@ async fn a_procedure_shows_its_first_result_and_says_that_there_are_more() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn another_character_set_is_set_back() {
     in_database(async |s, _| {
-        for sql in ["set names latin1", "set character_set_results = binary"] {
-            let (_, ran) = run(s, sql).await;
-            assert_eq!(ran.notices.len(), 1, "{ran:?}");
-            assert_eq!(value(s, "select 'é€'").await, "é€");
+        run(
+            s,
+            "create table t (i int, v varchar(20) character set utf8mb4)",
+        )
+        .await;
+        run(s, "insert into t values (0, 'x')").await;
+        // The server itself puts the other two back after a function.
+        run(
+            s,
+            "create function f_results() returns int deterministic begin \
+             set character_set_results = latin1; return 1; end",
+        )
+        .await;
+        let mut changes = vec![
+            vec!["set names latin1"],
+            vec!["set character_set_connection = latin1"],
+            vec!["set character_set_results = binary"],
+            vec!["\u{b}set names latin1"],
+            vec!["/*!set names latin1 */"],
+            vec!["prepare p from 'set names latin1'", "execute p"],
+            // A function, in a statement that looks harmless.
+            vec!["select f_results()"],
+            vec!["update t set i = f_results() where i >= 0"],
+            // Also when the user has switched off what the server would say.
+            vec![
+                "set session session_track_system_variables = ''",
+                "select f_results()",
+            ],
+            vec!["prepare q from 'set names latin1'", "execute q"],
+        ];
+        if value(s, "select version() like '%MariaDB%'").await == "1" {
+            changes.push(vec!["execute immediate 'set names latin1'"]);
+            changes.push(vec![
+                "set statement max_statement_time = 0 for set names latin1",
+            ]);
+            changes.push(vec!["begin not atomic set names latin1; end"]);
         }
+        for (number, statements) in (1..).zip(changes) {
+            let mut notices = Vec::new();
+            for sql in &statements {
+                notices.extend(run(s, sql).await.1.notices);
+            }
+            // `set statement` puts it back by itself on some versions.
+            if !statements[0].starts_with("set statement") {
+                assert_eq!(notices.len(), 1, "{statements:?}: {notices:?}");
+            }
+            run(s, &format!("insert into t values ({number}, '日本é')")).await;
+            let stored = format!("select hex(v) from t where i = {number}");
+            assert_eq!(
+                value(s, &stored).await,
+                "E697A5E69CACC3A9",
+                "{statements:?}"
+            );
+            assert_eq!(value(s, "select '日本'").await, "日本", "{statements:?}");
+        }
+        // Nothing is asked after a plain write, which would change what this returns.
+        run(s, "set session session_track_system_variables = default").await;
+        run(s, "insert into t values (100, 'a'), (101, 'b')").await;
+        assert_eq!(value(s, "select row_count()").await, "2");
     })
     .await;
 }

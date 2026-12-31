@@ -64,6 +64,8 @@ pub struct MysqlSession {
     busy: bool,
     /// What goes out with the next statement.
     notices: Vec<Notice>,
+    /// The server has stopped saying when the character set changes.
+    untracked: bool,
 }
 
 impl MysqlSession {
@@ -95,6 +97,7 @@ impl MysqlSession {
             mode,
             busy: false,
             notices,
+            untracked: false,
         })
     }
 
@@ -289,6 +292,7 @@ impl MysqlSession {
         output: &mpsc::Sender<Output>,
     ) -> Result<Summary, Error> {
         self.canceler.asked.store(false, Ordering::SeqCst);
+        self.wire.changed = false;
         let result = statement::run(&mut self.wire, &self.canceler, text, limits, output).await;
         let ran = match result {
             Ok(ran) => ran,
@@ -350,19 +354,31 @@ impl MysqlSession {
 
     /// Texts are read and written as UTF-8 here. After `set names latin1` the server would take
     /// them for something else, and nobody would notice that they are wrong.
+    ///
+    /// Asking changes what `row_count()` returns, so it isn't done after a plain read or write,
+    /// unless the server says that something has changed, which a function can do.
     async fn restore_encoding(&mut self, word: Option<&str>) {
-        if self.wire.lost || !matches!(word, None | Some("set" | "call")) {
+        if self.wire.lost || (word.is_some_and(is_plain) && !self.wire.changed && !self.untracked) {
             return;
         }
-        let ask = "select @@character_set_client, @@character_set_results";
-        let is_utf8 = |rows: Vec<Vec<Option<String>>>| {
-            rows.first()
-                .is_some_and(|row| row.iter().all(|value| value.as_deref() == Some("utf8mb4")))
-        };
-        if self.wire.query(ask).await.is_ok_and(is_utf8) {
-            return;
+        let ask = "select @@character_set_client, @@character_set_connection, \
+                   @@character_set_results, @@session_track_system_variables";
+        let row = self.wire.query(ask).await.ok();
+        let row = row.and_then(|rows| rows.into_iter().next());
+        if let Some(row) = &row {
+            // The user can switch off what `changed` relies on.
+            let tracked = row.get(3).and_then(Option::as_deref).unwrap_or_default();
+            self.untracked = tracked != "*"
+                && !["client", "connection", "results"].iter().all(|part| {
+                    let name = format!("character_set_{part}");
+                    tracked.split(',').any(|one| one.trim() == name)
+                });
+            if row.iter().take(3).all(|v| v.as_deref() == Some("utf8mb4")) {
+                return;
+            }
         }
-        let back = "set character_set_client = utf8mb4, character_set_results = utf8mb4";
+        let back = "set character_set_client = utf8mb4, character_set_connection = utf8mb4, \
+                    character_set_results = utf8mb4";
         let restored = self.wire.execute(back).await.is_ok();
         let mut warning = notice(
             "WARNING",
@@ -393,6 +409,35 @@ fn notice(severity: &str, message: &str) -> Notice {
         detail: None,
         hint: None,
     }
+}
+
+/// Statements that change the character set at most through a function or a trigger.
+fn is_plain(word: &str) -> bool {
+    const PLAIN: [&str; 22] = [
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "replace",
+        "with",
+        "show",
+        "table",
+        "values",
+        "describe",
+        "desc",
+        "explain",
+        "begin",
+        "start",
+        "commit",
+        "rollback",
+        "savepoint",
+        "release",
+        "create",
+        "alter",
+        "drop",
+        "truncate",
+    ];
+    PLAIN.contains(&word)
 }
 
 /// The first statements would only confuse an agent, whose transactions the driver controls.

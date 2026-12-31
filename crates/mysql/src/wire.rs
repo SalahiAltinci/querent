@@ -23,6 +23,7 @@ pub const RESET_CONNECTION: u8 = 0x1f;
 
 pub const IN_TRANSACTION: u16 = 0x0001;
 pub const MORE_RESULTS: u16 = 0x0008;
+const STATE_CHANGED: u16 = 0x4000;
 pub const IN_READ_ONLY_TRANSACTION: u16 = 0x2000;
 
 pub struct Wire {
@@ -30,6 +31,9 @@ pub struct Wire {
     sequence: u8,
     /// From the last answer that had them. An error has none.
     pub status: u16,
+    /// An answer has said that the session has changed, such as a variable. Stays until it is
+    /// taken back.
+    pub changed: bool,
     /// The connection is unusable.
     pub lost: bool,
     pub mariadb: bool,
@@ -54,6 +58,7 @@ impl Wire {
             stream: BufStream::new(stream),
             sequence: 0,
             status: 0,
+            changed: false,
             lost: false,
             mariadb: false,
             version: String::new(),
@@ -188,6 +193,7 @@ impl Wire {
         match parsed {
             Some(done) => {
                 self.status = done.status;
+                self.changed |= done.status & STATE_CHANGED != 0;
                 Ok(done)
             }
             None => Err(self.garbage()),
