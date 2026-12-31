@@ -59,7 +59,8 @@ checks and triggers. All of this is read when you open it.
 
 If the login may not see something, a line at the top of the connection says
 what is missing. Redis has no tables: its tree shows how the names of the keys
-begin, from a sample, and `r` lists the keys of a group.
+begin, from a sample, and `r` lists the keys of a group with their types.
+`Enter` on a key in that list shows its value.
 
 `r` on a table shows its first rows. This uses a session of its own, never the
 one of your file. `d` shows the SQL that creates something. `/` finds a table,
@@ -139,9 +140,10 @@ production databases.
 6. RESULTS                                                 *querent-results*
 
 Every run adds a tab to the window below the SQL. Its name comes from the
-statement. The same statement again takes the place of its last tab. Querent holds the last 10 for each file, and those that you keep
-with `p`, up to 9, which have a `•`. A run without rows, such as an `update` or
-an error, gives its tab to the next one.
+statement. The same statement again takes the place of its last tab. Querent
+holds the last 10 for each file, and those that you keep with `p`, up to 9,
+which have a `•`. A run without rows, such as an `update` or an error, gives
+its tab to the next one.
 
 The names of the columns stay at the top while you scroll. Numbers are at the
 right of their column. A null is `<null>` in another color, so it differs from
@@ -176,9 +178,11 @@ ones it finds only rows that have been on the screen.
 7. TRANSACTIONS                                       *querent-transactions*
 
 After `begin`, the bar shows `transaction open` until you commit or roll back,
-by a statement or with `:Querent commit` and `:Querent rollback`. After an
+by a statement or with `:Querent commit` and `:Querent rollback`. These two
+work for every database; in Redis they send `exec` and `discard`. After an
 error PostgreSQL accepts nothing more until you roll back, and the bar says
-`transaction failed`.
+`transaction failed`. MySQL, MariaDB and Oracle end a transaction by
+themselves before statements such as `create table`, and keep its changes.
 
 If the connection to the database or the engine ends, the transaction is lost:
 the database undoes its changes. The bar says `transaction lost`, and before
@@ -208,11 +212,12 @@ that it doesn't know yet.
 9. COMPLETION                                           *querent-completion*
 
 While you type, a list offers tables, columns, conditions for joins, and more.
-The first one is chosen from the start. `Tab` and `Enter` take the chosen one,
-and the arrows go through the list. `Enter` is a new line when the word is
-complete already, or when none has begun: behind a space only the condition of
-a join is chosen by itself. Neovim's |ins-completion-menu| explains the other
-keys. `K` shows how the table or
+With the first letter the best one is chosen, and `Tab` or `Enter` takes it.
+The arrows go through the list. `Enter` is a new line when the word is complete
+already, when none has begun, and where you can make up a name, such as an
+alias behind a table: there nothing is chosen by itself, and `Tab` takes the
+first one. The condition of a join is chosen right behind `on`. Neovim's
+|ins-completion-menu| explains the other keys. `K` shows how the table or
 column under the cursor is built. Names that don't exist have a mark.
 
 If you have a plugin for completion that asks language servers, such as
@@ -223,8 +228,8 @@ Querent's own list stays away.
 10. THE SSH KEY                                                *querent-key*
 
 A macro that you are recording ends when a window asks for a password, and its
-register is emptied: it would hold the password, and Neovim writes registers
-to a file.
+register keeps what it had before: it would hold the password otherwise, and
+Neovim writes registers to a file.
 
 The files with the connections are encrypted for your SSH key. If it has a
 passphrase, a small terminal window asks for it when it is needed, and what

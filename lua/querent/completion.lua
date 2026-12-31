@@ -87,15 +87,23 @@ local KINDS = {
   [25] = 'type',
 }
 
---- The columns that the list needs, and the user's `pumwidth` while it has another one.
-local needed, width_before = 0, nil
+--- The widest name, kind and explanation in the list, and the user's `pumwidth` while it has
+--- another one.
+local widest, width_before = { 0, 0, 0 }, nil
+
+local function restore_width()
+  if width_before then
+    vim.o.pumwidth, width_before = width_before, nil
+  end
+end
 
 --- Called for each entry, right before Neovim shows the list.
 local function convert(item)
   if item.sortText == '0000' then
     is_open = item.preselect ~= true
     vim.bo.completeopt = 'menuone,popup,' .. (is_open and 'noselect' or 'noinsert')
-    needed = 0
+    widest = { 0, 0, 0 }
+    restore_width()
   end
   local detail = util.one_line(item.detail or '')
   if detail == KINDS[item.kind] then
@@ -103,7 +111,10 @@ local function convert(item)
   end
   local short = util.shorten(detail, 40)
   local kind = KINDS[item.kind] or ''
-  needed = math.max(needed, util.width(item.label) + #kind + util.width(short) + 5)
+  for index, text in ipairs({ item.label, kind, short }) do
+    widest[index] = math.max(widest[index], util.width(text))
+  end
+  local needed = widest[1] + widest[2] + widest[3] + 4
   -- Neovim opens the list at the cursor and cuts it at the edge of the screen. A list that has to be
   -- as wide as this moves to the left instead.
   if vim.fn.screencol() + needed > vim.o.columns then
@@ -250,9 +261,7 @@ function M.enable(buffer, client)
         group = group,
         buffer = buffer,
         callback = function()
-          if width_before then
-            vim.o.pumwidth, width_before = width_before, nil
-          end
+          restore_width()
           if shown and vim.v.event.reason == 'cancel' then
             closed = here()
           end
