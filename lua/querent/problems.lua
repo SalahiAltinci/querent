@@ -62,10 +62,10 @@ local function draw(buffer)
       end
       local text = '■ ' .. list[1].message:gsub('%s*\n%s*', ' ')
       if #list > 1 then
-        text = ('%s (and %d more)'):format(text, #list - 1)
+        text = ('■ 1 of %d: %s'):format(#list, text:sub(#'■ ' + 1))
       end
       vim.api.nvim_buf_set_extmark(buffer, texts, line, 0, {
-        virt_text = { { '     ' }, { text, 'DiagnosticVirtualTextError' } },
+        virt_text = { { '     ' }, { text, 'QuerentError' } },
         virt_text_pos = 'eol',
         hl_mode = 'combine',
       })

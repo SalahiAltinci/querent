@@ -244,7 +244,10 @@ function M.editor(options)
     self.channel = ok and channel or nil
     return ok
   end, 20), 'Neovim does not start')
-  -- While it still asks the terminal what it can do, it loses an Escape.
+  -- While it still asks the terminal what it can do, it loses keys.
+  assert(vim.wait(PATIENCE, function()
+    return vim.trim(self:screen()) ~= ''
+  end, 20), 'Neovim shows nothing')
   vim.wait(250)
   return self
 end

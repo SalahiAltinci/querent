@@ -17,12 +17,24 @@ end
 --- the engine is still reading its tables, and somebody who types fast has stopped before that.
 local AGAIN = { 250, 750, 2000, 5000 }
 
+--- Whether a list is or was on the screen since the last one ended, and the line in which somebody
+--- has closed one: they don't want it back.
+local shown, closed = false, nil
+
+local function here()
+  return vim.api.nvim_get_current_buf() .. ':' .. vim.api.nvim_win_get_cursor(0)[1] .. ':' .. vim.api.nvim_get_current_line()
+end
+
 --- Asks for a list after a letter, after a dot, and after a word with a space, where most plugins
 --- don't.
 local function ask(time)
   if vim.fn.pumvisible() == 1 or vim.api.nvim_get_mode().mode:sub(1, 1) ~= 'i' then
     return
   end
+  if closed == here() then
+    return
+  end
+  closed = nil
   local buffer, tick = vim.api.nvim_get_current_buf(), vim.b.changedtick
   local column = vim.api.nvim_win_get_cursor(0)[2]
   local before = vim.api.nvim_get_current_line():sub(1, column)
@@ -38,7 +50,7 @@ local function ask(time)
         local is_same = vim.api.nvim_get_current_buf() == buffer
           and vim.b.changedtick == tick
           and vim.api.nvim_win_get_cursor(0)[2] == column
-        if is_same and vim.fn.complete_info({ 'mode' }).mode == '' then
+        if is_same and vim.fn.pumvisible() == 0 then
           ask(time + 1)
         end
       end, AGAIN[time])
@@ -168,6 +180,23 @@ function M.enable(buffer, client)
       end
       vim.lsp.completion.enable(true, client.id, buffer, { convert = convert })
       map_keys(buffer)
+      vim.api.nvim_create_autocmd('CompleteChanged', {
+        group = group,
+        buffer = buffer,
+        callback = function()
+          shown = true
+        end,
+      })
+      vim.api.nvim_create_autocmd('CompleteDone', {
+        group = group,
+        buffer = buffer,
+        callback = function()
+          if shown and vim.v.event.reason == 'cancel' then
+            closed = here()
+          end
+          shown = false
+        end,
+      })
       vim.api.nvim_create_autocmd('TextChangedI', {
         group = group,
         buffer = buffer,

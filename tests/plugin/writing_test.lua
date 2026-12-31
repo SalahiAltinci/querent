@@ -39,6 +39,22 @@ return {
     end,
   },
   {
+    'the list still comes when the database needs a while',
+    function()
+      world.add_connection('sluggish', nil, { port = world.slow_port(1200) })
+      local editor = world.editor({ file = world.file('slow.sql', '\n') })
+      editor:command('Querent connect sluggish')
+      editor:until_true([[return vim.b.querent == 'sluggish']])
+      editor:keys('iselect * from cust')
+      editor:sees('customers')
+      -- Whoever closes it doesn't get it again.
+      editor:keys('<C-e>')
+      editor:sees_no('customers')
+      vim.wait(700)
+      equal(editor:lua('return vim.fn.pumvisible()'), 0)
+    end,
+  },
+  {
     'columns appear right behind a dot',
     function()
       local editor = write()
@@ -115,9 +131,9 @@ return {
       local editor = write({ width = 130 })
       editor:keys('iselect nmae, town from customers;<Esc>')
       editor:sees('nmae')
-      editor:sees('(and 1 more)')
+      editor:sees('■ 1 of 2: There is no column `nmae`')
       editor:keys('<CR>')
-      editor:sees('■ column "nmae" does not exist')
+      editor:sees('■ 1 of 2: column "nmae" does not exist')
       editor:until_true([[return vim.fn.screenstring(vim.fn.win_screenpos(0)[1] + 1, 1) == 's']])
     end,
   },

@@ -28,14 +28,14 @@ return {
       editor:command('vsplit')
       editor:command('vertical resize 100')
       editor:sees('1 tab1.sql shop  2 tab2.sql shop  3 tab3.sql shop ×')
-      local windows = editor:lua('return #vim.api.nvim_list_wins()')
+      editor:until_true('return #vim.api.nvim_list_wins() == 2')
       editor:keys('L')
       editor:sees('1 tab1.sql shop ×')
       editor:keys('2gb')
       editor:sees('2 tab2.sql shop ×')
       editor:keys('H')
       editor:sees('1 tab1.sql shop ×')
-      equal(editor:lua('return #vim.api.nvim_list_wins()'), windows)
+      equal(editor:lua('return #vim.api.nvim_list_wins()'), 2)
       equal(editor:lua('return vim.o.tabline'), '')
     end,
   },

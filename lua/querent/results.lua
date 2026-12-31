@@ -139,7 +139,7 @@ local function info(tab)
   local name = (tab.production and ' PRODUCTION %s ' or ' %s '):format(tab.connection)
   local text = name .. ' ' .. table.concat(parts, ' · ')
   tab.info = {
-    { 0, #name, tab.production and 'QuerentProduction' or 'QuerentConnection' },
+    { 0, #name, tab.production and 'QuerentProduction' or 'QuerentTitle' },
     { #name, #text, tab.kind == 'error' and 'QuerentError' or 'QuerentInfo' },
   }
   tab.hints = {}

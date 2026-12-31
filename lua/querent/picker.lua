@@ -251,6 +251,12 @@ function M.pick(options, done)
     if is_waiting and shown[selected] then
       finish(shown[selected])
       return
+    elseif options.loading and height > #items then
+      -- There was room for as many as there could be.
+      height = math.max(1, #items)
+      place.height = height + 2
+      vim.api.nvim_win_set_config(windows[1], place)
+      vim.api.nvim_win_set_config(windows[2], { height = height })
     end
     draw()
   end

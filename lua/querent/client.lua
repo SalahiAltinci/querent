@@ -90,7 +90,11 @@ local function tell_about_agent()
   end)
 end
 
-local function start()
+--- How often an engine that is just ending may be in the way of a new one.
+local ATTEMPTS = 5
+
+local function start(attempt)
+  attempt = attempt or 1
   local path, problem = program.find()
   if not path then
     started(nil, gone(problem))
@@ -153,9 +157,15 @@ local function start()
         end
       end)
     end,
-    on_exit = function(_, _, id)
+    on_exit = function(code, _, id)
       vim.schedule(function()
-        if not initialized then
+        if not initialized and code == 0 and attempt < ATTEMPTS then
+          -- It has reached an engine that was ending at that moment.
+          vim.defer_fn(function()
+            start(attempt + 1)
+          end, 100 * attempt)
+          return
+        elseif not initialized then
           ask_for_reason(path, function(reason)
             started(nil, gone(reason))
           end)
