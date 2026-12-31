@@ -226,6 +226,20 @@ fn a_file_that_changes_during_the_question_is_not_imported() {
 }
 
 #[test]
+fn a_statement_that_fails_in_the_middle_leaves_no_file() {
+    let home = home();
+    let statement = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 90000) \
+                     select case when i = 89999 then abs(-9223372036854775807 - 1) else i end from n";
+    for _ in 0..5 {
+        let said = bad(&home.run(&["export", SQLITE, statement, "-o", "x.csv"]));
+        assert!(said.contains("overflow"), "{said}");
+        let entries = fs::read_dir(home.0.path()).unwrap();
+        let mut names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        assert!(!names.any(|name| name.contains("x.csv")));
+    }
+}
+
+#[test]
 fn an_agent_cannot_import() {
     let home = home();
     let arguments = ["import", SQLITE, "orders", "x.csv", "--yes"];

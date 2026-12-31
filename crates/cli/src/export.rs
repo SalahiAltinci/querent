@@ -11,7 +11,7 @@ use std::{
 };
 
 use querent_core::{
-    Column, DatabaseKind, Row,
+    Column, DatabaseKind, Notice, Row,
     catalog::{Catalog, Identity, Relation, RelationColumn},
 };
 use querent_protocol::{
@@ -206,59 +206,41 @@ async fn export(
         note_rounded(&read.columns);
     }
     let started = Instant::now();
-    let mut progress = Progress::new(file.is_some(), order.estimate);
+    let has_file = file.is_some();
+    let mut progress = Progress::new(has_file, order.estimate, started);
     let (batches, inbox) = mpsc::channel::<Vec<Row>>(2);
-    let (counts, mut counted) = mpsc::unbounded_channel();
-    let writing = tokio::task::spawn_blocking(move || write(writer, inbox, file, &counts));
-    let reading = params_of(read.reading);
-    let mut ticks = interval(Duration::from_millis(100));
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // Asked for before the rows from before are written, so that both sides have work.
-    let mut next = client.request::<More>(reading)?;
-    let notices = loop {
-        let more = tokio::select! {
-            more = &mut next => more,
-            () = stop.wait() => {
-                next.cancel();
-                progress.clear();
-                let answer = next.await;
-                return Err(match answer {
-                    Err(error) => failed(error, &order.sql),
-                    Ok(_) => "cancelled".into(),
-                });
-            }
-            _ = ticks.tick() => {
-                progress.show(&mut counted, started);
-                continue;
-            }
-        };
-        let more = more.map_err(|error| {
-            progress.clear();
-            failed(error, &order.sql)
-        })?;
-        if !more.done {
-            next = client.request::<More>(reading)?;
-        }
-        let mut sent = Box::pin(batches.send(more.rows));
-        let written = loop {
-            tokio::select! {
-                sent = &mut sent => break sent.is_ok(),
-                () = stop.wait() => {
-                    // Whoever reads from here may have stopped to do so.
-                    progress.clear();
-                    return Err("the statement was cancelled".into());
-                }
-                _ = ticks.tick() => progress.show(&mut counted, started),
-            }
-        };
-        if more.done || !written {
-            break more.notices;
-        }
+    let (counts, counted) = mpsc::unbounded_channel();
+    progress.counted = Some(counted);
+    let mut writing = tokio::task::spawn_blocking(move || write(writer, inbox, file, &counts));
+    let reading = MoreParams {
+        reading: read.reading,
     };
-    drop(batches);
-    let written = tokio::select! {
-        written = writing => written,
-        () = stop.wait() => return Err("the statement was cancelled".into()),
+    let passed = pass_on(
+        &client,
+        reading,
+        batches,
+        &mut stop,
+        &mut progress,
+        &order.sql,
+    )
+    .await;
+    let ended = match passed {
+        Ok(notices) => tokio::select! {
+            written = &mut writing => Ok((written, notices)),
+            () = stop.wait() => Err("the statement was cancelled".into()),
+        },
+        Err(error) => Err(error),
+    };
+    let (written, notices) = match ended {
+        Ok(ended) => ended,
+        Err(error) => {
+            // The unfinished file goes with the writer. Without a file, somebody may have stopped to
+            // read, and then the writer never ends.
+            if has_file {
+                let _ = writing.await;
+            }
+            return Err(error);
+        }
     };
     progress.clear();
     let done = match written.map_err(|_| "writing the file crashed")? {
@@ -297,8 +279,59 @@ async fn export(
     Ok(())
 }
 
-fn params_of(reading: u64) -> MoreParams {
-    MoreParams { reading }
+/// Gives the rows of the database to the writer.
+async fn pass_on(
+    client: &Client,
+    reading: MoreParams,
+    batches: mpsc::Sender<Vec<Row>>,
+    stop: &mut Stop,
+    progress: &mut Progress,
+    sql: &str,
+) -> Result<Vec<Notice>, Failure> {
+    let mut ticks = interval(Duration::from_millis(100));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Asked for before the rows from before are written, so that both sides have work.
+    let mut next = client.request::<More>(reading)?;
+    loop {
+        let more = tokio::select! {
+            more = &mut next => more,
+            () = stop.wait() => {
+                next.cancel();
+                progress.clear();
+                let answer = next.await;
+                return Err(match answer {
+                    Err(error) => failed(error, sql),
+                    Ok(_) => "cancelled".into(),
+                });
+            }
+            _ = ticks.tick() => {
+                progress.show();
+                continue;
+            }
+        };
+        let more = more.map_err(|error| {
+            progress.clear();
+            failed(error, sql)
+        })?;
+        if !more.done {
+            next = client.request::<More>(reading)?;
+        }
+        let mut sent = Box::pin(batches.send(more.rows));
+        let written = loop {
+            tokio::select! {
+                sent = &mut sent => break sent.is_ok(),
+                () = stop.wait() => {
+                    // Whoever reads from here may have stopped to do so.
+                    progress.clear();
+                    return Err("the statement was cancelled".into());
+                }
+                _ = ticks.tick() => progress.show(),
+            }
+        };
+        if more.done || !written {
+            return Ok(more.notices);
+        }
+    }
 }
 
 /// What the file can't keep, or what somebody should know before they open it.
@@ -597,21 +630,28 @@ struct Progress {
     is_shown: bool,
     has_line: bool,
     estimate: Option<u64>,
+    started: Instant,
+    /// Rows and bytes that are written.
+    counted: Option<mpsc::UnboundedReceiver<(u64, u64)>>,
 }
 
 impl Progress {
-    fn new(has_file: bool, estimate: Option<u64>) -> Self {
+    fn new(has_file: bool, estimate: Option<u64>, started: Instant) -> Self {
         Self {
             is_shown: has_file && io::stderr().is_terminal(),
             has_line: false,
             estimate,
+            started,
+            counted: None,
         }
     }
 
-    fn show(&mut self, counted: &mut mpsc::UnboundedReceiver<(u64, u64)>, started: Instant) {
+    fn show(&mut self) {
         let mut last = None;
-        while let Ok(count) = counted.try_recv() {
-            last = Some(count);
+        if let Some(counted) = &mut self.counted {
+            while let Ok(count) = counted.try_recv() {
+                last = Some(count);
+            }
         }
         let Some((done, bytes)) = last.filter(|_| self.is_shown) else {
             return;
@@ -626,7 +666,7 @@ impl Progress {
             "{}{of}, {}, {}",
             rows(done),
             size(bytes),
-            seconds(started.elapsed())
+            seconds(self.started.elapsed())
         ));
     }
 
