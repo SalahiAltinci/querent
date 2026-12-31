@@ -890,8 +890,12 @@ async fn rows_can_be_exported_in_three_formats() {
         ..RunParams::new(session, "select rows(500000)")
     };
     let many = client.request::<Run>(params).unwrap().await.unwrap();
-    let error = rpc(export(many.result.unwrap(), ExportFormat::Insert, 0, None).await);
+    assert_eq!(many.table, None);
+    let many = many.result.unwrap();
+    let error = rpc(export(many, ExportFormat::Json, 0, None).await);
     assert!(error.message.contains("too much to copy"), "{error}");
+    let error = rpc(export(many, ExportFormat::Insert, 0, None).await);
+    assert!(error.message.contains("don't come from one table"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

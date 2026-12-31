@@ -1,8 +1,14 @@
 //! Writes small statements: to read a whole table, and to insert rows that somebody copies.
 
+use std::collections::{HashMap, HashSet};
+
 use querent_core::{Column, ColumnSource, ValueKind};
 
-use crate::Dialect;
+use crate::{
+    Dialect,
+    parse::{From, parse},
+    token::Lexer,
+};
 
 /// A statement that reads all of a table or view.
 pub fn select_all(schema: &str, relation: &str, dialect: Dialect) -> String {
@@ -26,26 +32,23 @@ pub struct Insert<'a> {
 }
 
 impl<'a> Insert<'a> {
-    /// The names are those of the table when all columns come from the same one. Otherwise nobody
-    /// knows where the rows should go, and the table is called `my_table`.
-    pub fn new(columns: &'a [Column], dialect: Dialect) -> Self {
-        let table = single_table(columns);
-        let name = table.map_or("my_table".to_owned(), |table| {
-            qualified(&table.schema, &table.relation, dialect)
-        });
-        let names: Vec<String> = columns
-            .iter()
-            .map(|column| match &column.source {
-                Some(source) if table.is_some() => dialect.written(&source.column),
-                _ => dialect.written(&column.name),
-            })
+    /// `None` when the rows don't belong to one table, see [`single_table`].
+    pub fn new(columns: &'a [Column], statement: &str, dialect: Dialect) -> Option<Self> {
+        let table = single_table(columns, statement, dialect)?;
+        let sources = columns.iter().flat_map(|column| &column.source);
+        let names: Vec<_> = sources
+            .map(|source| dialect.written(&source.column))
             .collect();
-        let start = format!("insert into {name} ({}) values (", names.join(", "));
-        Self {
+        let start = format!(
+            "insert into {} ({}) values (",
+            qualified(&table.schema, &table.relation, dialect),
+            names.join(", ")
+        );
+        Some(Self {
             columns,
             dialect,
             start,
-        }
+        })
     }
 
     /// Adds a line with the statement for a row. `None` is NULL.
@@ -64,15 +67,45 @@ impl<'a> Insert<'a> {
     }
 }
 
-fn single_table(columns: &[Column]) -> Option<&ColumnSource> {
+/// The table of which each row of a result is one row, or a part of it. The database only tells
+/// which table a column is from. In a join of a table with itself, `a.id` and `b.name` are from the
+/// same one but not of the same row, so the statement has to name the table exactly once.
+pub fn single_table<'c>(
+    columns: &'c [Column],
+    statement: &str,
+    dialect: Dialect,
+) -> Option<&'c ColumnSource> {
     let first = columns.first()?.source.as_ref()?;
-    let is_same = |column: &Column| {
-        let source = column.source.as_ref();
-        source.is_some_and(|other| {
+    let mut names = HashSet::new();
+    let is_same = columns.iter().all(|column| {
+        column.source.as_ref().is_some_and(|other| {
             (&other.schema, &other.relation) == (&first.schema, &first.relation)
+                && names.insert(&other.column)
         })
-    };
-    columns.iter().all(is_same).then_some(first)
+    });
+    if !is_same {
+        return None;
+    }
+    let mut lexer = Lexer::new(statement, 0, dialect);
+    let tokens = std::iter::from_fn(|| lexer.next()).filter(|token| !token.is_comment());
+    let parsed = parse(statement, tokens.collect(), dialect);
+    if parsed.confused {
+        return None;
+    }
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for source in parsed.scopes.iter().flat_map(|scope| &scope.sources) {
+        if let From::Relation(path) = &source.from
+            && let Some(name) = path.last()
+        {
+            *uses.entry(&name.key).or_default() += 1;
+        }
+    }
+    // A common table expression can hold the table and be joined with itself.
+    let ctes = parsed.scopes.iter().flat_map(|scope| &scope.ctes);
+    let once = |name: &str| uses.get(name).copied().unwrap_or_default() <= 1;
+    let is_single = uses.get(&*dialect.catalog_key(&first.relation)) == Some(&1)
+        && ctes.into_iter().all(|cte| once(&cte.name.key));
+    is_single.then_some(first)
 }
 
 fn literal(text: &mut String, value: &str, kind: ValueKind, dialect: Dialect) {
@@ -118,7 +151,8 @@ mod tests {
 
     fn insert(columns: &[Column], row: &[Option<&str>], dialect: Dialect) -> String {
         let mut text = String::new();
-        Insert::new(columns, dialect).write(&mut text, row.iter().copied());
+        let insert = Insert::new(columns, "select * from orders", dialect).unwrap();
+        insert.write(&mut text, row.iter().copied());
         text
     }
 
@@ -158,16 +192,39 @@ mod tests {
     }
 
     #[test]
-    fn columns_of_several_tables_keep_the_names_of_the_result() {
-        for other in [None, Some(("customers", "name"))] {
-            let columns = [
-                column("a", ValueKind::Number, Some(("orders", "id"))),
-                column("b", ValueKind::Number, other),
-            ];
-            assert_eq!(
-                insert(&columns, &[Some("1"), Some("$5.00")], Dialect::Postgres),
-                "insert into my_table (a, b) values (1, '$5.00');\n"
-            );
+    fn only_rows_of_one_table_can_be_inserted() {
+        let id = column("id", ValueKind::Number, Some(("orders", "id")));
+        let name = column("name", ValueKind::Text, Some(("orders", "name")));
+        let found = |columns: &[Column], statement: &str| {
+            single_table(columns, statement, Dialect::Postgres).is_some()
+        };
+        let both = [id.clone(), name];
+        for statement in [
+            "select id, name from orders",
+            "select o.id, o.name from shop.\"orders\" o join customers c on c.id = o.id",
+            "select id, name from (select * from orders where id > 1) x",
+            "with x as (select * from orders) select id, name from x",
+        ] {
+            assert!(found(&both, statement), "{statement}");
         }
+        for statement in [
+            "select a.id, b.name from orders a join orders b on a.id = b.id",
+            "select a.id, b.name from orders a, (select * from shop.orders) b",
+            "with x as (select * from orders) select a.id, b.name from x a join x b on true",
+            "select a.id, b.name from orders a join other.orders b on true",
+            "select a.id b.name from from",
+            "select 1",
+        ] {
+            assert!(!found(&both, statement), "{statement}");
+        }
+        let orders = "select * from orders";
+        assert!(!found(&[id.clone(), id.clone()], orders));
+        for other in [None, Some(("customers", "name"))] {
+            assert!(!found(
+                &[id.clone(), column("b", ValueKind::Number, other)],
+                orders
+            ));
+        }
+        assert!(!found(&[], orders));
     }
 }

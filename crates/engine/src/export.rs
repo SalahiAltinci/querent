@@ -60,7 +60,13 @@ pub fn export(
                     "this database has no `insert`. Copy the rows as CSV or JSON",
                 )
             })?;
-            let insert = Insert::new(columns, dialect);
+            let insert = Insert::new(columns, &result.statement, dialect).ok_or_else(|| {
+                RpcError::new(
+                    code::INVALID_PARAMS,
+                    "these rows don't come from one table, so there is none to insert them into. \
+                     Copy them as CSV or JSON",
+                )
+            })?;
             write_rows(&mut text, rows, |text, row| {
                 insert.write(text, row.iter().map(Cell::as_str));
             })?;

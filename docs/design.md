@@ -92,13 +92,13 @@ Host, user and password always travel together. No code path combines a password
 
 JSON-RPC 2.0 with the framing of the Language Server Protocol (`Content-Length` headers), so that Neovim's language server client can speak it without extra code. `querent lsp` copies bytes between stdio and the socket and starts the engine if needed.
 
-A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "..."}`. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
+A connection begins with the usual `initialize`. `initializationOptions` carries `{"client": "editor" | "agent" | "cli", "protocol": 1}`. A missing `client` means `editor`. A missing `protocol` means that the client uses only the Language Server Protocol. `configDir` and `sshKey` are the files that the client would use, see "Engine lifecycle"; they are left out for an engine behind `QUERENT_SOCKET`. The result carries `experimental.querent = {"protocol": 1, "version": "...", "requests": 1}`. `requests` grows with every new request or field, so a client can tell an engine that is too old from its version alone; add to it with each change of this table. A protocol mismatch is an error that says to run `querent stop`. `querent/shutdown` therefore works without `initialize`, in every version. All other requests before `initialize` fail with `-32600`.
 
 Requests, all with camelCase fields:
 
 | Method | Parameters | Result |
 |---|---|---|
-| `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
+| `querent/status` | | `version`, `pid` (0 for an agent), `uptimeSeconds`, `clients`, `sessions`, `locked`, `requests` as above, `agent` when the client counts as one: the reason, and `notes` about the engine for a person |
 | `querent/unlock` | `passphrase` | |
 | `querent/connections` | | `locked` and `connections`: the `name` of each, its `rules` (`kind`, `access`, `agents`, `production`) once unlocked, `agentLogin`, or the `problem` with its file |
 | `querent/open` | `connection` | `session`, and the `version` of the connection file: a text that changes when somebody edits it |
@@ -107,7 +107,7 @@ Requests, all with camelCase fields:
 | `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?`, `connection?`, `version?` | see below |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
 | `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
-| `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. At most 16 MB, more is an error. |
+| `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. `insert` needs a `table`, see below. At most 16 MB, more is an error. |
 | `querent/release` | `result` | |
 | `querent/catalog` | `connection`, `refresh?` | the catalog |
 | `querent/outline` | `connection`, `refresh?`, `schema?` | The catalog with only the names of tables and views, for a tree. Without `schema`, the database's own schemas come empty. |
@@ -118,7 +118,9 @@ Requests, all with camelCase fields:
 | `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where`; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
 | `querent/shutdown` | | |
 
-`querent/run` returns `result`, `columns`, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
+`querent/run` returns `result`, `columns`, `table` when each row is a row of one table or a part of it, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
+
+PostgreSQL tells for a column which table it is from, but not which use of it: in `emp a join emp b`, `a.id` and `b.name` look like one row. So `table` is only there when all columns are from one table, none of them twice, and the statement names that table once. Whatever changes rows or follows a key has to look at it.
 
 With `connection` and `version`, `querent/run` runs the statement only if the session belongs to this connection, was opened with this version of its file, and the file still has it. Otherwise the error is `-32006` and nothing has run. An editor sends both with every statement, see "Neovim plugin".
 

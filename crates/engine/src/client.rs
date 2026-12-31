@@ -19,8 +19,8 @@ use querent_core::{
     catalog::{Catalog, Relation, Schema},
 };
 use querent_protocol::{
-    ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, RequestId,
-    Response, RpcError, VERSION, code, encode,
+    ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
+    RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
         CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
         DefinitionResult, Empty, Export, GetCatalog, GetCell, GetRelation, InitializationOptions,
@@ -756,7 +756,7 @@ impl Client {
         Ok(json!({
             "capabilities": capabilities,
             "serverInfo": {"name": "querent", "version": VERSION},
-            "experimental": {"querent": {"protocol": PROTOCOL, "version": VERSION}},
+            "experimental": {"querent": {"protocol": PROTOCOL, "version": VERSION, "requests": REQUESTS}},
         }))
     }
 
@@ -801,6 +801,7 @@ impl Client {
         let engine = &self.engine;
         Ok(StatusResult {
             version: VERSION.to_owned(),
+            requests: REQUESTS,
             pid: match role {
                 Role::User => std::process::id(),
                 Role::Agent => 0,

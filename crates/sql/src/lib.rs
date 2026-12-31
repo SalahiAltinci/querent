@@ -30,4 +30,4 @@ pub use marks::{Mark, MarkKind, check, touched};
 pub use querent_core::StatementClass;
 pub use split::{Piece, piece_at, split};
 pub use unlimited::changes_every_row;
-pub use write::{Insert, select_all};
+pub use write::{Insert, select_all, single_table};

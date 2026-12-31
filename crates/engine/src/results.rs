@@ -81,8 +81,9 @@ impl Collector {
     }
 
     /// `show_cell` as in `RunParams`.
-    pub fn into_result(self, show_cell: Option<usize>) -> StoredResult {
+    pub fn into_result(self, statement: &str, show_cell: Option<usize>) -> StoredResult {
         StoredResult {
+            statement: statement.to_owned(),
             columns: self.columns.unwrap_or_default(),
             rows: self.rows,
             size: self.size,
@@ -93,6 +94,7 @@ impl Collector {
 
 #[derive(Default)]
 pub struct StoredResult {
+    pub statement: String,
     pub columns: Vec<Column>,
     rows: Vec<Row>,
     size: usize,

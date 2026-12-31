@@ -17,9 +17,9 @@ use querent_core::{
 };
 use querent_protocol::{
     RpcError, code,
-    methods::{ConnectionRules, RunParams, RunResult},
+    methods::{ConnectionRules, RunParams, RunResult, TableName},
 };
-use querent_sql::StatementClass;
+use querent_sql::{Dialect, StatementClass, single_table};
 use serde_json::json;
 use tokio::{
     sync::{OwnedSemaphorePermit, mpsc, oneshot},
@@ -311,7 +311,7 @@ impl Worker {
                 let notices_size = collector.notices_size;
                 let notices = collector.take_notices();
                 let truncated = summary.truncated || collector.full;
-                let stored = Arc::new(collector.into_result(params.show_cell));
+                let stored = Arc::new(collector.into_result(&params.sql, params.show_cell));
                 let result = columns.is_some().then(|| {
                     let id = self.engine.next_id();
                     lock(&self.results).add(id, Arc::clone(&stored));
@@ -321,8 +321,15 @@ impl Worker {
                 // The next statement has to wait too. Otherwise a client that doesn't read
                 // could pile up any number of answers.
                 let taken = room.take(page.size + notices_size).await;
+                let table = Dialect::of(self.rules.kind)
+                    .and_then(|dialect| single_table(columns.as_deref()?, &params.sql, dialect))
+                    .map(|source| TableName {
+                        schema: source.schema.clone(),
+                        name: source.relation.clone(),
+                    });
                 let result = RunResult {
                     result,
+                    table,
                     columns,
                     rows: page.rows.into_iter().map(Cow::into_owned).collect(),
                     row_count: stored.len(),

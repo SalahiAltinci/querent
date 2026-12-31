@@ -109,6 +109,9 @@ pub struct StatusResult {
     /// Why the client that asks counts as an agent, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// [`REQUESTS`](crate::REQUESTS) of the engine. 0 for one that is too old to say it.
+    #[serde(default)]
+    pub requests: u32,
     /// What a person should know about this engine, for example that it lives in a sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -256,6 +259,10 @@ pub struct RunResult {
     /// The first rows, at most 200, and fewer when they are large, even none. Get the others
     /// with `querent/rows`.
     pub rows: Vec<Row>,
+    /// The table of which each row is one row, or a part of it. `None` if there are other columns
+    /// too, or if the statement uses the table more than once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableName>,
     /// How many rows the engine keeps.
     pub row_count: usize,
     /// The statement had more rows than the engine keeps.
@@ -264,6 +271,12 @@ pub struct RunResult {
     pub elapsed_ms: u64,
     pub notices: Vec<Notice>,
     pub transaction: TransactionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableName {
+    pub schema: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
