@@ -133,6 +133,7 @@ Why everybody behind a relay is an agent, for good: the engine sees `ssh` at the
 
 ## Linux
 
+- It runs with glibc and with musl. A build with musl is one file without libraries, for older distributions. The README says how to make one.
 - Most distributions give each user a group of their own and let new files be writable for it (umask 002). Querent takes such files as private, as OpenSSH does there: when the group has the name of the user, is their main group in `/etc/passwd`, no other user has it, and it has no other members in `/etc/group`. When something about that is unclear, for example with accounts from LDAP, the group counts as others, and `chmod go-w` helps. On macOS everybody is in the group `staff`, so there it always counts as others.
 
 ## Protocol
