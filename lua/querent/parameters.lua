@@ -5,6 +5,7 @@ local client = require('querent.client')
 local connections = require('querent.connections')
 local float = require('querent.float')
 local picker = require('querent.picker')
+local typing = require('querent.typing')
 local util = require('querent.util')
 
 local M = {}
@@ -58,9 +59,13 @@ local function fields_of(statements, connection)
   return fields, uses
 end
 
---- What a field stands for: what is typed, or the suggestion as long as nothing is.
+--- What a field stands for: what is typed, or the suggestion as long as nothing is. Blanks alone are
+--- no value: the suggestion isn't on the screen then, and nobody may run what they don't see.
 local function value_of(field)
-  return field.typed:find('%S') and field.typed or field.suggestion
+  if field.typed == '' then
+    return field.suggestion
+  end
+  return field.typed:find('%S') and field.typed or nil
 end
 
 local function to_send(statement, fields)
@@ -92,6 +97,28 @@ local function hint_for(field, connection)
   end
 end
 
+-- Pastes
+
+--- What pastes into the window that is open, and the buffer in which one types there.
+local open_input, put_in
+
+local paste, pasted = vim.paste, {}
+vim.paste = function(lines, phase)
+  if not open_input or vim.api.nvim_get_current_buf() ~= open_input then
+    return paste(lines, phase)
+  end
+  if phase < 2 then
+    pasted = { '' }
+  end
+  -- The first line of a part goes on with the last one of the part before.
+  pasted[#pasted] = pasted[#pasted] .. (lines[1] or '')
+  vim.list_extend(pasted, lines, 2)
+  if phase == -1 or phase == 3 then
+    put_in(table.concat(pasted, '\n'))
+  end
+  return true
+end
+
 --- Opens the window. Calls `done` with the answer of the engine, or with nothing.
 local function open(connection, statements, fields, uses, done)
   local production = connections.is_production(connection)
@@ -121,8 +148,8 @@ local function open(connection, statements, fields, uses, done)
       or 'Enter runs it, Esc leaves',
   })
   width = config.width
-  local before = vim.api.nvim_get_current_win()
-  local was_typing = vim.startswith(vim.api.nvim_get_mode().mode, 'i')
+  local before = typing.remember()
+  local was_typing = before.was_typing
 
   local frame, preview, input =
     vim.api.nvim_create_buf(false, true), vim.api.nvim_create_buf(false, true), vim.api.nvim_create_buf(false, true)
@@ -143,6 +170,12 @@ local function open(connection, statements, fields, uses, done)
     vim.wo[window].wrap = window == windows[2]
   end
   vim.wo[windows[2]].breakindent = true
+  vim.wo[windows[2]].linebreak = true
+  -- The line for typing has one line, so a line break in a value is a zero byte there, which no value
+  -- can have.
+  vim.wo[windows[3]].conceallevel = 2
+  vim.wo[windows[3]].concealcursor = 'nivc'
+  vim.fn.matchadd('Conceal', '\\%x00', 10, -1, { conceal = '↵', window = windows[3] })
   if production then
     vim.wo[windows[1]].winhighlight =
       'NormalFloat:QuerentFloat,FloatBorder:QuerentProductionName,FloatTitle:QuerentProduction,FloatFooter:QuerentFloatTitle'
@@ -250,9 +283,22 @@ local function open(connection, statements, fields, uses, done)
     end)
   end
 
+  local function write_input(text)
+    local line = text:gsub('\n', '\0')
+    vim.api.nvim_buf_set_lines(input, 0, -1, false, { line })
+    vim.api.nvim_win_set_cursor(windows[3], { 1, #line })
+  end
+
   --- Neovim tells about typed text only when no more keys wait, so every key looks first.
   local function read()
-    local text = table.concat(vim.api.nvim_buf_get_lines(input, 0, -1, false), '\n')
+    local lines = vim.api.nvim_buf_get_lines(input, 0, -1, false)
+    local text = table.concat(lines, '\n')
+    if #lines > 1 then
+      -- From a register.
+      text = util.without_last_break(text)
+      write_input(text)
+    end
+    text = text:gsub('%z', '\n')
     if text ~= current.typed then
       current.typed, has_dropped = text, false
       return true
@@ -264,30 +310,14 @@ local function open(connection, statements, fields, uses, done)
       return
     end
     finished = true
-    if not was_typing then
-      vim.cmd.stopinsert()
-    end
+    open_input = nil
     for index = 3, 1, -1 do
       pcall(vim.api.nvim_win_close, windows[index], true)
     end
-    if vim.api.nvim_win_is_valid(before) then
-      vim.api.nvim_set_current_win(before)
-    end
-    -- Insert mode ends only after this, and takes a message away that is there by then.
-    local function go_on()
-      if not was_typing and vim.startswith(vim.api.nvim_get_mode().mode, 'i') then
-        vim.defer_fn(go_on, 5)
-      else
-        done(answer)
-      end
-    end
-    vim.schedule(go_on)
-  end
-
-  local function write_input(text)
-    local lines = vim.split(text, '\n')
-    vim.api.nvim_buf_set_lines(input, 0, -1, false, lines)
-    vim.api.nvim_win_set_cursor(windows[3], { #lines, #lines[#lines] })
+    -- Not before insert mode is over, which takes a message away that is there by then.
+    typing.back(before, function()
+      done(answer)
+    end)
   end
 
   local function go_to(field)
@@ -404,9 +434,31 @@ local function open(connection, statements, fields, uses, done)
       end
     end)
   end
+  map({ '<C-u>' }, function()
+    write_input('')
+    if read() then
+      draw()
+      draw_preview()
+    end
+  end)
   map({ '<Esc>', '<C-c>' }, function()
     finish(nil)
   end)
+  open_input = input
+  put_in = function(text)
+    -- Whoever copies a whole line doesn't mean the break at its end.
+    local line = util.without_last_break(text):gsub('\r?\n', '\0')
+    local column = vim.api.nvim_win_get_cursor(windows[3])[2]
+    vim.api.nvim_buf_set_text(input, 0, column, 0, column, { line })
+    vim.api.nvim_win_set_cursor(windows[3], { 1, column + #line })
+    if not vim.startswith(vim.api.nvim_get_mode().mode, 'i') then
+      vim.cmd.startinsert({ bang = true })
+    end
+    if read() then
+      draw()
+      draw_preview()
+    end
+  end
   vim.api.nvim_create_autocmd({ 'TextChangedI', 'TextChanged' }, {
     buffer = input,
     callback = function()
@@ -437,11 +489,16 @@ local function open(connection, statements, fields, uses, done)
   end
 end
 
+--- A value where it stands behind its name: the `=` of an expression would be a second one.
+function M.shown(typed)
+  return (typed:gsub('^%s*=%s*', ''))
+end
+
 --- `:id = 43, :status = open`
 local function as_text(values)
   local parts = {}
   for _, its in ipairs(values) do
-    table.insert(parts, ('%s = %s'):format(its.label, util.shorten(util.one_line(its.typed), 20)))
+    table.insert(parts, ('%s = %s'):format(its.label, util.shorten(util.one_line(M.shown(its.typed)), 20)))
   end
   return util.shorten(table.concat(parts, ', '), 60)
 end

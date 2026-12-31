@@ -1,5 +1,6 @@
 --- A list to choose from, with a line to type a part of the name.
 local float = require('querent.float')
+local typing = require('querent.typing')
 local util = require('querent.util')
 
 local M = {}
@@ -71,6 +72,8 @@ function M.pick(options, done)
     end
     width = math.max(width, util.width(text) + 4)
   end
+  local footer = options.footer or 'Type to search, arrows move, Enter takes, Esc leaves'
+  width = math.max(width, util.width(options.title) + 4, util.width(footer) + 4)
   -- What is shown in full needs room, and nobody knows how much before it is chosen.
   width = math.min(options.preview and 120 or width, vim.o.columns - 6)
   local most = options.loading and 15 or #items + (options.create and 1 or 0)
@@ -84,11 +87,11 @@ function M.pick(options, done)
   end
   local place = float.place(width, height + 2 + below, {
     title = options.title,
-    footer = options.footer or 'Type to search, arrows move, Enter takes, Esc leaves',
+    footer = footer,
   })
   width = place.width
   height = math.max(1, place.height - 2 - below)
-  local before = vim.api.nvim_get_current_win()
+  local before = typing.remember()
 
   local frame = vim.api.nvim_create_buf(false, true)
   local list = vim.api.nvim_create_buf(false, true)
@@ -123,6 +126,7 @@ function M.pick(options, done)
       vim.tbl_extend('error', inside, { row = 3 + height, col = 1, width = width - 1, height = below - 1 })
     )
     vim.wo[windows[4]].wrap = true
+    vim.wo[windows[4]].linebreak = true
     vim.wo[windows[4]].breakindent = true
     -- Not the filetype, which would start language servers and other plugins.
     vim.bo[preview].syntax = 'sql'
@@ -199,7 +203,8 @@ function M.pick(options, done)
       local text = ' '
       highlights[index] = {}
       for _, part in ipairs(parts_of(shown[index])) do
-        if part[2] then
+        -- Grey is hard to read on the color of the chosen line.
+        if part[2] and not (index == selected and part[2] == 'QuerentDim') then
           table.insert(highlights[index], { #text, #text + #part[1], part[2] })
         end
         text = text .. part[1]
@@ -225,15 +230,10 @@ function M.pick(options, done)
       return
     end
     finished = true
-    vim.cmd.stopinsert()
     for index = #windows, 1, -1 do
       pcall(vim.api.nvim_win_close, windows[index], true)
     end
-    if vim.api.nvim_win_is_valid(before) then
-      vim.api.nvim_set_current_win(before)
-    end
-    -- Insert mode ends only after this.
-    vim.schedule(function()
+    typing.back(before, function()
       done(item)
     end)
   end
@@ -259,10 +259,16 @@ function M.pick(options, done)
     selected = selected + height
     draw()
   end)
-  map({ '<PageUp>', '<C-u>' }, function()
+  map({ '<PageUp>' }, function()
     read()
     selected = selected - height
     draw()
+  end)
+  map({ '<C-u>' }, function()
+    vim.api.nvim_buf_set_lines(input, 0, -1, false, { '' })
+    if read() then
+      draw()
+    end
   end)
   if preview then
     for key, command in pairs({ ['<C-f>'] = '<C-d>', ['<C-b>'] = '<C-u>' }) do

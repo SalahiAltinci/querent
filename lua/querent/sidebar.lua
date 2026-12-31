@@ -10,6 +10,7 @@ local keys = require('querent.keys')
 local picker = require('querent.picker')
 local reopen = require('querent.reopen')
 local sessions = require('querent.session')
+local typing = require('querent.typing')
 local util = require('querent.util')
 
 local M = {}
@@ -852,8 +853,17 @@ local function is_view(relation)
   return relation.kind == 'view' or relation.kind == 'materializedView'
 end
 
---- Goes to a table or view and opens it.
-function M.show_table(name, schema, relation)
+--- Where somebody was typing who has come here with a key. `hide` leads back there.
+local way_back
+
+--- Goes to a table or view and opens it. `place` is from `typing.remember`, for the way back.
+function M.show_table(name, schema, relation, place)
+  place = place and place.was_typing and place or nil
+  local function stay()
+    if place then
+      typing.back(place)
+    end
+  end
   --- Its node, if it is in the list.
   local function go()
     for _, its in ipairs(database(name).outline.schemas) do
@@ -881,6 +891,7 @@ function M.show_table(name, schema, relation)
   end
   async.go(function()
     if not outline_of(name) then
+      stay()
       return
     end
     local node = go()
@@ -891,8 +902,10 @@ function M.show_table(name, schema, relation)
     end
     if not node then
       util.say(('%s.%s isn\'t in the list of connections'):format(schema, relation))
+      stay()
       return
     end
+    way_back = place
     open[node.path] = true
     load_node(node)
     M.draw()
@@ -1077,6 +1090,13 @@ local function set_up()
       toggle()
     end
   end, { buffer = buffer, desc = 'Querent: Show the rows of a table, or open what is there' })
+  vim.api.nvim_create_autocmd('WinLeave', {
+    buffer = buffer,
+    callback = function()
+      -- Somebody has gone on by themselves.
+      way_back = nil
+    end,
+  })
   vim.api.nvim_create_autocmd('CursorMoved', {
     buffer = buffer,
     callback = function()
@@ -1150,7 +1170,11 @@ function M.hide()
     if #vim.api.nvim_tabpage_list_wins(0) == 1 then
       util.main_window()
     end
+    local place = way_back
     vim.api.nvim_win_close(window, false)
+    if place then
+      typing.back(place)
+    end
     util.swallow_q()
   end
 end

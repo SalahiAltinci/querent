@@ -13,6 +13,7 @@ local reopen = require('querent.reopen')
 local results = require('querent.results')
 local run = require('querent.run')
 local sessions = require('querent.session')
+local typing = require('querent.typing')
 local util = require('querent.util')
 
 local M = {}
@@ -296,12 +297,7 @@ local function map(buffer)
       M.go_to_table(buffer)
     end,
     table_always = also_while_typing(function()
-      -- Leaving insert mode moves the cursor.
-      local place = vim.api.nvim_win_get_cursor(0)
-      vim.cmd.stopinsert()
-      vim.schedule(function()
-        M.go_to_table(buffer, place)
-      end)
+      M.go_to_table(buffer)
     end),
     help = function()
       keys.help('sql')
@@ -718,12 +714,16 @@ function M.run_selection(buffer)
 end
 
 --- Shows the table or view under the cursor in the list of connections. On everything else, the key
---- does what it does in Neovim. `place` is where it stands, if that isn't where the cursor is.
-function M.go_to_table(buffer, place)
+--- does what it does in Neovim, but not while somebody types.
+function M.go_to_table(buffer)
   local state, window = M.state[buffer], vim.api.nvim_get_current_win()
   local cursor = vim.api.nvim_win_get_cursor(window)
   local function as_usual()
-    vim.api.nvim_feedkeys('gd', 'ni', false)
+    if vim.startswith(vim.api.nvim_get_mode().mode, 'i') then
+      util.say('there is no table or view at the cursor')
+    else
+      vim.api.nvim_feedkeys('gd', 'ni', false)
+    end
   end
   if not state or state.problem or not client.is_running() then
     as_usual()
@@ -731,7 +731,7 @@ function M.go_to_table(buffer, place)
   end
   client.send('querent/tableAt', {
     uri = vim.uri_from_bufnr(buffer),
-    position = { line = (place or cursor)[1] - 1, character = (place or cursor)[2] },
+    position = { line = cursor[1] - 1, character = cursor[2] },
   }, { buffer = buffer }, function(found)
     if
       vim.api.nvim_get_current_win() ~= window
@@ -741,7 +741,16 @@ function M.go_to_table(buffer, place)
       -- The user has gone on.
       return
     elseif found and found.name then
-      require('querent.sidebar').show_table(state.session.connection, found.schema, found.name)
+      local place = typing.remember()
+      local function show()
+        require('querent.sidebar').show_table(state.session.connection, found.schema, found.name, place)
+      end
+      if place.was_typing then
+        -- `q` in the list leads back to this place, so it isn't used up here.
+        typing.back(typing.remember(), show, true)
+      else
+        show()
+      end
     else
       as_usual()
     end

@@ -80,6 +80,12 @@ return {
       editor:sees('$1 = 1')
       editor:keys('<CR><CR>')
       editor:sees('as last time')
+      -- Blanks hide what was typed the last time, so they don't stand for it.
+      vim.wait(400)
+      editor:type('  <CR>')
+      editor:sees('no value yet')
+      editor:keys('<C-u>')
+      editor:sees('as last time')
       editor:type('<Esc>')
       editor:sees('nothing was run')
       equal(world.count(), 9)

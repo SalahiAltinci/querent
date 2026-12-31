@@ -16,8 +16,8 @@ local function close_message()
   end
 end
 
---- Shows a message that doesn't fit into the line at the bottom. Neovim would stop there and wait
---- for Enter. It goes away with a key, once there was time to read it.
+--- Shows a message that doesn't fit into the line at the bottom, or wouldn't stay there. Neovim would
+--- stop at a long one and wait for Enter. It goes away with a key, once there was time to read it.
 local function show_message(text, group)
   local width = math.min(76, vim.o.columns - 4)
   local lines = M.wrap(text, width - 2)
@@ -65,8 +65,10 @@ local function tell(text, level)
   close_message()
   message.number = message.number + 1
   local full = 'Querent: ' .. text
+  -- While somebody types, `-- INSERT --` takes the place of the message at once.
+  local is_covered = vim.o.showmode and vim.startswith(vim.api.nvim_get_mode().mode, 'i')
   -- The last columns of the line are for the keys of an unfinished command and for the ruler.
-  if is_plain() and (full:find('\n', 1, true) or M.width(full) > vim.o.columns - 30) then
+  if is_plain() and (is_covered or full:find('\n', 1, true) or M.width(full) > vim.o.columns - 30) then
     show_message(text, level == vim.log.levels.WARN and 'QuerentWarning' or 'QuerentDim')
   else
     vim.notify(full, level)
