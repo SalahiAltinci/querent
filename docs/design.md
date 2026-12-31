@@ -26,12 +26,13 @@ There is one binary, `querent`. It runs on macOS and Linux, needs no Oracle or o
 | `crates/engine` | `querent-engine` | Socket server, sessions, results, policy, language server glue. |
 | `crates/vault` | `querent-vault` | Connection files, encrypted with SSH keys. |
 | `crates/postgres` | `querent-postgres` | PostgreSQL driver. Other databases get their own crate. |
+| `crates/tls` | `querent-tls` | What the TLS modes mean, for all drivers. |
 | `crates/sql` | `querent-sql` | Splitting, classifying, completing and checking SQL. No I/O. |
 | `crates/mcp` | `querent-mcp` | Tools for agents, see below. A client of the engine. |
 | `crates/cli` | `querent` | The binary, and a library `querent_cli` with one module per subcommand. |
 | `lua`, `plugin`, `doc` | | The Neovim plugin, see below. Its tests are in `tests/plugin`. |
 
-`core` depends on no other crate here. Drivers, `vault` and `sql` depend only on `core`. `mcp` depends on `core` and `protocol`, never on `engine`.
+`core` depends on no other crate here. `vault`, `sql` and `tls` depend only on `core`, drivers on `core` and `tls`. `mcp` depends on `core` and `protocol`, never on `engine`.
 
 ## Connection profiles
 
@@ -175,7 +176,7 @@ Rules for every driver:
 3. At `limits.rows` the driver stops sending. With `limits.may_write` it lets the statement finish and drops the extra rows, because cancelling would undo the write. Otherwise it cancels the rest, but never in a way that makes the user's open transaction fail. Drivers don't look at the SQL for this: the engine asks `querent-sql`, where an unknown statement counts as a write, and says false for sessions that can't write anyway. A closed channel means the same as reaching the limit: the engine closes it when a result is over 64 MB.
 4. A cancelled or timed out statement leaves the session usable, or marks it as lost. The driver enforces `limits.time`. The engine repeats a request to cancel until `run` returns, because the first one can arrive before the statement does. It starts nothing else on the session before the last request is through.
 5. Values are text, written the way the database's own command line client writes them. NULL is not a text. `Cell::text` cuts a value at `limits.cell`. Columns carry the type name of the database, a `ValueKind` for alignment and color, and the table column they come from when the database tells.
-6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0.
+6. Errors carry the code, message, detail and hint of the database, and the position as a character offset into the statement, counted from 0. The kinds `unreachable`, `authentication`, `tls` and `noDatabase` are only for `connect`, where the engine explains them in its own words. A function in the database can fail with any code and text, so the engine turns these kinds into `statement` when they come from a session.
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
 8. The driver's own queries can't be made to run code that another user of the database has planted, for example through the search path.
 
