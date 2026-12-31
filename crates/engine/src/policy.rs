@@ -191,7 +191,8 @@ pub fn check_run(
                 format!(
                     "`{connection}` is a production database, where agents may only run \
                      statements that certainly change nothing, and Querent isn't certain about \
-                     this one. {advice}"
+                     this one. {advice}. If the user lets agents ask for changes here, the tool \
+                     `request_change` or `querent request` asks them for this one"
                 ),
             ))
         };
@@ -337,6 +338,7 @@ mod tests {
             "querent/approveChange",
             "querent/refuseChange",
             "querent/tryApproval",
+            "querent/silenceChanges",
             "textDocument/didOpen",
             "x",
         ] {

@@ -212,10 +212,11 @@ Requests, all with camelCase fields:
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/statementAt` | `uri`, `position` | `range`, `text` and `class` (`read`, `write`, `schema`, `transaction` or `unknown`) of the statement at a position in a buffer, or null |
 | `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where` or there is a `truncate`, with `mayCommit` when it could commit the open transaction or a part of it, and with `step` (`begin`, `commit` or `rollback`) when it does that to the transaction; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
-| `querent/requestChange` | `connection`, `sql` (one or more statements), `reason` | Only for agents. `outcome`, `message`, `affected` for each statement, `error`, `failed`: which statement. The answer comes when the user has decided and it has run, or when it won't, see "Approving changes". |
-| `querent/changeRequests` | `watch?` | `requests` that wait, each with everything that the user has to see, and the `problem` if this engine can't get a proof. Only for the user, as the next three. With `watch`, the notification `querent/changeRequestsChanged` comes whenever the list changes. |
-| `querent/approveChange` | `request`, and what was on the screen: `connection`, `version`, `statements` | As `querent/requestChange`, with the whole error and `notices` |
-| `querent/refuseChange` | `request` | |
+| `querent/requestChange` | `connection`, `sql` (one or more statements), `reason` | Only for agents. `outcome`, `message`, `affected` for each statement, `error`, `failed`: which statement, `said`: a word of the user. The answer comes when the user has decided and it has run, or when it won't, see "Approving changes". |
+| `querent/changeRequests` | `watch?` | `requests`, each with everything that the user has to see and its `state` (`waiting`, `connecting`, `window` or `running`, with `stateSeconds`), `pauseSeconds`, `silenced`, and the `problem` if this engine can't get a proof. Only for the user, as the next four. With `watch: true`, the notification `querent/changeRequestsChanged` comes whenever the list or a state changes, until `watch: false`. |
+| `querent/approveChange` | `request`, and what was on the screen: `connection`, `version`, `statements` | As `querent/requestChange`, with the whole error and `notices`. An error during a pause has `pauseSeconds` in its data. |
+| `querent/refuseChange` | `request`, `message?` | |
+| `querent/silenceChanges` | `silent` | Refuses everything that waits and comes, until `silent` is false again. |
 | `querent/tryApproval` | | `proven`, `message`. Asks the system once, and nothing runs. |
 | `querent/shutdown` | | |
 
@@ -285,6 +286,7 @@ Rules for every driver:
 7. With `Purpose::Agent` the database itself must prevent writes, not a check of the SQL text. Each statement runs in a read-only transaction that is always rolled back, with a time limit. An agent never shares a session with the user. Where a login has rights that such a transaction doesn't stop, `run` refuses with `profile`, says why, and shows how to create a login that can only read. The catalog and definitions still load.
 8. The driver's own queries can't be made to run code that another user of the database has planted, for example through the search path.
 9. A driver that connects to `profile.tunnel_socket` says so with `knows_tunnels`. The engine refuses `ssh` for all others, so that a driver that has forgotten it can't connect from here. With `profile.tunnel_socket` the driver connects to this Unix socket instead of to `host` and `port`, also for the second connection of a request to cancel. Everything else stays: TLS as `tls` says, because the tunnel ends before the database does, certificates checked against `host`, and `host` and `port` in messages. It never looks up `host`, which only the machine at the end of the tunnel may know. A profile with `ssh` but without `tunnel_socket` is refused, because a direct connection could send the password somewhere else.
+10. A driver for a server turns on keepalive with `querent_tls::keep_alive`: after 30 seconds of silence the system asks for a sign of life, and gives up after three questions without an answer. A driver whose database certainly undoes a failed schema change says so with `keeps_failed_schema_changes`.
 
 ### PostgreSQL
 
@@ -582,46 +584,61 @@ So the recognition is a help against accidents, not a wall. What protects even w
 
 An agent can ask for a change where the connection has `agent-changes = "ask"`. The user sees exactly what would run, presses a key, and proves with Touch ID or the password of the computer that a person is there. Then the engine runs exactly this, once. The proof is needed for every request on every connection, because a question in a terminal or in Neovim can be answered by an agent that presses keys there.
 
-**Asking** (`approval.rs`)
+**Asking** (`crates/sql/src/request.rs`, `approval.rs`)
 
-- A request has one or more statements and a reason. The engine splits the text and refuses what is about the transaction, and what only reads: that has no reason to be there, and could stand in front of what matters.
-- Limits: 5 open requests of all agents together, 50 statements, 20,000 characters, 500 for the reason. A person has to read all of it.
+- A request has one or more statements and a reason. Limits: 5 open requests of all agents together, 50 statements, 400 lines and 20,000 characters, 500 characters in 10 lines for the reason. A person has to read all of it.
+- **What can be read in two ways is refused.** The person looks for a moment, and the agent has had all the time in the world to write the text. An agent that means well writes the same in another way, and the refusal says how. Refused are:
+  - comments, also hints and what MySQL runs in `/*! */`, and `--` where MySQL takes it for two minus signs. The explanation belongs into the reason.
+  - a text whose quotes end somewhere else with another setting of the server: a backslash in front of a quote, double quotes in MySQL. In SQLite also every name in double quotes, because it is a text when there is no such column. `||` in MySQL, which is `or` or joins texts. `U&` in PostgreSQL.
+  - outside of quotes every sign, digit and blank that isn't ASCII, and a word that mixes alphabets. Letters of one alphabet are fine.
+  - what changes the meaning of later statements: every `set`, `use`, `alter session`, `prepare`, `execute` and `attach`, `set_config` and `dbms_session` anywhere, and a change of rows through a name that a statement before it has given to something else (a view, a synonym, a temporary table, a rename). Everything names its schema. Allowed are only limits for waiting with a plain value (`lock_timeout`, `statement_timeout`, `lock_wait_timeout`, `innodb_lock_wait_timeout`, `ddl_lock_timeout`, `busy_timeout` in SQLite) and `set constraints`, which is `pragma defer_foreign_keys` in SQLite, in front of others.
+  - a statement that Querent can't read, such as `do`, `call` or a block, in front of others: it could do any of this.
+  - what is about the transaction, and what only reads.
+- What a database refuses inside of a transaction (the list is `crates/sql/src/place.rs`) can only be asked for alone.
 - It waits 10 minutes. It ends earlier when the agent goes away or takes it back, when the connection file changes in any way (the engine looks every 5 seconds, and again before and after the proof), and with the engine.
 - When no client of the user watches the requests, the agent hears at once that nobody is there and what the user has to start. Otherwise it would wait for ten minutes without being able to say so.
+- **After a refusal** the same text can't be asked for again for ten minutes. After three refusals in a row, that agent has to wait ten minutes and is told to talk to the user. A refusal with a word of the user along with it doesn't count for that, because it is an answer. All programs of the same agent, such as Claude Code, count as one, because an agent can start as many as it likes. The user can also silence all agents until they say otherwise.
 - A request is in the list of open ones or belongs to the one task that decides about it. So nothing can approve it twice.
 
 **Seeing**
 
-- The connection with its production mark, the login and the server, every statement completely, which statements change every row of a table, what an error would leave behind, the reason as a quoted text, which agent asks and in which folder it works. The last two come from the system, as in `caller.rs`. An agent can choose its folder and its name.
-- `querent approve` shows a long request in pages, and no key agrees before the last one was on the screen. A key counts only when it comes alone, 300 ms after the one before and 700 ms after the question.
-- **How many rows the plan expects** is asked over a session of an agent, by all the rules for agents. With the user's login, a text that nobody has agreed to would be planned with the user's rights, and planning can run functions. The price: only PostgreSQL gives a number, and only when agents may see rows, the database isn't a production one, and the login of agents could make the change itself. With the recommended login that can only read there is none. In `querent approve`, `p` shows the plan with the user's login, by the rules of `querent explain`, because the user asks for it then.
+- The connection with its production mark, the login and the server, what each statement does in Querent's words, every statement completely, what an error would leave behind, the reason as a quoted text, which agent asks and in which folder it works, how often it has asked and was refused, and whether the same has run within the last hour: a client can have given up before the answer. The agent and its folder come from the system, as in `caller.rs`. An agent can choose its folder and its name.
+- Inside of quotes, characters that can't be seen or look like others are written as `\u{430}`.
+- **What a statement does** (`crates/sql/src/action.rs`) is found from its words, also behind `with`: `delete EVERY ROW of “customers”`. Every word that can begin a change has to be understood, or it says that Querent can't read it. A condition without a column of the table, such as `1 = 1`, is none. One that doesn't compare a column with a value is followed by `MAYBE ALL`, because nobody sees at once that `id + 0 = id` is always true. Functions that aren't known to only compute are named. Of a name only 20 characters are shown, with `?` for blanks, signs and foreign letters, because a name can be a whole sentence.
+- `querent approve` shows a long request in pages, and no key agrees before the last one was on the screen. The connection and its production mark stand there again. A key counts only when it comes alone, 300 ms after the one before and 700 ms after the question.
+- There is no expected number of rows on the screen, because an agent can make it lie, and because planning a text that nobody has agreed to would run functions with the user's rights. `p` shows the plan with the user's login, by the rules of `querent explain`, and says that its numbers can be far off.
 - The client sends back what was on the screen, not a number that it got from the engine, and the engine compares all of it with what it holds.
 
 **The proof** (`presence.rs`)
 
 - The engine asks, never a client. It is `LocalAuthentication` with the policy `deviceOwnerAuthentication`, a new context each time and no reuse of an earlier success. The system then takes Touch ID, the password of the user, or an Apple Watch if the user has set that up. Querent never sees the password.
-- The engine writes the text. It is the only thing that a program in control of Neovim or of the terminal can't change. So Querent's own words come first: production, the connection, how many statements, whether one changes every row, what the later ones begin with. The beginning of the first statement comes last, without its comments, 90 characters long, with `?` for every letter outside of the Latin ones, which could be invisible, turn the direction around, or look like another.
+- **Only the window holds.** Every program of the user can write into every terminal of theirs and read what is typed there, also in one outside of Neovim. So the text of the window has to be enough. It begins with what the agent can't choose: production, the connection, what the first change really does, then the others with the most dangerous first and the number of those that have no room. The text of the agent comes last, 60 characters in Latin letters, and says how much longer it goes on. `querent approve` makes the same text from what it has shown, and approves nothing when the engine has another one.
+- **Nothing but the user closes the window.** If an agent could, by taking its request back, the next keys would go to whatever is behind it, and that is the rest of a password. So no message, no changed connection and no time limit closes it. When the request has ended meanwhile, or the proof comes more than two minutes after the key, the proof counts for nothing, and the user reads why. An engine that is stopped waits for the window. Only killing it hard closes the window, and nothing can prevent that.
+- `querent approve` throws away what is typed while the window is open, and after that until nothing was typed for two seconds. Only Ctrl-C counts, which no password has.
 - Before it asks, the engine connects with the user's login, so that nobody types a password for a server that is down.
-- One window at a time, open for 2 minutes. After one without a proof there is none for 30 seconds. Otherwise a program that controls the user's editor could open one after the other until somebody gives in.
+- One window at a time. After the second one in a row without a proof there is none for 30 seconds. Otherwise a program that controls the user's editor could open one after the other until somebody gives in. A request that the agent has taken back doesn't count for this.
 - Without a screen (an engine that was started over SSH), on Linux, and after any error there is no proof and nothing runs. There is no weaker way.
+- `querent approve --try` shows a harmless text that is longer than any real one and counts at its end, so that one sees where the system cuts it.
 - **Tests never open the window.** An engine with `trust_clients` has a stand-in: it writes the question to `presence.question` in its state folder and waits for `presence.answer` with `yes`, `cancel` or another text for an error. An engine in a folder for temporary files, where every test has its own, asks nobody, whatever its options say. A process that has ever had a stand-in never asks the system either. And the unit tests of the engine don't contain the code.
+- **An engine for tests never gets the user's files.** An engine resolves its paths once, when it starts. One for tests looks again before it uses the key or a file, whether they are still in a folder for temporary files. And a client refuses an engine whose state folder leads into such a folder without saying so in its own setting.
 
 **Running** (`approval/execute.rs`)
 
-- A session of its own with the user's login. Rows are thrown away. All statements run in one transaction, and an error rolls it back. A statement that can't run in a transaction, such as `create index concurrently` or `vacuum` in PostgreSQL, therefore fails.
-- MySQL and Oracle commit by themselves at `create table`, `truncate` and the like. The user is told before that not everything can be undone, and the outcome says which statements are saved. Redis runs several commands with `multi`, and undoes nothing.
+- A session of its own with the user's login. Rows are thrown away. All statements run in one transaction, and an error rolls it back.
+- A statement that its database refuses in a transaction runs without one. The screen and the window say that it can't be undone, and after an error nobody knows what is left, such as an index that isn't valid.
+- MySQL and Oracle commit by themselves at `create table`, `truncate` and the like, before they try it. The user is told before that not everything can be undone, and the outcome says which statements are saved. MySQL 8 undoes a failed schema change completely. MariaDB doesn't (`drop table a, b` without a `b` drops `a`), and Oracle doesn't promise it, so there nobody knows. The drivers say which it is (`keeps_failed_schema_changes`). Redis runs several commands with `multi`, and undoes nothing.
 - A procedure can commit or roll back what was before it. After an error, or when it isn't the first of several statements, the outcome is then that nobody knows. The same holds when the connection breaks during the commit. A wrong "nothing is saved" would make an agent do everything twice.
-- If the agent goes away while a statement runs, or the user presses Ctrl-C, the statement is cancelled and everything rolled back. A commit that has begun is never cancelled.
+- If the agent goes away while a statement runs, or the user presses Ctrl-C, the statement is cancelled and everything rolled back. A commit that has begun is never cancelled, and can take minutes. But when the user doesn't want to wait any longer, its connection is dropped after 10 more seconds, and nobody knows. The wish of an agent doesn't do that.
 - The agent hears how many rows each statement has changed, and the error of the database. With `agents = "schema"` it gets only the code of the error, because its text can quote rows. Notices are for the user alone.
 
 **What this can't stop**
 
 - A program that isn't recognized as an agent counts as the user, and needs no request to write, see "Where this ends". The proof protects against an agent that asks and then answers in the user's place.
-- Somebody who agrees without reading. The key and the window are two occasions to look.
-- A program that controls the user's Neovim or terminal can show something else than the request, and can agree to another one in the moment when the user presses the key. Then the words in the window are wrong, and nothing else is. Whoever wants to be sure reads them, and runs `querent approve` in a terminal outside of Neovim.
-- A program can draw a window that looks like the one of the system and ask for the password. The real one comes only right after a key was pressed for a request.
-- An approved statement can do more than its text says, through triggers, functions, rules and views, and whoever may change these can do so until it runs.
-- A program of the same user can replace the `querent` program or start a changed engine. After `querent unlock` such an engine has the passwords, and needs no proof.
+- Somebody who agrees without reading the window.
+- A program that writes into the user's terminal or controls their Neovim can show something else than the request, and can agree to another one in the moment when the user presses the key. Then the words in the window are other ones, and nothing else is.
+- A program can draw a window that looks like the one of the system, also right after the key, and ask for the password. Two windows, or one that vanishes while somebody types, are a reason to stop and to change the password.
+- An approved statement can do more than its text says, through triggers, functions, rules and views, and whoever may change these can do so until it runs. A condition can be true for more rows than one thinks.
+- A program of the same user can replace the `querent` program, start a changed engine, or end the engine hard while its window is open. After `querent unlock` a changed engine has the passwords, and needs no proof.
 
 ## Query plans
 

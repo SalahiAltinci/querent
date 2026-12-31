@@ -6,7 +6,7 @@
 
 mod address;
 mod changes;
-mod console;
+pub mod console;
 mod datagrip;
 mod import;
 mod login;
@@ -19,7 +19,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use querent_core::{AgentAccess, Profile, ProfileStore, SshTunnel, StoreError, paths};
+use querent_core::{
+    Access, AgentAccess, AgentChanges, Profile, ProfileStore, SshTunnel, StoreError, paths,
+};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
@@ -551,6 +553,16 @@ fn read_stdin(name: &str) -> Result<Content, Failure> {
     }
     if let Some(inside) = content.name.as_deref().filter(|inside| *inside != name) {
         return Err(format!("`name` is `{inside}` in this text, not `{name}`").into());
+    }
+    let profile = &content.profile;
+    if profile.agent_changes == AgentChanges::Ask && !profile.takes_requests() {
+        note!(
+            "`agent-changes = \"ask\"` has no effect here: {}.",
+            match profile.access {
+                Access::ReadOnly => "with `access = \"read-only\"` nobody changes anything",
+                Access::ReadWrite => "with `agents = \"none\"` agents don't see the connection",
+            }
+        );
     }
     Ok(content)
 }

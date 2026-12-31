@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use querent_core::Error;
 use querent_mcp::change;
 use querent_protocol::{
-    ClientError,
+    ClientError, REQUESTS,
     methods::{ChangeOutcome, RequestChange, RequestChangeParams},
 };
 
@@ -22,7 +22,8 @@ use crate::{
 pub struct Args {
     /// Name of the connection
     connection: String,
-    /// One or more statements with a semicolon between them, or `-` to read them from stdin
+    /// One or more statements with a semicolon between them and no comments, or `-` to read them
+    /// from stdin
     #[arg(allow_hyphen_values = true)]
     statements: String,
     /// What it is for, in one or two sentences to the user who decides
@@ -39,7 +40,10 @@ pub fn run(args: Args) -> Result<(), Failure> {
         args.statements
     };
     block_on(async {
-        let client = client::connect().await?;
+        let client = client::connect_as_anybody().await?;
+        if client.requests() < REQUESTS {
+            return Err(client::OLD_ENGINE.into());
+        }
         let params = RequestChangeParams {
             connection: args.connection,
             sql: sql.clone(),

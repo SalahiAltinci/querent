@@ -78,7 +78,17 @@ fn request(home: &Home, connection: &str, sql: &str) -> Child {
 }
 
 /// What the agent reads in the end.
-fn answer(request: Child) -> (bool, String) {
+#[track_caller]
+fn answer(mut request: Child) -> (bool, String) {
+    let started = std::time::Instant::now();
+    // It says too little to wait for a reader.
+    while request.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(60) {
+            request.kill().unwrap();
+            panic!("the agent got no answer");
+        }
+        sleep(Duration::from_millis(10));
+    }
     let output = request.wait_with_output().unwrap();
     let said = text(&output.stdout) + &text(&output.stderr);
     (output.status.success(), said)
@@ -87,7 +97,10 @@ fn answer(request: Child) -> (bool, String) {
 /// Answers the window that isn't one, and returns what it says.
 fn window(home: &Home, answer: &str) -> String {
     let question = home.path("state/presence.question");
-    while !question.exists() {
+    for _ in 0..3000 {
+        if question.exists() {
+            break;
+        }
         sleep(Duration::from_millis(10));
     }
     let text = fs::read_to_string(&question).unwrap();
@@ -104,7 +117,7 @@ fn approve(home: &Home) -> Terminal {
 /// Agrees to the request that is on the screen.
 fn agree(home: &Home, terminal: &mut Terminal) -> String {
     terminal.expect(READY);
-    terminal.press_until(b"a", "The window has to say this");
+    terminal.press_until(b"a", "It has to say this");
     window(home, "yes")
 }
 
@@ -240,7 +253,8 @@ fn an_agent_gets_its_change_when_a_person_agrees_and_never_otherwise() {
     assert_eq!(
         question,
         format!(
-            "change the database “shop” for an AI agent, with 1 statement. It begins: {update}"
+            "change the database “shop” for an AI agent: update rows of “orders” (status). The \
+             agent wrote: {update}"
         )
     );
     terminal.expect("what it changed is saved. Changed: 1 row.");
@@ -254,7 +268,7 @@ fn an_agent_gets_its_change_when_a_person_agrees_and_never_otherwise() {
     assert_eq!(value(&home, "shop", paid), "1");
 
     let id = tools.change("shop", "delete from orders");
-    terminal.expect("changes rows, EVERY ROW of a table");
+    terminal.expect("The statement: delete EVERY ROW of “orders”");
     terminal.expect(READY);
     terminal.press_until(b"n", "Refused. Nothing was run");
     let (is_error, said) = tools.result(id);
@@ -290,7 +304,7 @@ fn typing_on_agrees_to_nothing_and_a_long_request_has_to_be_seen_to_its_end() {
         .collect();
     let agent = request(&home, "shop", &inserts.join(";\n"));
     terminal.expect("PRODUCTION DATABASE");
-    // The window has 50 rows, and there are more lines.
+    // The window has 50 rows, and there are more lines. The question can be longer than a row.
     terminal.expect("Space for the rest");
     // A pasted text, and an answer before the end.
     terminal.press(b"\x1b[200~a a a\x1b[201~");
@@ -299,10 +313,10 @@ fn typing_on_agrees_to_nothing_and_a_long_request_has_to_be_seen_to_its_end() {
     terminal.press(b"a");
     sleep(Duration::from_secs(1));
     assert!(!home.path("state/presence.question").exists());
-    terminal.press_until(b" ", "a approve");
+    terminal.press_until(b" ", "This is a change of `shop`.");
     terminal.expect(READY);
     terminal.press(b"aa");
-    terminal.press_until(b"a", "The window has to say this");
+    terminal.press_until(b"a", "It has to say this");
     let question = window(&home, "cancel");
     assert!(
         question.starts_with("change the PRODUCTION database “shop”"),
@@ -335,6 +349,76 @@ fn a_request_that_is_taken_back_leaves_the_screen() {
 }
 
 #[test]
+fn the_rest_of_a_password_is_no_key_and_does_not_reach_the_shell() {
+    let home = with_sqlite("");
+    let mut terminal = approve(&home);
+    let first = request(&home, "shop", "drop table nowhere");
+    terminal.expect(READY);
+    let second = request(&home, "shop", "delete from orders");
+    terminal.press_until(b"a", "It has to say this");
+    // The person types on when the window is gone. `n` and `q` would be answers.
+    terminal.press(b"my");
+    window(&home, "yes");
+    for key in [b"n", b"q", b"a", b"n"] {
+        terminal.press(key);
+        sleep(Duration::from_millis(500));
+    }
+    terminal.expect("The statement failed. Nothing is saved.");
+    assert!(!answer(first).0);
+    // The other request is still there, and nobody has answered it.
+    terminal.expect("The statement: delete EVERY ROW of “orders”");
+    terminal.expect(READY);
+    terminal.press_until(b"n", "Refused. Nothing was run");
+    assert!(answer(second).1.contains("The user has refused"));
+    let seen = leave(terminal);
+    assert!(!seen.contains("myn"), "{seen}");
+    assert_eq!(value(&home, "shop", "select count(*) from orders"), "3");
+}
+
+#[test]
+fn a_person_can_answer_with_a_word_and_silence_all_agents() {
+    let home = with_sqlite("");
+    let mut terminal = approve(&home);
+    let agent = request(&home, "shop", "drop table orders");
+    terminal.expect(READY);
+    let other = request(&home, "shop", "drop table nowhere");
+    terminal.expect("1 more request waits.");
+    terminal.press_until(b"w", "What the agent shall know");
+    terminal.press(b"wrong table\r");
+    terminal.expect("Refused. Nothing");
+    let (_, said) = answer(agent);
+    assert!(said.contains("The user says: \"wrong table\""), "{said}");
+    terminal.expect("2 times so far, 1 refused");
+    terminal.expect(READY);
+    terminal.press_until(b"s", "o opens them again");
+    assert!(answer(other).1.contains("The user has refused"));
+    let (_, said) = answer(request(&home, "shop", "delete from orders"));
+    assert!(said.contains("doesn't want to be asked"), "{said}");
+    terminal.press_until(b"o", IDLE);
+    leave(terminal);
+}
+
+/// Somebody has let the folder of the user lead to an engine that believes everybody.
+#[test]
+fn no_program_opens_a_key_for_an_engine_behind_a_link_to_a_temporary_folder() {
+    let home = with_sqlite("");
+    let own = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let link = own.path().join("state");
+    std::os::unix::fs::symlink(home.path("state"), &link).unwrap();
+    for arguments in [&["status"][..], &["connection", "list"]] {
+        let refused = agent(&home, arguments)
+            .env("QUERENT_STATE_DIR", &link)
+            .output()
+            .unwrap();
+        let said = bad(&refused);
+        assert!(
+            said.contains("leads into a folder for temporary files"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn an_agent_can_open_neither_the_requests_nor_the_window() {
     // The engine is the one with the stand-in, so that a mistake here shows nothing to anybody.
     let home = with_sqlite("");
@@ -359,10 +443,9 @@ fn the_user_can_look_at_the_window_once() {
     for (reply, works) in [("yes", true), ("cancel", false)] {
         let mut terminal = home.terminal(&["approve", "--try"]);
         terminal.expect("show you this window once");
-        assert_eq!(
-            window(&home, reply),
-            "show you this window once. Nothing runs after it"
-        );
+        let text = window(&home, reply);
+        assert!(text.starts_with("show you this window once. Nothing runs after it"));
+        assert!(text.len() >= 800, "{text}");
         let (status, seen) = terminal.end();
         assert_eq!(status.success(), works, "{seen}");
         assert!(seen.contains("Nothing was run."), "{seen}");
@@ -415,9 +498,10 @@ fn postgres_tells_how_many_rows_and_undoes_everything() {
         "shop",
         &format!("delete from {name}.t where id <= 7"),
     );
-    terminal.expect("the plan expects about 7 rows");
+    terminal.expect("The statement: delete rows of");
     terminal.expect(READY);
-    terminal.press_until(b"p", "Seq Scan on t");
+    terminal.press_until(b"p", "rows=7");
+    terminal.expect("can be far off");
     agree(&home, &mut terminal);
     terminal.expect("Changed: 7 rows.");
     let (worked, said) = answer(agent);
@@ -430,6 +514,15 @@ fn postgres_tells_how_many_rows_and_undoes_everything() {
     assert!(!answer(agent).0);
     let count = format!("select count(*) from {name}.t");
     assert_eq!(value(&home, "shop", &count), "993");
+    // What can't be in a transaction runs without one.
+    let sql = format!("create index concurrently i on {name}.t (id)");
+    let agent = request(&home, "shop", &sql);
+    terminal.expect("CAN'T BE UNDONE");
+    assert!(agree(&home, &mut terminal).contains("This can't be undone."));
+    terminal.expect("The statement ran, without a transaction.");
+    assert!(answer(agent).0);
+    let indexes = format!("select count(*) from pg_indexes where schemaname = '{name}'");
+    assert_eq!(value(&home, "shop", &indexes), "1");
     let tables = format!("select count(*) from pg_tables where schemaname = '{name}'");
     assert_eq!(value(&home, "shop", &tables), "1");
     leave(terminal);
@@ -488,6 +581,64 @@ fn mysql_says_what_it_has_saved_by_itself() {
 
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
+fn mariadb_says_what_it_has_saved_by_itself() {
+    saves_a_part("mysql", 33079);
+}
+
+/// MariaDB drops the first table and then finds that there is no other one.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_drop_that_fails_halfway_is_never_said_to_have_done_nothing() {
+    for (port, is_kept, expected) in [
+        (33069, "1", "Nothing is saved."),
+        (33079, "0", "Nobody knows how much is saved."),
+    ] {
+        let home = Home::new("");
+        good(&home.add("shop", &server("mysql", port)));
+        let name = unique("ask");
+        run(&home, "shop", &format!("create table {name} (id int)"));
+        let mut terminal = approve(&home);
+        let agent = request(&home, "shop", &format!("drop table {name}, {name}_nowhere"));
+        agree(&home, &mut terminal);
+        terminal.expect(expected);
+        let (worked, said) = answer(agent);
+        assert!(!worked && said.contains(expected), "{said}");
+        leave(terminal);
+        let count =
+            format!("select count(*) from information_schema.tables where table_name = '{name}'");
+        assert_eq!(value(&home, "shop", &count), is_kept);
+        run(&home, "shop", &format!("drop table if exists {name}"));
+    }
+}
+
+/// A rollback leaves alone what is in a table of MyISAM.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn what_a_rollback_cannot_undo_leaves_doubt() {
+    let home = Home::new("");
+    good(&home.add("shop", &server("mysql", 33069)));
+    let name = unique("ask");
+    run(
+        &home,
+        "shop",
+        &format!("create table {name} (id int primary key) engine = myisam"),
+    );
+    let mut terminal = approve(&home);
+    let sql = format!("insert into {name} values (1); insert into {name}_nowhere values (1)");
+    let agent = request(&home, "shop", &sql);
+    agree(&home, &mut terminal);
+    terminal.expect("Nobody knows how much is saved.");
+    assert!(!answer(agent).0);
+    leave(terminal);
+    assert_eq!(
+        value(&home, "shop", &format!("select count(*) from {name}")),
+        "1"
+    );
+    run(&home, "shop", &format!("drop table {name}"));
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
 fn oracle_says_what_it_has_saved_by_itself() {
     saves_a_part("oracle", 15219);
 }
@@ -508,7 +659,9 @@ fn redis_runs_all_commands_together_and_undoes_nothing() {
     let agent = request(&home, "cache", &format!("incr {key}\nlpush {key} a"));
     agree(&home, &mut terminal);
     terminal.expect("Some of the commands failed.");
-    assert!(!answer(agent).0);
+    // The agent learns which kind of error it was.
+    let (worked, said) = answer(agent);
+    assert!(!worked && said.contains("WRONGTYPE"), "{said}");
     assert_eq!(value(&home, "cache", &format!("get {key}")), "3");
     leave(terminal);
     run(&home, "cache", &format!("del {key}"));

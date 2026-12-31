@@ -10,7 +10,7 @@ use std::{
 
 use querent_core::{AgentAccess, Cell, DatabaseKind, catalog::Catalog};
 use querent_protocol::{
-    Client, ClientError, ClientKind, Connector, Method,
+    Client, ClientError, ClientKind, Connector, Method, REQUESTS,
     methods::{
         CatalogParams, ConnectionRules, Connections, ConnectionsResult, Definition,
         DefinitionParams, Empty, GetCatalog, Open, OpenParams, RequestChange, RequestChangeParams,
@@ -135,9 +135,12 @@ struct RequestedChange {
     /// Name of the connection, from list_connections.
     connection: String,
     /// The SQL statements that change something, with a semicolon between them; for Redis one
-    /// command on each line. Put everything that belongs together into one request: the user
-    /// agrees to it once, and it runs in one transaction. Leave out begin and commit, and
-    /// statements that only read. Write values into the text, there are no parameters.
+    /// command on each line. Put everything that belongs together into one request, up to 400
+    /// lines: the user agrees to it once. No comments, no begin and commit, nothing that only
+    /// reads, no parameters. Write the schema in front of names instead of setting a search path.
+    /// The only settings are limits in front of the others, such as `set lock_timeout = '5s'`.
+    /// Ask alone for what a database refuses in a transaction, such as `vacuum` or `create index
+    /// concurrently`.
     statements: String,
     /// What this is for, in one or two sentences to the user, who reads it next to the statements.
     reason: String,
@@ -238,11 +241,14 @@ impl Tools {
 
     /// Asks the user for a change of a database, where list_connections says that you may. They see
     /// the statements and your reason, and a person has to agree with Touch ID or a password. Then
-    /// all of it runs once, in one transaction, with the user's own login. The answer says whether
-    /// it is saved and how many rows it changed, never rows. This can take many minutes, because it
-    /// waits for a person. A refusal is an answer: don't try to reach the same in another way.
-    /// First make sure with query and list_objects that the statements are right, because each
-    /// request costs the user time.
+    /// it runs once, with the user's own login, and as far as the database can do that, all of it
+    /// or nothing: MySQL, MariaDB and Oracle save by themselves at statements such as `create
+    /// table`, and Redis undoes nothing. The answer says what is saved and how many rows changed,
+    /// never rows. This can take many minutes, because it waits for a person. If your client gives
+    /// up before the answer, the change can still happen: look with query whether it has, before
+    /// you ask again. A refusal is an answer: don't try to reach the same in another way. First
+    /// make sure with query and list_objects that the statements are right, because each request
+    /// costs the user time, and after three refusals in a row you have to wait.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = true,
@@ -258,6 +264,9 @@ impl Tools {
     ) -> CallToolResult {
         let work = async {
             let client = self.connect().await?;
+            if client.requests() < REQUESTS {
+                return Err(Answer::new(change::OLD_ENGINE));
+            }
             let news = meta.get_progress_token().map(|token| (agent, token));
             request_change(&client, params, news).await
         };

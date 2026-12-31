@@ -13,13 +13,9 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::{sleep, timeout};
-use tokio_util::sync::CancellationToken;
+use tokio::time::sleep;
 
 use crate::is_temporary;
-
-/// How long the window waits for the person who has just pressed a key.
-const PATIENCE: Duration = Duration::from_secs(2 * 60);
 
 /// Set for good as soon as a stand-in is made. After that this process has no real window.
 static HAS_STAND_IN: AtomicBool = AtomicBool::new(false);
@@ -76,28 +72,58 @@ impl Presence {
     }
 
     /// Asks once, and never takes an earlier answer for this one. `question` goes on from "querent
-    /// is trying to". The window closes when `stop` fires.
-    pub async fn ask(&self, question: &str, stop: &CancellationToken) -> Proof {
+    /// is trying to".
+    ///
+    /// Nothing but the person ends this: no time limit, no agent, no other program. Whoever closed
+    /// the window while they type would get the rest of their password, because the next keys go to
+    /// whatever is behind it, and every program of the user can read a terminal. So the caller
+    /// waits, and then decides whether the answer still counts.
+    pub async fn ask(&self, question: &str) -> Proof {
         if let Some(problem) = self.problem() {
             return Proof::Missing(problem);
         }
-        let closed = stop.child_token();
-        // Whatever ends this function closes the window.
-        let _close = closed.clone().drop_guard();
-        let answer = async {
-            match &self.0 {
-                Kind::StandIn(folder) => stand_in(folder, question, &closed).await,
-                Kind::System => system::ask(question, &closed).await,
-                Kind::Nowhere => Proof::Missing(NOWHERE.to_owned()),
-            }
-        };
-        match timeout(PATIENCE, answer).await {
-            Ok(_) if stop.is_cancelled() => Proof::Missing("the question was taken back".into()),
-            Ok(proof) => proof,
-            Err(_) => Proof::Missing("nobody has answered the window of the system".to_owned()),
+        match &self.0 {
+            Kind::StandIn(folder) => stand_in(folder, question).await,
+            Kind::System => system::ask(question).await,
+            Kind::Nowhere => Proof::Missing(NOWHERE.to_owned()),
         }
     }
 }
+
+/// What the system answers. Only a success without any error is one.
+#[cfg_attr(
+    not(all(target_os = "macos", not(test))),
+    allow(
+        dead_code,
+        reason = "only macOS answers, but the tests of this run everywhere"
+    )
+)]
+fn proof(success: bool, code: Option<isize>) -> Proof {
+    let code = match (success, code) {
+        (true, None) => return Proof::Given,
+        (_, code) => code.unwrap_or(0),
+    };
+    // The numbers of `LAError`. `presence/system.rs` compares them with those of the system.
+    Proof::Missing(match code {
+        USER_CANCEL => return Proof::Cancelled,
+        AUTHENTICATION_FAILED => "the password or the finger was wrong".to_owned(),
+        PASSCODE_NOT_SET => "this user of the Mac has no password".to_owned(),
+        NOT_INTERACTIVE => NO_SCREEN.to_owned(),
+        SYSTEM_CANCEL => {
+            "the system has closed the window, for example because the screen was locked".to_owned()
+        }
+        code => format!("the system answers with the error {code}"),
+    })
+}
+
+const AUTHENTICATION_FAILED: isize = -1;
+const USER_CANCEL: isize = -2;
+const SYSTEM_CANCEL: isize = -4;
+const PASSCODE_NOT_SET: isize = -5;
+const NOT_INTERACTIVE: isize = -1004;
+
+const NO_SCREEN: &str = "this engine has no screen, for example because it was started over SSH. \
+     `querent stop` ends it, and the next command in a terminal of the Mac itself starts a new one";
 
 const NOWHERE: &str = "an engine in a folder for temporary files doesn't ask the system";
 
@@ -105,9 +131,11 @@ const NOWHERE: &str = "an engine in a folder for temporary files doesn't ask the
 const QUESTION: &str = "presence.question";
 /// `yes`, `cancel`, or a text for anything else that can go wrong.
 const ANSWER: &str = "presence.answer";
+/// So that a test that fails leaves no engine behind that waits forever.
+const LONGEST_TEST: Duration = Duration::from_secs(10 * 60);
 
 /// Writes the question into a file and waits for another one with the answer.
-async fn stand_in(folder: &Path, question: &str, closed: &CancellationToken) -> Proof {
+async fn stand_in(folder: &Path, question: &str) -> Proof {
     /// The question is gone when nobody waits for its answer any more, as the window would be.
     struct Shown(PathBuf);
     impl Drop for Shown {
@@ -124,9 +152,10 @@ async fn stand_in(folder: &Path, question: &str, closed: &CancellationToken) -> 
     if let Err(error) = fs::write(&new, question).and_then(|()| fs::rename(&new, &shown.0)) {
         return failed(error);
     }
+    let started = tokio::time::Instant::now();
     loop {
-        if closed.is_cancelled() {
-            return Proof::Missing("it was closed".to_owned());
+        if started.elapsed() > LONGEST_TEST {
+            return Proof::Missing("the test has forgotten to answer".to_owned());
         }
         match fs::read_to_string(&answer) {
             // It is being written.
@@ -152,7 +181,7 @@ mod system;
 
 #[cfg(not(all(target_os = "macos", not(test))))]
 mod system {
-    use super::{CancellationToken, Proof};
+    use super::Proof;
 
     const MISSING: &str = "Querent can ask for Touch ID or a password only on macOS so far, and there is no weaker \
          way";
@@ -161,7 +190,7 @@ mod system {
         Some(MISSING.to_owned())
     }
 
-    pub async fn ask(_: &str, _: &CancellationToken) -> Proof {
+    pub async fn ask(_: &str) -> Proof {
         Proof::Missing(MISSING.to_owned())
     }
 }
@@ -189,7 +218,7 @@ mod tests {
         // Also through an engine that would, in the same process.
         let real = Presence(Kind::System);
         let expected = Proof::Missing(NOWHERE.to_owned());
-        assert_eq!(real.ask("x", &CancellationToken::new()).await, expected);
+        assert_eq!(real.ask("x").await, expected);
         assert_eq!(real.problem().unwrap(), NOWHERE);
     }
 
@@ -199,7 +228,6 @@ mod tests {
         let file = |name: &str| folder.path().join(name);
         fs::write(file(ANSWER), "yes").unwrap();
         let presence = Presence::new(true, folder.path());
-        let stop = CancellationToken::new();
         let person = async {
             while !file(QUESTION).exists() {
                 sleep(Duration::from_millis(1)).await;
@@ -208,21 +236,31 @@ mod tests {
             assert!(!file(ANSWER).exists());
             fs::write(file(ANSWER), "cancel").unwrap();
         };
-        let (proof, ()) = tokio::join!(presence.ask("delete it", &stop), person);
+        let (proof, ()) = tokio::join!(presence.ask("delete it"), person);
         assert_eq!(proof, Proof::Cancelled);
         assert!(!file(QUESTION).exists());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_window_that_nobody_answers_closes() {
-        let folder = tempfile::tempdir().unwrap();
-        let presence = Presence::new(true, folder.path());
-        let proof = presence.ask("x", &CancellationToken::new()).await;
-        assert!(matches!(proof, Proof::Missing(_)), "{proof:?}");
-        assert!(!folder.path().join(QUESTION).exists());
-        let stop = CancellationToken::new();
-        stop.cancel();
-        let proof = presence.ask("x", &stop).await;
-        assert!(matches!(proof, Proof::Missing(_)), "{proof:?}");
+    #[test]
+    fn only_a_success_without_an_error_is_a_yes() {
+        assert_eq!(proof(true, None), Proof::Given);
+        assert_eq!(proof(false, Some(USER_CANCEL)), Proof::Cancelled);
+        for (success, code) in [
+            (false, None),
+            (true, Some(0)),
+            (true, Some(USER_CANCEL + 1)),
+            (false, Some(AUTHENTICATION_FAILED)),
+            (false, Some(SYSTEM_CANCEL)),
+            (false, Some(PASSCODE_NOT_SET)),
+            (false, Some(NOT_INTERACTIVE)),
+            (false, Some(-9)),
+            (false, Some(1)),
+        ] {
+            let found = proof(success, code);
+            assert!(
+                matches!(found, Proof::Missing(_)),
+                "{success} {code:?}: {found:?}"
+            );
+        }
     }
 }

@@ -46,6 +46,8 @@ pub struct Client {
     shared: Arc<Shared>,
     next_id: AtomicI64,
     closed: watch::Receiver<bool>,
+    /// What the engine has said about itself, see `Client::requests`.
+    requests: u32,
     /// Of the engine, by their names.
     notifications: broadcast::Sender<String>,
     tasks: [AbortHandle; 2],
@@ -89,8 +91,8 @@ impl Client {
             protocol: Some(PROTOCOL),
             ..options
         };
-        let client = Self::raw(stream);
-        client
+        let mut client = Self::raw(stream);
+        let hello = client
             .send::<()>(
                 "initialize",
                 json!({
@@ -103,6 +105,9 @@ impl Client {
             )?
             .answer()
             .await?;
+        let hello: serde_json::Value = serde_json::from_str(hello.get())?;
+        let requests = hello["experimental"]["querent"]["requests"].as_u64();
+        client.requests = requests.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
         client.notify("initialized", json!({}))?;
         Ok(client)
     }
@@ -140,6 +145,7 @@ impl Client {
             shared,
             next_id: AtomicI64::new(1),
             closed,
+            requests: 0,
             notifications,
             tasks: [write.abort_handle(), read.abort_handle()],
         }
@@ -155,6 +161,12 @@ impl Client {
 
     pub fn notify(&self, method: &str, params: impl Serialize) -> Result<(), ClientError> {
         self.shared.send(&Notification::new(method, params))
+    }
+
+    /// [`REQUESTS`](crate::REQUESTS) of the engine. A smaller number than the own one means that it is
+    /// older than this program and lacks something. 0 when it is too old to say.
+    pub fn requests(&self) -> u32 {
+        self.requests
     }
 
     /// The names of the notifications that arrive from now on. What they carry is left out: the

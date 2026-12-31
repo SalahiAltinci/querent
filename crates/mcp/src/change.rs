@@ -5,8 +5,14 @@ use querent_protocol::methods::{ChangeOutcome, ChangeResult};
 
 /// In Querent's words, with nothing from the database.
 pub fn words(result: &ChangeResult) -> Vec<String> {
-    let words = [Some(result.message.clone()), changed(result)];
-    let advice = advice(result.outcome).map(ToOwned::to_owned);
+    let said = result.said.as_ref();
+    let said = said.map(|said| format!("The user says: \"{said}\""));
+    let words = [Some(result.message.clone()), said, changed(result)];
+    let advice = match (&result.said, result.outcome) {
+        (Some(_), ChangeOutcome::Refused) => Some("Do what they say. You may ask for that."),
+        (_, outcome) => advice(outcome),
+    };
+    let advice = advice.map(ToOwned::to_owned);
     words.into_iter().flatten().chain(advice).collect()
 }
 
@@ -60,12 +66,36 @@ pub const NO_ANSWER: &str = "Querent's engine has ended before it could answer. 
      agreed yet, nothing was run. Otherwise nobody knows whether the change is saved. Read what is \
      in the database now before you ask again.";
 
+/// What to say when the engine that runs doesn't know this yet.
+pub const OLD_ENGINE: &str = "The engine that is running is older than this program and can't do this yet. Ask \
+     the user to run `querent stop` in a terminal, then try again.";
+
 pub const TAKEN_BACK: &str = "The request is taken back. If the user had agreed already, nobody knows \
      whether the change is saved.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_of_the_user_reaches_the_agent() {
+        let result = |said: Option<&str>| ChangeResult {
+            outcome: ChangeOutcome::Refused,
+            message: "Refused.".to_owned(),
+            affected: Vec::new(),
+            error: None,
+            failed: None,
+            said: said.map(ToOwned::to_owned),
+            notices: Vec::new(),
+        };
+        let words = words(&result(Some("wrong table"))).join(" ");
+        assert!(
+            words.contains("The user says: \"wrong table\" Do what"),
+            "{words}"
+        );
+        let words = super::words(&result(None)).join(" ");
+        assert!(words.contains("Don't ask for the same again"), "{words}");
+    }
 
     #[test]
     fn the_answer_counts_the_rows_of_each_statement() {
@@ -76,6 +106,7 @@ mod tests {
                 affected,
                 error: None,
                 failed: None,
+                said: None,
                 notices: Vec::new(),
             };
             super::words(&result).join(" ")

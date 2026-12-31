@@ -402,8 +402,9 @@ do. Some things it can tell:
 
   An AI agent asks for a change ~
     Neovim doesn't show such requests yet. `querent approve` in a terminal
-    does. Use one outside of Neovim, because an agent in a terminal of your
-    Neovim can press keys in all of its windows.
+    does. Read the window in which macOS asks for Touch ID or your password:
+    only its text counts, because an agent can write into every terminal, and
+    press keys in the ones of your Neovim.
 
   The program is older than the plugin ~
     `:Querent build` builds it again. Then run `querent stop` in a terminal, so

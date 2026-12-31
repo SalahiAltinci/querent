@@ -1,19 +1,23 @@
 //! `querent approve`: shows the user what AI agents want to change, and takes a key for each
 //! request. The engine asks for the proof that a person is there, because an agent can press keys
 //! in many terminals, but can't answer the window of the system.
+//!
+//! Every program of the user can read what is typed into this terminal and write into it. So
+//! nothing here is safe, and only the window counts. This module makes sure that nothing of the
+//! password that is typed there ends up here.
 
 use std::{
     io::{self, Read},
     time::Duration,
 };
 
-use querent_core::{DatabaseKind, StatementClass};
+use querent_core::{DatabaseKind, StatementClass, text::reveal};
 use querent_protocol::{
-    Client, ClientError, RpcError, code,
+    Client, ClientError, REQUESTS, RpcError, code,
     methods::{
         ApproveChange, ApproveChangeParams, ChangeOutcome, ChangeRequest, ChangeRequests,
-        ChangeRequestsParams, ChangeResult, ChangeStatement, Empty, RefuseChange,
-        RefuseChangeParams, TryApproval, Undo,
+        ChangeRequestsParams, ChangeRequestsResult, ChangeResult, ChangeState, Empty, RanBefore,
+        RefuseChange, RefuseChangeParams, SilenceChanges, SilenceChangesParams, TryApproval, Undo,
     },
 };
 use tokio::{
@@ -24,6 +28,7 @@ use tokio::{
 use crate::{
     Failure, caller,
     client::{self, block_on},
+    connection::console::{Console, Reply},
     explain,
     hidden::Hidden,
     run::{describe, error_text, print_notices},
@@ -44,6 +49,9 @@ pub struct Args {
 const QUIET: Duration = Duration::from_millis(300);
 /// Nor in the first moment, when it was meant for what stood there before.
 const FIRST_LOOK: Duration = Duration::from_millis(700);
+/// After the window of the system was open, everything that is typed is thrown away until there was
+/// a pause of this length. It can be the rest of a password.
+const AFTER_WINDOW: Duration = Duration::from_secs(2);
 const GLANCE: Duration = Duration::from_millis(30);
 
 pub fn run(args: Args) -> Result<(), Failure> {
@@ -53,6 +61,9 @@ pub fn run(args: Args) -> Result<(), Failure> {
     }
     block_on(async {
         let client = client::connect().await?;
+        if client.requests() < REQUESTS {
+            return Err(client::OLD_ENGINE.into());
+        }
         if args.try_out {
             return try_out(&client).await;
         }
@@ -61,12 +72,22 @@ pub fn run(args: Args) -> Result<(), Failure> {
 }
 
 async fn try_out(client: &Client) -> Result<(), Failure> {
+    let mut keys = Keys::new()?;
     note_wrapped(
         "In a moment this computer asks for Touch ID or your password, in a window of its own. It \
-         has to say that querent is trying to show you this window once. If it says anything \
-         else, cancel it.",
+         has to say that querent is trying to show you this window once. The text counts at its \
+         end, so please look which number is the last one that you can read. Then close it, or \
+         type your password.",
     );
-    let tried = client.request::<TryApproval>(Empty {})?.await?;
+    let mut answer = client.request::<TryApproval>(Empty {})?;
+    let answer = loop {
+        tokio::select! {
+            answer = &mut answer => break answer,
+            _ = keys.next() => {}
+        }
+    };
+    keys.drain().await;
+    let tried = answer?;
     if !tried.proven {
         return Err(tried.message.into());
     }
@@ -87,7 +108,13 @@ async fn watch(client: &Client) -> Result<(), Failure> {
     let mut is_waiting = false;
     loop {
         let found = list(client).await?;
-        let Some(request) = found.first() else {
+        if found.silenced {
+            match silenced(client, &mut keys).await? {
+                Next::Another => continue,
+                Next::Leave => return Ok(()),
+            }
+        }
+        let Some(request) = found.requests.iter().find(|one| waits(one)) else {
             if !is_waiting {
                 note!("Waiting for requests of AI agents. q or Ctrl-C leaves.");
                 is_waiting = true;
@@ -105,19 +132,50 @@ async fn watch(client: &Client) -> Result<(), Failure> {
             write_as_is("\x07");
         }
         is_waiting = false;
-        if let Next::Leave = decide(client, &mut keys, &mut news, request).await? {
-            note!("The request stays open for {}.", time(request.left_seconds));
+        let shown_at = Instant::now();
+        if let Next::Leave = decide(client, &mut keys, &mut news, &found, request).await? {
+            let left = request
+                .left_seconds
+                .saturating_sub(shown_at.elapsed().as_secs());
+            note!("The request stays open for {}.", time(left));
             return Ok(());
         }
     }
 }
 
-async fn list(client: &Client) -> Result<Vec<ChangeRequest>, Failure> {
-    let params = ChangeRequestsParams { watch: true };
+fn waits(request: &ChangeRequest) -> bool {
+    request.state == ChangeState::Waiting
+}
+
+async fn silenced(client: &Client, keys: &mut Keys) -> Result<Next, Failure> {
+    note!(
+        "Requests of AI agents are silenced, and each one is refused. o opens them again, q leaves."
+    );
+    keys.start_over();
+    loop {
+        match keys.next().await? {
+            b'o' => {
+                silence(client, false).await?;
+                return Ok(Next::Another);
+            }
+            b'q' | CTRL_C | CTRL_D => return Ok(Next::Leave),
+            _ => {}
+        }
+    }
+}
+
+async fn silence(client: &Client, silent: bool) -> Result<(), Failure> {
+    let params = SilenceChangesParams { silent };
+    client.request::<SilenceChanges>(params)?.await?;
+    Ok(())
+}
+
+async fn list(client: &Client) -> Result<ChangeRequestsResult, Failure> {
+    let params = ChangeRequestsParams { watch: Some(true) };
     let found = client.request::<ChangeRequests>(params)?.await?;
-    match found.problem {
+    match &found.problem {
         Some(problem) => Err(format!("nothing can be approved with this engine: {problem}").into()),
-        None => Ok(found.requests),
+        None => Ok(found),
     }
 }
 
@@ -132,18 +190,35 @@ async fn next(news: &mut Receiver<String>) -> Result<(), Failure> {
     }
 }
 
+/// How many wait besides this one.
+fn others(found: &ChangeRequestsResult, request: &ChangeRequest) -> usize {
+    let others = found.requests.iter().filter(|one| waits(one));
+    others.filter(|one| one.request != request.request).count()
+}
+
+fn say_others(count: usize) {
+    match count {
+        0 => {}
+        1 => note!("1 more request waits."),
+        count => note!("{count} more requests wait."),
+    }
+}
+
 async fn decide(
     client: &Client,
     keys: &mut Keys,
     news: &mut Receiver<String>,
+    found: &ChangeRequestsResult,
     request: &ChangeRequest,
 ) -> Result<Next, Failure> {
     let text = wrap(&show(request), columns());
     let lines: Vec<&str> = text.split('\n').collect();
-    // One row for the question.
-    let page = rows().map_or(usize::MAX, |rows| rows.saturating_sub(2).max(5));
-    let mut shown = 0;
+    // Some rows for the question, and for what stands above it.
+    let page = rows().map_or(usize::MAX, |rows| rows.saturating_sub(4).max(5));
     let has_plan = !matches!(request.rules.kind, DatabaseKind::Redis | DatabaseKind::Demo);
+    let mut shown = 0;
+    let mut waiting = others(found, request);
+    let mut is_new = true;
     loop {
         // Nobody can agree to something that hasn't been on the screen.
         if shown < lines.len() {
@@ -152,17 +227,29 @@ async fn decide(
                 note!("{}", colored(line));
             }
             shown = end;
+            is_new = true;
         }
         let is_complete = shown == lines.len();
-        let question = match (is_complete, has_plan) {
-            (true, true) => "a approve   n refuse   p show the plan   q leave".to_owned(),
-            (true, false) => "a approve   n refuse   q leave".to_owned(),
-            (false, _) => format!(
-                "Line {shown} of {}. Space for the rest   n refuse   q leave",
+        if is_complete && is_new {
+            // What the first page said may be far above by now.
+            if request.rules.production {
+                note!("{}", colored(PRODUCTION));
+            }
+            note!("This is a change of `{}`.", printable(&request.connection));
+            say_others(waiting);
+        }
+        is_new = false;
+        let plan = if has_plan { "p show the plan, " } else { "" };
+        let question = match is_complete {
+            true => format!(
+                "a approve, n refuse, w refuse with a word, {plan}s silence all agents, q leave"
+            ),
+            false => format!(
+                "Line {shown} of {}. Space for the rest, n refuse, s silence all agents, q leave",
                 lines.len()
             ),
         };
-        write_as_is(&question);
+        let question = Question::ask(&question);
         keys.start_over();
         let key = loop {
             tokio::select! {
@@ -170,13 +257,22 @@ async fn decide(
                 changed = next(news) => {
                     changed?;
                     let found = list(client).await?;
-                    if !found.iter().any(|one| one.request == request.request) {
+                    if !found.requests.iter().any(|one| one.request == request.request && waits(one)) {
                         break None;
+                    }
+                    let now = others(&found, request);
+                    let is_more = now > waiting;
+                    waiting = now;
+                    if is_more {
+                        question.clear();
+                        say_others(waiting);
+                        write_as_is("\x07");
+                        question.again();
                     }
                 }
             }
         };
-        write_as_is("\r\x1b[K");
+        question.clear();
         match key {
             None => {
                 note!("This request isn't open any more. Nothing of it was run from here.\n");
@@ -184,25 +280,31 @@ async fn decide(
             }
             Some(b' ') if !is_complete => {}
             Some(b'a') if is_complete => {
-                if approve(client, keys, request).await? {
+                if approve(client, keys, news, request).await? {
                     return Ok(Next::Another);
                 }
+                is_new = true;
             }
             Some(b'p') if is_complete && has_plan => {
                 // The plan can ask a question of its own.
                 keys.pause();
                 plans(request).await;
                 *keys = Keys::new()?;
+                is_new = true;
             }
-            Some(b'n') => {
-                let params = RefuseChangeParams {
-                    request: request.request,
-                };
-                match client.request::<RefuseChange>(params)?.await {
-                    Ok(_) => note!("Refused. Nothing was run, and the agent knows it.\n"),
-                    Err(ClientError::Rpc(error)) => say_error(&error),
-                    Err(error) => return Err(error.into()),
+            Some(b'n') => return refuse(client, request, None).await,
+            Some(b'w') if is_complete => {
+                keys.pause();
+                let word = ask_for_word();
+                *keys = Keys::new()?;
+                if let Some(word) = word? {
+                    return refuse(client, request, Some(word)).await;
                 }
+                is_new = true;
+            }
+            Some(b's') => {
+                silence(client, true).await?;
+                note!("");
                 return Ok(Next::Another);
             }
             Some(b'q' | CTRL_C | CTRL_D) => return Ok(Next::Leave),
@@ -211,20 +313,89 @@ async fn decide(
     }
 }
 
+/// `None` when the person has thought better of it.
+fn ask_for_word() -> io::Result<Option<String>> {
+    let judge = |text: &str| match text.trim() {
+        "" => Err("write something, or leave with Esc".to_owned()),
+        text if text.chars().count() > 500 => Err("up to 500 characters".to_owned()),
+        text => Ok(text.to_owned()),
+    };
+    match Console::new()?.ask("What the agent shall know", |_| None, judge)? {
+        Reply::Answer(text) => Ok(Some(text)),
+        Reply::Back | Reply::Leave => Ok(None),
+    }
+}
+
+async fn refuse(
+    client: &Client,
+    request: &ChangeRequest,
+    message: Option<String>,
+) -> Result<Next, Failure> {
+    let request = request.request;
+    let params = RefuseChangeParams { request, message };
+    match client.request::<RefuseChange>(params)?.await {
+        Ok(_) => note!("Refused. Nothing was run, and the agent knows it.\n"),
+        Err(ClientError::Rpc(error)) => say_error(&error),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Next::Another)
+}
+
+/// A line that goes away again, also when the terminal needs several rows for it.
+struct Question {
+    text: String,
+    rows: usize,
+}
+
+impl Question {
+    fn ask(text: &str) -> Self {
+        let text = wrap(text, columns().saturating_sub(1));
+        write_as_is(&text);
+        Self {
+            rows: text.split('\n').count(),
+            text,
+        }
+    }
+
+    fn clear(&self) {
+        let up = match self.rows {
+            1 => String::new(),
+            rows => format!("\x1b[{}A", rows - 1),
+        };
+        write_as_is(&format!("\r{up}\x1b[J"));
+    }
+
+    fn again(&self) {
+        write_as_is(&self.text);
+    }
+}
+
 /// False when the request still waits.
 async fn approve(
     client: &Client,
     keys: &mut Keys,
+    news: &mut Receiver<String>,
     request: &ChangeRequest,
 ) -> Result<bool, Failure> {
+    // Made from what was on the screen. If the engine would ask something else, it means something
+    // else, or isn't the engine.
+    let texts: Vec<&str> = request.statements.iter().map(|one| &*one.text).collect();
+    let rules = request.rules;
+    let question = querent_sql::question(&request.connection, rules.production, rules.kind, &texts);
+    if question != request.question {
+        return Err(
+            "the engine would ask you something else than what these statements say, so nothing \
+             was approved. It can be of another version than this program: `querent stop` ends it. \
+             If this comes again, don't approve anything"
+                .into(),
+        );
+    }
     note_wrapped(
-        "Now this computer asks for Touch ID or your password, in a window of its own. Querent \
-         never sees the password. The window has to say this, or cancel it:",
+        "This computer asks for Touch ID or your password now, in a window of its own. Only that \
+         window counts, because other programs can write into this terminal. It has to say this, or \
+         cancel it:",
     );
-    note_wrapped(&set_apart(&format!(
-        "querent is trying to {}",
-        request.question
-    )));
+    note_wrapped(&set_apart(&format!("querent is trying to {question}")));
     // What was on the screen, not what the engine has now.
     let params = ApproveChangeParams {
         request: request.request,
@@ -233,17 +404,61 @@ async fn approve(
         statements: request.statements.iter().map(|s| s.text.clone()).collect(),
     };
     let mut answer = client.request::<ApproveChange>(params)?;
+    let mut state = ChangeState::Connecting;
+    let mut since = Instant::now();
+    let mut is_stopping = false;
+    let mut line: Option<Question> = None;
     let answer = loop {
+        let tick = sleep(Duration::from_secs(1));
         tokio::select! {
             answer = &mut answer => break answer,
-            key = keys.next() => if key? == CTRL_C {
-                note!("Stopping it.");
-                answer.cancel();
-                break answer.await;
-            },
+            key = keys.next() => {
+                // The terminal is gone, or the person wants to stop.
+                let is_end = !matches!(key, Ok(key) if key != CTRL_C);
+                if is_end && !is_stopping {
+                    is_stopping = true;
+                    answer.cancel();
+                    clear(&mut line);
+                    note!("{}", match state {
+                        ChangeState::Window => {
+                            "Stopping it. The window stays open until you close it there, and its \
+                             answer doesn't count any more."
+                        }
+                        _ => "Stopping it.",
+                    });
+                }
+                if key.is_err() {
+                    // Without a terminal there is nothing more to read.
+                    break answer.await;
+                }
+            }
+            // An engine that has ended gives no answer either.
+            Ok(()) = next(news) => {
+                let found = list(client).await;
+                let found = found.ok().and_then(|found| {
+                    found.requests.into_iter().find(|one| one.request == request.request)
+                });
+                if let Some(found) = found.filter(|found| found.state != state) {
+                    if state == ChangeState::Window {
+                        keys.after_window();
+                    }
+                    state = found.state;
+                    since = Instant::now();
+                }
+            }
+            () = tick, if state == ChangeState::Running && !is_stopping => {}
+        }
+        if state == ChangeState::Running && !is_stopping {
+            clear(&mut line);
+            let seconds = since.elapsed().as_secs();
+            line = Some(Question::ask(&format!(
+                "It runs, for {} so far. Ctrl-C stops it.",
+                time(seconds)
+            )));
         }
     };
-    match answer {
+    clear(&mut line);
+    let outcome = match answer {
         Ok(result) => {
             tell(&result, request);
             Ok(true)
@@ -258,6 +473,15 @@ async fn approve(
              change is saved. Look at the data"
             .into()),
         Err(error) => Err(error.into()),
+    };
+    // Before anything else reads keys, also the shell.
+    keys.drain().await;
+    outcome
+}
+
+fn clear(line: &mut Option<Question>) {
+    if let Some(line) = line.take() {
+        line.clear();
     }
 }
 
@@ -285,7 +509,7 @@ fn tell(result: &ChangeResult, request: &ChangeRequest) {
 async fn plans(request: &ChangeRequest) {
     for (number, statement) in request.statements.iter().enumerate() {
         note!("Plan of statement {}:", number + 1);
-        if statement.class != StatementClass::Write {
+        if statement.class != StatementClass::Write || statement.alone {
             note!("     | none, only changes of rows have one");
             continue;
         }
@@ -298,6 +522,7 @@ async fn plans(request: &ChangeRequest) {
             note_wrapped(&terminal::printable_lines(&error.to_string()));
         }
     }
+    note_wrapped("The numbers of rows in a plan are guesses of the database, and can be far off.");
 }
 
 const PRODUCTION: &str = "PRODUCTION DATABASE";
@@ -332,75 +557,84 @@ fn show(request: &ChangeRequest) -> String {
     if let Some(folder) = &request.folder {
         lines.push(format!("  Works in {}", printable(folder)));
     }
+    if request.asked > 1 {
+        lines.push(format!(
+            "  Asked    {} times so far, {} refused",
+            request.asked, request.refused
+        ));
+    }
     lines.push(format!("  Open for {}", time(request.left_seconds)));
+    if let Some(before) = &request.ran_before {
+        lines.push(String::new());
+        lines.push(ran_before(before, &request.connection));
+    }
     lines.push(String::new());
     lines.push("The reason, in the words of the agent:".to_owned());
-    lines.push(set_apart(&request.reason));
+    lines.push(set_apart(&exact(&request.reason)));
     let mut has_hidden = false;
     for (number, statement) in request.statements.iter().enumerate() {
+        let what = match count {
+            1 => "The statement".to_owned(),
+            _ => format!("Statement {} of {count}", number + 1),
+        };
         lines.push(String::new());
-        lines.push(heading(statement, number + 1, count));
-        let text = with_visible_ends(&statement.text);
-        has_hidden |= terminal::printable_lines(&text) != text;
-        for (number, line) in text.split('\n').enumerate() {
-            lines.push(format!("{:>4} | {}", number + 1, printable(line)));
+        lines.push(format!("{what}: {}", printable(&statement.does)));
+        for (number, line) in statement.text.split('\n').enumerate() {
+            let line = with_visible_ends(line);
+            let shown = exact(&line);
+            has_hidden |= shown != line;
+            lines.push(format!("{:>4} | {shown}", number + 1));
         }
     }
     lines.push(String::new());
     if has_hidden {
         lines.push(
-            "Some characters can't be seen. They are written like \\u{200b} or \\t here, and run as \
-             they are."
+            "Some characters can't be seen, or look like others. They are written like \\u{200b} \
+             here, and run as they are."
                 .to_owned(),
         );
     }
-    lines.push(undo(request.undo, request.rules.kind, count).to_owned());
+    lines.push(undo(request, count).to_owned());
     lines.push("Triggers and functions can do more than the text of a statement says.".to_owned());
     lines.push(String::new());
     lines.join("\n")
 }
 
-/// Tabs in front of a line and the line ends of Windows are no secret, and would only be noise.
-fn with_visible_ends(text: &str) -> String {
-    let lines = text.split('\n').map(|line| {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let rest = line.trim_start_matches('\t');
-        "    ".repeat(line.len() - rest.len()) + rest
-    });
-    lines.collect::<Vec<_>>().join("\n")
+/// A text of the agent, in which every character is what it looks like.
+fn exact(text: &str) -> String {
+    terminal::printable_lines(&reveal(text, |c| c.escape_default().to_string()))
 }
 
-fn heading(statement: &ChangeStatement, number: usize, count: usize) -> String {
-    let mut facts = vec![
-        match statement.class {
-            StatementClass::Schema => "changes the schema",
-            StatementClass::Write => "changes rows",
-            _ => "Querent can't tell what it does",
+fn ran_before(before: &RanBefore, connection: &str) -> String {
+    let what = match before.outcome {
+        ChangeOutcome::Done => {
+            "Doing it again can be a mistake: the agent may have missed the answer"
         }
-        .to_owned(),
-    ];
-    if statement.every_row {
-        facts.push("EVERY ROW of a table".to_owned());
-    }
-    if let Some(rows) = statement.estimate {
-        let rows = match rows {
-            1 => "1 row".to_owned(),
-            rows => format!("{rows} rows"),
-        };
-        facts.push(format!("the plan expects about {rows}"));
-    }
-    let what = match count {
-        1 => "The statement".to_owned(),
-        _ => format!("Statement {number} of {count}"),
+        _ => "It ended badly, and a part of it may be saved",
     };
-    format!("{what}: {}", facts.join(", "))
+    format!(
+        "THE SAME HAS RUN on `{}` {} ago. {what}.",
+        printable(connection),
+        time(before.seconds)
+    )
 }
 
-fn undo(undo: Undo, kind: DatabaseKind, count: usize) -> &'static str {
-    match (undo, kind) {
-        (Undo::Nothing, _) if count == 1 => "Redis can't undo a command.",
-        (Undo::Nothing, _) => {
+/// Tabs in front of a line and the line ends of Windows are no secret, and would only be noise.
+fn with_visible_ends(line: &str) -> String {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let rest = line.trim_start_matches('\t');
+    "    ".repeat(line.len() - rest.len()) + rest
+}
+
+fn undo(request: &ChangeRequest, count: usize) -> &'static str {
+    match (request.undo, request.rules.kind) {
+        (Undo::Nothing, DatabaseKind::Redis) if count == 1 => "Redis can't undo a command.",
+        (Undo::Nothing, DatabaseKind::Redis) => {
             "Redis undoes nothing: when one command fails, what the others did stays."
+        }
+        (Undo::Nothing, _) => {
+            "CAN'T BE UNDONE: the database refuses this statement in a transaction, so it runs \
+             without one. When it fails or is stopped, a part of it can stay."
         }
         (Undo::Partly, _) => {
             "CAN'T BE UNDONE COMPLETELY: a statement of this kind saves by itself, together with \
@@ -424,19 +658,60 @@ fn time(seconds: u64) -> String {
 const CTRL_C: u8 = 3;
 const CTRL_D: u8 = 4;
 
+/// Decides which keys somebody has pressed on purpose.
+struct Patience {
+    /// A key counts after this.
+    quiet_until: Instant,
+    /// Each key that doesn't count moves that by this much.
+    pause: Duration,
+}
+
+impl Patience {
+    fn new() -> Self {
+        Self {
+            quiet_until: Instant::now(),
+            pause: QUIET,
+        }
+    }
+
+    /// Nothing counts for this long, and until nothing was typed for `pause`.
+    fn wait(&mut self, time: Duration, pause: Duration) {
+        self.quiet_until = self.quiet_until.max(Instant::now() + time);
+        self.pause = self.pause.max(pause);
+    }
+
+    /// What was typed at once: an arrow key and a pasted text are several bytes.
+    fn judge(&mut self, typed: &[u8]) -> Option<u8> {
+        let now = Instant::now();
+        let is_quiet = now >= self.quiet_until;
+        if is_quiet {
+            self.pause = QUIET;
+        }
+        self.quiet_until = self.quiet_until.max(now + self.pause);
+        match typed {
+            // No password has it, and whoever presses it means it.
+            [CTRL_C] => Some(CTRL_C),
+            [key] if is_quiet => Some(*key),
+            _ => None,
+        }
+    }
+}
+
 /// Single keys, while the terminal doesn't show what is typed.
 struct Keys {
     /// `None` while something else reads from the terminal.
     terminal: Option<Hidden>,
-    /// A key counts after this.
-    quiet_until: Instant,
+    patience: Patience,
+    /// Somebody has pressed Ctrl-C while everything else was thrown away.
+    wants_to_leave: bool,
 }
 
 impl Keys {
     fn new() -> io::Result<Self> {
         Ok(Self {
             terminal: Some(Hidden::for_editing()?),
-            quiet_until: Instant::now(),
+            patience: Patience::new(),
+            wants_to_leave: false,
         })
     }
 
@@ -446,11 +721,36 @@ impl Keys {
 
     /// Something new is on the screen.
     fn start_over(&mut self) {
-        self.quiet_until = self.quiet_until.max(Instant::now() + FIRST_LOOK);
+        self.patience.wait(FIRST_LOOK, QUIET);
     }
 
-    /// Waits for a key that somebody has pressed on purpose. Ctrl-C always is.
+    /// The window of the system has just closed, or may have.
+    fn after_window(&mut self) {
+        self.patience.wait(AFTER_WINDOW, AFTER_WINDOW);
+    }
+
+    /// Throws everything away until nobody types any more.
+    async fn drain(&mut self) {
+        self.after_window();
+        let mut leaves = false;
+        while Instant::now() < self.patience.quiet_until {
+            tokio::select! {
+                key = self.next() => match key {
+                    Ok(CTRL_C) => leaves = true,
+                    Ok(_) => {}
+                    Err(_) => return,
+                },
+                () = sleep(GLANCE) => {}
+            }
+        }
+        self.patience.pause = QUIET;
+        self.wants_to_leave = leaves;
+    }
+
     async fn next(&mut self) -> io::Result<u8> {
+        if std::mem::take(&mut self.wants_to_leave) {
+            return Ok(CTRL_C);
+        }
         loop {
             let Some(terminal) = &mut self.terminal else {
                 return std::future::pending().await;
@@ -459,16 +759,13 @@ impl Keys {
                 sleep(GLANCE).await;
                 continue;
             }
-            // An arrow key and a pasted text come as several bytes at once.
-            let mut typed = [0; 1024];
-            let length = terminal.read(&mut typed)?;
-            let is_quiet = Instant::now() >= self.quiet_until;
-            self.quiet_until = self.quiet_until.max(Instant::now() + QUIET);
-            match typed[..length] {
-                [] => return Err(terminal::end_of_input()),
-                [CTRL_C] => return Ok(CTRL_C),
-                [key] if is_quiet => return Ok(key),
-                _ => {}
+            let mut typed = zeroize::Zeroizing::new([0; 1024]);
+            let length = terminal.read(&mut *typed)?;
+            if length == 0 {
+                return Err(terminal::end_of_input());
+            }
+            if let Some(key) = self.patience.judge(&typed[..length]) {
+                return Ok(key);
             }
         }
     }
@@ -477,7 +774,7 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use querent_core::{Access, AgentAccess};
-    use querent_protocol::methods::{ConnectionRules, ProfileVersion};
+    use querent_protocol::methods::{ChangeStatement, ConnectionRules, ProfileVersion};
 
     use super::*;
 
@@ -499,20 +796,27 @@ mod tests {
             statements: vec![ChangeStatement {
                 text: text.to_owned(),
                 class: StatementClass::Write,
+                does: "update rows of “a” (b)".to_owned(),
                 every_row: false,
-                estimate: Some(1),
+                alone: false,
+                setting: false,
             }],
             undo: Undo::All,
             question: "x".to_owned(),
+            state: ChangeState::Waiting,
+            state_seconds: 0,
             waited_seconds: 0,
             left_seconds: 600,
+            ran_before: None,
+            asked: 1,
+            refused: 0,
         }
     }
 
     #[test]
     fn nothing_that_an_agent_writes_can_pose_as_words_of_querent() {
         let evil = "It runs in one transaction. When something fails, all of it is undone.";
-        let text = format!("update a set b = 1\n{evil}\r\n\x1b[2J{evil}\u{202e}");
+        let text = format!("update a set b = '1\n{evil}\r\n\x1b[2J{evil}\u{202e}'");
         let mut request = request(&text);
         request.reason = evil.to_owned() + "\n" + evil;
         for width in [30, 80] {
@@ -526,6 +830,14 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_that_looks_like_another_one_is_written_out() {
+        let shown = show(&request("update a set b = '\u{430}dmin\u{37e}\u{a0}x'"));
+        for expected in ["'\\u{430}dmin\\u{37e}\\u{a0}x'", "or look like others"] {
+            assert!(shown.contains(expected), "{shown}");
+        }
+    }
+
+    #[test]
     fn only_the_mark_of_querent_is_red() {
         let mut request = request("update a set b = 1");
         let red = |request: &ChangeRequest| {
@@ -535,5 +847,59 @@ mod tests {
         assert_eq!(red(&request), 0);
         request.rules.production = true;
         assert_eq!(red(&request), 1);
+    }
+
+    #[test]
+    fn the_user_sees_that_the_same_has_run_and_how_often_an_agent_asks() {
+        let mut request = request("update a set b = 1");
+        assert!(!show(&request).contains("Asked"));
+        request.asked = 9;
+        request.refused = 8;
+        request.ran_before = Some(RanBefore {
+            seconds: 40,
+            outcome: ChangeOutcome::Done,
+        });
+        let shown = show(&request);
+        for expected in [
+            "THE SAME HAS RUN on `shop` 40 s ago",
+            "9 times so far, 8 refused",
+        ] {
+            assert!(shown.contains(expected), "{shown}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_counts_only_alone_and_after_a_pause() {
+        let mut patience = Patience::new();
+        patience.wait(FIRST_LOOK, QUIET);
+        assert_eq!(
+            patience.judge(b"a"),
+            None,
+            "it was meant for what stood there before"
+        );
+        sleep(FIRST_LOOK).await;
+        assert_eq!(patience.judge(b"a"), Some(b'a'));
+        assert_eq!(patience.judge(b"a"), None, "somebody types on");
+        sleep(QUIET / 2).await;
+        assert_eq!(patience.judge(b"a"), None);
+        sleep(QUIET).await;
+        assert_eq!(patience.judge(b"aa"), None, "a pasted text");
+        assert_eq!(patience.judge(&[CTRL_C]), Some(CTRL_C));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_password_is_no_key() {
+        let mut patience = Patience::new();
+        patience.wait(AFTER_WINDOW, AFTER_WINDOW);
+        for _ in 0..20 {
+            sleep(Duration::from_millis(900)).await;
+            assert_eq!(patience.judge(b"q"), None);
+        }
+        // Other waits in between don't make it shorter.
+        patience.wait(FIRST_LOOK, QUIET);
+        sleep(AFTER_WINDOW / 2).await;
+        assert_eq!(patience.judge(b"q"), None);
+        sleep(AFTER_WINDOW).await;
+        assert_eq!(patience.judge(b"q"), Some(b'q'));
     }
 }

@@ -81,6 +81,8 @@ methods! {
     /// that a person is there, and runs the statements after that.
     ApproveChange = "querent/approveChange", ApproveChangeParams => ChangeResult;
     RefuseChange = "querent/refuseChange", RefuseChangeParams => Empty;
+    /// Refuses every request of agents until the user wants to be asked again.
+    SilenceChanges = "querent/silenceChanges", SilenceChangesParams => Empty;
     /// Asks for the proof with a harmless text and runs nothing, so that the user can see it.
     TryApproval = "querent/tryApproval", Empty => TryApprovalResult;
 }
@@ -571,9 +573,11 @@ pub struct RequestChangeParams {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChangeRequestsParams {
-    /// Send a notification from now on whenever the list changes. As long as nobody watches,
-    /// agents hear at once that nobody would answer them.
-    pub watch: bool,
+    /// True: send a notification from now on whenever the list changes, also when a request gets
+    /// another state. False: no more. As long as nobody watches, agents hear at once that nobody
+    /// would answer them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -584,6 +588,19 @@ pub struct ChangeRequestsResult {
     /// Why this engine can't ask for the proof that a person is there, so nothing can be approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// For how long nothing can be approved, because the last questions of the system had no good
+    /// end.
+    #[serde(default)]
+    pub pause_seconds: u64,
+    /// The user doesn't want to be asked now, see `querent/silenceChanges`.
+    #[serde(default)]
+    pub silenced: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilenceChangesParams {
+    pub silent: bool,
 }
 
 /// Everything that the user has to see before they agree.
@@ -605,11 +622,43 @@ pub struct ChangeRequest {
     pub reason: String,
     pub statements: Vec<ChangeStatement>,
     pub undo: Undo,
-    /// What the system will say when it asks for the proof.
+    /// What the system will say when it asks for the proof, behind "querent is trying to".
     pub question: String,
+    pub state: ChangeState,
+    /// For how long it has been in this state.
+    pub state_seconds: u64,
     pub waited_seconds: u64,
-    /// After that the request ends by itself.
+    /// After that a request that waits ends by itself.
     pub left_seconds: u64,
+    /// The same statements have run on this connection a short time ago. An agent can have missed
+    /// the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_before: Option<RanBefore>,
+    /// How many requests this kind of agent has made since the engine started, with this one, and
+    /// how many of them the user has refused.
+    pub asked: u32,
+    pub refused: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeState {
+    /// Only then it can be approved or refused.
+    Waiting,
+    /// The user has approved it, and the engine connects to the database.
+    Connecting,
+    /// The system asks for the proof that a person is there. Nothing but the person closes its
+    /// window.
+    Window,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RanBefore {
+    pub seconds: u64,
+    /// `Done`, `Partly` or `Unknown`.
+    pub outcome: ChangeOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,12 +666,18 @@ pub struct ChangeRequest {
 pub struct ChangeStatement {
     pub text: String,
     pub class: StatementClass,
-    /// As in [`StatementAtResult`].
+    /// What it does and to what, in Querent's words. An agent can't choose them.
+    pub does: String,
+    /// Some part of it changes every row of a table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub every_row: bool,
-    /// How many rows the plan of the database expects, which is a guess.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimate: Option<u64>,
+    /// The database refuses it inside of a transaction, so it is the only one of its request, and
+    /// can't be undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
+    /// It only sets how long the others wait, and nothing of it is saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setting: bool,
 }
 
 /// What is undone when one of the statements fails.
@@ -647,10 +702,13 @@ pub struct ApproveChangeParams {
     pub statements: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefuseChangeParams {
     pub request: u64,
+    /// A word of the user to the agent, such as what would be right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,6 +727,9 @@ pub struct ChangeResult {
     /// The number of the statement that failed, counted from 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<usize>,
+    /// What the user says along with a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
     /// What the database said meanwhile. Only for the user.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
@@ -739,7 +800,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "177088a9f32e8b59"),
+            (3, "127174c6317921cb"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

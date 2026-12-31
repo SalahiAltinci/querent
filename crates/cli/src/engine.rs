@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use querent_core::{demo::WithDemo, paths};
+use querent_core::{demo::WithDemo, paths, resolved};
 use querent_engine::{Files, IDLE_EXIT, Options, Origin, Outcome};
 use querent_vault::Vault;
 
@@ -17,8 +17,10 @@ pub struct Args {
 
 pub fn run(args: Args, trust_clients: bool) -> Result<(), Failure> {
     memory::protect()?;
-    let state_dir = paths::state_dir()?;
-    let (config_dir, ssh_key) = (paths::config_dir()?, paths::ssh_key()?);
+    // Once and for all. A link that somebody changes later leads this engine nowhere else.
+    let state_dir = resolved(&paths::state_dir()?);
+    let config_dir = resolved(&paths::config_dir()?);
+    let ssh_key = resolved(&paths::ssh_key()?);
     let vault = Vault::new(config_dir.clone(), ssh_key.clone());
     let demo = std::env::var("QUERENT_DEMO").ok();
     let options = Options {

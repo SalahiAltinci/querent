@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use querent_core::paths;
+use querent_core::{leads_into_temporary, paths};
 use tokio::{
     net::UnixStream,
     process::{Child, Command},
@@ -60,6 +60,13 @@ pub enum ConnectError {
         .0.display()
     )]
     OpenFolder(PathBuf),
+    #[error(
+        "`{}` leads into a folder for temporary files, where an engine can run that believes \
+         everybody. Somebody has put a link there, so nothing was sent. Remove the link, and look \
+         who has made it",
+        .0.display()
+    )]
+    Misled(PathBuf),
     #[error("cannot start the engine: {0}")]
     Spawn(std::io::Error),
     #[error("the engine did not start. Run `querent engine` in a terminal to see why")]
@@ -134,6 +141,11 @@ impl Connector {
 
     /// Only the socket, for a client that speaks the protocol itself.
     pub async fn open(&self) -> Result<UnixStream, ConnectError> {
+        // An agent can start an engine for tests. The user's own files must not lead to it, or they
+        // would open their key for it.
+        if !self.foreign && leads_into_temporary(&self.socket) {
+            return Err(ConnectError::Misled(self.socket.clone()));
+        }
         check_socket_path(&self.socket).map_err(ConnectError::Path)?;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut engine: Option<Child> = None;

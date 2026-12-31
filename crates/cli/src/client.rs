@@ -7,7 +7,7 @@ use std::{
 
 use querent_core::paths;
 use querent_protocol::{
-    Client, ClientError, ClientKind, Connector, Method, code,
+    Client, ClientError, ClientKind, Connector, Method, REQUESTS, code,
     methods::{Empty, Status, Unlock, UnlockParams},
 };
 
@@ -31,13 +31,29 @@ pub fn block_on<F: Future>(work: F) -> std::io::Result<F::Output> {
     Ok(output)
 }
 
+/// An engine that goes on running when a new version is installed.
+pub const OLD_ENGINE: &str = "the running engine is older than this program and doesn't know this \
+     yet. `querent stop` in a terminal of the user ends it, and the next command starts the new one";
+
 /// Connects to the engine, and starts it if there is none.
 pub async fn connect() -> Result<Client, Failure> {
-    let connector = Connector::from_environment()?;
     if let Some(sign) = caller::sign() {
         note!("Querent takes this program for an AI agent: {sign}");
     }
+    connect_as_anybody().await
+}
+
+/// The same for a command that agents are meant to use.
+pub async fn connect_as_anybody() -> Result<Client, Failure> {
+    let connector = Connector::from_environment()?;
     let client = connector.connect(caller::kind(ClientKind::Cli)).await?;
+    // The one on another computer is up to somebody else.
+    if client.requests() < REQUESTS && !connector.foreign {
+        note!(
+            "Note: the running engine is older than this program. `querent stop` ends it, and the \
+             next command starts the new one."
+        );
+    }
     memory::protect()?;
     Ok(client)
 }

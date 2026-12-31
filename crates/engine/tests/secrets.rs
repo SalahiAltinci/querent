@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::{PASSPHRASE, PASSWORD, Recorder, TestEngine, open, run, usual_store};
-use querent_core::Profile;
-use querent_protocol::{ClientKind, FrameReader, encode};
+use querent_core::{AgentAccess, AgentChanges, Profile};
+use querent_protocol::{ClientKind, FrameReader, encode, methods::*};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
@@ -65,8 +65,62 @@ async fn no_answer_and_no_log_contains_a_secret() {
         let _ = run(&client, session, sql).await;
     }
 
+    // What an agent asks for, from its question to the end.
+    let asking = Profile {
+        agents: AgentAccess::Rows,
+        agent_changes: AgentChanges::Ask,
+        ..engine.store.profiles["other"].clone()
+    };
+    engine.store.change("other", Some(asking));
+    let watch = ChangeRequestsParams { watch: Some(true) };
+    client
+        .request::<ChangeRequests>(watch)
+        .unwrap()
+        .await
+        .unwrap();
+    let agent = engine.client(ClientKind::Agent).await;
+    let params = RequestChangeParams {
+        connection: "other".to_owned(),
+        sql: "delete from orders where note = 'secret-row'".to_owned(),
+        reason: "secret-row".to_owned(),
+    };
+    let asked = agent.request::<RequestChange>(params).unwrap();
+    let mut shown = None;
+    for _ in 0..1000 {
+        let look = ChangeRequestsParams::default();
+        let found = client
+            .request::<ChangeRequests>(look)
+            .unwrap()
+            .await
+            .unwrap();
+        shown = found.requests.into_iter().next();
+        if shown.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let shown = shown.unwrap();
+    let params = ApproveChangeParams {
+        request: shown.request,
+        connection: shown.connection,
+        version: shown.version,
+        statements: shown.statements.into_iter().map(|one| one.text).collect(),
+    };
+    let approved = client.request::<ApproveChange>(params).unwrap();
+    let question = engine.folder.path().join("presence.question");
+    for _ in 0..1000 {
+        if question.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    std::fs::write(engine.folder.path().join("presence.answer"), "yes").unwrap();
+    assert_eq!(approved.await.unwrap().outcome, ChangeOutcome::Done);
+    asked.await.unwrap();
+
     let log = std::fs::read_to_string(engine.folder.path().join("engine.log")).unwrap();
     assert!(log.contains("a part of the engine crashed"), "{log}");
+    assert!(log.contains("change decided"), "{log}");
     for secret in [PASSWORD, PASSPHRASE] {
         assert!(!answers.contains(secret), "{answers}");
         assert!(!log.contains(secret), "{log}");

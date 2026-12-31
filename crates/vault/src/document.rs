@@ -135,7 +135,10 @@ fn not_a_profile(text: &str, at: Option<Range<usize>>) -> String {
     if path.starts_with("options.") {
         format!("line {line}: {shown} must be a text in quotes")
     } else if expected(&path).is_none() {
-        format!("line {line}: a connection has no key {shown}. The spelling may be wrong")
+        format!(
+            "line {line}: a connection has no key {shown}. The spelling may be wrong, or a newer Querent has written \
+             it: `querent stop` ends an engine that is older"
+        )
     } else {
         format!(
             "line {line}: the value of {shown} is not valid. {}",

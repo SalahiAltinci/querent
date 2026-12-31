@@ -1,33 +1,28 @@
 //! Changes that agents ask for. A request waits here until the user has seen it, agrees, and the
 //! system has proven that a person is there. Then its statements run once, with the user's login.
 //! See "Approving changes" in `docs/design.md`.
-//!
-//! A request belongs to the map of open ones or to the one task that decides about it, never to
-//! both, so it can't be decided twice.
 
 mod execute;
-mod question;
+mod requests;
 
 use std::{
-    collections::BTreeMap,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use querent_core::{
-    AgentAccess, DatabaseKind, Error, ErrorKind, Limits, Profile, Purpose, StatementClass,
-};
+use querent_core::{AgentAccess, Error, ErrorKind, Profile, Purpose, StatementClass};
 use querent_protocol::{
     RpcError, code,
     methods::{
         ApproveChangeParams, ChangeOutcome, ChangeRequest, ChangeRequestsResult, ChangeResult,
-        ChangeStatement, RequestChangeParams, TryApprovalResult,
+        ChangeState, ChangeStatement, RefuseChangeParams, RequestChangeParams, TryApprovalResult,
     },
 };
-use querent_sql::{Dialect, changes_every_row, classify, split};
+use querent_sql::{Asked, harmless_question, question, read_request};
+use serde_json::json;
 use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval, sleep_until, timeout},
@@ -37,69 +32,73 @@ use tracing::info;
 
 use crate::{
     Engine,
+    caller::Asker,
+    catalogs::Version,
     host::rules,
     internal,
     policy::{self, Need, Role},
     presence::{Presence, Proof},
-    results::Collector,
-    session::{self, Counted, Ended},
+    session::Counted,
 };
 
 use ErrorKind::Cancelled;
-use execute::result;
+use execute::{Stops, result};
+use requests::{By, Entry, REFUSALS, REST, Requests, Stop, WAIT};
 
-/// How long a request waits for the user.
-const WAIT: Duration = Duration::from_secs(10 * 60);
 /// How often it is made sure that the connection is still the same.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
-/// After a window of the system without a proof there is none for this long. Whoever controls the
-/// user's editor could otherwise open one after the other until somebody gives in.
+/// A proof that comes later than this after the key counts for nothing. The window stays open all
+/// the same: if anything but the user closed it, they would go on typing their password into
+/// whatever is behind it.
+const PROOF_IN: Duration = Duration::from_secs(2 * 60);
+/// After the second window in a row without a proof there is none for this long. Whoever controls
+/// the user's editor could otherwise open one after the other until somebody gives in.
 const PAUSE: Duration = Duration::from_secs(30);
-/// How long the plans may take that tell how many rows a statement will change.
-const PLANS: Duration = Duration::from_secs(3);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Of all agents together. A person has to read them.
 const MAX_OPEN: usize = 5;
 const MAX_STATEMENTS: usize = 50;
-/// In characters, of all statements of a request.
-const MAX_TEXT: usize = 20_000;
-const MAX_REASON: usize = 500;
+/// Of all statements of a request.
+const MAX_CHARACTERS: usize = 20_000;
+const MAX_LINES: usize = 400;
+/// Of a reason, and of what the user says along with a refusal.
+const MAX_WORDS: usize = 500;
+const MAX_REASON_LINES: usize = 10;
 
 pub struct Approvals {
     presence: Presence,
-    open: Mutex<BTreeMap<u64, Entry>>,
+    requests: Mutex<Requests>,
     places: Arc<Semaphore>,
-    /// Whoever holds this may open the window of the system. It knows when the last one was
-    /// without a proof.
-    window: Arc<AsyncMutex<Option<Instant>>>,
+    /// Whoever holds this may open the window of the system.
+    window: Arc<AsyncMutex<Window>>,
     /// Counts the changes of the list.
     changes: watch::Sender<u64>,
     watchers: Arc<AtomicUsize>,
 }
 
-struct Entry {
-    shown: ChangeRequest,
-    since: Instant,
-    /// To the agent.
-    answer: oneshot::Sender<ChangeResult>,
-    stop: Arc<Stop>,
-    _place: OwnedSemaphorePermit,
-}
-
-/// Ends a request that somebody has decided about already, or its statement.
+/// What became of the last windows.
 #[derive(Default)]
-struct Stop {
-    token: CancellationToken,
-    /// Whose wish that was, as a sentence.
-    why: OnceLock<&'static str>,
+struct Window {
+    /// How many in a row had no proof.
+    without_proof: u32,
+    last: Option<Instant>,
 }
 
-impl Stop {
-    fn stop(&self, why: &'static str) {
-        // Only the first reason counts.
-        let _ = self.why.set(why);
-        self.token.cancel();
+impl Window {
+    fn closed(&mut self, proof: &Proof) {
+        self.last = Some(Instant::now());
+        self.without_proof = match proof {
+            Proof::Given => 0,
+            _ => self.without_proof + 1,
+        };
+    }
+
+    fn pause(&self) -> Duration {
+        match self.last {
+            Some(last) if self.without_proof >= 2 => PAUSE.saturating_sub(last.elapsed()),
+            _ => Duration::ZERO,
+        }
     }
 }
 
@@ -116,7 +115,7 @@ impl Approvals {
     pub fn new(presence: Presence) -> Self {
         Self {
             presence,
-            open: Mutex::default(),
+            requests: Mutex::default(),
             places: Arc::new(Semaphore::new(MAX_OPEN)),
             window: Arc::default(),
             changes: watch::Sender::new(0),
@@ -124,8 +123,8 @@ impl Approvals {
         }
     }
 
-    fn open(&self) -> MutexGuard<'_, BTreeMap<u64, Entry>> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    fn requests(&self) -> MutexGuard<'_, Requests> {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The caller tells the user whenever the receiver has something new.
@@ -143,7 +142,7 @@ impl Approvals {
 
     /// Whoever gets the entry decides about it. For everybody else it is gone.
     fn take(&self, request: u64) -> Option<Entry> {
-        let taken = self.open().remove(&request);
+        let taken = self.requests().open.remove(&request);
         if taken.is_some() {
             self.announce();
         }
@@ -151,62 +150,90 @@ impl Approvals {
     }
 
     pub fn list(&self) -> ChangeRequestsResult {
-        let open = self.open();
-        // The task of an agent can only be gone without a word after a crash.
-        let waiting = open.values().filter(|entry| !entry.answer.is_closed());
-        let requests = waiting.map(|entry| {
-            let waited = entry.since.elapsed();
-            ChangeRequest {
-                waited_seconds: waited.as_secs(),
-                left_seconds: WAIT.saturating_sub(waited).as_secs(),
-                ..entry.shown.clone()
-            }
-        });
+        // While a window is open there is no pause.
+        let pause = self.window.try_lock().map(|window| window.pause());
+        let requests = self.requests();
         ChangeRequestsResult {
-            requests: requests.collect(),
+            requests: requests.list(),
             problem: self.presence.problem(),
+            pause_seconds: pause.map_or(0, |pause| pause.as_secs_f32().ceil() as u64),
+            silenced: requests.silenced,
         }
     }
 
-    pub fn refuse(&self, request: u64) -> Result<(), RpcError> {
-        let entry = self.take(request).ok_or_else(gone)?;
-        info!(request, "change refused");
+    pub fn refuse(&self, params: RefuseChangeParams) -> Result<(), RpcError> {
+        let said = params.message.map(|text| text.trim().to_owned());
+        let said = said.filter(|text| !text.is_empty());
+        if said
+            .as_ref()
+            .is_some_and(|text| text.chars().count() > MAX_WORDS)
+        {
+            return Err(refusal(format!(
+                "a word to the agent can have up to {MAX_WORDS} characters"
+            )));
+        }
+        let entry = self.take(params.request).ok_or_else(gone)?;
+        info!(request = params.request, "change refused");
+        self.requests()
+            .remember_refusal(&entry.shown, &entry.kind, said.is_some());
         // The agent may be gone.
-        let _ = entry.answer.send(refused());
+        let _ = entry.answer.send(ChangeResult { said, ..refused() });
         Ok(())
     }
 
+    /// Refuses everything that waits and everything that comes, until the user wants it again.
+    pub fn silence(&self, silent: bool) {
+        let mut requests = self.requests();
+        requests.silenced = silent;
+        let waiting = match silent {
+            true => std::mem::take(&mut requests.open),
+            false => Default::default(),
+        };
+        drop(requests);
+        for entry in waiting.into_values() {
+            let _ = entry.answer.send(refused());
+        }
+        info!(silent, "requests of agents");
+        self.announce();
+    }
+
     /// The right to open the window of the system, if nobody else has it.
-    fn window(&self) -> Result<OwnedMutexGuard<Option<Instant>>, RpcError> {
+    fn window(&self) -> Result<OwnedMutexGuard<Window>, RpcError> {
         let window = Arc::clone(&self.window).try_lock_owned().map_err(|_| {
             refusal(
                 "this computer is already asking for a proof for something else. Answer that first",
             )
         })?;
-        let left = window.map_or(Duration::ZERO, |last| PAUSE.saturating_sub(last.elapsed()));
-        if left.is_zero() {
+        let pause = window.pause();
+        if pause.is_zero() {
             return Ok(window);
         }
-        Err(refusal(format!(
-            "the last question for Touch ID or the password had no good end, so the next one can \
-             come in {} seconds. Nothing was run, and the request still waits",
-            left.as_secs() + 1
-        )))
+        let seconds = pause.as_secs_f32().ceil() as u64;
+        Err(RpcError {
+            data: Some(json!({"pauseSeconds": seconds})),
+            ..refusal(format!(
+                "the last questions for Touch ID or the password had no good end, so the next one \
+                 can come in {seconds} seconds. Nothing was run, and the request still waits"
+            ))
+        })
     }
 
-    /// Opens the window once, with nothing behind it.
-    pub async fn try_out(&self, stop: &CancellationToken) -> Result<TryApprovalResult, RpcError> {
-        let mut window = self.window()?;
-        let proof = self.presence.ask(question::HARMLESS, stop).await;
-        *window = (proof != Proof::Given).then(Instant::now);
-        Ok(TryApprovalResult {
-            proven: proof == Proof::Given,
-            message: match proof {
-                Proof::Given => "The system says that you are there. Nothing was run.".to_owned(),
-                Proof::Cancelled => "The window was cancelled. Nothing was run.".to_owned(),
-                Proof::Missing(why) => format!("There is no proof: {why}. Nothing was run."),
-            },
-        })
+    /// Returns when no window is open. An engine that ends would close it.
+    pub async fn window_closed(&self) {
+        drop(self.window.lock().await);
+    }
+
+    async fn show_window(&self, question: &str, window: &mut Window) -> Proof {
+        let asked = Instant::now();
+        let proof = self.presence.ask(question).await;
+        window.closed(&proof);
+        match proof {
+            Proof::Given if asked.elapsed() > PROOF_IN => Proof::Missing(format!(
+                "it came more than {} minutes after the key was pressed",
+                PROOF_IN.as_secs() / 60
+            )),
+            proof => proof,
+        }
     }
 }
 
@@ -239,62 +266,73 @@ fn has_changed(connection: &str) -> ChangeResult {
     )
 }
 
-/// The statements of a text, or why they can't be asked for.
-fn statements(sql: &str, kind: DatabaseKind) -> Result<Vec<ChangeStatement>, RpcError> {
-    let length = sql.chars().count();
-    if length > MAX_TEXT {
+fn crashed() -> RpcError {
+    internal(
+        "a part of the engine crashed while it ran this change. Nobody knows what is saved. The \
+         log says where",
+    )
+}
+
+/// `10 minutes`, never less than what is left.
+fn minutes(time: Duration) -> String {
+    match time.as_secs().div_ceil(60) {
+        1 => "a minute".to_owned(),
+        minutes => format!("{minutes} minutes"),
+    }
+}
+
+fn check_size(sql: &str, reason: &str) -> Result<(), RpcError> {
+    let characters = sql.chars().count();
+    let lines = sql.lines().count();
+    if characters > MAX_CHARACTERS || lines > MAX_LINES {
         return Err(refusal(format!(
-            "this text has {length} characters, and a person has to read it before it runs. A \
-             request can have up to {MAX_TEXT}"
+            "these are {characters} characters in {lines} lines, and a person has to read all of \
+             them before they run. A request can have up to {MAX_CHARACTERS} characters and \
+             {MAX_LINES} lines"
         )));
     }
-    if sql.contains('\0') {
-        return Err(refusal(
-            "there is a character with the number 0 in the text",
-        ));
+    let is_long = reason.chars().count() > MAX_WORDS || reason.lines().count() > MAX_REASON_LINES;
+    if reason.is_empty() || is_long {
+        return Err(refusal(format!(
+            "the user needs a reason for the change, with up to {MAX_WORDS} characters and \
+             {MAX_REASON_LINES} lines"
+        )));
     }
-    let pieces = split(sql, Dialect::of(kind));
-    let texts = pieces.iter().filter(|piece| !piece.is_empty());
-    let statements: Vec<ChangeStatement> = texts
-        .map(|piece| {
-            let text = &sql[piece.body.clone()];
-            ChangeStatement {
-                text: text.to_owned(),
-                class: classify(text, kind),
-                every_row: changes_every_row(text, kind),
-                estimate: None,
-            }
-        })
+    Ok(())
+}
+
+fn statement(asked: Asked) -> ChangeStatement {
+    let does: Vec<String> = asked
+        .actions
+        .into_iter()
+        .map(|action| action.text)
         .collect();
-    if statements.is_empty() {
-        return Err(refusal("there is no statement in the text"));
+    ChangeStatement {
+        text: asked.text,
+        class: asked.class,
+        does: does.join(" and "),
+        every_row: asked.every_row,
+        alone: asked.alone,
+        setting: asked.setting,
     }
-    if statements.len() > MAX_STATEMENTS {
-        return Err(refusal(format!(
-            "these are {} statements, and a request can have up to {MAX_STATEMENTS}",
-            statements.len()
-        )));
-    }
-    for (number, statement) in statements.iter().enumerate() {
-        let number = number + 1;
-        match statement.class {
-            StatementClass::Transaction => {
-                return Err(refusal(format!(
-                    "statement {number} is about the transaction. Leave it out: Querent begins \
-                     one for all statements of a request, and ends it"
-                )));
-            }
-            // They would only stand in front of what matters.
-            StatementClass::Read => {
-                return Err(refusal(format!(
-                    "statement {number} only reads. A request is for changes, and never returns \
-                     rows. Run it by itself, without a request"
-                )));
-            }
-            StatementClass::Write | StatementClass::Schema | StatementClass::Unknown => {}
-        }
-    }
-    Ok(statements)
+}
+
+/// With which user the statements run, and where.
+fn login(profile: &Profile) -> String {
+    let database = profile.database.as_deref();
+    let Some(host) = &profile.host else {
+        return match database {
+            Some(file) => format!("the file {file}"),
+            None => format!("the {} database", profile.kind),
+        };
+    };
+    let user = profile.user.as_deref().unwrap_or("no user");
+    let port = profile.port.or(profile.kind.default_port());
+    let port = port.map_or(String::new(), |port| format!(":{port}"));
+    let database = database.map_or(String::new(), |name| format!(", database {name}"));
+    let via = profile.ssh.as_ref();
+    let via = via.map_or(String::new(), |ssh| format!(", through {}", ssh.host));
+    format!("{user} at {host}{port}{database}{via}")
 }
 
 /// What an agent may know of the outcome. The text of an error can quote a row.
@@ -321,19 +359,37 @@ fn for_agent(result: &ChangeResult, agents: AgentAccess) -> ChangeResult {
     result
 }
 
+/// A request that somebody has approved leaves the list with this, also after a crash.
+struct Underway<'a>(&'a Approvals, u64);
+
+impl Underway<'_> {
+    fn is(&self, state: ChangeState) {
+        self.0.requests().set_state(self.1, state);
+        self.0.announce();
+    }
+}
+
+impl Drop for Underway<'_> {
+    fn drop(&mut self) {
+        self.0.requests().finish(self.1);
+        self.0.announce();
+    }
+}
+
 impl Engine {
     /// Waits until the request of an agent is decided. `cancel` takes it back, or stops it when it
     /// runs already.
     pub async fn request_change(
         self: &Arc<Self>,
-        agent: String,
-        folder: Option<String>,
+        asker: Asker,
         params: RequestChangeParams,
         cancel: &CancellationToken,
     ) -> Result<ChangeResult, RpcError> {
         let taken_back = || RpcError::new(code::CANCELLED, "taken back. Nothing was run");
-        let prepared = self.prepare(agent, folder, params);
-        let prepared = cancel.run_until_cancelled(prepared).await;
+        let kind = asker.kind.clone();
+        let prepared = cancel
+            .run_until_cancelled(self.prepare(asker, params))
+            .await;
         let (shown, place) = prepared.ok_or_else(taken_back)??;
         let approvals = &self.approvals;
         let (request, connection, version) =
@@ -341,22 +397,22 @@ impl Engine {
         let (sender, mut answer) = oneshot::channel();
         let stop = Arc::<Stop>::default();
         let since = Instant::now();
+        // Neither the statements nor the reason belong in the log.
         info!(
             request,
             connection,
             statements = shown.statements.len(),
             "change asked for"
         );
-        approvals.open().insert(
-            request,
-            Entry {
-                shown,
-                since,
-                answer: sender,
-                stop: Arc::clone(&stop),
-                _place: place,
-            },
-        );
+        let entry = Entry {
+            shown,
+            kind,
+            since,
+            answer: sender,
+            stop: Arc::clone(&stop),
+            place,
+        };
+        approvals.requests().add(request, entry);
         approvals.announce();
         let mut look_again = interval(LOOK_AGAIN);
         look_again.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -366,19 +422,14 @@ impl Engine {
         loop {
             tokio::select! {
                 biased;
-                result = &mut answer => {
-                    return result.map_err(|_| internal(
-                        "a part of the engine crashed while it ran this change. Nobody knows what \
-                         is saved. The log says where",
-                    ));
-                }
+                result = &mut answer => return result.map_err(|_| crashed()),
                 () = cancel.cancelled(), if is_wanted => {
                     if approvals.take(request).is_some() {
                         info!(request, "change taken back");
                         return Err(taken_back());
                     }
                     is_wanted = false;
-                    stop.stop("The agent has taken the request back.");
+                    stop.stop(By::Agent);
                 }
                 () = sleep_until(since + WAIT), if is_waiting => {
                     if approvals.take(request).is_some() {
@@ -386,8 +437,8 @@ impl Engine {
                         return Ok(result(
                             ChangeOutcome::Expired,
                             format!(
-                                "The user hasn't decided within {} minutes. Nothing was run.",
-                                WAIT.as_secs() / 60
+                                "The user hasn't decided within {}. Nothing was run.",
+                                minutes(WAIT)
                             ),
                         ));
                     }
@@ -408,8 +459,7 @@ impl Engine {
     /// Everything that has to be true before the user is asked, and what they will see.
     async fn prepare(
         self: &Arc<Self>,
-        agent: String,
-        folder: Option<String>,
+        asker: Asker,
         params: RequestChangeParams,
     ) -> Result<(ChangeRequest, OwnedSemaphorePermit), RpcError> {
         let RequestChangeParams {
@@ -426,22 +476,70 @@ impl Engine {
                  {problem}"
             )));
         }
-        let reason = reason.trim().to_owned();
-        if reason.is_empty() || reason.chars().count() > MAX_REASON {
+        if approvals.requests().silenced {
+            return Err(refusal(
+                "the user doesn't want to be asked for changes now, so nothing was asked. Go on \
+                 without it, and tell them in your answer what you would have changed",
+            ));
+        }
+        if let Some(rest) = approvals.requests().rest(&asker.kind) {
             return Err(refusal(format!(
-                "the user needs a reason for the change, with up to {MAX_REASON} characters"
+                "the user has refused {REFUSALS} requests in a row, so the next one can come in \
+                 {}. Talk to the user about what they want before you ask again",
+                minutes(rest)
             )));
         }
+        let reason = reason.trim().to_owned();
+        check_size(&sql, &reason)?;
         let kind = profile.kind;
-        let statements = tokio::task::spawn_blocking(move || statements(&sql, kind))
+        let statements = tokio::task::spawn_blocking(move || {
+            // Its own limit, because each is a page to read.
+            match read_request(&sql, kind) {
+                Ok(asked) if asked.len() > MAX_STATEMENTS => Err(format!(
+                    "these are {} statements, and a request can have up to {MAX_STATEMENTS}",
+                    asked.len()
+                )),
+                asked => asked.map(|asked| asked.into_iter().map(statement).collect::<Vec<_>>()),
+            }
+        });
+        let statements = statements
             .await
-            .map_err(|_| internal("reading the statements failed"))??;
+            .map_err(|_| internal("reading the statements failed"))?
+            .map_err(refusal)?;
         if approvals.watchers.load(Ordering::SeqCst) == 0 {
             return Err(refusal(
                 "nobody is looking at requests right now, so nothing was asked. Tell the user what \
                  you want to change, and ask them to run `querent approve` in a terminal of their \
                  own. Then ask again",
             ));
+        }
+        let texts: Vec<&str> = statements.iter().map(|one| &*one.text).collect();
+        let shown = ChangeRequest {
+            request: self.next_id(),
+            version: self.catalogs.version(&profile),
+            rules: rules(&profile),
+            login: login(&profile),
+            agent: asker.who,
+            folder: asker.folder,
+            reason,
+            undo: execute::undo(&statements, kind),
+            question: question(&connection, profile.production, kind, &texts),
+            statements,
+            connection,
+            state: ChangeState::Waiting,
+            state_seconds: 0,
+            waited_seconds: 0,
+            left_seconds: WAIT.as_secs(),
+            ran_before: None,
+            asked: 1,
+            refused: 0,
+        };
+        if let Some(left) = approvals.requests().refused_before(&shown) {
+            return Err(refusal(format!(
+                "the user has refused exactly this, and it can't be asked for again within {}. \
+                 This is no reason to write it in another way. Talk to the user",
+                minutes(left.min(REST))
+            )));
         }
         let place = Arc::clone(&approvals.places).try_acquire_owned();
         let place = place.map_err(|_| {
@@ -450,90 +548,19 @@ impl Engine {
                  agents together. Try again when they have decided about one"
             ))
         })?;
-        // On its own, because a statement must not be left halfway when the agent goes away.
-        let estimate = Arc::clone(self).estimate(connection.clone(), profile.clone(), statements);
-        let statements = tokio::spawn(estimate)
-            .await
-            .map_err(|_| internal("asking for the plans of the statements failed"))?;
-        let shown = ChangeRequest {
-            request: self.next_id(),
-            version: self.catalogs.version(&profile),
-            rules: rules(&profile),
-            login: question::login(&profile),
-            agent,
-            folder,
-            reason,
-            undo: execute::undo(&statements, kind),
-            question: question::question(&connection, &profile, &statements),
-            statements,
-            connection,
-            waited_seconds: 0,
-            left_seconds: WAIT.as_secs(),
-        };
         Ok((shown, place))
     }
 
-    /// Asks the database how many rows it expects, over a session of an agent and by the rules
-    /// for agents: nobody has agreed yet that anything runs with the user's login, and planning a
-    /// statement can run functions. So there is often no answer: only PostgreSQL has these
-    /// numbers, and it plans a change only for a login that may do it.
-    async fn estimate(
-        self: Arc<Self>,
-        connection: String,
-        profile: Profile,
-        mut statements: Vec<ChangeStatement>,
-    ) -> Vec<ChangeStatement> {
-        if profile.kind != DatabaseKind::Postgres
-            || profile.agents != AgentAccess::Rows
-            || profile.production
-        {
-            return statements;
-        }
-        let end = Instant::now() + PLANS;
-        let signed_in = timeout(PLANS, self.sign_in_with_place(&connection, &profile)).await;
-        // Without the numbers the user sees everything else.
-        let Ok(Ok((mut database, _place))) = signed_in else {
-            return statements;
-        };
-        let changes = |one: &&mut ChangeStatement| one.class == StatementClass::Write;
-        for statement in statements.iter_mut().filter(changes) {
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() || database.is_lost() {
-                break;
-            }
-            let sql = format!("explain (format json) {}", statement.text);
-            let limits = Limits {
-                rows: 1,
-                cell: 1_000_000,
-                time: Some(left),
-                may_write: false,
-            };
-            let mut collector = Collector::default();
-            let never = CancellationToken::new();
-            let ended = session::run(&mut *database, &sql, limits, &never, &mut collector).await;
-            if matches!(ended, Ended::Normally(Ok(_))) {
-                let plan = collector.rows.first().and_then(|row| row.first());
-                let plan = plan.and_then(|cell| cell.as_str());
-                statement.estimate = plan.and_then(question::rows_of_plan);
-            }
-        }
-        let _ = timeout(CLOSE_TIMEOUT, database.close()).await;
-        statements
-    }
-
     /// The profile, if it is still the one that the request was made for.
-    async fn unchanged(
-        &self,
-        connection: &str,
-        version: crate::catalogs::Version,
-    ) -> Option<Profile> {
+    async fn unchanged(&self, connection: &str, version: Version) -> Option<Profile> {
         let profile = self.profile(Role::Agent, connection, Need::Name).await;
         profile
             .ok()
             .filter(|profile| self.catalogs.version(profile) == version)
     }
 
-    /// The user agrees to what they have seen. Returns when it has run, or won't. `cancel` stops it.
+    /// The user agrees to what they have seen. Returns when it has run, or won't. `cancel` stops
+    /// it, but not before the user has closed the window of the system.
     pub async fn approve_change(
         self: &Arc<Self>,
         params: ApproveChangeParams,
@@ -541,8 +568,8 @@ impl Engine {
     ) -> Result<ChangeResult, RpcError> {
         let approvals = &self.approvals;
         {
-            let open = approvals.open();
-            let entry = open.get(&params.request).ok_or_else(gone)?;
+            let requests = approvals.requests();
+            let entry = requests.open.get(&params.request).ok_or_else(gone)?;
             let shown = &entry.shown;
             let texts = shown.statements.iter().map(|one| &one.text);
             if shown.connection != params.connection
@@ -559,7 +586,11 @@ impl Engine {
         // Without it, the request goes on waiting.
         let window = approvals.window()?;
         // Nothing changes an entry, so this is the one from above, or none.
-        let entry = approvals.take(params.request).ok_or_else(gone)?;
+        let entry = approvals
+            .requests()
+            .claim(params.request)
+            .ok_or_else(gone)?;
+        approvals.announce();
         let stop = Arc::clone(&entry.stop);
         // On its own, so that the end of a client never leaves it halfway, and among the workers,
         // so that an engine that ends waits for the rollback.
@@ -570,15 +601,35 @@ impl Engine {
                 done = &mut work => break done,
                 () = cancel.cancelled(), if is_wanted => {
                     is_wanted = false;
-                    stop.stop("The user has stopped it.");
+                    stop.stop(match self.stop.is_cancelled() {
+                        true => By::Engine,
+                        false => By::User,
+                    });
                 }
             }
         };
-        done.map_err(|_| {
-            internal(
-                "a part of the engine crashed while it ran this change. Nobody knows what is \
-                 saved. The log says where",
-            )
+        done.map_err(|_| crashed())
+    }
+
+    /// Opens the window once, with nothing behind it.
+    pub async fn try_approval(self: &Arc<Self>) -> Result<TryApprovalResult, RpcError> {
+        let mut window = self.approvals.window()?;
+        let engine = Arc::clone(self);
+        // On its own, because it stays open when the client leaves.
+        let asked = self.workers.spawn(async move {
+            let question = harmless_question();
+            engine.approvals.show_window(&question, &mut window).await
+        });
+        let proof = asked
+            .await
+            .map_err(|_| internal("asking the system failed"))?;
+        Ok(TryApprovalResult {
+            proven: proof == Proof::Given,
+            message: match proof {
+                Proof::Given => "The system says that you are there. Nothing was run.".to_owned(),
+                Proof::Cancelled => "The window was cancelled. Nothing was run.".to_owned(),
+                Proof::Missing(why) => format!("There is no proof: {why}. Nothing was run."),
+            },
         })
     }
 
@@ -586,21 +637,44 @@ impl Engine {
     async fn decide(
         self: Arc<Self>,
         entry: Entry,
-        window: OwnedMutexGuard<Option<Instant>>,
+        window: OwnedMutexGuard<Window>,
     ) -> ChangeResult {
         let Entry {
             shown,
+            kind,
             answer,
             stop,
-            _place,
+            place,
             ..
         } = entry;
-        let mut result = self.prove_and_run(&shown, window, &stop.token).await;
+        let underway = Underway(&self.approvals, shown.request);
+        let mut result = self.prove_and_run(&shown, window, &stop, &underway).await;
         let is_stopped = result.error.as_ref().map(|error| error.kind) == Some(Cancelled);
-        if let Some(why) = stop.why.get().filter(|_| is_stopped) {
+        if let Some(by) = stop.by.get().filter(|_| is_stopped) {
+            let why = match by {
+                By::Agent => "The agent has taken the request back.",
+                By::User => "The user has stopped it.",
+                By::Engine => "The engine was stopped.",
+            };
             result.message = format!("{why} {}", result.message);
         }
         info!(request = shown.request, outcome = ?result.outcome, "change decided");
+        match result.outcome {
+            ChangeOutcome::Refused => {
+                let mut requests = self.approvals.requests();
+                requests.remember_refusal(&shown, &kind, false);
+            }
+            ChangeOutcome::Done
+            | ChangeOutcome::Failed
+            | ChangeOutcome::Partly
+            | ChangeOutcome::Unknown => {
+                let mut requests = self.approvals.requests();
+                requests.remember_run(&shown, &kind, result.outcome);
+            }
+            ChangeOutcome::Expired | ChangeOutcome::Unproven | ChangeOutcome::Ended => {}
+        }
+        // Whoever hears of the end can ask again at once.
+        drop((underway, place));
         // The agent may be gone.
         let _ = answer.send(for_agent(&result, shown.rules.agents));
         result
@@ -609,13 +683,14 @@ impl Engine {
     async fn prove_and_run(
         self: &Arc<Self>,
         shown: &ChangeRequest,
-        mut window: OwnedMutexGuard<Option<Instant>>,
-        stop: &CancellationToken,
+        mut window: OwnedMutexGuard<Window>,
+        stop: &Stop,
+        underway: &Underway<'_>,
     ) -> ChangeResult {
         let connection = &shown.connection;
-        let stopped = || ChangeResult {
+        let stopped = |message: &str| ChangeResult {
             error: Some(Error::new(Cancelled, "stopped before it began")),
-            ..result(ChangeOutcome::Ended, "Nothing was run.")
+            ..result(ChangeOutcome::Ended, message)
         };
         let Some(profile) = self.unchanged(connection, shown.version).await else {
             return has_changed(connection);
@@ -623,8 +698,8 @@ impl Engine {
         // Before the question, so that nobody types a password for a server that is down. The user
         // has pressed a key for this connection, and nothing of the agent goes there yet.
         let signed_in = self.try_login(&profile, Purpose::User);
-        let mut database = match stop.run_until_cancelled(signed_in).await {
-            None => return stopped(),
+        let mut database = match stop.any.run_until_cancelled(signed_in).await {
+            None => return stopped("Nothing was run."),
             Some(Err(error)) => {
                 return ChangeResult {
                     error: Some(error),
@@ -638,31 +713,53 @@ impl Engine {
             Some(Ok(database)) => database,
         };
         let _counted = Counted::new(&self.sessions);
-        let proof = self.approvals.presence.ask(&shown.question, stop).await;
-        *window = (proof != Proof::Given).then(Instant::now);
-        drop(window);
-        let ended = match proof {
-            _ if stop.is_cancelled() => Some(stopped()),
-            Proof::Cancelled => Some(refused()),
-            Proof::Missing(why) => Some(result(
-                ChangeOutcome::Unproven,
-                format!("There was no proof that a person is there: {why}. Nothing was run."),
-            )),
-            // It can have been edited while the window was open.
-            Proof::Given => match self.unchanged(connection, shown.version).await {
-                Some(_) => None,
-                None => Some(has_changed(connection)),
-            },
-        };
-        let result = match ended {
-            Some(ended) => ended,
-            None => {
-                info!(request = shown.request, connection, "change runs");
-                let kind = profile.kind;
-                execute::execute(&mut *database, kind, &shown.statements, stop).await
+        // The last moment before the window at which something can be taken back without a trace.
+        let ended = if stop.any.is_cancelled() {
+            Some(stopped("Nothing was run."))
+        } else {
+            underway.is(ChangeState::Window);
+            let before = window.without_proof;
+            let proof = self
+                .approvals
+                .show_window(&shown.question, &mut window)
+                .await;
+            if stop.by.get() == Some(&By::Agent) {
+                // The user hasn't done anything wrong.
+                window.without_proof = window.without_proof.min(before);
+            }
+            match proof {
+                _ if stop.any.is_cancelled() => Some(stopped(
+                    "That was while the window of the system was open, so its answer counts for \
+                     nothing. Nothing was run.",
+                )),
+                Proof::Cancelled => Some(refused()),
+                Proof::Missing(why) => Some(result(
+                    ChangeOutcome::Unproven,
+                    format!("There was no proof that a person is there: {why}. Nothing was run."),
+                )),
+                // It can have been edited while the window was open.
+                Proof::Given => match self.unchanged(connection, shown.version).await {
+                    Some(_) => None,
+                    None => Some(has_changed(connection)),
+                },
             }
         };
-        if !database.is_lost() && timeout(CLOSE_TIMEOUT, database.close()).await.is_err() {
+        drop(window);
+        let (result, is_given_up) = match ended {
+            Some(ended) => (ended, false),
+            None => {
+                info!(request = shown.request, connection, "change runs");
+                underway.is(ChangeState::Running);
+                let stops = Stops {
+                    any: &stop.any,
+                    impatient: &stop.impatient,
+                };
+                execute::execute(&mut *database, profile.kind, &shown.statements, stops).await
+            }
+        };
+        if is_given_up || database.is_lost() {
+            drop(database);
+        } else if timeout(CLOSE_TIMEOUT, database.close()).await.is_err() {
             info!(
                 request = shown.request,
                 "session of a change did not close in time"
@@ -681,6 +778,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use querent_core::{AgentChanges, ProfileStore, Secret, StoreError, demo};
+    use tokio::time::sleep;
 
     use super::*;
 
@@ -707,22 +805,39 @@ mod tests {
         }
     }
 
+    fn engine(folder: &std::path::Path) -> Arc<Engine> {
+        let mut engine = Engine::new(Arc::new(Shop), vec![Arc::new(demo::DemoDriver)], |_| None);
+        engine.approvals = Approvals::new(Presence::new(true, folder));
+        Arc::new(engine)
+    }
+
+    async fn ask(engine: &Arc<Engine>, sql: &str) -> Result<ChangeResult, RpcError> {
+        let params = RequestChangeParams {
+            connection: "shop".to_owned(),
+            sql: sql.to_owned(),
+            reason: "x".to_owned(),
+        };
+        let asker = Asker::of(None, None);
+        let never = CancellationToken::new();
+        engine.request_change(asker, params, &never).await
+    }
+
+    async fn shown(engine: &Engine) -> ChangeRequest {
+        loop {
+            if let Some(one) = engine.approvals.list().requests.pop() {
+                return one;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_request_that_nobody_decides_about_ends_by_itself() {
         let folder = tempfile::tempdir().unwrap();
-        let mut engine = Engine::new(Arc::new(Shop), vec![Arc::new(demo::DemoDriver)], |_| None);
-        engine.approvals = Approvals::new(Presence::new(true, folder.path()));
-        let engine = Arc::new(engine);
+        let engine = engine(folder.path());
         let _watching = engine.approvals.watch();
-        let params = RequestChangeParams {
-            connection: "shop".to_owned(),
-            sql: "delete from orders".to_owned(),
-            reason: "x".to_owned(),
-        };
-        let never = CancellationToken::new();
         let started = Instant::now();
-        let answer = engine.request_change("a".to_owned(), None, params, &never);
-        let answer = answer.await.unwrap();
+        let answer = ask(&engine, "delete from orders").await.unwrap();
         assert_eq!(answer.outcome, ChangeOutcome::Expired);
         assert!(answer.message.contains("within 10 minutes"), "{answer:?}");
         let waited = started.elapsed();
@@ -730,5 +845,78 @@ mod tests {
         assert_eq!(engine.approvals.list().requests, []);
         // Its place is free again.
         assert_eq!(engine.approvals.places.available_permits(), MAX_OPEN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proof_that_comes_late_counts_for_nothing_but_its_window_stays_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let engine = engine(folder.path());
+        let _watching = engine.approvals.watch();
+        let person = async {
+            let shown = shown(&engine).await;
+            let params = ApproveChangeParams {
+                request: shown.request,
+                connection: shown.connection,
+                version: shown.version,
+                statements: shown.statements.into_iter().map(|one| one.text).collect(),
+            };
+            let never = CancellationToken::new();
+            let approve = engine.approve_change(params, &never);
+            let window = async {
+                let question = folder.path().join("presence.question");
+                while !question.exists() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                sleep(PROOF_IN + Duration::from_secs(1)).await;
+                assert!(question.exists());
+                std::fs::write(folder.path().join("presence.answer"), "yes").unwrap();
+            };
+            tokio::join!(approve, window).0.unwrap()
+        };
+        let (agent, user) = tokio::join!(ask(&engine, "delete from orders"), person);
+        assert_eq!(user.outcome, ChangeOutcome::Unproven, "{user:?}");
+        assert!(user.message.contains("more than 2 minutes"), "{user:?}");
+        assert_eq!(agent.unwrap().outcome, ChangeOutcome::Unproven);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_wears_off_and_an_approval_ends_the_count() {
+        let folder = tempfile::tempdir().unwrap();
+        let engine = engine(folder.path());
+        let _watching = engine.approvals.watch();
+        let refuse = async |sql: &str| {
+            let person = async {
+                let request = shown(&engine).await.request;
+                let params = RefuseChangeParams {
+                    request,
+                    message: None,
+                };
+                engine.approvals.refuse(params).unwrap();
+            };
+            tokio::join!(ask(&engine, sql), person).0.unwrap();
+        };
+        refuse("drop table a").await;
+        refuse("drop table b").await;
+        let one = tokio::select! {
+            one = shown(&engine) => one,
+            answer = ask(&engine, "drop table c") => panic!("{answer:?}"),
+        };
+        {
+            let mut requests = engine.approvals.requests();
+            requests.open.clear();
+            requests.remember_run(&one, "unnamed", ChangeOutcome::Done);
+        }
+        refuse("drop table d").await;
+        refuse("drop table e").await;
+        assert!(ask(&engine, "drop table e").await.is_err());
+        refuse("drop table f").await;
+        assert!(
+            ask(&engine, "drop table g").await.is_err(),
+            "three in a row"
+        );
+        sleep(REST).await;
+        // Both have worn off. The next refusal is one more in the same row.
+        refuse("drop table e").await;
+        assert!(ask(&engine, "drop table g").await.is_err());
     }
 }

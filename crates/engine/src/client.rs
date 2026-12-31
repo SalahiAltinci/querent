@@ -17,6 +17,7 @@ use futures_util::FutureExt;
 use querent_core::{
     AgentAccess, DatabaseKind, Error, ErrorKind, Limits, Purpose,
     catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
+    resolved,
 };
 use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
@@ -26,9 +27,9 @@ use querent_protocol::{
         Connections, ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction,
         Export, GetCatalog, GetCell, GetRelation, InitializationOptions, Open, OpenResult, Outline,
         ReadKey, ReadKeyResult, RefuseChange, RelationResult, Release, RequestChange, Rows, Run,
-        RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
-        StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult, TryApproval,
-        Unlock,
+        RunParams, Shutdown, SilenceChanges, SshCommand, SshLogin, SshLoginDone, SshLoginResult,
+        Statements, StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult,
+        TryApproval, Unlock,
     },
 };
 use querent_sql::{Dialect, ending, redis::read_key, select_all};
@@ -47,12 +48,15 @@ use tokio::{
     },
     time::{Instant, timeout},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 use tracing::{info, warn};
 
 use crate::{
     Engine, Look,
-    caller::{self, Sign},
+    caller::{Asker, Sign},
     catalogs::Change,
     export::export,
     host::{Host, rules},
@@ -173,7 +177,7 @@ struct Client {
     /// Where somebody is typing a password or a code for an SSH server.
     logins: Mutex<HashMap<u64, Login>>,
     /// It wants to hear about the changes that agents ask for.
-    watches: AtomicBool,
+    watches: Mutex<Option<DropGuard>>,
 }
 
 struct Hello {
@@ -241,7 +245,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         ends_engine: AtomicBool::new(false),
         sessions: Mutex::default(),
         logins: Mutex::default(),
-        watches: AtomicBool::new(false),
+        watches: Mutex::default(),
     });
 
     let mut messages = FrameReader::new(input);
@@ -408,6 +412,8 @@ impl Client {
             EndTransaction::NAME,
             RequestChange::NAME,
             ApproveChange::NAME,
+            // Its window stays open whatever happens here.
+            TryApproval::NAME,
         ]
         .contains(&method);
         let ends_engine = method == Shutdown::NAME;
@@ -566,15 +572,16 @@ impl Client {
                 let params = read::<RequestChange>(params)?;
                 let cancel = cancel.clone();
                 work(async move {
-                    let (agent, folder) = caller::describe(client.sign(), client.process);
-                    let engine = &client.engine;
-                    engine.request_change(agent, folder, params, &cancel).await
+                    let asker = Asker::of(client.sign(), client.process);
+                    client.engine.request_change(asker, params, &cancel).await
                 })
             }
             ChangeRequests::NAME => {
                 let params = read::<ChangeRequests>(params)?;
-                if params.watch && !self.watches.swap(true, Ordering::Relaxed) {
-                    self.watch_requests()?;
+                match params.watch {
+                    Some(true) => self.watch_requests()?,
+                    Some(false) => drop(lock(&self.watches).take()),
+                    None => {}
                 }
                 ready(&self.engine.approvals.list())
             }
@@ -585,13 +592,15 @@ impl Client {
             }
             RefuseChange::NAME => {
                 let params = read::<RefuseChange>(params)?;
-                self.engine.approvals.refuse(params.request)?;
+                self.engine.approvals.refuse(params)?;
                 ready(&Empty {})
             }
-            TryApproval::NAME => {
-                let cancel = cancel.clone();
-                work(async move { client.engine.approvals.try_out(&cancel).await })
+            SilenceChanges::NAME => {
+                let params = read::<SilenceChanges>(params)?;
+                self.engine.approvals.silence(params.silent);
+                ready(&Empty {})
             }
+            TryApproval::NAME => work(async move { client.engine.try_approval().await }),
             ReadKey::NAME => {
                 let params = read::<ReadKey>(params)?;
                 let text = read_key(&params.key, &params.type_name).ok_or_else(|| {
@@ -752,14 +761,23 @@ impl Client {
     /// Tells the client from now on when there are other requests of agents.
     fn watch_requests(&self) -> Result<(), RpcError> {
         let host = self.host()?;
+        let mut watches = lock(&self.watches);
+        if watches.is_some() {
+            return Ok(());
+        }
         let (watching, mut changes) = self.engine.approvals.watch();
+        let end = CancellationToken::new();
         let teller = host.clone();
-        host.spawn(async move {
-            let _watching = watching;
-            while changes.changed().await.is_ok() {
-                teller.notify(CHANGE_REQUESTS_CHANGED, Empty {}).await;
-            }
-        });
+        host.spawn(
+            end.clone()
+                .run_until_cancelled_owned(async move {
+                    while changes.changed().await.is_ok() {
+                        teller.notify(CHANGE_REQUESTS_CHANGED, Empty {}).await;
+                    }
+                })
+                .map(|_| drop(watching)),
+        );
+        *watches = Some(end.drop_guard());
         Ok(())
     }
 
@@ -893,10 +911,10 @@ impl Client {
         let Some(files) = &self.engine.files else {
             return Ok(());
         };
-        let is_same = |one: &Path, other: &Path| {
-            let real = |path: &Path| path.canonicalize().ok();
-            one == other || real(one).is_some_and(|one| real(other) == Some(one))
-        };
+        // The engine has resolved its paths when it started, and only that counts: one that has
+        // become a link since doesn't lead it anywhere else.
+        let is_same =
+            |client: &Path, engine: &Path| client == engine || resolved(client) == *engine;
         let folder = (&options.config_dir, &files.config_dir);
         let key = (&options.ssh_key, &files.ssh_key);
         for ((client, engine), what, settings) in [
