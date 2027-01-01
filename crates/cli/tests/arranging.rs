@@ -1022,7 +1022,11 @@ async fn only_what_certainly_reads_runs_again() {
             "postgres" | "sqlite" | "mariadb" => {
                 format!("insert into {table} values (7, 'x', 1) returning id, name")
             }
-            _ => continue,
+            // No write answers with rows there.
+            _ => {
+                shop.drop(&table).await;
+                continue;
+            }
         };
         let result = shop.run(&writes).await.result.unwrap();
         for filter in ["id = 7", ""] {
