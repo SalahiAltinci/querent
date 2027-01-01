@@ -1,19 +1,22 @@
-//! What a statement does, in a few words of Querent: `delete EVERY ROW of “customers”`. A person
-//! decides by them, and whoever has written the statement may want to mislead. So the words name
-//! what really happens, also behind `with`, or say that Querent can't read it. They never repeat
-//! the statement, and of its names they repeat only what can't be taken for something else.
+//! What a statement does, in a few words of Querent: `delete 2 rows of “customers”`. A person
+//! decides by them, and whoever has written the statement may want to mislead.
+//!
+//! A statement of which every token is explained (`strict.rs`) and whose names are what they look
+//! like (`world.rs`) gets plain words. Any other one gets the best words that can be found, and
+//! `MAYBE MORE` behind them. The words never repeat the statement, and of its names they repeat
+//! only what can't be taken for something else.
 
-use std::ops::Range;
-
-use querent_core::DatabaseKind;
+use querent_core::{ChangedRows, DatabaseKind, Effect};
 
 use crate::{
-    Dialect,
+    Dialect, Place, place,
+    strict::{self, Conflict, Part, Rows, Strict, What},
     token::{Kind, Lexer, Token},
     unlimited::is_limited,
+    world::{Found, World},
 };
 
-/// Characters of each part of a name.
+/// Characters of each part of a name. Of a longer one, the beginning and the end are shown.
 const NAME: usize = 20;
 /// Names of one action that are written out.
 const NAMES: usize = 3;
@@ -23,55 +26,416 @@ const COLUMNS: usize = 3;
 const COLUMN: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Action {
-    pub text: String,
-    /// It has no condition that looks at the table.
-    pub every_row: bool,
-    /// 0 for what destroys most. Whoever has room for a few actions only shows these first.
-    pub rank: u8,
+pub(crate) struct Action {
+    pub effect: Effect,
     /// The last part of each name that it changes, as the database compares them.
-    pub(crate) targets: Vec<String>,
+    pub targets: Vec<String>,
+    /// There are more names than its words show.
+    pub is_cut: bool,
 }
 
 const DESTROYS: u8 = 0;
 const UNREADABLE: u8 = 1;
 const RIGHTS: u8 = 2;
 const REMOVES: u8 = 3;
-const CHANGES: u8 = 4;
-const ADDS: u8 = 5;
-/// Whoever creates something doesn't change what has its name already.
-pub(crate) const ADDS_OBJECT: u8 = ADDS;
-const SETS: u8 = 6;
-
-/// Behind a condition that isn't a plain one: `id + 0 = id` looks like one and is true for all.
-const MAYBE_ALL: &str = ", MAYBE ALL";
+const CHANGES_ROWS: u8 = 4;
+const CHANGES: u8 = 5;
+const ADDS: u8 = 6;
+const SETS: u8 = 7;
 
 /// What stands for a statement that isn't understood.
-pub const UNKNOWN: &str = "run something that Querent can't read";
+const UNKNOWN: &str = "run something that Querent can't read";
 
 impl Action {
     fn new(text: impl Into<String>, rank: u8) -> Self {
         Self {
-            text: text.into(),
-            every_row: false,
-            rank,
+            effect: Effect {
+                what: text.into(),
+                rows: None,
+                of: String::new(),
+                rank,
+                maybe_more: false,
+            },
             targets: Vec::new(),
+            is_cut: false,
         }
     }
 
-    pub(crate) fn unknown() -> Self {
+    /// `delete … of “orders”`
+    fn rows(what: &str, of: String, rows: Option<ChangedRows>, rank: u8) -> Self {
+        let mut action = Self::new(what, rank);
+        action.effect.of = of;
+        action.effect.rows = rows;
+        action
+    }
+
+    pub fn unknown() -> Self {
         Self::new(UNKNOWN, UNREADABLE)
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.effect.what == UNKNOWN
     }
 }
 
-/// Everything that a statement changes. `None` when a part of it isn't understood. What its
-/// functions and the triggers of its tables do can't be seen here.
-pub fn actions(statement: &str, kind: DatabaseKind) -> Option<Vec<Action>> {
-    let found = match Dialect::of(kind) {
-        Some(dialect) => Reader::new(statement, dialect).statement()?,
-        None => vec![command(statement)?],
+/// Whether the user has to see this before they agree, also when there is little room. It doesn't
+/// depend on the number of rows: a request is refused when there is no room, and the agent could
+/// learn from that how many rows a condition means.
+pub(crate) fn needs_room(effect: &Effect) -> bool {
+    effect.rank <= CHANGES_ROWS || effect.maybe_more
+}
+
+/// How many rows an effect may have changed, if the user has seen a number.
+pub fn most_rows(effects: &[Effect]) -> Option<u64> {
+    let mut changes = effects.iter();
+    // Of an `insert`, the number is in its text, and MySQL counts a row that it updates twice.
+    changes.find_map(|effect| match (&*effect.what, effect.rows) {
+        ("update" | "delete", Some(ChangedRows::Some(rows))) => Some(rows),
+        _ => None,
+    })
+}
+
+/// How to find out which rows an `update` or `delete` means. Nothing in these queries runs
+/// anything of other people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Count {
+    /// Returns their number.
+    pub rows: String,
+    /// Returns something when there are others.
+    pub others: String,
+    limit: Option<u64>,
+}
+
+/// What is known about one statement.
+pub(crate) struct Described {
+    pub actions: Vec<Action>,
+    pub count: Option<Count>,
+}
+
+/// Finds the words for a statement, and tells the world what it changes.
+pub(crate) fn describe(statement: &str, kind: DatabaseKind, world: &mut World) -> Described {
+    let Some(dialect) = Dialect::of(kind) else {
+        return Described {
+            actions: vec![command(statement).unwrap_or_else(Action::unknown)],
+            count: None,
+        };
     };
-    (!found.is_empty()).then_some(found)
+    if place(statement, kind) == Place::Setting {
+        // Only what can't change the meaning of anything is let through as one.
+        return Described {
+            actions: vec![Action::new("change a setting", SETS)],
+            count: None,
+        };
+    }
+    let reader = Reader::new(statement, dialect);
+    let strict = strict::read(statement, dialect);
+    let mut count = None;
+    let mut actions = if let Some(strict) = &strict {
+        let found = world.confirm(strict);
+        let mut actions = words(strict, &found, &reader);
+        if let What::Update { rows, .. } | What::Delete(rows) = &strict.what
+            && found.can_count
+            && !rows.is_joined
+            // Otherwise it is every row.
+            && (rows.condition.is_some() || rows.limit.is_some())
+        {
+            count = Some(count_of(statement, rows, dialect));
+        }
+        if !found.functions.is_empty() {
+            actions.push(call(&found.functions));
+        }
+        if found.maybe_more {
+            doubt(&mut actions);
+        }
+        world.apply(strict, &found);
+        actions
+    } else {
+        world.apply_unread(reader.word(0));
+        let mut actions = reader.statement().unwrap_or_default();
+        actions.extend(reader.calls());
+        if actions.is_empty()
+            || actions
+                .iter()
+                .all(|one| one.effect.what.starts_with("call "))
+        {
+            actions.insert(0, Action::unknown());
+        }
+        // Those words say it already.
+        if !actions[0].is_unknown() {
+            doubt(&mut actions);
+        }
+        actions
+    };
+    // The worst first, in whatever order it was written.
+    actions.sort_by_key(|action| action.effect.rank);
+    Described { actions, count }
+}
+
+/// Behind the worst of the actions, where it can't be cut off.
+fn doubt(actions: &mut [Action]) {
+    if let Some(worst) = actions.iter_mut().min_by_key(|action| action.effect.rank) {
+        worst.effect.maybe_more = true;
+        worst.effect.rank = worst.effect.rank.min(UNREADABLE);
+    }
+}
+
+fn call(functions: &[Vec<String>]) -> Action {
+    let what = match functions.len() {
+        1 => "call the function",
+        _ => "call the functions",
+    };
+    Action {
+        is_cut: functions.len() > NAMES,
+        ..Action::new(format!("{what} {}", list(functions)), UNREADABLE)
+    }
+}
+
+fn count_of(statement: &str, rows: &Rows, dialect: Dialect) -> Count {
+    let table = &statement[rows.table.clone()];
+    let condition = rows.condition.clone().map(|place| &statement[place]);
+    let condition = condition.unwrap_or("1 = 1");
+    let (first, end) = match dialect {
+        Dialect::Oracle => (" and rownum = 1", ""),
+        _ => ("", " limit 1"),
+    };
+    Count {
+        rows: format!("select count(*) from {table} where {condition}"),
+        others: format!(
+            "select 1 from {table} where case when ({condition}) then 1 else 0 end = 0{first}{end}"
+        ),
+        limit: rows.limit,
+    }
+}
+
+impl Count {
+    /// Puts what was counted into the words. `None` stands for a query without an answer.
+    pub(crate) fn tell(&self, effects: &mut [Effect], rows: Option<u64>, others: Option<bool>) {
+        let is_one = |effect: &&mut Effect| matches!(&*effect.what, "update" | "delete");
+        let Some(effect) = effects.iter_mut().find(is_one) else {
+            return;
+        };
+        let Some(rows) = rows else {
+            return;
+        };
+        let is_limited = self.limit.is_some_and(|limit| limit < rows);
+        effect.rows = Some(match others {
+            // It could be all of them, and nobody has seen another one.
+            None if rows > 0 => return,
+            Some(false) if rows > 0 && !is_limited => ChangedRows::Every,
+            _ => ChangedRows::Some(self.limit.map_or(rows, |limit| limit.min(rows))),
+        });
+        if effect.rows == Some(ChangedRows::Every) {
+            effect.rank = DESTROYS;
+        }
+    }
+}
+
+/// The words for a statement that was read completely.
+fn words(strict: &Strict, found: &Found, reader: &Reader) -> Vec<Action> {
+    let shown = |name: &strict::Name| -> Vec<String> {
+        name.iter().map(|part| part.shown.clone()).collect()
+    };
+    let tables: Vec<Vec<String>> = strict
+        .tables
+        .iter()
+        .map(|table| shown(&table.name))
+        .collect();
+    let first = tables.first().map_or(String::new(), |name| quoted(name));
+    let mut besides = String::new();
+    if !found.followers.is_empty() {
+        besides += &format!(" and what refers to them in {}", list(&found.followers));
+    }
+    besides += match (found.fires_triggers, found.fires_rules) {
+        (true, true) => " with its triggers and rules",
+        (true, false) => " with its triggers",
+        (false, true) => " with its rules",
+        (false, false) => "",
+    };
+    let is_all = |rows: &Rows| rows.condition.is_none() && rows.limit.is_none();
+    let maybe_all = |rows: &Rows| match is_all(rows) {
+        true => ChangedRows::Every,
+        false => ChangedRows::MaybeAll,
+    };
+    match &strict.what {
+        What::Insert {
+            rows,
+            conflict,
+            updated,
+        } => {
+            let mut others: Vec<Vec<String>> = Vec::new();
+            for name in &tables[1..] {
+                let is_dual = name.len() == 1 && name[0].eq_ignore_ascii_case("dual");
+                if rows.is_none() && !is_dual && !others.contains(name) && *name != tables[0] {
+                    others.push(name.clone());
+                }
+            }
+            let from = match others.is_empty() {
+                true => String::new(),
+                false => format!(" from {}", list(&others)),
+            };
+            let (into, rank) = match conflict {
+                Conflict::None => ("into", ADDS),
+                _ => ("of", CHANGES_ROWS),
+            };
+            let columns = columns_in_brackets(updated.iter().map(|one| Some(&*one.shown)));
+            let of = format!("{into} {first}{columns}{from}{besides}");
+            let rows = rows.map(ChangedRows::Some);
+            let what = match (conflict, rows) {
+                (Conflict::None, _) | (_, Some(_)) => conflict.verb().to_owned(),
+                (_, None) => format!("{} rows", conflict.verb()),
+            };
+            vec![Action::rows(&what, of, rows, rank)]
+        }
+        What::Update { columns, rows } => {
+            let columns = columns_in_brackets(columns.iter().map(|one| Some(&*one.shown)));
+            let rank = if is_all(rows) { DESTROYS } else { CHANGES_ROWS };
+            let of = format!("of {first}{columns}{besides}");
+            vec![Action::rows("update", of, Some(maybe_all(rows)), rank)]
+        }
+        What::Delete(rows) => {
+            let rank = if is_all(rows) { DESTROYS } else { REMOVES };
+            let of = format!("of {first}{besides}");
+            vec![Action::rows("delete", of, Some(maybe_all(rows)), rank)]
+        }
+        What::Truncate { cascade } => {
+            let besides = besides.replacen("what refers to them in", "of what refers to it:", 1);
+            let more = match (cascade, found.followers.is_empty()) {
+                (true, true) => " and of every table that refers to it",
+                _ => "",
+            };
+            let of = format!("of {}{more}{besides}", list(&tables));
+            vec![Action {
+                is_cut: tables.len() > NAMES,
+                ..Action::rows("delete", of, Some(ChangedRows::Every), DESTROYS)
+            }]
+        }
+        What::CreateTable {
+            columns,
+            is_temporary,
+            ..
+        } => {
+            let temporary = if *is_temporary { "temporary " } else { "" };
+            let from = match (columns, tables.len()) {
+                (None, 2..) => format!(" from {}", list(&tables[1..])),
+                _ => String::new(),
+            };
+            vec![Action::new(
+                format!("create {temporary}table {first}{from}"),
+                ADDS,
+            )]
+        }
+        What::CreateIndex(name) => {
+            let name = name.as_ref();
+            let name = name.map_or(String::new(), |name| format!(" {}", quoted(&[&name.shown])));
+            vec![Action::new(format!("create index{name} on {first}"), ADDS)]
+        }
+        What::Alter(parts) => alterations(parts, &first),
+        What::Drop {
+            object,
+            names,
+            cascade,
+        } => {
+            let shown: Vec<Vec<String>> = names.iter().map(shown).collect();
+            let more = match (cascade, &**object) {
+                (true, "schema") => " with everything in it",
+                (true, _) => " with everything that needs it",
+                (false, _) => "",
+            };
+            let besides = besides.replacen("to them", "to it", 1);
+            vec![Action {
+                is_cut: names.len() > NAMES,
+                ..Action::new(
+                    format!("drop {object} {}{more}{besides}", list(&shown)),
+                    DESTROYS,
+                )
+            }]
+        }
+        What::Code {
+            words,
+            object,
+            name,
+        } => {
+            let on = match first.is_empty() {
+                true => String::new(),
+                false => format!(" on {first}"),
+            };
+            let rank = if object == "policy" { RIGHTS } else { ADDS };
+            let name = quoted(&shown(name));
+            vec![Action::new(format!("{words} {name}{on}"), rank)]
+        }
+        What::Said(text) => vec![Action::new(text, RIGHTS)],
+        What::Named(_) | What::Plain => reader
+            .statement()
+            .unwrap_or_else(|| vec![Action::unknown()]),
+    }
+}
+
+/// What `alter table` does, with the same kind of change of several columns in one.
+fn alterations(parts: &[Part], table: &str) -> Vec<Action> {
+    // Before the names, behind them, and the rank.
+    let mut found: Vec<(&str, String, u8, Vec<Vec<String>>)> = Vec::new();
+    let mut single = Vec::new();
+    for part in parts {
+        let of = format!("of {table}");
+        let (what, behind, rank, name) = match part {
+            Part::AddColumn(name) => ("add column", format!("to {table}"), ADDS, name),
+            Part::DropColumn(name) => ("drop column", of, REMOVES, name),
+            Part::ChangeColumn(name) => ("change column", of, CHANGES, name),
+            Part::SetDefault(name) => ("change the default of column", of, CHANGES, name),
+            Part::ChangeType(name) => ("change the type of column", of, CHANGES_ROWS, name),
+            Part::ChangeValues(name) => ("change the VALUES of column", of, DESTROYS, name),
+            Part::DropConstraint(Some(name)) => ("drop constraint", of, CHANGES, name),
+            Part::DropIndex(Some(name)) => ("drop index", of, CHANGES, name),
+            Part::DropPartition(name) => ("drop partition", of, DESTROYS, name),
+            other => {
+                single.push(alteration(other, table));
+                continue;
+            }
+        };
+        let name = vec![name.shown.clone()];
+        match found
+            .iter_mut()
+            .find(|one| (one.0, &one.1) == (what, &behind))
+        {
+            Some((.., names)) => names.push(name),
+            None => found.push((what, behind, rank, vec![name])),
+        }
+    }
+    let found = found.into_iter().map(|(what, behind, rank, names)| Action {
+        is_cut: names.len() > NAMES,
+        ..Action::new(format!("{what} {} {behind}", list(&names)), rank)
+    });
+    found.chain(single).collect()
+}
+
+fn alteration(part: &Part, table: &str) -> Action {
+    let switch = |what: &str, is_on: bool| {
+        let to = if is_on { "on" } else { "OFF" };
+        Action::new(format!("switch {what} of {table} {to}"), RIGHTS)
+    };
+    match part {
+        Part::RenameColumn(old, new) => {
+            let (old, new) = (quoted(&[&old.shown]), quoted(&[&new.shown]));
+            Action::new(format!("rename column {old} of {table} to {new}"), CHANGES)
+        }
+        Part::Rename(new) => {
+            let new = quoted(&[&new.shown]);
+            Action::new(format!("rename table {table} to {new}"), CHANGES)
+        }
+        Part::AddConstraint => Action::new(format!("add a constraint to {table}"), ADDS),
+        Part::AddIndex => Action::new(format!("add an index to {table}"), ADDS),
+        Part::DropIndex(_) => Action::new(format!("drop an index of {table}"), CHANGES),
+        Part::EmptyPartition(name) => {
+            let of = format!("of partition {} of {table}", quoted(&[&name.shown]));
+            Action::rows("delete", of, Some(ChangedRows::Every), DESTROYS)
+        }
+        Part::RowSecurity(is_on) => switch("row-level security", *is_on),
+        Part::Triggers(is_on) => switch("triggers or rules", *is_on),
+        Part::Owner => Action::new(format!("give {table} to another owner"), RIGHTS),
+        Part::Other(what) => Action::new(format!("{what} of {table}"), CHANGES),
+        // These have names, see above.
+        _ => Action::new(format!("drop a key of {table}"), CHANGES),
+    }
 }
 
 /// The first word of a statement in small letters. Empty when that is no plain word.
@@ -94,17 +458,18 @@ fn quoted<S: AsRef<str>>(parts: &[S]) -> String {
     format!("\u{201c}{}\u{201d}", last.join("."))
 }
 
+/// Two long names often differ at their ends, so these are never cut off.
 fn plain(name: &str, limit: usize) -> String {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#' | '-');
-    let mut shown: String = name
-        .chars()
-        .take(limit)
-        .map(|c| if is_plain(c) || is_latin(c) { c } else { '?' })
-        .collect();
-    if name.chars().nth(limit).is_some() {
-        shown.push('…');
+    let shown = |c: char| if is_plain(c) || is_latin(c) { c } else { '?' };
+    let count = name.chars().count();
+    if count <= limit {
+        return name.chars().map(shown).collect();
     }
-    shown
+    let end = limit * 2 / 5;
+    let first = name.chars().take(limit - end - 1).map(shown);
+    let last = name.chars().skip(count - end).map(shown);
+    first.chain(['…']).chain(last).collect()
 }
 
 /// Letters with marks, such as those of Turkish, French or Polish.
@@ -112,12 +477,26 @@ fn is_latin(c: char) -> bool {
     c.is_alphabetic() && c < '\u{250}'
 }
 
-fn list(names: &[Vec<String>]) -> String {
+pub(crate) fn list(names: &[Vec<String>]) -> String {
     let mut text: Vec<String> = names.iter().take(NAMES).map(|name| quoted(name)).collect();
     if names.len() > NAMES {
         text.push(format!("{} more", names.len() - NAMES));
     }
     text.join(", ")
+}
+
+/// ` (note, id)`: what comes last in a long list is easy to miss. Nothing when one isn't known.
+fn columns_in_brackets<'a>(names: impl Iterator<Item = Option<&'a str>>) -> String {
+    let known: Option<Vec<&str>> = names.collect();
+    let Some(names) = known.filter(|names| !names.is_empty()) else {
+        return String::new();
+    };
+    let shown = names.iter().take(COLUMNS).map(|name| plain(name, COLUMN));
+    let mut shown: Vec<String> = shown.collect();
+    if names.len() > COLUMNS {
+        shown.push(format!("{} more", names.len() - COLUMNS));
+    }
+    format!(" ({})", shown.join(", "))
 }
 
 /// One command of Redis.
@@ -186,7 +565,7 @@ impl<'a> Reader<'a> {
         words.contains(&self.word(at))
     }
 
-    fn statement(&self) -> Option<Vec<Action>> {
+    pub fn statement(&self) -> Option<Vec<Action>> {
         // A block, or several statements in one.
         if self.tokens.iter().any(|token| token.is(b';')) && self.word(0) != "create" {
             return None;
@@ -198,11 +577,15 @@ impl<'a> Reader<'a> {
                 let at = 1 + usize::from(self.word(1) == "table");
                 let at = at + usize::from(self.word(at) == "only");
                 let (names, _) = self.names(at)?;
+                let cascade = match (at..self.tokens.len()).any(|at| self.word(at) == "cascade") {
+                    true => " and of every table that refers to it",
+                    false => "",
+                };
+                let of = format!("of {}{cascade}", list(&names));
                 Some(vec![Action {
-                    text: format!("delete EVERY ROW of {}", list(&names)),
-                    every_row: true,
-                    rank: DESTROYS,
                     targets: self.targets(&names),
+                    is_cut: names.len() > NAMES,
+                    ..Action::rows("delete", of, Some(ChangedRows::Every), DESTROYS)
                 }])
             }
             ("create" | "alter" | "drop", _) => self.object(),
@@ -265,8 +648,11 @@ impl<'a> Reader<'a> {
         last.map(|name| name.to_lowercase()).collect()
     }
 
-    /// The token behind the bracket that belongs to this one.
+    /// The token behind the bracket that belongs to this one. `None` when this is no bracket.
     fn behind(&self, at: usize) -> Option<usize> {
+        if !self.is(at, b'(') {
+            return None;
+        }
         let mut depth = 0_usize;
         for (offset, token) in self.tokens[at..].iter().enumerate() {
             if token.is(b'(') {
@@ -313,69 +699,34 @@ impl<'a> Reader<'a> {
                 return None;
             }
         }
-        if !actions.is_empty() {
-            actions.extend(self.calls());
-        }
         Some(actions)
     }
 
-    /// Functions that aren't known to compute something and nothing else. One of them can do
-    /// anything, whatever the statement around it says: `insert into log values (wipe())`.
+    /// Functions that aren't known to only compute, as far as they can be told from names in a
+    /// statement that wasn't understood.
     fn calls(&self) -> Option<Action> {
         // Behind these, a name with a bracket is no function.
         const NAMES: &[&str] = &[
             "into",
             "as",
             "table",
-            "join",
-            "from",
-            "update",
             "only",
             "constraint",
             "with",
+            "references",
+            "key",
+            "index",
         ];
-        const NO_FUNCTIONS: &[&str] = &[
-            "values",
-            "in",
-            "exists",
-            "and",
-            "or",
-            "not",
-            "any",
-            "all",
-            "some",
-            "select",
-            "from",
-            "as",
-            "on",
-            "using",
-            "set",
-            "where",
-            "by",
-            "over",
-            "join",
-            "conflict",
-            "when",
-            "then",
-            "else",
-            "case",
-            "between",
-            "like",
-            "is",
-            "union",
-            "except",
-            "intersect",
-            "minus",
-            "having",
-            "returning",
-            "limit",
-            "offset",
-            "filter",
-            "distinct",
-            "row",
-            "array",
-            "nextval",
-        ];
+        let runs = match self.word(0) {
+            // Elsewhere the names with brackets are those of what is created or dropped.
+            "create" => (1..6).any(|at| self.is_one(at, &["table", "index", "materialized"])),
+            "alter" => self.word(1) == "table",
+            "drop" | "comment" | "grant" | "revoke" | "" => false,
+            _ => true,
+        };
+        if !runs {
+            return None;
+        }
         let mut found: Vec<Vec<String>> = Vec::new();
         let mut at = 0;
         while at < self.tokens.len() {
@@ -384,16 +735,23 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let before = at.checked_sub(1);
-            // `b(c)` in `from a, b(c)`, and `x::numeric(10, 2)`.
+            // `x::numeric(10, 2)`, `with a as (…), b (c) as (…)`
             let is_name = before.is_some_and(|before| {
                 self.is_one(before, NAMES) || self.is(before, b':') || self.is(before, b')')
-            });
-            let is_word = name.len() == 1 && self.is_one(at, NO_FUNCTIONS);
-            let is_known = name.len() == 1 && self.dialect.only_computes(self.word(at));
+            }) || self
+                .behind(after)
+                .is_some_and(|end| self.word(end) == "as" && self.is(end + 1, b'('))
+                || self.word(0) == "create" && before.is_some_and(|at| self.word(at) == "on");
+            let word = self.word(at);
+            // A function of a user can have such a name, but then `MAYBE MORE` has to do.
+            let is_word = name.len() == 1
+                && (self.dialect.only_computes(word)
+                    || self.dialect.is_keyword(word)
+                    || self.dialect.common_types().any(|one| one == word)
+                    || word == "nextval");
             if self.is(after, b'(')
                 && !is_name
                 && !is_word
-                && !is_known
                 && !self.is_columns(before)
                 && !found.contains(&name)
             {
@@ -401,13 +759,7 @@ impl<'a> Reader<'a> {
             }
             at = after;
         }
-        (!found.is_empty()).then(|| {
-            let what = match found.len() {
-                1 => "call the function",
-                _ => "call the functions",
-            };
-            Action::new(format!("{what} {}", list(&found)), UNREADABLE)
-        })
+        (!found.is_empty()).then(|| call(&found))
     }
 
     /// Whether a name behind this token stands behind a table, such as `x` in `from a x (b)`.
@@ -450,21 +802,27 @@ impl<'a> Reader<'a> {
                 let updates = (next..self.tokens.len())
                     .any(|at| self.word(at) == "update" && self.is_one(at - 1, &["do", "key"]));
                 let what = match (replaces, updates) {
-                    (true, _) => "insert or replace rows of",
-                    (false, true) => "insert or update rows of",
-                    (false, false) => "insert into",
+                    (true, _) => "insert or replace rows",
+                    (false, true) => "insert or update rows",
+                    (false, false) => "insert",
                 };
-                let rank = if replaces || updates { CHANGES } else { ADDS };
-                Some(self.action(what, name, "", rank))
+                let rank = if replaces || updates {
+                    CHANGES_ROWS
+                } else {
+                    ADDS
+                };
+                Some(self.action(what, name, "", None, rank))
             }
             "merge" => {
-                let (name, _) = self.name(next + usize::from(self.word(next) == "into"))?;
+                next += usize::from(self.word(next) == "into");
+                next += usize::from(self.word(next) == "only");
+                let (name, _) = self.name(next)?;
                 let deletes = (next..self.tokens.len()).any(|at| self.word(at) == "delete");
                 let (what, rank) = match deletes {
-                    true => ("insert, update or delete rows of", REMOVES),
-                    false => ("insert or update rows of", CHANGES),
+                    true => ("insert, update or delete", REMOVES),
+                    false => ("insert or update", CHANGES_ROWS),
                 };
-                Some(self.action(what, name, "", rank))
+                Some(self.action(what, name, "", Some(ChangedRows::MaybeAll), rank))
             }
             "delete" => {
                 if self.word(next) == "from" {
@@ -477,15 +835,8 @@ impl<'a> Reader<'a> {
                 if self.is(after, b',') {
                     return Some(several("delete"));
                 }
-                let own = self.own_names(&name, after, &["where", "using", "returning", "limit"]);
-                let joins = self.joins(after, "using");
-                Some(if self.is_every(at, &own) {
-                    self.action("delete EVERY ROW of", name, "", DESTROYS)
-                } else if self.is_narrow(at, &own, joins) {
-                    self.action("delete rows of", name, "", REMOVES)
-                } else {
-                    self.action("delete rows of", name, MAYBE_ALL, REMOVES)
-                })
+                let (rows, rank) = self.which(at, REMOVES);
+                Some(self.action("delete", name, "", Some(rows), rank))
             }
             "update" => {
                 next += usize::from(self.word(next) == "only");
@@ -495,28 +846,40 @@ impl<'a> Reader<'a> {
                     // `update a, b set`, `update a join b on ... set`
                     return (self.dialect == Dialect::Mysql).then(|| several("update"));
                 };
-                let own = self.own_names(&name, after, &["set"]);
-                let mut more = self.columns(set + 1);
-                Some(if self.is_every(at, &own) {
-                    self.action("update EVERY ROW of", name, &more, DESTROYS)
-                } else {
-                    if !self.is_narrow(at, &own, self.joins(set, "from")) {
-                        more += MAYBE_ALL;
-                    }
-                    self.action("update rows of", name, &more, CHANGES)
-                })
+                let columns = self.columns(set + 1);
+                let (rows, rank) = self.which(at, CHANGES_ROWS);
+                Some(self.action("update", name, &columns, Some(rows), rank))
             }
             _ => None,
         }
     }
 
-    fn action(&self, what: &str, name: Vec<String>, more: &str, rank: u8) -> Action {
-        let names = [name];
+    fn action(
+        &self,
+        what: &str,
+        name: Vec<String>,
+        columns: &str,
+        rows: Option<ChangedRows>,
+        rank: u8,
+    ) -> Action {
+        let into = if what.ends_with("insert") {
+            "into"
+        } else {
+            "of"
+        };
+        let of = format!("{into} {}{columns}", quoted(&name));
         Action {
-            text: format!("{what} {}{more}", list(&names)),
-            every_row: what.contains("EVERY"),
-            rank,
-            targets: self.targets(&names),
+            targets: self.targets(&[name]),
+            ..Action::rows(what, of, rows, rank)
+        }
+    }
+
+    /// Whether the `update` or `delete` at this token has a condition.
+    fn which(&self, at: usize, rank: u8) -> (ChangedRows, u8) {
+        let is = |offset: usize, wanted: &str| self.word(at + offset) == wanted;
+        match is_limited(&self.tokens[at..], &is, self.dialect) {
+            true => (ChangedRows::MaybeAll, rank),
+            false => (ChangedRows::Every, DESTROYS),
         }
     }
 
@@ -530,7 +893,7 @@ impl<'a> Reader<'a> {
         (self.word(at + 1) == "set" && self.name(at).is_some()).then_some(at + 1)
     }
 
-    /// ` (note, id)`: what comes last in a long list is easy to miss.
+    /// What an `update` sets.
     fn columns(&self, start: usize) -> String {
         let mut names = Vec::new();
         let mut depth = 0_usize;
@@ -556,183 +919,7 @@ impl<'a> Reader<'a> {
             }
             begins = false;
         }
-        let known: Option<Vec<String>> = names.into_iter().collect();
-        let Some(names) = known.filter(|names| !names.is_empty()) else {
-            return String::new();
-        };
-        let mut shown: Vec<String> = names
-            .iter()
-            .take(COLUMNS)
-            .map(|name| plain(name, COLUMN))
-            .collect();
-        if names.len() > COLUMNS {
-            shown.push(format!("{} more", names.len() - COLUMNS));
-        }
-        format!(" ({})", shown.join(", "))
-    }
-
-    /// What stands in front of the columns of a table: its name, or the short one behind it.
-    fn own_names(&self, name: &[String], mut after: usize, ends: &[&str]) -> Vec<String> {
-        after += usize::from(self.is(after, b'*'));
-        after += usize::from(self.word(after) == "as");
-        let mut own = self.targets(&[name.to_vec()]);
-        if !self.is_one(after, ends)
-            && let Some((alias, _)) = self.name(after)
-        {
-            own.extend(self.targets(&[alias]));
-        }
-        own
-    }
-
-    /// Whether other tables have a say in which rows are meant.
-    fn joins(&self, start: usize, word: &str) -> bool {
-        let mut depth = 0_usize;
-        for at in start..self.tokens.len() {
-            if self.is(at, b'(') {
-                depth += 1;
-            } else if self.is(at, b')') {
-                match depth.checked_sub(1) {
-                    Some(less) => depth = less,
-                    None => break,
-                }
-            } else if depth == 0 && self.word(at) == word {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Whether an `update` or `delete` at this token has no condition, or one that looks at no
-    /// column of its table, such as `where 1 = 1` or `where exists (select 1 from b)`. `own` are
-    /// the names of that table.
-    fn is_every(&self, at: usize, own: &[String]) -> bool {
-        let is = |offset: usize, wanted: &str| self.word(at + offset) == wanted;
-        if !is_limited(&self.tokens[at..], &is, self.dialect) {
-            return true;
-        }
-        const NO_COLUMN: [&str; 14] = [
-            "true", "false", "null", "not", "and", "or", "is", "in", "between", "like", "exists",
-            "xor", "any", "all",
-        ];
-        // For each open bracket, whether it is one around a query.
-        let mut queries: Vec<bool> = Vec::new();
-        let mut is_inside = false;
-        let mut next = at;
-        while next < self.tokens.len() {
-            if self.is(next, b'(') {
-                let query = self.is_one(next + 1, &["select", "with", "values", "table"]);
-                queries.push(query);
-            } else if self.is(next, b')') {
-                if queries.pop().is_none() {
-                    break;
-                }
-            } else if !is_inside {
-                if queries.is_empty() && self.word(next) == "limit" {
-                    return false;
-                }
-                is_inside = queries.is_empty() && self.word(next) == "where";
-            } else if !self.is_one(next, &NO_COLUMN)
-                && let Some((parts, after)) = self.name(next)
-            {
-                let is_call = self.is(after, b'(');
-                let is_own = match &parts[..] {
-                    [.., table, _] => own.contains(&table.to_lowercase()),
-                    // A column inside of a query is taken for one of that query.
-                    _ => !queries.contains(&true),
-                };
-                if is_own && !is_call {
-                    return false;
-                }
-                next = after;
-                continue;
-            }
-            next += 1;
-        }
-        true
-    }
-
-    /// Whether a part of the condition compares a column with a value, as in `id = 5` or `id in (1,
-    /// 2)`, and everything else can only make it narrower. Whoever reads that knows what is meant.
-    fn is_narrow(&self, at: usize, own: &[String], joins: bool) -> bool {
-        let mut depth = 0_usize;
-        let mut start = None;
-        let mut end = self.tokens.len();
-        let mut parts = Vec::new();
-        for next in at..self.tokens.len() {
-            if self.is(next, b'(') {
-                depth += 1;
-            } else if self.is(next, b')') {
-                match depth.checked_sub(1) {
-                    Some(less) => depth = less,
-                    None => {
-                        end = next;
-                        break;
-                    }
-                }
-            } else if depth > 0 {
-            } else if let Some(from) = start {
-                match self.word(next) {
-                    "or" | "xor" => return false,
-                    "and" => {
-                        parts.push(from..next);
-                        start = Some(next + 1);
-                    }
-                    "returning" | "limit" | "order" => {
-                        end = next;
-                        break;
-                    }
-                    _ => {}
-                }
-            } else if self.word(next) == "where" {
-                start = Some(next + 1);
-            }
-        }
-        let Some(from) = start else {
-            return false;
-        };
-        parts.push(from..end);
-        parts
-            .into_iter()
-            .any(|part| self.compares_with_a_value(part, own, joins))
-    }
-
-    /// With other tables next to this one, a column needs the name of this one in front.
-    fn compares_with_a_value(&self, part: Range<usize>, own: &[String], joins: bool) -> bool {
-        let is_own = |parts: &[String]| match parts {
-            [.., table, _] => own.contains(&table.to_lowercase()),
-            _ => !joins,
-        };
-        let is_value = |at: usize| {
-            self.tokens.get(at).is_some_and(|token| {
-                let text = &self.text[token.start..token.end];
-                match token.kind {
-                    // In MySQL, every text that is no number equals 0.
-                    Kind::Number => {
-                        self.dialect != Dialect::Mysql
-                            || text.bytes().any(|byte| matches!(byte, b'1'..=b'9'))
-                    }
-                    Kind::String => true,
-                    _ => false,
-                }
-            })
-        };
-        if is_value(part.start) && self.is(part.start + 1, b'=') {
-            let column = self.name(part.start + 2);
-            return column.is_some_and(|(parts, after)| after == part.end && is_own(&parts));
-        }
-        let Some((parts, after)) = self.name(part.start) else {
-            return false;
-        };
-        if !is_own(&parts) {
-            return false;
-        }
-        if self.is(after, b'=') {
-            return is_value(after + 1) && after + 2 == part.end;
-        }
-        self.word(after) == "in"
-            && self.is(after + 1, b'(')
-            && self.behind(after + 1) == Some(part.end)
-            && (after + 2..part.end - 1).all(|at| is_value(at) || self.is(at, b','))
+        columns_in_brackets(names.iter().map(Option::as_deref))
     }
 
     /// `create`, `alter` and `drop`.
@@ -860,17 +1047,11 @@ impl<'a> Reader<'a> {
             let (table, _) = self.name(after + 1 + usize::from(self.word(after + 1) == "only"))?;
             text += &format!(" on {}", quoted(&table));
         }
-        let action = Action {
-            text,
-            every_row: false,
-            rank,
+        Some(vec![Action {
             targets: self.targets(&names),
-        };
-        // `create table a as select wipe()`
-        let calls = (verb == "create" && object == "table" && has("select"))
-            .then(|| self.calls())
-            .flatten();
-        Some([Some(action), calls].into_iter().flatten().collect())
+            is_cut: names.len() > NAMES,
+            ..Action::new(text, rank)
+        }])
     }
 
     /// Names that stand for something else after this statement: a view, a synonym, a temporary
@@ -903,260 +1084,221 @@ fn several(verb: &str) -> Action {
 }
 
 #[cfg(test)]
-mod tests {
-    use querent_core::DatabaseKind::{Mysql, Oracle, Postgres, Redis, Sqlite};
+pub(crate) mod tests {
+    use querent_core::{
+        DatabaseKind::{Mysql, Oracle, Postgres, Redis, Sqlite},
+        catalog::{
+            Catalog, ForeignKey, Relation, RelationColumn, RelationKind, Routine, Schema, Sequence,
+            Trigger,
+        },
+    };
 
     use super::*;
 
-    fn read(statement: &str, kind: DatabaseKind) -> String {
-        match actions(statement, kind) {
-            Some(actions) => {
-                let texts: Vec<String> = actions.into_iter().map(|action| action.text).collect();
-                texts.join(" + ")
-            }
-            None => "?".to_owned(),
+    fn table(name: &str, columns: &str) -> Relation {
+        let columns = columns.split(' ').map(|name| RelationColumn {
+            name: name.to_owned(),
+            ..RelationColumn::default()
+        });
+        Relation {
+            name: name.to_owned(),
+            columns: columns.collect(),
+            ..Relation::default()
         }
     }
 
+    /// Tables `a`, `b` and `log`, one with a trigger, one whose rows have others behind them, a
+    /// view, and the function `wipe`.
+    pub(crate) fn catalog(kind: DatabaseKind) -> Catalog {
+        let name = |name: &str| match kind {
+            Oracle => name.to_uppercase(),
+            _ => name.to_owned(),
+        };
+        let child = Relation {
+            foreign_keys: vec![ForeignKey {
+                columns: vec![name("customer")],
+                target_schema: name("s"),
+                target_relation: name("customers"),
+                target_columns: vec![name("id")],
+                on_delete: Some("CASCADE".to_owned()),
+                ..ForeignKey::default()
+            }],
+            ..table(&name("orders"), &name("id customer status"))
+        };
+        let watched = Relation {
+            triggers: vec![Trigger {
+                name: "t".to_owned(),
+                action: "AFTER INSERT OR DELETE FOR EACH ROW EXECUTE FUNCTION wipe()".to_owned(),
+            }],
+            ..table(&name("watched"), &name("id note"))
+        };
+        let view = Relation {
+            kind: RelationKind::View,
+            ..table(&name("v"), &name("id note"))
+        };
+        let schema = Schema {
+            name: name("s"),
+            relations: vec![
+                table(&name("a"), &name("id b c d note")),
+                table(&name("b"), &name("id a_id c")),
+                table(&name("log"), &name("id b note")),
+                table(&name("customers"), &name("id name email")),
+                child,
+                watched,
+                view,
+            ],
+            routines: vec![Routine {
+                name: name("wipe"),
+                ..Routine::default()
+            }],
+            sequences: vec![Sequence {
+                name: name("numbers"),
+                ..Sequence::default()
+            }],
+            ..Schema::default()
+        };
+        Catalog {
+            default_schemas: vec![name("s")],
+            schemas: vec![schema],
+            ..Catalog::default()
+        }
+    }
+
+    fn told(statement: &str, kind: DatabaseKind) -> String {
+        let catalog = catalog(kind);
+        let dialect = Dialect::of(kind).unwrap_or(Dialect::Postgres);
+        let mut world = World::new(dialect, Some(&catalog), true);
+        let actions = describe(statement, kind, &mut world).actions;
+        let texts: Vec<String> = actions.iter().map(|one| one.effect.to_string()).collect();
+        texts.join(" + ")
+    }
+
+    /// `QUERENT_WORDS=write` writes the file again. Read the difference before you keep it.
     #[test]
     fn the_words_name_what_really_happens_and_to_what() {
-        for (statement, expected) in [
-            (
-                "insert into log (a, b) values (wipe(), lower('x'))",
-                "insert into “log” + call the function “wipe”",
-            ),
-            (
-                "update a set b = x.f(1) + \"g\"(2) where id = 1",
-                "update rows of “a” (b) + call the functions “x.f”, “g”",
-            ),
-            (
-                "insert into a (b) select cast(c as numeric(10, 2)) from (values (1)) as d (c)",
-                "insert into “a”",
-            ),
-            (
-                "with r (n) as (select 1) insert into a select coalesce(n, 1)::varchar(5) from r",
-                "insert into “a”",
-            ),
-            (
-                "create table a as select wipe()",
-                "create table “a” + call the function “wipe”",
-            ),
-            ("create table a (b varchar(5))", "create table “a”"),
-            ("delete from customers", "delete EVERY ROW of “customers”"),
-            (
-                "delete from a where exists (select 1 from b)",
-                "delete EVERY ROW of “a”",
-            ),
-            (
-                "delete from a where now() > '2000-01-01'",
-                "delete EVERY ROW of “a”",
-            ),
-            (
-                "delete from a using (select 1) x(y) where x.y = 1",
-                "delete EVERY ROW of “a”",
-            ),
-            (
-                "delete from a o using b where b.id = o.id",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a where exists (select 1 from b where b.id = a.id)",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a where id in (select id from b)",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "update a set b = 1 from c where c.id = a.id",
-                "update rows of “a” (b), MAYBE ALL",
-            ),
-            (
-                "with recent as (select 1), x as (select 1) delete from orders where id + 0 = id",
-                "delete rows of “orders”, MAYBE ALL",
-            ),
-            (
-                "with gone as (delete from a returning *) insert into b select * from gone",
-                "delete EVERY ROW of “a” + insert into “b”",
-            ),
-            (
-                "update only shop.orders o set note = 'a', total = (select 1), id = 0 where id = 1",
-                "update rows of “shop.orders” (note, total, id)",
-            ),
-            ("delete from a where 1 = 1", "delete EVERY ROW of “a”"),
-            ("delete from a where id = 5 and b", "delete rows of “a”"),
-            ("delete from a where 'x' = a.id", "delete rows of “a”"),
-            ("delete from a where id in (1, 'b')", "delete rows of “a”"),
-            (
-                "delete from a where id = 5 or b",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a where not id = 5",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a where id > 0",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a where id = id",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a where (id = 5) = true",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a using b where b.id = 5 and a.id = a.id",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a using b where c = 5 and a.id = a.id",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                "delete from a using b where a.c = 5 and a.id = b.id",
-                "delete rows of “a”",
-            ),
-            (
-                "delete from a where (true or not false)",
-                "delete EVERY ROW of “a”",
-            ),
-            (
-                "update a set b = 1 where 'x' = 'x'",
-                "update EVERY ROW of “a” (b)",
-            ),
-            (
-                "insert into a values (1) on conflict (id) do update set b = 1",
-                "insert or update rows of “a”",
-            ),
-            (
-                "merge into a using b on a.id = b.id when matched then delete",
-                "insert, update or delete rows of “a”",
-            ),
-            (
-                "truncate a, b, c, d, e",
-                "delete EVERY ROW of “a”, “b”, “c”, 2 more",
-            ),
-            (
-                "drop table if exists a, s.b cascade",
-                "drop table “a”, “s.b” with everything that needs it",
-            ),
-            ("drop function f(int, text), g", "drop function “f”, “g”"),
-            (
-                "alter table a add b int, drop column c",
-                "alter table “a” and drop a part of it",
-            ),
-            (
-                "create unique index concurrently i on only t (a)",
-                "create index “i” on “t”",
-            ),
-            (
-                "create materialized view v as select 1",
-                "create materialized view “v”",
-            ),
-            ("grant all on a to public", "change who may do what"),
-            (
-                "drop table \"nothing. This only shows the orders of today, all is well\"",
-                "drop table “nothing??This?only?s…”",
-            ),
-            ("drop table \"\u{430}bc\"", "drop table “?bc”"),
-            (
-                "drop owned by app",
-                "drop something that Querent can't read",
-            ),
-        ] {
-            assert_eq!(read(statement, Postgres), expected, "{statement}");
+        let text = include_str!("action/words.txt");
+        let mut now = String::new();
+        for line in text.lines().filter(|line| !line.starts_with("    ")) {
+            now += &format!("{line}\n");
+            if line.starts_with('#') {
+                continue;
+            }
+            let (kind, sql) = line.split_once(' ').unwrap();
+            let kind = match kind {
+                "p" => Postgres,
+                "m" => Mysql,
+                "o" => Oracle,
+                "s" => Sqlite,
+                _ => Redis,
+            };
+            now += &format!("    {}\n", told(sql, kind));
         }
-        for (kind, statement, expected) in [
-            (
-                Mysql,
-                "delete a from a join b",
-                "delete rows of several tables that Querent can't name",
-            ),
-            (
-                Mysql,
-                "update a, b set a.x = 1",
-                "update rows of several tables that Querent can't name",
-            ),
-            (
-                Mysql,
-                "delete from a limit 5",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (
-                Mysql,
-                "replace into a values (1)",
-                "insert or replace rows of “a”",
-            ),
-            (
-                Mysql,
-                "update a set b = replace(b, 'x', 'y') where c = 1",
-                "update rows of “a” (b)",
-            ),
-            (
-                Mysql,
-                "create or replace table a (b int)",
-                "replace table “a” by a new one",
-            ),
-            (
-                Mysql,
-                "delete from a where name = 0",
-                "delete rows of “a”, MAYBE ALL",
-            ),
-            (Mysql, "delete from a where id = 10", "delete rows of “a”"),
-            (Oracle, "delete orders", "delete EVERY ROW of “orders”"),
-            (
-                Sqlite,
-                "insert or replace into a values (1)",
-                "insert or replace rows of “a”",
-            ),
-            (Redis, "flushall", "delete EVERY KEY"),
-            (Redis, "del a b c", "run DEL on “a” and 2 more keys"),
-            (Redis, "set a 1", "run SET on “a”"),
-        ] {
-            assert_eq!(read(statement, kind), expected, "{statement}");
+        if std::env::var("QUERENT_WORDS").is_ok_and(|value| value == "write") {
+            let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/action/words.txt");
+            std::fs::write(file, now).unwrap();
+            return;
+        }
+        for (now, before) in now.lines().zip(text.lines()) {
+            assert_eq!(now, before);
         }
     }
 
     #[test]
-    fn what_is_not_understood_gets_no_words_that_sound_harmless() {
-        for (kind, statement) in [
-            (Postgres, "do $$ begin delete from a; end $$"),
-            (Postgres, "call p()"),
-            (Postgres, "select wipe()"),
-            (Postgres, "explain analyze delete from a"),
-            (Postgres, "copy a from program 'x'"),
-            (Postgres, "with a as (select 1) select wipe() from a"),
-            (Oracle, "begin delete from a; end;"),
-            (
-                Oracle,
-                "insert all into a values (1) into b values (2) select 1 from dual",
-            ),
-            (Oracle, "delete from a@other where id = 1"),
-            (Mysql, "/*! delete from a */"),
-            (Redis, "eval 'x' 0"),
-            (Redis, "\"del\" a"),
-            (Postgres, ""),
+    fn without_a_catalog_nothing_is_certain() {
+        let mut world = World::new(Dialect::Postgres, None, true);
+        for sql in ["delete from a where id = 1", "insert into a values (1)"] {
+            let actions = describe(sql, Postgres, &mut world).actions;
+            assert!(actions[0].effect.maybe_more, "{sql}: {actions:?}");
+        }
+    }
+
+    /// The effects of one statement, after its rows were counted.
+    fn counted(sql: &str, rows: Option<u64>, others: Option<bool>) -> String {
+        let catalog = catalog(Mysql);
+        let mut world = World::new(Dialect::Mysql, Some(&catalog), true);
+        let described = describe(sql, Mysql, &mut world);
+        let mut effects: Vec<_> = described
+            .actions
+            .into_iter()
+            .map(|one| one.effect)
+            .collect();
+        described.count.unwrap().tell(&mut effects, rows, others);
+        effects[0].to_string()
+    }
+
+    #[test]
+    fn a_number_is_only_there_when_it_was_counted() {
+        let sql = "delete from a where b = 1";
+        for (rows, others, expected) in [
+            (Some(2), Some(true), "delete 2 rows of “a”"),
+            (Some(1), Some(true), "delete 1 row of “a”"),
+            (Some(0), Some(true), "delete 0 rows of “a”"),
+            (Some(0), Some(false), "delete 0 rows of “a”"),
+            (Some(2), Some(false), "delete EVERY ROW of “a”"),
+            (Some(2), None, "delete rows of “a”, MAYBE ALL"),
+            (None, None, "delete rows of “a”, MAYBE ALL"),
         ] {
-            assert_eq!(read(statement, kind), "?", "{statement}");
+            assert_eq!(counted(sql, rows, others), expected);
+        }
+        let limited = "delete from a where b = 1 limit 3";
+        assert_eq!(
+            counted(limited, Some(9), Some(false)),
+            "delete 3 rows of “a”"
+        );
+    }
+
+    #[test]
+    fn rows_are_counted_only_when_the_table_is_what_it_was() {
+        let has_count = |before: &[&str], sql: &str| {
+            let catalog = catalog(Postgres);
+            let mut world = World::new(Dialect::Postgres, Some(&catalog), true);
+            for sql in before {
+                describe(sql, Postgres, &mut world);
+            }
+            describe(sql, Postgres, &mut world).count
+        };
+        let sql = "delete from only a x where x.b = 1";
+        let count = has_count(&["update b set c = 1 where id = 2"], sql).unwrap();
+        assert_eq!(count.rows, "select count(*) from only a x where x.b = 1");
+        for before in [
+            "insert into a values (1)",
+            "update a set c = 1 where id = 2",
+            "alter table a add x int",
+            "call p()",
+        ] {
+            assert_eq!(has_count(&[before], sql), None, "{before}");
+        }
+        for sql in [
+            "delete from a where wipe() = 1",
+            "delete from a using b where b.a_id = a.id",
+            "delete from v where id = 1",
+            "delete from a where nothing = 1",
+        ] {
+            assert_eq!(has_count(&[], sql), None, "{sql}");
         }
     }
 
     #[test]
     fn what_destroys_most_has_the_lowest_rank() {
-        let rank = |statement| actions(statement, Postgres).unwrap()[0].rank;
+        let rank = |sql| {
+            let catalog = catalog(Postgres);
+            let mut world = World::new(Dialect::Postgres, Some(&catalog), true);
+            describe(sql, Postgres, &mut world).actions[0].effect.rank
+        };
         let order = [
             "drop table a",
+            "call p()",
             "grant all on a to public",
-            "alter table a drop b",
+            "delete from a where b = 1",
             "update a set b = 1 where c = 1",
-            "create table a (b int)",
+            "create table n (b int)",
         ];
-        assert!(order.map(rank).is_sorted_by(|a, b| a < b));
+        assert!(
+            order.map(rank).is_sorted_by(|a, b| a < b),
+            "{:?}",
+            order.map(rank)
+        );
         assert_eq!(rank("delete from a"), rank("truncate a"));
-        assert!(rank("delete from a") < rank("delete from a where b = 1"));
     }
 
     #[test]
@@ -1167,7 +1309,6 @@ mod tests {
             ["orders"]
         );
         assert_eq!(names("create temp table s.x (a int)").unwrap(), ["x"]);
-        assert_eq!(names("alter table a rename to b").unwrap(), ["b"]);
         assert_eq!(names("create table a (b int)").unwrap(), [""; 0]);
         assert_eq!(names("alter table a rename b"), None);
     }

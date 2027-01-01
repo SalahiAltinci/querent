@@ -9,7 +9,7 @@ use querent_core::{
     DatabaseKind, Error, ErrorKind, Limits, Notice, Session, StatementClass, TransactionState,
 };
 use querent_protocol::methods::{ChangeOutcome, ChangeResult, ChangeStatement, Undo};
-use querent_sql::{first_word, may_commit};
+use querent_sql::{first_word, may_commit, most_rows};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -84,6 +84,8 @@ struct Failure {
     error: Box<Error>,
     /// Nobody will hear how the statement has ended.
     is_lost: bool,
+    /// It ran, and the user hasn't agreed to so many rows.
+    is_too_much: bool,
 }
 
 struct Runner<'a> {
@@ -169,6 +171,7 @@ impl Runner<'_> {
                 Err(Failure {
                     is_lost,
                     error: Box::new(error),
+                    is_too_much: false,
                 })
             }
             Ended::GivenUp => Err(Failure {
@@ -177,6 +180,7 @@ impl Runner<'_> {
                     "the statement did not react to cancelling, so its connection was dropped",
                 )),
                 is_lost: true,
+                is_too_much: false,
             }),
         }
     }
@@ -203,6 +207,7 @@ impl Runner<'_> {
                 format!("the database gave no answer to `{sql}`, so its connection was dropped"),
             )),
             is_lost: true,
+            is_too_much: false,
         })
     }
 
@@ -255,8 +260,13 @@ impl Runner<'_> {
             {
                 Err((failure, false))
             } else {
-                let ran = self.one(&statement.text, stop).await;
-                ran.map_err(|failure| (failure, is_loose))
+                match self.one(&statement.text, stop).await {
+                    Err(failure) => Err((failure, is_loose)),
+                    Ok(affected) => match Failure::too_much(statement, affected) {
+                        Some(failure) => Err((failure, false)),
+                        None => Ok(affected),
+                    },
+                }
             };
             match ran {
                 Ok(affected) => {
@@ -390,12 +400,13 @@ impl Runner<'_> {
 
     fn not_saved(&self, failure: Failure, left: &Left) -> ChangeResult {
         let (outcome, rest) = left.describe(self.statements.len());
+        let what = match failure.is_lost {
+            true => "There was no answer while it was being saved.",
+            false => "Everything ran, but the database refused to save it.",
+        };
         ChangeResult {
             error: Some(*failure.error),
-            ..result(
-                outcome,
-                format!("Everything ran, but the database refused to save it. {rest}"),
-            )
+            ..result(outcome, format!("{what} {rest}"))
         }
     }
 
@@ -483,6 +494,7 @@ impl Runner<'_> {
 
 fn how_it_ended(failure: &Failure) -> &'static str {
     match failure.error.kind {
+        _ if failure.is_too_much => "changed more rows than the user has agreed to",
         ErrorKind::Cancelled => "was stopped",
         _ => "failed",
     }
@@ -512,7 +524,20 @@ impl Failure {
         Self {
             error: Box::new(Error::new(ErrorKind::Cancelled, "stopped before it began")),
             is_lost: false,
+            is_too_much: false,
         }
+    }
+
+    /// Rows that came in while the user was reading, or that a condition finds only now.
+    fn too_much(statement: &ChangeStatement, affected: Option<u64>) -> Option<Self> {
+        let agreed = most_rows(&statement.does)?;
+        let affected = affected.filter(|rows| *rows > agreed)?;
+        let error = format!("it changed {affected} rows, and the user has agreed to {agreed}");
+        Some(Self {
+            error: Box::new(Error::new(ErrorKind::Statement, error)),
+            is_lost: false,
+            is_too_much: true,
+        })
     }
 }
 
@@ -578,7 +603,7 @@ mod tests {
 
     use async_trait::async_trait;
     use querent_core::{
-        Cancel, Output, Summary,
+        Cancel, ChangedRows, Effect, Output, Summary,
         catalog::{Catalog, ObjectPath},
     };
     use querent_sql::{Place, classify, place};
@@ -692,7 +717,7 @@ mod tests {
         let one = |text: &&str| ChangeStatement {
             text: (*text).to_owned(),
             class: classify(text, kind),
-            does: String::new(),
+            does: Vec::new(),
             every_row: false,
             alone: place(text, kind) == Place::Alone,
             setting: place(text, kind) == Place::Setting,
@@ -854,6 +879,13 @@ mod tests {
                     ("commit", failed(), Idle),
                 ],
                 ChangeOutcome::Failed,
+            ),
+            // Nothing that is let through ends it, so nobody knows what this was.
+            (
+                Postgres,
+                &[INSERT],
+                vec![("begin", Ok(0), Open), (INSERT, Ok(1), Idle)],
+                ChangeOutcome::Unknown,
             ),
             // Without a transaction.
             (
@@ -1019,6 +1051,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn more_rows_than_the_user_has_seen_are_rolled_back() {
+        let sql = "delete from t where a = 1";
+        for (affected, expected) in [(2, ChangeOutcome::Done), (3, ChangeOutcome::Failed)] {
+            let mut statements = statements(&[sql], DatabaseKind::Postgres);
+            statements[0].does = vec![Effect {
+                what: "delete".to_owned(),
+                rows: Some(ChangedRows::Some(2)),
+                of: "of “t”".to_owned(),
+                rank: 3,
+                maybe_more: false,
+            }];
+            let end = match expected {
+                ChangeOutcome::Done => "commit",
+                _ => "rollback",
+            };
+            let mut database = scripted(vec![
+                ("begin", Ok(0), Open),
+                (sql, Ok(affected), Open),
+                (end, Ok(0), Idle),
+            ]);
+            let never = CancellationToken::new();
+            let stops = Stops {
+                any: &never,
+                impatient: &never,
+            };
+            let kind = DatabaseKind::Postgres;
+            let (result, _) = execute(&mut database, kind, &statements, stops).await;
+            assert_eq!(result.outcome, expected, "{result:?}");
+            assert!(database.steps.is_empty());
+            if let Some(error) = result.error {
+                assert!(error.message.contains("3 rows"), "{error:?}");
+                assert_eq!(
+                    result.message,
+                    "The statement changed more rows than the user has agreed to. Nothing is saved."
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn redis_undoes_nothing_and_says_so() {
         use DatabaseKind::Redis;
         let (one, two) = ("set a 1", "incr a");
@@ -1034,6 +1106,19 @@ mod tests {
         )
         .await;
         assert_eq!(result.outcome, ChangeOutcome::Failed);
+        // Nobody knows whether the server got `exec`, so it can't have refused.
+        let steps = vec![
+            ("multi", Ok(0), Open),
+            (one, Ok(0), Open),
+            (two, Ok(0), Open),
+            ("exec", error(ErrorKind::Lost), Idle),
+        ];
+        let result = outcome(Redis, &[one, two], steps).await;
+        assert_eq!(result.outcome, ChangeOutcome::Unknown);
+        assert!(
+            result.message.starts_with("There was no answer"),
+            "{result:?}"
+        );
         let script = "eval 'x' 0";
         let result = outcome(
             Redis,

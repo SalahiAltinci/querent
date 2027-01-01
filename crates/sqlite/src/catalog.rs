@@ -129,6 +129,7 @@ fn schema(connection: &Connection, schema: &str) -> Result<Schema, Error> {
         };
         if kind == "virtual" {
             relation.comment = Some("virtual table".to_owned());
+            relation.indirect = true;
         }
         let parsed = if kind == "view" || kind == "virtual" {
             ddl::Table::default()

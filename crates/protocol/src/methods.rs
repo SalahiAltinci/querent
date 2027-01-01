@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, Column, DatabaseKind, Error, Notice, Row, Secret, StatementClass,
-    TransactionEnd, TransactionState, TransactionStep,
+    Access, AgentAccess, Cell, Column, DatabaseKind, Effect, Error, Notice, Row, Secret,
+    StatementClass, TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -90,6 +90,15 @@ methods! {
 /// The notification for clients that watch the requests of agents: there is a new one, or one
 /// less. It has no parameters.
 pub const CHANGE_REQUESTS_CHANGED: &str = "querent/changeRequestsChanged";
+
+/// The notification for whoever waits for the answer to `RequestChange`: the user has agreed, and
+/// the statements run now. It has no parameters.
+pub const CHANGE_RUNS: &str = "querent/changeRuns";
+
+/// The notification for whoever waits for the answer to `ApproveChange`: the engine was told to
+/// end. It answers no more requests, and waits until the window of the system is closed. It has no
+/// parameters.
+pub const ENGINE_ENDS: &str = "querent/engineEnds";
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,11 +604,15 @@ pub struct ChangeRequestsResult {
     /// The user doesn't want to be asked now, see `querent/silenceChanges`.
     #[serde(default)]
     pub silenced: bool,
+    /// For how long something that the user has refused can't be asked for again.
+    #[serde(default)]
+    pub resting_seconds: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SilenceChangesParams {
+    /// False also lets agents ask again for what was refused.
     pub silent: bool,
 }
 
@@ -666,8 +679,9 @@ pub struct RanBefore {
 pub struct ChangeStatement {
     pub text: String,
     pub class: StatementClass,
-    /// What it does and to what, in Querent's words. An agent can't choose them.
-    pub does: String,
+    /// What it does and to what, in Querent's words, the worst first. An agent can't choose them,
+    /// and never hears the number of rows in them.
+    pub does: Vec<Effect>,
     /// Some part of it changes every row of a table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub every_row: bool,
@@ -699,7 +713,24 @@ pub struct ApproveChangeParams {
     /// else, so send what was on the screen and not a fresh copy.
     pub connection: String,
     pub version: ProfileVersion,
-    pub statements: Vec<String>,
+    pub statements: Vec<SeenStatement>,
+}
+
+impl ChangeStatement {
+    /// What a client sends back to agree to it, once a person has seen it.
+    pub fn seen(&self) -> SeenStatement {
+        SeenStatement {
+            text: self.text.clone(),
+            does: self.does.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenStatement {
+    pub text: String,
+    pub does: Vec<Effect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -800,7 +831,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "127174c6317921cb"),
+            (4, "5f7a41c88a6b4ae9"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

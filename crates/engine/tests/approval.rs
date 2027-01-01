@@ -133,13 +133,19 @@ impl Scene {
         approve(&self.user, shown)
     }
 
-    /// What has reached the database.
+    /// What has reached the database, apart from the counts before anybody was asked.
     fn ran(&self) -> Vec<String> {
         let events = self.engine.recorder.events().into_iter();
         events
             .filter_map(|event| event.strip_prefix("run ").map(str::to_owned))
+            .filter(|sql| !is_count(sql))
             .collect()
     }
+}
+
+/// The queries that Querent has made itself, to find the number of rows.
+fn is_count(sql: &str) -> bool {
+    sql.starts_with("select count(*) from ") || sql.starts_with("select 1 from ")
 }
 
 /// So that a test that waits for nothing fails instead of standing still.
@@ -171,7 +177,7 @@ fn params(shown: &ChangeRequest) -> ApproveChangeParams {
         request: shown.request,
         connection: shown.connection.clone(),
         version: shown.version,
-        statements: shown.statements.iter().map(|s| s.text.clone()).collect(),
+        statements: shown.statements.iter().map(ChangeStatement::seen).collect(),
     }
 }
 
@@ -202,7 +208,10 @@ async fn an_approved_change_runs_once_in_a_transaction_of_the_user() {
     let user = scene.approve(&shown);
     assert_eq!(scene.window().await, shown.question);
     assert!(shown.question.contains("“shop”") && shown.question.contains(DELETE));
-    assert_eq!(shown.statements[0].does, "delete rows of “orders”");
+    assert_eq!(
+        shown.statements[0].does[0].to_string(),
+        "delete rows of “orders”, MAYBE ALL"
+    );
     assert_eq!(scene.ran(), [""; 0], "not before the proof");
     scene.answer_window("yes").await;
     let (user, agent) = (user.await.unwrap(), agent.await.unwrap());
@@ -278,20 +287,39 @@ async fn a_refusal_holds_and_three_in_a_row_silence_an_agent_for_a_while() {
     // A word along with it is an answer, after which the agent may ask for something else.
     scene.refuse(&shown, Some(" take b ")).await;
     assert_eq!(agent.await.unwrap().said.unwrap(), "take b");
-    let error = refusal(scene.ask("DROP  TABLE a")).await;
-    assert!(error.message.contains("exactly this"), "{error}");
+    // They may have said that it's fine later.
+    let (agent, shown) = scene.asked("drop table a").await;
+    scene.refuse(&shown, Some("wait a bit")).await;
+    agent.await.unwrap();
     for (number, table) in ["b", "c", "d"].into_iter().enumerate() {
         let (_agent, shown) = scene.asked(&format!("drop table {table}")).await;
         let number = u32::try_from(number).unwrap();
-        assert_eq!((shown.asked, shown.refused), (number + 2, number + 1));
+        assert_eq!((shown.asked, shown.refused), (number + 3, number + 2));
         scene.refuse(&shown, None).await;
+        if number == 0 {
+            let error = refusal(scene.ask("DROP  TABLE b")).await;
+            assert!(error.message.contains("exactly this"), "{error}");
+            assert!(error.message.contains("allow it with `o`"), "{error}");
+        }
     }
     let error = refusal(scene.ask("drop table e")).await;
     assert!(error.message.contains("3 requests in a row"), "{error}");
     // Another program of the same agent is no way around it.
     let other = scene.engine.client(ClientKind::Agent).await;
     let error = refusal(ask(&other, "drop table e")).await;
-    assert!(error.message.contains("Talk to the user"), "{error}");
+    assert!(error.message.contains("Talk to them"), "{error}");
+    // Nor for the user, who can take it back.
+    let rests = async || {
+        let params = ChangeRequestsParams { watch: None };
+        let found = scene.user.request::<ChangeRequests>(params).unwrap().await;
+        found.unwrap().resting_seconds
+    };
+    assert!((500..=600).contains(&rests().await));
+    let open = SilenceChangesParams { silent: false };
+    let opened = scene.user.request::<SilenceChanges>(open).unwrap().await;
+    opened.unwrap();
+    assert_eq!(rests().await, 0);
+    let (_agent, _) = scene.asked("drop table b").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -344,8 +372,8 @@ async fn only_what_was_on_the_screen_can_be_approved() {
         .asked("delete from orders where id = 1; drop table a")
         .await;
     let changes: [fn(&mut ApproveChangeParams); 5] = [
-        |params| params.statements[0] = "delete from orders where id = 2".to_owned(),
-        |params| params.statements[1].push(' '),
+        |params| params.statements[0].text = "delete from orders where id = 2".to_owned(),
+        |params| params.statements[1].text.push(' '),
         |params| drop(params.statements.pop()),
         |params| params.connection = "other".to_owned(),
         |params| params.version = ProfileVersion(1),
@@ -494,7 +522,10 @@ async fn an_engine_that_is_stopped_waits_for_the_window() {
         .unwrap();
     let events = engine.recorder.events();
     assert!(
-        !events.iter().any(|event| event.starts_with("run ")),
+        !events
+            .iter()
+            .filter_map(|event| event.strip_prefix("run "))
+            .any(|sql| !is_count(sql)),
         "{events:?}"
     );
 }
@@ -539,6 +570,27 @@ async fn a_login_that_fails_says_so_before_there_is_a_window() {
     assert!(!scene.has_window());
 }
 
+/// Of a large database it can come too late for the request and be there for the approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_that_say_they_know_nothing_stay_true_when_the_catalog_comes_later() {
+    let scene = Scene::new(asking()).await;
+    let refuses = &scene.engine.recorder.refuses;
+    refuses.store(true, Ordering::SeqCst);
+    let (agent, shown) = scene.asked(DELETE).await;
+    assert!(shown.statements[0].does[0].maybe_more, "{shown:?}");
+    refuses.store(false, Ordering::SeqCst);
+    let params = CatalogParams {
+        connection: "shop".to_owned(),
+        refresh: true,
+    };
+    let catalog = scene.user.request::<GetCatalog>(params).unwrap();
+    catalog.await.unwrap();
+    let user = scene.approve(&shown);
+    scene.answer_window("yes").await;
+    assert_eq!(user.await.unwrap().outcome, ChangeOutcome::Done);
+    assert_eq!(agent.await.unwrap().outcome, ChangeOutcome::Done);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_table_is_in_the_catalog_right_after_the_change() {
     let scene = Scene::new(asking()).await;
@@ -554,8 +606,10 @@ async fn a_new_table_is_in_the_catalog_right_after_the_change() {
     };
     assert_eq!(loads().await, 1);
     for (sql, expected) in [
-        ("delete from orders where id = 1", 1),
-        ("create table b (c int)", 2),
+        // Each request looks at the database once more, because the words come from there.
+        ("delete from orders where id = 1", 2),
+        // And whoever asks after the change gets the new one.
+        ("create table b (c int)", 4),
     ] {
         let (_agent, shown) = scene.asked(sql).await;
         let user = scene.approve(&shown);

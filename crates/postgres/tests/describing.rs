@@ -433,6 +433,62 @@ async fn the_catalog_holds_everything_that_the_shared_type_has_room_for() {
     .await;
 }
 
+/// Whoever tells what a statement does has to know what runs without being named in it.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_catalog_knows_what_runs_by_itself() {
+    in_schema(async |session, name| {
+        run_all(
+            session,
+            &[
+                "create function f() returns int language sql as 'select 1'",
+                "create function g(int) returns bool language sql as 'select true'",
+                "create function same(int, int) returns bool language sql as 'select true'",
+                "create operator <=!> (function = same, leftarg = int, rightarg = int)",
+                "create domain small as int check (g(value))",
+                "create table plain (a int default 1, b text check (length(b) > 1))",
+                "create table a (a int default f())",
+                "create table b (a int check (a <=!> 1))",
+                "create table c (a small)",
+                "create table d (a int)",
+                "create policy p on d using (g(a))",
+                "create table e (a int)",
+                "create index on e ((abs(a))) where a > 0",
+                "create table parent (a int)",
+                "create table child () inherits (parent)",
+                "create rule r as on insert to plain where new.a > 1 do also delete from a",
+                "create rule off as on delete to plain do instead nothing",
+                "alter table plain disable rule off",
+                "create view v as select 1 as one",
+            ],
+        )
+        .await;
+        let catalog = session.catalog().await.unwrap();
+        assert_eq!(catalog.missing, [""; 0]);
+        assert!(catalog.hidden_calls.contains(&"<=!>".to_owned()));
+        let schema = schema_of(&catalog, name);
+        for (table, functions) in [
+            ("plain", &[][..]),
+            ("a", &["f"]),
+            ("b", &["same"]),
+            ("c", &["g"]),
+            ("d", &["g"]),
+            ("e", &[]),
+        ] {
+            assert_eq!(relation(schema, table).functions, functions, "{table}");
+        }
+        let [rule] = &relation(schema, "plain").rules[..] else {
+            panic!("{:?}", relation(schema, "plain").rules);
+        };
+        assert_eq!(rule.name, "r");
+        assert!(rule.action.starts_with("ON INSERT TO "), "{rule:?}");
+        assert!(rule.action.contains("DO DELETE FROM "), "{rule:?}");
+        assert!(relation(schema, "v").rules.is_empty());
+        assert!(relation(schema, "parent").indirect && !relation(schema, "child").indirect);
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn system_schemas_are_marked_and_those_of_other_sessions_left_out() {

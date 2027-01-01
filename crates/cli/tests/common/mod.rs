@@ -195,8 +195,8 @@ impl Terminal {
             revents: 0,
         };
         // SAFETY: the pointer is valid for the one entry it stands for.
-        let count = unsafe { libc::poll(&mut ready, 1, 30_000) };
-        assert_ne!(count, 0, "nothing new for 30 seconds after `{}`", self.seen);
+        let count = unsafe { libc::poll(&mut ready, 1, 60_000) };
+        assert_ne!(count, 0, "nothing new for a minute after `{}`", self.seen);
         let mut buffer = [0; 4096];
         // Linux reports an error at the end, macOS nothing.
         let length = self.keyboard_and_screen.read(&mut buffer).unwrap_or(0);

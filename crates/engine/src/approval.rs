@@ -4,6 +4,7 @@
 
 mod execute;
 mod requests;
+mod words;
 
 use std::{
     sync::{
@@ -158,6 +159,7 @@ impl Approvals {
             problem: self.presence.problem(),
             pause_seconds: pause.map_or(0, |pause| pause.as_secs_f32().ceil() as u64),
             silenced: requests.silenced,
+            resting_seconds: requests.longest_rest().as_secs_f32().ceil() as u64,
         }
     }
 
@@ -187,7 +189,10 @@ impl Approvals {
         requests.silenced = silent;
         let waiting = match silent {
             true => std::mem::take(&mut requests.open),
-            false => Default::default(),
+            false => {
+                requests.forgive();
+                Default::default()
+            }
         };
         drop(requests);
         for entry in waiting.into_values() {
@@ -301,16 +306,11 @@ fn check_size(sql: &str, reason: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn statement(asked: Asked) -> ChangeStatement {
-    let does: Vec<String> = asked
-        .actions
-        .into_iter()
-        .map(|action| action.text)
-        .collect();
+fn statement(asked: &Asked) -> ChangeStatement {
     ChangeStatement {
-        text: asked.text,
+        text: asked.text.clone(),
         class: asked.class,
-        does: does.join(" and "),
+        does: asked.effects.clone(),
         every_row: asked.every_row,
         alone: asked.alone,
         setting: asked.setting,
@@ -377,12 +377,13 @@ impl Drop for Underway<'_> {
 }
 
 impl Engine {
-    /// Waits until the request of an agent is decided. `cancel` takes it back, or stops it when it
-    /// runs already.
+    /// Waits until the request of an agent is decided. `begun` tells that its statements run now.
+    /// `cancel` takes it back, or stops it when it runs already.
     pub async fn request_change(
         self: &Arc<Self>,
         asker: Asker,
         params: RequestChangeParams,
+        begun: &CancellationToken,
         cancel: &CancellationToken,
     ) -> Result<ChangeResult, RpcError> {
         let taken_back = || RpcError::new(code::CANCELLED, "taken back. Nothing was run");
@@ -390,7 +391,7 @@ impl Engine {
         let prepared = cancel
             .run_until_cancelled(self.prepare(asker, params))
             .await;
-        let (shown, place) = prepared.ok_or_else(taken_back)??;
+        let (shown, asked, place) = prepared.ok_or_else(taken_back)??;
         let approvals = &self.approvals;
         let (request, connection, version) =
             (shown.request, shown.connection.clone(), shown.version);
@@ -406,10 +407,12 @@ impl Engine {
         );
         let entry = Entry {
             shown,
+            asked,
             kind,
             since,
             answer: sender,
             stop: Arc::clone(&stop),
+            begun: begun.clone(),
             place,
         };
         approvals.requests().add(request, entry);
@@ -429,7 +432,11 @@ impl Engine {
                         return Err(taken_back());
                     }
                     is_wanted = false;
-                    stop.stop(By::Agent);
+                    // An engine that ends lets go of everybody.
+                    stop.stop(match self.stop.is_cancelled() {
+                        true => By::Engine,
+                        false => By::Agent,
+                    });
                 }
                 () = sleep_until(since + WAIT), if is_waiting => {
                     if approvals.take(request).is_some() {
@@ -461,7 +468,7 @@ impl Engine {
         self: &Arc<Self>,
         asker: Asker,
         params: RequestChangeParams,
-    ) -> Result<(ChangeRequest, OwnedSemaphorePermit), RpcError> {
+    ) -> Result<(ChangeRequest, Option<Vec<Asked>>, OwnedSemaphorePermit), RpcError> {
         let RequestChangeParams {
             connection,
             sql,
@@ -485,24 +492,25 @@ impl Engine {
         if let Some(rest) = approvals.requests().rest(&asker.kind) {
             return Err(refusal(format!(
                 "the user has refused {REFUSALS} requests in a row, so the next one can come in \
-                 {}. Talk to the user about what they want before you ask again",
+                 {}, unless the user allows it with `o` in `querent approve`. Talk to them about \
+                 what they want before you ask again",
                 minutes(rest)
             )));
         }
         let reason = reason.trim().to_owned();
         check_size(&sql, &reason)?;
         let kind = profile.kind;
-        let statements = tokio::task::spawn_blocking(move || {
+        let asked = tokio::task::spawn_blocking(move || {
             // Its own limit, because each is a page to read.
             match read_request(&sql, kind) {
                 Ok(asked) if asked.len() > MAX_STATEMENTS => Err(format!(
                     "these are {} statements, and a request can have up to {MAX_STATEMENTS}",
                     asked.len()
                 )),
-                asked => asked.map(|asked| asked.into_iter().map(statement).collect::<Vec<_>>()),
+                asked => asked,
             }
         });
-        let statements = statements
+        let asked = asked
             .await
             .map_err(|_| internal("reading the statements failed"))?
             .map_err(refusal)?;
@@ -513,7 +521,27 @@ impl Engine {
                  own. Then ask again",
             ));
         }
-        let texts: Vec<&str> = statements.iter().map(|one| &*one.text).collect();
+        let texts: Vec<&str> = asked.iter().map(|one| &*one.text).collect();
+        if let Some(left) = approvals.requests().refused_before(&connection, &texts) {
+            return Err(refusal(format!(
+                "the user has refused exactly this, and it can't be asked for again within {}, \
+                 unless they allow it with `o` in `querent approve`. This is no reason to write it \
+                 in another way. Talk to the user",
+                minutes(left.min(REST))
+            )));
+        }
+        // Before the database hears of it, so that nobody can make it count all the time.
+        let place = Arc::clone(&approvals.places).try_acquire_owned();
+        let place = place.map_err(|_| {
+            refusal(format!(
+                "{MAX_OPEN} requests are waiting for the user already, which is the limit for all \
+                 agents together. Try again when they have decided about one"
+            ))
+        })?;
+        let found = self.find_words(&connection, &profile, asked).await?;
+        let (asked, is_known) = found.map_err(refusal)?;
+        let seen: Vec<_> = asked.iter().map(Asked::shown).collect();
+        let statements: Vec<ChangeStatement> = asked.iter().map(statement).collect();
         let shown = ChangeRequest {
             request: self.next_id(),
             version: self.catalogs.version(&profile),
@@ -523,7 +551,7 @@ impl Engine {
             folder: asker.folder,
             reason,
             undo: execute::undo(&statements, kind),
-            question: question(&connection, profile.production, kind, &texts),
+            question: question(&connection, profile.production, kind, &seen),
             statements,
             connection,
             state: ChangeState::Waiting,
@@ -534,21 +562,7 @@ impl Engine {
             asked: 1,
             refused: 0,
         };
-        if let Some(left) = approvals.requests().refused_before(&shown) {
-            return Err(refusal(format!(
-                "the user has refused exactly this, and it can't be asked for again within {}. \
-                 This is no reason to write it in another way. Talk to the user",
-                minutes(left.min(REST))
-            )));
-        }
-        let place = Arc::clone(&approvals.places).try_acquire_owned();
-        let place = place.map_err(|_| {
-            refusal(format!(
-                "{MAX_OPEN} requests are waiting for the user already, which is the limit for all \
-                 agents together. Try again when they have decided about one"
-            ))
-        })?;
-        Ok((shown, place))
+        Ok((shown, is_known.then_some(asked), place))
     }
 
     /// The profile, if it is still the one that the request was made for.
@@ -571,10 +585,11 @@ impl Engine {
             let requests = approvals.requests();
             let entry = requests.open.get(&params.request).ok_or_else(gone)?;
             let shown = &entry.shown;
-            let texts = shown.statements.iter().map(|one| &one.text);
+            let statements = shown.statements.iter().map(|one| (&one.text, &one.does));
+            let seen = params.statements.iter().map(|one| (&one.text, &one.does));
             if shown.connection != params.connection
                 || shown.version != params.version
-                || !texts.eq(&params.statements)
+                || !statements.eq(seen)
             {
                 return Err(RpcError::new(
                     code::OUTDATED,
@@ -641,14 +656,17 @@ impl Engine {
     ) -> ChangeResult {
         let Entry {
             shown,
+            asked,
             kind,
             answer,
             stop,
+            begun,
             place,
             ..
         } = entry;
         let underway = Underway(&self.approvals, shown.request);
-        let mut result = self.prove_and_run(&shown, window, &stop, &underway).await;
+        let work = self.prove_and_run(&shown, asked.as_deref(), window, (&stop, &begun), &underway);
+        let mut result = work.await;
         let is_stopped = result.error.as_ref().map(|error| error.kind) == Some(Cancelled);
         if let Some(by) = stop.by.get().filter(|_| is_stopped) {
             let why = match by {
@@ -683,8 +701,9 @@ impl Engine {
     async fn prove_and_run(
         self: &Arc<Self>,
         shown: &ChangeRequest,
+        asked: Option<&[Asked]>,
         mut window: OwnedMutexGuard<Window>,
-        stop: &Stop,
+        (stop, begun): (&Stop, &CancellationToken),
         underway: &Underway<'_>,
     ) -> ChangeResult {
         let connection = &shown.connection;
@@ -695,6 +714,22 @@ impl Engine {
         let Some(profile) = self.unchanged(connection, shown.version).await else {
             return has_changed(connection);
         };
+        // A request that was approved meanwhile can have given the table a trigger.
+        let are_true = async {
+            match asked {
+                Some(asked) => {
+                    self.are_words_true(connection, &profile, asked, &shown.statements)
+                        .await
+                }
+                // They say themselves that there can be more.
+                None => Ok(()),
+            }
+        };
+        match stop.any.run_until_cancelled(are_true).await {
+            None => return stopped("Nothing was run."),
+            Some(Err(why)) => return result(ChangeOutcome::Ended, why),
+            Some(Ok(())) => {}
+        }
         // Before the question, so that nobody types a password for a server that is down. The user
         // has pressed a key for this connection, and nothing of the agent goes there yet.
         let signed_in = self.try_login(&profile, Purpose::User);
@@ -750,6 +785,7 @@ impl Engine {
             None => {
                 info!(request = shown.request, connection, "change runs");
                 underway.is(ChangeState::Running);
+                begun.cancel();
                 let stops = Stops {
                     any: &stop.any,
                     impatient: &stop.impatient,
@@ -819,7 +855,8 @@ mod tests {
         };
         let asker = Asker::of(None, None);
         let never = CancellationToken::new();
-        engine.request_change(asker, params, &never).await
+        let begun = CancellationToken::new();
+        engine.request_change(asker, params, &begun, &never).await
     }
 
     async fn shown(engine: &Engine) -> ChangeRequest {
@@ -858,7 +895,7 @@ mod tests {
                 request: shown.request,
                 connection: shown.connection,
                 version: shown.version,
-                statements: shown.statements.into_iter().map(|one| one.text).collect(),
+                statements: shown.statements.iter().map(ChangeStatement::seen).collect(),
             };
             let never = CancellationToken::new();
             let approve = engine.approve_change(params, &never);

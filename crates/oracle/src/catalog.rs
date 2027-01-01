@@ -759,6 +759,7 @@ fn add_synonyms(rows: Rows, schemas: &mut Schemas) -> Result<(), Error> {
                 // These belong to the table itself.
                 indexes: Vec::new(),
                 triggers: Vec::new(),
+                indirect: true,
                 ..relation.clone()
             });
         }

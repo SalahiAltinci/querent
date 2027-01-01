@@ -31,6 +31,9 @@ pub fn block_on<F: Future>(work: F) -> std::io::Result<F::Output> {
     Ok(output)
 }
 
+/// Starting an engine takes less.
+const SLOW: Duration = Duration::from_secs(3);
+
 /// An engine that goes on running when a new version is installed.
 pub const OLD_ENGINE: &str = "the running engine is older than this program and doesn't know this \
      yet. `querent stop` in a terminal of the user ends it, and the next command starts the new one";
@@ -46,7 +49,17 @@ pub async fn connect() -> Result<Client, Failure> {
 /// The same for a command that agents are meant to use.
 pub async fn connect_as_anybody() -> Result<Client, Failure> {
     let connector = Connector::from_environment()?;
-    let client = connector.connect(caller::kind(ClientKind::Cli)).await?;
+    let mut connected = std::pin::pin!(connector.connect(caller::kind(ClientKind::Cli)));
+    let client = tokio::select! {
+        client = &mut connected => client?,
+        () = tokio::time::sleep(SLOW) => {
+            note!(
+                "Waiting for the engine. One that was stopped ends only when nobody can type into \
+                 its window for Touch ID or your password any more, so close that if it is open."
+            );
+            connected.await?
+        }
+    };
     // The one on another computer is up to somebody else.
     if client.requests() < REQUESTS && !connector.foreign {
         note!(

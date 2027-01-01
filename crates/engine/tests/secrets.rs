@@ -104,7 +104,7 @@ async fn no_answer_and_no_log_contains_a_secret() {
         request: shown.request,
         connection: shown.connection,
         version: shown.version,
-        statements: shown.statements.into_iter().map(|one| one.text).collect(),
+        statements: shown.statements.iter().map(ChangeStatement::seen).collect(),
     };
     let approved = client.request::<ApproveChange>(params).unwrap();
     let question = engine.folder.path().join("presence.question");

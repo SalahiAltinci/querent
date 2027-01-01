@@ -10,6 +10,7 @@ use std::{
 use querent_protocol::methods::{
     ChangeOutcome, ChangeRequest, ChangeResult, ChangeState, RanBefore,
 };
+use querent_sql::Asked;
 use tokio::{
     sync::{OwnedSemaphorePermit, oneshot},
     time::Instant,
@@ -30,12 +31,17 @@ const TEXTS: usize = 50;
 /// A request that waits for the user.
 pub struct Entry {
     pub shown: ChangeRequest,
+    /// What the words were made from. `None` when the catalog was missing, so that the words
+    /// already say that nobody knows.
+    pub asked: Option<Vec<Asked>>,
     /// Which kind of agent it is from, see `Asker::kind`.
     pub kind: String,
     pub since: Instant,
     /// To the agent.
     pub answer: oneshot::Sender<ChangeResult>,
     pub stop: Arc<Stop>,
+    /// The statements run now.
+    pub begun: CancellationToken,
     pub place: OwnedSemaphorePermit,
 }
 
@@ -127,13 +133,30 @@ impl Requests {
     }
 
     /// For how much longer these statements can't be asked for.
-    pub fn refused_before(&self, shown: &ChangeRequest) -> Option<Duration> {
-        let text = text_of(shown);
+    pub fn refused_before(&self, connection: &str, statements: &[&str]) -> Option<Duration> {
+        let text = same(statements.iter());
         let refused = self.texts.iter().rev().find(|one| {
-            one.outcome.is_none() && one.connection == shown.connection && one.text == text
+            one.outcome.is_none() && one.connection == connection && one.text == text
         })?;
         let left = REST.saturating_sub(refused.at.elapsed());
         (!left.is_zero()).then_some(left)
+    }
+
+    /// Until everything that was refused can be asked for again.
+    pub fn longest_rest(&self) -> Duration {
+        let texts = self.texts.iter().filter(|one| one.outcome.is_none());
+        let texts = texts.map(|one| REST.saturating_sub(one.at.elapsed()));
+        let agents = self.habits.keys().filter_map(|kind| self.rest(kind));
+        texts.chain(agents).max().unwrap_or_default()
+    }
+
+    /// The user takes back that something can't be asked for again.
+    pub fn forgive(&mut self) {
+        self.texts.retain(|one| one.outcome.is_some());
+        for habit in self.habits.values_mut() {
+            habit.refused_in_a_row = 0;
+            habit.rests_until = None;
+        }
     }
 
     pub fn add(&mut self, request: u64, entry: Entry) {
@@ -175,8 +198,8 @@ impl Requests {
             if habit.refused_in_a_row >= REFUSALS {
                 habit.rests_until = Some(Instant::now() + REST);
             }
+            self.remember(shown, None);
         }
-        self.remember(shown, None);
     }
 
     pub fn remember_run(&mut self, shown: &ChangeRequest, kind: &str, outcome: ChangeOutcome) {
@@ -240,5 +263,22 @@ impl Requests {
         let mut all: Vec<ChangeRequest> = underway.chain(waiting).collect();
         all.sort_by_key(|one| one.request);
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_that_leaves_hurries_no_commit() {
+        let stop = Stop::default();
+        stop.stop(By::Agent);
+        assert!(stop.any.is_cancelled() && !stop.impatient.is_cancelled());
+        for by in [By::User, By::Engine] {
+            let stop = Stop::default();
+            stop.stop(by);
+            assert!(stop.any.is_cancelled() && stop.impatient.is_cancelled());
+        }
     }
 }

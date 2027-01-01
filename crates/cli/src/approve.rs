@@ -11,18 +11,20 @@ use std::{
     time::Duration,
 };
 
-use querent_core::{DatabaseKind, StatementClass, text::reveal};
+use querent_core::{ChangedRows, DatabaseKind, StatementClass, text::reveal};
 use querent_protocol::{
     Client, ClientError, REQUESTS, RpcError, code,
     methods::{
         ApproveChange, ApproveChangeParams, ChangeOutcome, ChangeRequest, ChangeRequests,
-        ChangeRequestsParams, ChangeRequestsResult, ChangeResult, ChangeState, Empty, RanBefore,
-        RefuseChange, RefuseChangeParams, SilenceChanges, SilenceChangesParams, TryApproval, Undo,
+        ChangeRequestsParams, ChangeRequestsResult, ChangeResult, ChangeState, ChangeStatement,
+        ENGINE_ENDS, Empty, RanBefore, RefuseChange, RefuseChangeParams, SilenceChanges,
+        SilenceChangesParams, TryApproval, Undo,
     },
 };
+use querent_sql::Statement;
 use tokio::{
     sync::broadcast::{Receiver, error::RecvError},
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{
@@ -37,6 +39,10 @@ use crate::{
 
 /// Waits for requests, shows each one completely, and asks. Leave it open in a terminal of its own
 /// while an agent works.
+///
+/// Approve only what you would run yourself after reading the whole statement in the terminal: the
+/// window names what Querent recognizes, but triggers, rules and functions can do more, and your
+/// proof runs it with your full login.
 #[derive(clap::Args)]
 pub struct Args {
     /// Show once what the question for Touch ID or your password looks like. Nothing runs
@@ -53,6 +59,8 @@ const FIRST_LOOK: Duration = Duration::from_millis(700);
 /// a pause of this length. It can be the rest of a password.
 const AFTER_WINDOW: Duration = Duration::from_secs(2);
 const GLANCE: Duration = Duration::from_millis(30);
+/// It has the list in its memory.
+const GIVE_LIST_IN: Duration = Duration::from_secs(2);
 
 pub fn run(args: Args) -> Result<(), Failure> {
     caller::refuse_agents("approve")?;
@@ -106,6 +114,7 @@ async fn watch(client: &Client) -> Result<(), Failure> {
     let mut keys = Keys::new()?;
     let mut news = client.notifications();
     let mut is_waiting = false;
+    let mut is_resting = false;
     loop {
         let found = list(client).await?;
         if found.silenced {
@@ -119,10 +128,25 @@ async fn watch(client: &Client) -> Result<(), Failure> {
                 note!("Waiting for requests of AI agents. q or Ctrl-C leaves.");
                 is_waiting = true;
             }
+            let rests = found.resting_seconds > 0;
+            if rests && !is_resting {
+                note!(
+                    "What you have refused can't be asked for again for up to {}. o allows it now.",
+                    time(found.resting_seconds)
+                );
+            }
+            is_resting = rests;
             tokio::select! {
-                news = next(&mut news) => news?,
-                key = keys.next() => if matches!(key?, b'q' | CTRL_C | CTRL_D) {
-                    return Ok(());
+                news = next(&mut news) => {
+                    news?;
+                }
+                key = keys.next() => match key? {
+                    b'q' | CTRL_C | CTRL_D => return Ok(()),
+                    b'o' if rests => {
+                        silence(client, false).await?;
+                        note!("Agents can ask again for what you have refused.");
+                    }
+                    _ => {}
                 },
             }
             continue;
@@ -132,6 +156,7 @@ async fn watch(client: &Client) -> Result<(), Failure> {
             write_as_is("\x07");
         }
         is_waiting = false;
+        is_resting = false;
         let shown_at = Instant::now();
         if let Next::Leave = decide(client, &mut keys, &mut news, &found, request).await? {
             let left = request
@@ -179,11 +204,18 @@ async fn list(client: &Client) -> Result<ChangeRequestsResult, Failure> {
     }
 }
 
+enum News {
+    Changed,
+    /// It answers nothing any more, apart from what it has begun.
+    EngineEnds,
+}
+
 /// Returns when the engine says that something has changed.
-async fn next(news: &mut Receiver<String>) -> Result<(), Failure> {
+async fn next(news: &mut Receiver<String>) -> Result<News, Failure> {
     match news.recv().await {
-        // Any of them is a reason to look.
-        Ok(_) | Err(RecvError::Lagged(_)) => Ok(()),
+        Ok(method) if method == ENGINE_ENDS => Ok(News::EngineEnds),
+        // Any other is a reason to look.
+        Ok(_) | Err(RecvError::Lagged(_)) => Ok(News::Changed),
         Err(RecvError::Closed) => {
             Err("the engine has ended, and with it all requests that were open".into())
         }
@@ -373,9 +405,13 @@ impl Question {
 /// What the window of the system has to say, made from what was on the screen. If the engine would ask
 /// something else, it means something else, or isn't the engine.
 fn question(request: &ChangeRequest) -> Result<String, String> {
-    let texts: Vec<&str> = request.statements.iter().map(|one| &*one.text).collect();
+    let shown = request.statements.iter().map(|one| Statement {
+        text: &one.text,
+        effects: &one.does,
+    });
+    let shown: Vec<_> = shown.collect();
     let rules = request.rules;
-    let question = querent_sql::question(&request.connection, rules.production, rules.kind, &texts);
+    let question = querent_sql::question(&request.connection, rules.production, rules.kind, &shown);
     if question == request.question {
         return Ok(question);
     }
@@ -406,12 +442,17 @@ async fn approve(
         request: request.request,
         connection: request.connection.clone(),
         version: request.version,
-        statements: request.statements.iter().map(|s| s.text.clone()).collect(),
+        statements: request
+            .statements
+            .iter()
+            .map(ChangeStatement::seen)
+            .collect(),
     };
     let mut answer = client.request::<ApproveChange>(params)?;
     let mut state = ChangeState::Connecting;
     let mut since = Instant::now();
     let mut is_stopping = false;
+    let mut engine_ends = false;
     let mut line: Option<Question> = None;
     let answer = loop {
         let tick = sleep(Duration::from_secs(1));
@@ -438,29 +479,47 @@ async fn approve(
                 }
             }
             // An engine that has ended gives no answer either.
-            Ok(()) = next(news) => {
-                let found = list(client).await;
-                let found = found.ok().and_then(|found| {
+            Ok(found) = next(news) => if let News::EngineEnds = found {
+                engine_ends = true;
+                if !is_stopping {
+                    is_stopping = true;
+                    clear(&mut line);
+                    note_wrapped(match state {
+                        ChangeState::Window => {
+                            "The engine was stopped. Nothing was run, and the answer of the window \
+                             doesn't count any more. You can close it."
+                        }
+                        _ => "The engine was stopped, and stops this too.",
+                    });
+                }
+            } else if !engine_ends {
+                // One that was stopped meanwhile answers nothing.
+                let found = timeout(GIVE_LIST_IN, list(client)).await;
+                let found = found.ok().and_then(Result::ok).and_then(|found| {
                     found.requests.into_iter().find(|one| one.request == request.request)
                 });
                 if let Some(found) = found.filter(|found| found.state != state) {
-                    if state == ChangeState::Window {
-                        keys.after_window();
-                    }
                     state = found.state;
                     since = Instant::now();
                 }
-            }
-            () = tick, if state == ChangeState::Running && !is_stopping => {}
+            },
+            () = tick, if state != ChangeState::Window && !is_stopping => {}
         }
-        if state == ChangeState::Running && !is_stopping {
-            clear(&mut line);
-            let seconds = since.elapsed().as_secs();
-            line = Some(Question::ask(&format!(
-                "It runs, for {} so far. Ctrl-C stops it.",
-                time(seconds)
-            )));
+        let seconds = since.elapsed().as_secs();
+        let doing = match state {
+            ChangeState::Running => Some("It runs"),
+            // Usually the window is there before anybody wonders.
+            ChangeState::Connecting if seconds >= 2 => Some("Querent looks at the database first"),
+            _ => None,
+        };
+        if is_stopping {
+            continue;
         }
+        clear(&mut line);
+        line = doing.map(|doing| {
+            let time = time(seconds);
+            Question::ask(&format!("{doing}, for {time} so far. Ctrl-C stops it."))
+        });
     };
     clear(&mut line);
     let outcome = match answer {
@@ -479,7 +538,7 @@ async fn approve(
             .into()),
         Err(error) => Err(error.into()),
     };
-    // Before anything else reads keys, also the shell.
+    // Before anything else reads keys, also the shell. Until here, only Ctrl-C has done anything.
     keys.drain().await;
     outcome
 }
@@ -583,7 +642,8 @@ fn show(request: &ChangeRequest) -> String {
             _ => format!("Statement {} of {count}", number + 1),
         };
         lines.push(String::new());
-        lines.push(format!("{what}: {}", printable(&statement.does)));
+        let does: Vec<String> = statement.does.iter().map(ToString::to_string).collect();
+        lines.push(format!("{what}: {}", printable(&does.join(" and "))));
         for (number, line) in statement.text.split('\n').enumerate() {
             let line = with_visible_ends(line);
             let shown = exact(&line);
@@ -596,6 +656,27 @@ fn show(request: &ChangeRequest) -> String {
         lines.push(
             "Some characters can't be seen, or look like others. They are written like \\u{200b} \
              here, and run as they are."
+                .to_owned(),
+        );
+    }
+    let effects = || request.statements.iter().flat_map(|one| &one.does);
+    if effects().any(|effect| effect.maybe_more) {
+        lines.push(
+            "MAYBE MORE means that Querent can't tell from the text and the database everything \
+             that this changes. Read the statement as if nobody had explained it."
+                .to_owned(),
+        );
+    }
+    if effects().any(|effect| effect.rows == Some(ChangedRows::MaybeAll)) {
+        lines.push(
+            "MAYBE ALL means that the rows were not counted, so it can be every row of the table."
+                .to_owned(),
+        );
+    }
+    if effects().any(|effect| matches!(effect.rows, Some(ChangedRows::Some(_)))) {
+        lines.push(
+            "The rows were counted when the agent asked. If the statement changes more than that, \
+             everything is undone."
                 .to_owned(),
         );
     }
@@ -778,10 +859,20 @@ impl Keys {
 
 #[cfg(test)]
 mod tests {
-    use querent_core::{Access, AgentAccess};
-    use querent_protocol::methods::{ChangeStatement, ConnectionRules, ProfileVersion};
+    use querent_core::{Access, AgentAccess, Effect};
+    use querent_protocol::methods::{ConnectionRules, ProfileVersion};
 
     use super::*;
+
+    fn effect(what: &str, of: &str, rows: Option<ChangedRows>) -> Effect {
+        Effect {
+            what: what.to_owned(),
+            of: of.to_owned(),
+            rows,
+            rank: 4,
+            maybe_more: false,
+        }
+    }
 
     fn request(text: &str) -> ChangeRequest {
         ChangeRequest {
@@ -801,7 +892,7 @@ mod tests {
             statements: vec![ChangeStatement {
                 text: text.to_owned(),
                 class: StatementClass::Write,
-                does: "update rows of “a” (b)".to_owned(),
+                does: vec![effect("update", "of “a” (b)", Some(ChangedRows::MaybeAll))],
                 every_row: false,
                 alone: false,
                 setting: false,
@@ -845,14 +936,18 @@ mod tests {
     #[test]
     fn nothing_is_approved_when_the_window_would_say_something_else() {
         let mut request = request("delete from a");
-        let texts = ["delete from a"];
-        request.question = querent_sql::question("shop", false, DatabaseKind::Postgres, &texts);
+        request.statements[0].does = vec![effect("delete", "of “a”", Some(ChangedRows::Every))];
+        let shown = Statement {
+            text: "delete from a",
+            effects: &request.statements[0].does,
+        };
+        request.question = querent_sql::question("shop", false, DatabaseKind::Postgres, &[shown]);
         assert!(
             question(&request)
                 .unwrap()
                 .contains("delete EVERY ROW of “a”")
         );
-        request.statements[0].text = "delete from a where id = 1".to_owned();
+        request.statements[0].does[0].rows = Some(ChangedRows::Some(1));
         assert!(question(&request).is_err());
     }
 

@@ -156,6 +156,11 @@ impl<'a> Words<'a> {
     fn in_mysql(&self) -> Place {
         match (self.word(0), self.word(1)) {
             ("lock" | "unlock", _) => Place::Refused(ENDS_AT_ONCE),
+            ("set", _) if self.has("foreign_key_checks") => Place::Refused(
+                "a request can't switch off the checks of foreign keys, because then rows can be \
+                 left without the ones that they refer to. Drop or empty the child tables before \
+                 their parents, or drop the foreign key first and add it again at the end",
+            ),
             ("set", scope) => {
                 let at = 1 + usize::from(scope == "session");
                 let names = ["lock_wait_timeout", "innodb_lock_wait_timeout"];

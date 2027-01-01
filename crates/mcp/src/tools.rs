@@ -12,7 +12,7 @@ use querent_core::{AgentAccess, Cell, DatabaseKind, catalog::Catalog};
 use querent_protocol::{
     Client, ClientError, ClientKind, Connector, Method, REQUESTS,
     methods::{
-        CatalogParams, ConnectionRules, Connections, ConnectionsResult, Definition,
+        CHANGE_RUNS, CatalogParams, ConnectionRules, Connections, ConnectionsResult, Definition,
         DefinitionParams, Empty, GetCatalog, Open, OpenParams, RequestChange, RequestChangeParams,
         Rows, RowsParams, Run, RunParams, RunResult,
     },
@@ -135,12 +135,15 @@ struct RequestedChange {
     /// Name of the connection, from list_connections.
     connection: String,
     /// The SQL statements that change something, with a semicolon between them; for Redis one
-    /// command on each line. Put everything that belongs together into one request, up to 400
-    /// lines: the user agrees to it once. No comments, no begin and commit, nothing that only
-    /// reads, no parameters. Write the schema in front of names instead of setting a search path.
-    /// The only settings are limits in front of the others, such as `set lock_timeout = '5s'`.
-    /// Ask alone for what a database refuses in a transaction, such as `vacuum` or `create index
-    /// concurrently`.
+    /// command on each line. Put everything that belongs together into one request: the user
+    /// agrees to it once. Up to 50 statements and 400 lines, of which up to five delete, change or
+    /// drop something, because the user has to see each of these in a small window. No comments, no
+    /// begin and commit, nothing that only reads, no parameters. Write the schema in front of names
+    /// instead of setting a search path. The only settings are limits in front of the others, such
+    /// as `set lock_timeout = '5s'`. Ask alone for what a database refuses in a transaction, such
+    /// as `vacuum` or `create index concurrently`. Behind a new or changed function, trigger, rule
+    /// or type, ask for changes of rows in a request of their own, once it has run. Put a rename
+    /// last.
     statements: String,
     /// What this is for, in one or two sentences to the user, who reads it next to the statements.
     reason: String,
@@ -715,18 +718,36 @@ async fn request_change(
     };
     let answer = async { client.request::<RequestChange>(params)?.await };
     let mut answer = std::pin::pin!(answer);
-    let started = Instant::now();
+    let mut told = client.notifications();
+    let mut started = Instant::now();
+    let since_the_beginning = started;
+    let mut is_running = false;
     let answer = loop {
         let wait = sleep(STILL_WAITING);
         tokio::select! {
+            // It comes before the answer.
+            biased;
+            Ok(method) = told.recv(), if !is_running => {
+                if method != CHANGE_RUNS {
+                    continue;
+                }
+                is_running = true;
+                started = Instant::now();
+            }
             answer = &mut answer => break answer,
             () = wait => {}
         }
         // Some programs give up on a tool that says nothing for a while.
         if let Some((agent, token)) = &news {
             let seconds = started.elapsed().as_secs();
-            let message = format!("Waiting for the user to decide, for {seconds} seconds so far");
-            let progress = ProgressNotificationParam::new(token.clone(), seconds as f64);
+            let what = match is_running {
+                true => "The user has agreed, and it is running",
+                false => "Waiting for the user to decide",
+            };
+            let message = format!("{what}, for {seconds} seconds so far");
+            // It may only grow.
+            let progress = since_the_beginning.elapsed().as_secs_f64();
+            let progress = ProgressNotificationParam::new(token.clone(), progress);
             // An agent that is gone ends this call in another way.
             let _ = agent.notify_progress(progress.with_message(message)).await;
         }

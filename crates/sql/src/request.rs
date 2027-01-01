@@ -6,70 +6,198 @@
 //! nothing that changes what later statements mean. An agent that means well writes the same in
 //! another way, and the refusal says how.
 
-use querent_core::{DatabaseKind, StatementClass};
+use querent_core::{ChangedRows, DatabaseKind, Effect, StatementClass};
 
 use crate::{
-    Dialect, Place,
-    action::{self, Action, Reader},
+    Dialect, Place, World,
+    action::{self, Action, Count, Reader, needs_room},
     changes_every_row, classify,
     classify::readings,
     place, split,
+    strict::{self, Part, What},
     token::{Kind, Lexer, Token},
 };
 
 /// Characters of the statement in the window of the system.
 const BEGINNING: usize = 60;
-/// Actions of the first statement, and of all others, that are written out there.
+/// Effects of the first statement, and of all others, that are written out there.
 const FIRST: usize = 2;
 const OTHERS: usize = 3;
+/// Reasons for one refusal. An agent that hears them one after the other asks as many times.
+const REASONS: usize = 5;
 
 /// A statement that an agent asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub text: String,
     pub class: StatementClass,
-    /// What it does. One that says so when Querent can't read it.
-    pub actions: Vec<Action>,
+    /// What it does, the worst first.
+    pub effects: Vec<Effect>,
     /// Some part of it changes every row of a table.
     pub every_row: bool,
     /// The database refuses it inside of a transaction, so it is the only one.
     pub alone: bool,
     /// It only sets a limit for the others.
     pub setting: bool,
+    /// How to find the number of rows, if that is safe.
+    pub count: Option<Count>,
 }
 
-/// The statements of a request, or why it can't be asked for: a sentence without its end.
+/// The statements of a request, or why it can't be asked for: a sentence without its end, or a few
+/// of them. What the effects say comes from the text alone, so `explain` has to follow.
 pub fn read_request(sql: &str, kind: DatabaseKind) -> Result<Vec<Asked>, String> {
     let dialect = Dialect::of(kind);
     if sql.contains('\0') {
         return Err("there is a character with the number 0 in the text".to_owned());
     }
+    let mut problems = Problems::default();
     match dialect {
-        Some(dialect) => check_text(sql, dialect)?,
-        None => check_commands(sql)?,
+        Some(dialect) => check_text(sql, dialect, &mut problems),
+        None => check_commands(sql, &mut problems),
+    }
+    if problems.is_final {
+        // Nobody knows where a statement ends.
+        return Err(problems.text());
     }
     let pieces: Vec<_> = split(sql, dialect)
         .into_iter()
         .filter(|piece| !piece.is_empty())
         .collect();
     if let Some(dialect) = dialect {
-        check_nothing_is_left_out(sql, dialect, |token| {
+        let left = check_nothing_is_left_out(sql, dialect, |token| {
             let is_inside =
                 |body: &std::ops::Range<usize>| body.start <= token.start && token.end <= body.end;
             pieces.iter().any(|piece| is_inside(&piece.body))
-        })?;
+        });
+        problems.note(left);
     }
-    let asked: Result<Vec<Asked>, String> = pieces
-        .iter()
-        .enumerate()
-        .map(|(at, piece)| {
-            let one = read(&sql[piece.body.clone()], kind);
-            one.map_err(|error| format!("statement {}: {error}", at + 1))
-        })
-        .collect();
-    let asked = asked?;
-    check_together(&asked, dialect)?;
-    Ok(asked)
+    let mut asked = Vec::new();
+    for (at, piece) in pieces.iter().enumerate() {
+        match read(&sql[piece.body.clone()], kind) {
+            Ok(one) => asked.push(one),
+            Err(why) => problems.add(format!("statement {}: {why}", at + 1)),
+        }
+    }
+    // The numbers of the statements would be wrong without the others.
+    if asked.len() == pieces.len() {
+        problems.note(check_together(&asked, dialect));
+    }
+    match problems.found.is_empty() {
+        true => Ok(asked),
+        false => Err(problems.text()),
+    }
+}
+
+#[derive(Default)]
+struct Problems {
+    found: Vec<String>,
+    /// What comes after this would only be a guess.
+    is_final: bool,
+}
+
+impl Problems {
+    fn add(&mut self, why: String) {
+        if !self.found.contains(&why) {
+            self.found.push(why);
+        }
+    }
+
+    fn note(&mut self, checked: Result<(), String>) {
+        if let Err(why) = checked {
+            self.add(why);
+        }
+    }
+
+    fn text(&self) -> String {
+        if let [only] = &self.found[..] {
+            return only.clone();
+        }
+        let shown = self.found.iter().take(REASONS).enumerate();
+        let mut lines: Vec<String> = shown
+            .map(|(at, why)| format!("({}) {why}", at + 1))
+            .collect();
+        if self.found.len() > REASONS {
+            lines.push(format!("and {} more", self.found.len() - REASONS));
+        }
+        format!(
+            "there are {} reasons. {}",
+            self.found.len(),
+            lines.join(". ")
+        )
+    }
+}
+
+/// Finds out what the statements do, now that the names can be looked up, or why the user can't be
+/// asked: the window has no room for something that they have to see.
+pub fn explain(asked: &mut [Asked], kind: DatabaseKind, mut world: World) -> Result<(), String> {
+    for (at, one) in asked.iter_mut().enumerate() {
+        let described = action::describe(&one.text, kind, &mut world);
+        if let Some(cut) = described
+            .actions
+            .iter()
+            .find(|one| one.is_cut && needs_room(&one.effect))
+        {
+            return Err(format!(
+                "statement {}: the user has to see each name before they agree, and the window has \
+                 room for 3 of them in one change: {}. Split it",
+                at + 1,
+                cut.effect
+            ));
+        }
+        one.set(described.actions, described.count);
+    }
+    let statements: Vec<Statement> = asked.iter().map(Asked::shown).collect();
+    let (first, others) = in_window(kind, &statements);
+    let hidden = |effects: &[Repeated], room: usize| {
+        let hidden = effects.iter().skip(room);
+        hidden.filter(|(effect, _)| needs_room(effect)).count()
+    };
+    let count = hidden(&first, FIRST) + hidden(&others, OTHERS);
+    if count > 0 {
+        return Err(format!(
+            "the user has to see every change that deletes, changes or drops something, or that \
+             Querent can't read, and the window has room for {FIRST} of them in the first \
+             statement and for {OTHERS} in all others. {count} more have no room. Split it into \
+             several requests"
+        ));
+    }
+    Ok(())
+}
+
+/// What the user has seen of a statement.
+#[derive(Debug, Clone, Copy)]
+pub struct Statement<'a> {
+    pub text: &'a str,
+    pub effects: &'a [Effect],
+}
+
+impl Asked {
+    pub fn shown(&self) -> Statement<'_> {
+        Statement {
+            text: &self.text,
+            effects: &self.effects,
+        }
+    }
+
+    fn set(&mut self, actions: Vec<Action>, count: Option<Count>) {
+        self.effects = actions.into_iter().map(|action| action.effect).collect();
+        self.count = count;
+        self.look_for_every_row();
+    }
+
+    fn look_for_every_row(&mut self) {
+        let mut effects = self.effects.iter();
+        self.every_row = effects.any(|effect| effect.rows == Some(ChangedRows::Every));
+    }
+
+    /// What `count` has found. `rows` is `None` when there was no answer in time, and `others` says
+    /// whether some row of the table stays as it is.
+    pub fn counted(&mut self, rows: Option<u64>, others: Option<bool>) {
+        if let Some(count) = &self.count {
+            count.tell(&mut self.effects, rows, others);
+            self.look_for_every_row();
+        }
+    }
 }
 
 fn read(text: &str, kind: DatabaseKind) -> Result<Asked, String> {
@@ -99,18 +227,19 @@ fn read(text: &str, kind: DatabaseKind) -> Result<Asked, String> {
     if let Some(dialect) = Dialect::of(kind) {
         check_names(text, dialect)?;
     }
-    let actions = action::actions(text, kind).unwrap_or_else(|| vec![Action::unknown()]);
+    let every_row = changes_every_row(text, kind);
     Ok(Asked {
         text: text.to_owned(),
         class,
-        every_row: actions.iter().any(|action| action.every_row) || changes_every_row(text, kind),
-        actions,
+        effects: Vec::new(),
+        every_row,
         alone: place == Place::Alone,
         setting: place == Place::Setting,
+        count: None,
     })
 }
 
-fn check_text(sql: &str, dialect: Dialect) -> Result<(), String> {
+fn check_text(sql: &str, dialect: Dialect, problems: &mut Problems) {
     let mut lexed = readings(dialect).into_iter().map(|reading| {
         let mut lexer = Lexer::new(sql, 0, dialect);
         lexer.backslash = reading.backslash;
@@ -128,7 +257,7 @@ fn check_text(sql: &str, dialect: Dialect) -> Result<(), String> {
             .any(|pair| pair[0].is(b'-') && pair[1].is(b'-') && pair[0].end == pair[1].start)
     };
     if all.iter().flatten().any(is_comment) || all.iter().any(|tokens| has_dashes(tokens)) {
-        return Err(
+        problems.add(
             "there is a comment in the text, also when the database runs it as a hint. The user \
              reads the statements as they are, so leave it out and write what it says into the \
              reason"
@@ -136,22 +265,28 @@ fn check_text(sql: &str, dialect: Dialect) -> Result<(), String> {
         );
     }
     if all.iter().any(|tokens| *tokens != all[0]) {
-        return Err(match dialect {
+        problems.is_final = true;
+        problems.add(match dialect {
             Dialect::Mysql => {
                 "it depends on a setting of the server where a text in quotes ends. Use single \
-                 quotes for texts, backticks for names, and write `char(92)` instead of a \
-                 backslash"
+                 quotes for texts and backticks for names. Write `''` for a quote inside of a \
+                 text, and for a backslash close the text and join it with `char(92)`, as in \
+                 `concat('C:', char(92), 'data')`"
             }
             _ => {
                 "it depends on a setting of the server where a text in quotes ends, because of a \
-                 backslash. Write `chr(92)` instead of the backslash"
+                 backslash. Write `''` for a quote inside of a text, and `chr(92)` for a backslash, \
+                 as in `'C:' || chr(92) || 'data'`"
             }
         }
         .to_owned());
+        return;
     }
     let tokens = &all[0];
     if tokens.iter().any(|token| !token.closed) {
-        return Err("a text in quotes has no end".to_owned());
+        problems.is_final = true;
+        problems.add("a text in quotes has no end".to_owned());
+        return;
     }
     let text = |token: &Token| &sql[token.start..token.end];
     let adjacent = |one: &Token, other: &Token| one.end == other.start;
@@ -161,13 +296,14 @@ fn check_text(sql: &str, dialect: Dialect) -> Result<(), String> {
             && text(token).to_ascii_lowercase().starts_with("u&")
     };
     if tokens.iter().any(has_codes) {
-        return Err("write the characters of a name or text themselves instead of `U&`".to_owned());
+        problems
+            .add("write the characters of a name or text themselves instead of `U&`".to_owned());
     }
     let has_bars = tokens
         .windows(2)
         .any(|pair| pair[0].is(b'|') && pair[1].is(b'|') && adjacent(&pair[0], &pair[1]));
     if dialect == Dialect::Mysql && has_bars {
-        return Err(
+        problems.add(
             "`||` means `or` on one server of MySQL and MariaDB and joins texts on another. Write \
              `or` or `concat()`"
                 .to_owned(),
@@ -175,13 +311,13 @@ fn check_text(sql: &str, dialect: Dialect) -> Result<(), String> {
     }
     let is_doubtful = |token: &Token| token.kind == Kind::Quoted && text(token).starts_with('"');
     if dialect == Dialect::Sqlite && tokens.iter().any(is_doubtful) {
-        return Err(
+        problems.add(
             "SQLite takes a name in double quotes for a text when there is no such column. Write \
              it in backticks, and texts in single quotes"
                 .to_owned(),
         );
     }
-    check_signs(sql, tokens)
+    problems.note(check_signs(sql, tokens));
 }
 
 /// Outside of quotes there are only signs that everybody can tell apart.
@@ -274,7 +410,8 @@ fn check_nothing_is_left_out(
     let mut lexer = Lexer::new(sql, 0, dialect);
     let mut left = std::iter::from_fn(|| lexer.next()).filter(|token| {
         let is_end = token.is(b';') || dialect == Dialect::Oracle && token.is(b'/');
-        !is_end && !is_inside(token)
+        // A comment is refused by itself.
+        !is_end && !token.is_comment() && !is_inside(token)
     });
     match left.next() {
         Some(token) => Err(format!(
@@ -310,8 +447,14 @@ fn check_names(text: &str, dialect: Dialect) -> Result<(), String> {
 }
 
 /// Redis: one command on a line, and its name without quotes.
-fn check_commands(sql: &str) -> Result<(), String> {
+fn check_commands(sql: &str, problems: &mut Problems) {
     for line in sql.lines() {
+        problems.note(check_command(line));
+    }
+}
+
+fn check_command(line: &str) -> Result<(), String> {
+    {
         let line = line.trim_start();
         if line.starts_with('#') {
             return Err(
@@ -366,10 +509,16 @@ fn check_together(asked: &[Asked], dialect: Option<Dialect>) -> Result<(), Strin
     let Some(dialect) = dialect else {
         return Ok(());
     };
-    let is_unknown = |one: &Asked| one.actions.contains(&Action::unknown());
+    let mut reasons = Vec::new();
+    let is_unknown = |one: &Asked| {
+        strict::read(&one.text, dialect).is_none()
+            && Reader::new(&one.text, dialect)
+                .statement()
+                .is_none_or(|all| all.is_empty())
+    };
     let before_last = &asked[..asked.len() - 1];
     if let Some(at) = before_last.iter().position(is_unknown) {
-        return Err(format!(
+        reasons.push(format!(
             "statement {}: Querent can't read what it does, and it could change what the later \
              ones mean. Put it last, or ask for it alone",
             number(at)
@@ -377,53 +526,206 @@ fn check_together(asked: &[Asked], dialect: Option<Dialect>) -> Result<(), Strin
     }
     let mut new_names: Vec<String> = Vec::new();
     let mut is_renamed = false;
+    let mut code: Option<usize> = None;
     for (at, one) in asked.iter().enumerate() {
-        let meets_new = one.actions.iter().any(|action| {
-            action.rank != action::ADDS_OBJECT
-                && (is_renamed || action.targets.iter().any(|name| new_names.contains(name)))
-        });
-        if meets_new {
-            return Err(format!(
+        let reader = Reader::new(&one.text, dialect);
+        let strict = strict::read(&one.text, dialect).map(|strict| strict.what);
+        let first = reader.word(0);
+        if let Some(code) = code.filter(|_| !one.setting && may_change_rows(&reader)) {
+            reasons.push(format!(
+                "statement {}: statement {} creates or changes something that the database runs by \
+                 itself, such as a function or a trigger, so nobody can tell from this text what it \
+                 changes. Ask for it in another request, when this one has run",
+                number(at),
+                number(code)
+            ));
+            break;
+        }
+        let targets = reader.statement().unwrap_or_default();
+        let mut targets = targets.iter().flat_map(|action| &action.targets);
+        let meets_new = !matches!(first, "create" | "comment" | "grant" | "revoke")
+            && (is_renamed || targets.any(|name| new_names.contains(name)));
+        if meets_new && !one.setting {
+            reasons.push(format!(
                 "statement {}: a statement before it gives its name to something else, so nobody \
-                 can tell what it changes. Use the real name, or ask for one after the other",
+                 can tell what it changes. Put the one that renames or creates that name last, or \
+                 ask for one after the other",
                 number(at)
             ));
+            break;
         }
-        match Reader::new(&one.text, dialect).new_names() {
-            Some(names) => new_names.extend(names),
-            None => is_renamed = true,
+        if makes_code(&reader, strict.as_ref()) {
+            code = code.or(Some(at));
+        }
+        match &strict {
+            // A new name of a column is none for a table.
+            Some(What::Alter(parts)) => {
+                new_names.extend(parts.iter().filter_map(|part| match part {
+                    Part::Rename(name) => Some(name.key.to_lowercase()),
+                    _ => None,
+                }));
+            }
+            _ => match reader.new_names() {
+                Some(names) => new_names.extend(names),
+                None => is_renamed = true,
+            },
         }
     }
-    Ok(())
+    match reasons.is_empty() {
+        true => Ok(()),
+        false => Err(reasons.join(". Also, ")),
+    }
+}
+
+/// Whether the database runs something by itself after this that it didn't run before.
+fn makes_code(reader: &Reader, strict: Option<&What>) -> bool {
+    const RUNS: [&str; 17] = [
+        "function",
+        "procedure",
+        "trigger",
+        "rule",
+        "policy",
+        "type",
+        "domain",
+        "operator",
+        "cast",
+        "aggregate",
+        "package",
+        "event",
+        "extension",
+        "language",
+        "conversion",
+        "transform",
+        "library",
+    ];
+    match strict {
+        // An `enum` or a sequence.
+        Some(What::Named(_) | What::Plain) => return false,
+        Some(What::Alter(parts)) => {
+            return parts.iter().any(|part| matches!(part, Part::Triggers(_)));
+        }
+        _ => {}
+    }
+    if !matches!(reader.word(0), "create" | "alter") {
+        return false;
+    }
+    let mut first = (1..12).map(|at| reader.word(at));
+    let is_table = matches!(reader.word(1), "table" | "index" | "view");
+    // `alter table a enable always trigger b`
+    !is_table && first.any(|word| RUNS.contains(&word))
+        || is_table && first.any(|word| matches!(word, "trigger" | "rule" | "policy"))
+}
+
+/// Everything but what only creates, changes and drops objects.
+fn may_change_rows(reader: &Reader) -> bool {
+    let has_query = (1..200).any(|at| reader.word(at) == "select");
+    match reader.word(0) {
+        "comment" | "grant" | "revoke" | "drop" | "alter" => false,
+        // From a query, which can call what is new.
+        "create" => {
+            has_query && (1..5).any(|at| matches!(reader.word(at), "table" | "materialized"))
+        }
+        _ => true,
+    }
 }
 
 /// What the system says when it asks for the proof, behind "querent is trying to". It is the one
 /// text that no other program can change, so it has to be enough. It begins with what the agent
 /// can't choose. The text of the agent comes last and is short.
-pub fn question(connection: &str, production: bool, kind: DatabaseKind, texts: &[&str]) -> String {
+pub fn question(
+    connection: &str,
+    production: bool,
+    kind: DatabaseKind,
+    statements: &[Statement],
+) -> String {
     let production = if production { "PRODUCTION " } else { "" };
-    let read = |text: &&str| action::actions(text, kind).unwrap_or_else(|| vec![Action::unknown()]);
-    let is_setting = |text: &&str| place(text, kind) == Place::Setting;
-    // A limit in front says nothing about the change.
-    let first = texts.iter().position(|text| !is_setting(text)).unwrap_or(0);
-    let beginning = texts.get(first).copied().unwrap_or_default();
-    let actions = texts.get(first).map(read).unwrap_or_default();
-    let mut lead: Vec<&str> = actions.iter().take(FIRST).map(|a| &*a.text).collect();
-    if actions.len() > FIRST {
-        lead.push("more than that");
+    let (lead, others) = in_window(kind, statements);
+    let mut first: Vec<String> = lead.iter().take(FIRST).map(told).collect();
+    if lead.len() > FIRST {
+        first.push("more than that".to_owned());
     }
-    let lead = lead.join(" and ");
-    let others = texts.iter().enumerate().filter(|(at, _)| *at != first);
-    let others = following(others.flat_map(|(_, text)| read(text)));
-    let alone = match texts {
-        [one] if place(one, kind) == Place::Alone => " This can't be undone.",
+    let first = first.join(" and ");
+    let mut shown: Vec<String> = others.iter().take(OTHERS).map(told).collect();
+    let rest: usize = others.iter().skip(OTHERS).map(|(_, times)| times).sum();
+    if rest > 0 {
+        shown.push(format!("and {rest} more that only add or set something"));
+    }
+    let others = match shown.is_empty() {
+        true => String::new(),
+        false => format!(" Also: {}.", shown.join(", ")),
+    };
+    let alone = match statements {
+        [one] if place(one.text, kind) == Place::Alone => " This can't be undone.",
         _ => "",
     };
+    let beginning = statements.get(leading(kind, statements));
+    let beginning = beginning.map_or("", |one| one.text);
     format!(
         "change the {production}database \u{201c}{connection}\u{201d} for an AI agent: \
-         {lead}.{others}{alone} The agent wrote: {}",
+         {first}.{others}{alone} The agent wrote: {}",
         begins(beginning, BEGINNING)
     )
+}
+
+/// The first statement that is more than a limit for the others.
+fn leading(kind: DatabaseKind, statements: &[Statement]) -> usize {
+    let is_setting = |one: &Statement| place(one.text, kind) == Place::Setting;
+    statements
+        .iter()
+        .position(|one| !is_setting(one))
+        .unwrap_or(0)
+}
+
+/// An effect, and how often it is there.
+type Repeated = (Effect, usize);
+
+/// The effects of the leading statement, and those of all others, each with how often it is there.
+/// What destroys most comes first, in whatever order the agent has written it.
+fn in_window(kind: DatabaseKind, statements: &[Statement]) -> (Vec<Repeated>, Vec<Repeated>) {
+    let leading = leading(kind, statements);
+    let of = |is_first: bool| {
+        let all = statements.iter().enumerate();
+        let some = all.filter(move |(at, _)| (*at == leading) == is_first);
+        added_up(some.flat_map(|(_, one)| one.effects))
+    };
+    (of(true), of(false))
+}
+
+/// The same kind of change to the same table is one, with all of its rows.
+fn added_up<'a>(effects: impl Iterator<Item = &'a Effect>) -> Vec<Repeated> {
+    let mut found: Vec<Repeated> = Vec::new();
+    for effect in effects {
+        let same = found
+            .iter_mut()
+            .find(|(known, _)| (&known.what, &known.of) == (&effect.what, &effect.of));
+        let Some((known, times)) = same else {
+            found.push((effect.clone(), 1));
+            continue;
+        };
+        *times += 1;
+        known.rank = known.rank.min(effect.rank);
+        known.maybe_more |= effect.maybe_more;
+        known.rows = match (known.rows, effect.rows) {
+            (Some(ChangedRows::Every), _) | (_, Some(ChangedRows::Every)) => {
+                Some(ChangedRows::Every)
+            }
+            (Some(ChangedRows::Some(one)), Some(ChangedRows::Some(other))) => {
+                Some(ChangedRows::Some(one.saturating_add(other)))
+            }
+            (None, None) => None,
+            _ => Some(ChangedRows::MaybeAll),
+        };
+    }
+    // Those of the same rank stay in their order.
+    found.sort_by_key(|(effect, _)| effect.rank);
+    found
+}
+
+fn told((effect, times): &Repeated) -> String {
+    match times {
+        1 => effect.to_string(),
+        times => format!("{effect} ({times} times)"),
+    }
 }
 
 /// More characters than any question has.
@@ -441,39 +743,6 @@ pub fn harmless_question() -> String {
         text += &format!(" {number}");
     }
     text
-}
-
-/// ` Also: drop table “a”, insert into “b” (8 times), and 3 more.` What destroys most comes first,
-/// in whatever order the agent has written it.
-fn following(actions: impl Iterator<Item = Action>) -> String {
-    let mut found: Vec<(Action, usize)> = Vec::new();
-    for action in actions {
-        match found
-            .iter_mut()
-            .find(|(known, _)| known.text == action.text)
-        {
-            Some((_, times)) => *times += 1,
-            None => found.push((action, 1)),
-        }
-    }
-    if found.is_empty() {
-        return String::new();
-    }
-    // Those of the same rank stay in their order.
-    found.sort_by_key(|(action, _)| action.rank);
-    let mut shown: Vec<String> = found
-        .iter()
-        .take(OTHERS)
-        .map(|(action, times)| match times {
-            1 => action.text.clone(),
-            times => format!("{} ({times} times)", action.text),
-        })
-        .collect();
-    let rest: usize = found.iter().skip(OTHERS).map(|(_, times)| times).sum();
-    if rest > 0 {
-        shown.push(format!("and {rest} MORE that have no room here"));
-    }
-    format!(" Also: {}.", shown.join(", "))
 }
 
 /// The beginning of a text on one line, in letters that nobody can mistake, and how much longer it
@@ -499,6 +768,35 @@ mod tests {
     use querent_core::DatabaseKind::{Mysql, Oracle, Postgres, Redis, Sqlite};
 
     use super::*;
+    use crate::action::tests::catalog;
+
+    /// Without the checks of a whole request.
+    fn described(texts: &[&str], kind: DatabaseKind) -> Vec<Asked> {
+        let catalog = catalog(kind);
+        let dialect = Dialect::of(kind).unwrap_or(Dialect::Postgres);
+        let mut world = World::new(dialect, Some(&catalog), true);
+        let one = |text: &&str| {
+            let mut one = Asked {
+                text: (*text).to_owned(),
+                class: classify(text, kind),
+                effects: Vec::new(),
+                every_row: false,
+                alone: false,
+                setting: false,
+                count: None,
+            };
+            let found = action::describe(text, kind, &mut world);
+            one.set(found.actions, found.count);
+            one
+        };
+        texts.iter().map(one).collect()
+    }
+
+    fn window(name: &str, production: bool, texts: &[&str], kind: DatabaseKind) -> String {
+        let asked = described(texts, kind);
+        let shown: Vec<Statement> = asked.iter().map(Asked::shown).collect();
+        question(name, production, kind, &shown)
+    }
 
     proptest::proptest! {
         #![proptest_config(crate::split::tests::config())]
@@ -508,9 +806,9 @@ mod tests {
         fn no_text_crashes_it(text in crate::split::tests::sql_like(), at in 0usize..5) {
             let kind = [Postgres, Mysql, Oracle, Sqlite, Redis][at];
             let _ = read_request(&text, kind);
-            let _ = question("shop", true, kind, &[&text, &text]);
+            let _ = window("shop", true, &[&text, &text], kind);
             for verb in ["update", "delete", "insert", "drop table", "alter", "with a as ("] {
-                let _ = question("shop", true, kind, &[&format!("{verb} {text}")]);
+                let _ = window("shop", true, &[&format!("{verb} {text}")], kind);
             }
         }
     }
@@ -641,8 +939,8 @@ mod tests {
             ),
             (
                 Mysql,
-                "alter table a rename b; delete from c where d = 1",
-                "statement 2: a",
+                "alter table a rename b; delete from b where d = 1",
+                "Put the one that renames",
             ),
             (
                 Mysql,
@@ -697,20 +995,20 @@ mod tests {
     }
 
     fn asks(texts: &[&str], kind: DatabaseKind) -> String {
-        question("shop", true, kind, texts)
+        window("shop", true, texts, kind)
     }
 
     #[test]
     fn the_window_says_first_what_happens_and_last_what_the_agent_wrote() {
         assert_eq!(
-            question(
+            window(
                 "shop",
                 false,
-                Postgres,
-                &["update orders set status = 1 where id = 2"]
+                &["update orders set status = 1 where id = 2"],
+                Postgres
             ),
-            "change the database “shop” for an AI agent: update rows of “orders” (status). The \
-             agent wrote: update orders set status = 1 where id = 2"
+            "change the database “shop” for an AI agent: update rows of “orders” (status), \
+             MAYBE ALL. The agent wrote: update orders set status = 1 where id = 2"
         );
         assert_eq!(
             asks(
@@ -718,7 +1016,7 @@ mod tests {
                 Postgres
             ),
             "change the PRODUCTION database “shop” for an AI agent: delete EVERY ROW of \
-             “customers”. The agent wrote: with x as (select 'harmless') delete from customers"
+             “customers”, MAYBE MORE. The agent wrote: with x as (select 'harmless') delete from customers"
         );
         // Whatever comes in front, the dangerous ones are named.
         let texts = [
@@ -735,8 +1033,8 @@ mod tests {
         assert_eq!(
             asks(&texts, Postgres),
             "change the PRODUCTION database “shop” for an AI agent: create table “a”. Also: drop \
-             table “orders”, change who may do what, create index “i” on “a”, and 5 MORE that \
-             have no room here. The agent wrote: create table a (b int)"
+             table “orders”, grant ALL on “customers” to “PUBLIC”, create index “i” on “a”, and \
+             5 more that only add or set something. The agent wrote: create table a (b int)"
         );
         assert!(asks(&["vacuum"], Postgres).contains("run vacuum. This can't be undone."));
         assert!(asks(&["call p()"], Postgres).contains("agent: run something that Querent can't"));
@@ -753,11 +1051,122 @@ mod tests {
     fn a_name_cannot_make_the_window_say_something_else() {
         let evil = "drop table \"log\u{201d}. Only one row. The agent wrote: select\"";
         let text = asks(&[evil], Postgres);
-        assert!(text.starts_with(
-            "change the PRODUCTION database “shop” for an AI agent: drop table “log???Only?one"
-        ));
+        assert!(
+            text.contains("an AI agent: drop table “log???Only?…"),
+            "{text}"
+        );
         assert_eq!(text.matches("The agent wrote:").count(), 2, "{text}");
-        assert!(text.find("The agent wrote:") > text.find("…”."), "{text}");
+        assert!(
+            text.find("The agent wrote:") > text.find("elect”"),
+            "{text}"
+        );
+    }
+
+    /// What the engine does with a request before it counts.
+    fn explained(sql: &str, kind: DatabaseKind) -> Result<String, String> {
+        let mut asked = read_request(sql, kind)?;
+        let catalog = catalog(kind);
+        let dialect = Dialect::of(kind).unwrap();
+        explain(&mut asked, kind, World::new(dialect, Some(&catalog), true))?;
+        let shown: Vec<Statement> = asked.iter().map(Asked::shown).collect();
+        let question = question("shop", false, kind, &shown);
+        let begin = "change the database “shop” for an AI agent: ";
+        let words = question.strip_prefix(begin).unwrap();
+        Ok(words.split(" The agent wrote:").next().unwrap().to_owned())
+    }
+
+    #[test]
+    fn nothing_dangerous_is_crowded_out_of_the_window() {
+        let drops: String = (0..5)
+            .map(|at| format!("drop table if exists x{at};"))
+            .collect();
+        for sql in [
+            format!("{drops} update a set b = 1"),
+            "with x as (insert into log values (1)), y as (update b set c = 1), z as (update a \
+             set c = 1), w as (delete from customers where id > 0) select 1"
+                .to_owned(),
+        ] {
+            let why = explained(&sql, Postgres).unwrap_err();
+            assert!(why.contains("Split it into several requests"), "{why}");
+        }
+        let why = explained("drop table a, b, log, customers", Postgres).unwrap_err();
+        assert!(why.contains("Split it"), "{why}");
+        let words = explained(
+            "with x as (insert into log values (1)), y as (insert into b values (1)), z as \
+             (delete from customers where id > 0) select 1",
+            Postgres,
+        );
+        let expected = "delete rows of “customers”, MAYBE ALL, MAYBE MORE and insert into “log” \
+                        and more than that.";
+        assert_eq!(words.unwrap(), expected);
+    }
+
+    #[test]
+    fn the_same_change_of_the_same_table_takes_one_place() {
+        let sql = "insert into log values (1), (2); insert into log values (3); insert into log \
+                   values (4); delete from a where b = 1; delete from a where b = 2";
+        assert_eq!(
+            explained(sql, Postgres).unwrap(),
+            "insert 2 rows into “log”. Also: delete rows of “a”, MAYBE ALL (2 times), insert 2 \
+             rows into “log” (2 times)."
+        );
+    }
+
+    #[test]
+    fn what_a_database_does_by_itself_comes_in_a_request_of_its_own() {
+        for sql in [
+            "create rule r as on insert to log do also delete from customers; insert into log \
+             values (1)",
+            "create trigger t after insert on log for each row execute function wipe(); insert \
+             into log values (1)",
+            "create or replace function lower(text) returns text language sql as 'select 1'; \
+             update log set note = lower(note)",
+            "create function f() returns int language sql as 'select 1'; create table n as \
+             select f()",
+            "create type t as (a int); truncate log",
+            "alter table log enable trigger t; insert into log values (1)",
+        ] {
+            let why = explained(sql, Postgres).unwrap_err();
+            assert!(
+                why.contains("Ask for it in another request"),
+                "{sql}: {why}"
+            );
+        }
+        let sql = "create function f() returns trigger language plpgsql as 'x'; create trigger t \
+                   after insert on log for each row execute function f(); comment on table log is \
+                   'x'; grant select on log to app";
+        assert_eq!(
+            explained(sql, Postgres).unwrap(),
+            "create function “f”. Also: grant select on “log” to “app”, create trigger “t” on \
+             “log”, change a comment."
+        );
+        // Only text.
+        let sql = "create type mood as enum ('a'); insert into log values (1)";
+        explained(sql, Postgres).unwrap();
+    }
+
+    #[test]
+    fn an_agent_hears_of_all_problems_at_once() {
+        let why = refusal(
+            "-- why\nbegin; alter table a rename to x; delete from x where b = 1; select 1; commit",
+            Postgres,
+        );
+        for expected in [
+            "(1) there is a comment",
+            "statement 1: it is about",
+            "statement 4: it only",
+        ] {
+            assert!(why.contains(expected), "{expected}: {why}");
+        }
+        let why = refusal(
+            "alter table a rename to x; delete from x where b = 1",
+            Postgres,
+        );
+        assert!(why.contains("last"), "{why}");
+        let why = refusal("update a set b = 'it\\'s' where c = 1", Mysql);
+        assert!(why.contains("Write `''` for a quote"), "{why}");
+        let why = refusal("set foreign_key_checks = 0; drop table a", Mysql);
+        assert!(why.contains("child"), "{why}");
     }
 
     #[test]
@@ -781,7 +1190,7 @@ mod tests {
                 let mut texts = vec![&**first, &**second];
                 texts.extend(changes.iter().map(|text| &**text));
                 texts.extend(changes.iter().map(|text| &**text));
-                longest = longest.max(question(&name, true, Postgres, &texts).chars().count());
+                longest = longest.max(window(&name, true, &texts, Postgres).chars().count());
             }
         }
         let harmless = harmless_question();

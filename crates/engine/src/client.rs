@@ -23,13 +23,13 @@ use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
-        ApproveChange, CHANGE_REQUESTS_CHANGED, CellResult, ChangeRequests, Close, ConnectionInfo,
-        Connections, ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction,
-        Export, GetCatalog, GetCell, GetRelation, InitializationOptions, Open, OpenResult, Outline,
-        ReadKey, ReadKeyResult, RefuseChange, RelationResult, Release, RequestChange, Rows, Run,
-        RunParams, Shutdown, SilenceChanges, SshCommand, SshLogin, SshLoginDone, SshLoginResult,
-        Statements, StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult,
-        TryApproval, Unlock,
+        ApproveChange, CHANGE_REQUESTS_CHANGED, CHANGE_RUNS, CellResult, ChangeRequests, Close,
+        ConnectionInfo, Connections, ConnectionsResult, Definition, DefinitionResult, ENGINE_ENDS,
+        Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation, InitializationOptions,
+        Open, OpenResult, Outline, ReadKey, ReadKeyResult, RefuseChange, RelationResult, Release,
+        RequestChange, Rows, Run, RunParams, Shutdown, SilenceChanges, SshCommand, SshLogin,
+        SshLoginDone, SshLoginResult, Statements, StatementsResult, Status, StatusResult,
+        TestAgentLogin, TestAgentLoginResult, TryApproval, Unlock,
     },
 };
 use querent_sql::{Dialect, ending, redis::read_key, select_all};
@@ -575,7 +575,9 @@ impl Client {
                 let cancel = cancel.clone();
                 work(async move {
                     let asker = Asker::of(client.sign(), client.process);
-                    client.engine.request_change(asker, params, &cancel).await
+                    let begun = CancellationToken::new();
+                    let work = client.engine.request_change(asker, params, &begun, &cancel);
+                    client.and_tell(work, &begun, CHANGE_RUNS).await
                 })
             }
             ChangeRequests::NAME => {
@@ -590,7 +592,12 @@ impl Client {
             ApproveChange::NAME => {
                 let params = read::<ApproveChange>(params)?;
                 let cancel = cancel.clone();
-                work(async move { client.engine.approve_change(params, &cancel).await })
+                work(async move {
+                    let work = client.engine.approve_change(params, &cancel);
+                    client
+                        .and_tell(work, &client.engine.stop, ENGINE_ENDS)
+                        .await
+                })
             }
             RefuseChange::NAME => {
                 let params = read::<RefuseChange>(params)?;
@@ -758,6 +765,32 @@ impl Client {
                 }
             }
         })
+    }
+
+    /// Does the work, and sends the client a notification when something happens before its end.
+    async fn and_tell<T>(
+        &self,
+        work: impl Future<Output = T>,
+        event: &CancellationToken,
+        method: &str,
+    ) -> T {
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            () = event.cancelled() => {}
+        }
+        let tell = async {
+            if let Ok(host) = self.host() {
+                host.notify(method, Empty {}).await;
+            }
+        };
+        // Nobody waits for a client that is slow to read.
+        tokio::select! {
+            done = &mut work => return done,
+            () = tell => {}
+        }
+        work.await
     }
 
     /// Tells the client from now on when there are other requests of agents.
@@ -1244,6 +1277,7 @@ fn outline(catalog: &Catalog, wanted: Option<&str>) -> Catalog {
         })
         .collect();
     Catalog {
+        hidden_calls: Vec::new(),
         server: catalog.server.clone(),
         default_schemas: catalog.default_schemas.clone(),
         missing: catalog.missing.clone(),

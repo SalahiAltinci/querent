@@ -40,8 +40,8 @@ fn advice(outcome: ChangeOutcome) -> Option<&'static str> {
     match outcome {
         ChangeOutcome::Done | ChangeOutcome::Failed => None,
         ChangeOutcome::Refused => Some(
-            "That is the decision. Don't ask for the same again and don't look for another way to \
-             do it, unless the user tells you to.",
+            "That is the decision. Don't look for another way to do it. The same can't be asked \
+             for again within 10 minutes, unless the user allows it with `o` in `querent approve`.",
         ),
         ChangeOutcome::Expired | ChangeOutcome::Unproven | ChangeOutcome::Ended => {
             Some("Talk to the user before you ask again.")
@@ -94,7 +94,7 @@ mod tests {
             "{words}"
         );
         let words = super::words(&result(None)).join(" ");
-        assert!(words.contains("Don't ask for the same again"), "{words}");
+        assert!(words.contains("Don't look for another way"), "{words}");
     }
 
     #[test]

@@ -168,9 +168,19 @@ This needs an engine on a Mac. Answer `ask` at the question "Agents may ask you 
 querent approve
 ```
 
-When the agent wants to change something, this shows the database, what each statement does, the statements themselves and the agent's reason. `a` approves, `n` refuses, `w` refuses with a word to the agent, `p` shows the plan, `s` silences all agents. After `a`, macOS asks for Touch ID or your password in a window of its own.
+When the agent wants to change something, this shows the database, what each statement does, the statements themselves and the agent's reason. `a` approves, `n` refuses, `w` refuses with a word to the agent, `p` shows the plan, `s` silences all agents. What you have refused with `n` can't be asked for again for ten minutes, unless you press `o` while nothing waits. After `a`, macOS asks for Touch ID or your password in a window of its own.
 
-**Read that window, because only it counts.** Any program of yours, also an agent, can write into any terminal and change what stands there, but not in the window. It says what happens before it quotes the agent: `delete EVERY ROW of “customers”`, or `MAYBE ALL` when the condition isn't a plain one. If that isn't what you want, cancel. Then all statements run once, in one transaction where the database can do that, with your own login, and the agent hears how many rows they changed.
+**Approve only what you would run yourself after reading the whole statement in the terminal: the window names what Querent recognizes, but triggers, rules and functions can do more, and your proof runs it with your full login.**
+
+**Read that window, because only it counts.** Any program of yours, also an agent, can write into any terminal and change what stands there, but not in the window. It says what happens before it quotes the agent:
+
+- `delete 2 rows of “customers”`: Querent has counted them. If the statement then changes more, everything is undone.
+- `delete EVERY ROW of “customers”`: none is left, also when there is a condition.
+- `MAYBE ALL`: Querent couldn't count the rows, so it can be every one.
+- `MAYBE MORE`: Querent hasn't understood all of the statement. Read it as if nobody had explained it.
+- `with its triggers`, or `call the function “x”`: something runs that Querent names but doesn't know.
+
+If that isn't what you want, cancel. Then all statements run once, in one transaction where the database can do that, with your own login, and the agent hears how many rows they changed.
 
 `querent approve --try` shows you that window once, and nothing runs. Querent never sees your password. Be careful with it:
 
@@ -178,7 +188,7 @@ When the agent wants to change something, this shows the database, what each sta
 - Two windows, or one that vanishes while you type, mean that something is wrong. Stop typing, and change your password.
 - Don't run `querent approve` in a `tmux` or in a terminal of Neovim that the agent can reach. It could press the keys there.
 
-This doesn't protect you when you agree without reading, and a statement can do more than it says, through triggers and functions. MySQL, MariaDB and Oracle save by themselves at statements such as `create table`, Redis can't undo anything, and `vacuum` or `create index concurrently` in PostgreSQL run without a transaction; `querent approve` tells you before.
+This doesn't protect you when you agree without reading. MySQL, MariaDB and Oracle save by themselves at statements such as `create table`, Redis can't undo anything, and `vacuum` or `create index concurrently` in PostgreSQL run without a transaction; `querent approve` tells you before.
 
 ### What the rules for agents don't stop
 

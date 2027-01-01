@@ -7,6 +7,8 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Output, Stdio},
+    thread::sleep,
+    time::Duration,
 };
 
 use tempfile::TempDir;
@@ -114,7 +116,18 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        self.run(&["stop"]);
+        let mut stop = self.command(&["stop"]);
+        stop.stdin(Stdio::null()).stdout(Stdio::null());
+        let Ok(mut stop) = stop.stderr(Stdio::null()).spawn() else {
+            return;
+        };
+        // The engine waits for an open window, and a test that has failed doesn't answer it.
+        while let Ok(None) = stop.try_wait() {
+            if self.path("state/presence.question").exists() {
+                let _ = fs::write(self.path("state/presence.answer"), "cancel");
+            }
+            sleep(Duration::from_millis(20));
+        }
     }
 }
 
