@@ -560,6 +560,49 @@ return {
     end,
   },
   {
+    'a console that another Neovim has deleted or renamed keeps its text when it gets another name here',
+    function()
+      local env, home = world.fresh_home()
+      local folder = home .. '/consoles/more/shop'
+      local editor = world.with('shop', 'select 1;\n', { env = env })
+      editor:command('Querent console shop notes')
+      editor:sees('console notes')
+      editor:type('iselect 5;<CR>select 6;<Esc>')
+      assert(vim.wait(5000, function()
+        return vim.uv.fs_stat(folder .. '/notes.sql') ~= nil
+      end, 20))
+      editor:until_true('return not vim.bo.modified')
+      local function rename(from, to)
+        editor:lua(
+          [[
+            local from, to = ...
+            vim.ui.input = function(_, done) done(to) end
+            require('querent.consoles').rename_one('shop', from)
+          ]],
+          from,
+          to
+        )
+        return editor:lua([[return { vim.fn.expand('%:t'), vim.fn.getline(1, '$'), vim.bo.modified }]])
+      end
+      vim.uv.fs_rename(folder .. '/notes.sql', folder .. '/elsewhere.sql')
+      equal(rename('notes', 'other'), { 'other.sql', { 'select 5;', 'select 6;' }, false })
+      equal(vim.fn.readfile(folder .. '/other.sql'), { 'select 5;', 'select 6;' })
+      equal(vim.fn.readfile(folder .. '/elsewhere.sql'), { 'select 5;', 'select 6;' })
+      -- It goes on being saved, and a second time it just moves.
+      editor:type('Goselect 7;<Esc>')
+      assert(vim.wait(5000, function()
+        return #vim.fn.readfile(folder .. '/other.sql') == 3
+      end, 20))
+      equal(rename('other', 'third'), { 'third.sql', { 'select 5;', 'select 6;', 'select 7;' }, false })
+      equal(vim.uv.fs_stat(folder .. '/other.sql'), nil)
+      -- With text that isn't saved yet.
+      vim.uv.fs_unlink(folder .. '/third.sql')
+      editor:lua([[vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'select 8;' })]])
+      equal(rename('third', 'fourth'), { 'fourth.sql', { 'select 8;' }, false })
+      equal(vim.fn.readfile(folder .. '/fourth.sql'), { 'select 8;' })
+    end,
+  },
+  {
     'a new name of a connection that differs only in its letters loses nothing',
     function()
       world.add_connection('mixed')

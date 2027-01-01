@@ -323,8 +323,8 @@ function M.clean_up(buffer)
   end
 end
 
---- Gives the file of a console another path, and its buffer too. Returns whether the file has moved. If
---- that isn't possible, everything stays as it is and a message says why.
+--- Gives the file of a console another path, and its buffer too. Returns whether there is a file with
+--- that path now. If that isn't possible, everything stays as it is and a message says why.
 local function move(from, to)
   local buffer = buffer_of(from)
   if buffer then
@@ -343,15 +343,24 @@ local function move(from, to)
   end
   if buffer then
     vim.api.nvim_buf_set_name(buffer, to)
+  end
+  if not buffer or not vim.api.nvim_buf_is_loaded(buffer) then
+    return has_moved == true
+  elseif not has_moved then
+    -- It was never written, or another Neovim has deleted it or given it another name. Then this can
+    -- be the only text there is, and reading the file would empty it.
+    seen[buffer] = nil
+    vim.bo[buffer].modified = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) ~= ''
+    M.save(buffer)
+    return vim.uv.fs_stat(to) ~= nil
+  elseif not vim.bo[buffer].modified then
     -- Neovim takes a new name for another file and refuses to write to it. Text that couldn't be
     -- saved, because another Neovim has changed the file, stays as it is.
-    if vim.api.nvim_buf_is_loaded(buffer) and not vim.bo[buffer].modified then
-      vim.api.nvim_buf_call(buffer, function()
-        vim.cmd('silent! edit!')
-      end)
-    end
+    vim.api.nvim_buf_call(buffer, function()
+      vim.cmd('silent! edit!')
+    end)
   end
-  return has_moved == true
+  return true
 end
 
 --- Moves the consoles after their connection got another name. Returns the new path for each old one.
