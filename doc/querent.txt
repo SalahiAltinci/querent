@@ -330,6 +330,49 @@ register that you name before, as in `"ayy`.
 Searching with `/` finds everything in results of up to 5,000 rows. In larger
 ones it finds only rows that have been on the screen.
 
+Sorting and filtering ~
+                                                              *querent-filter*
+`S` sorts by the column under the cursor: up, down, and as it was. So does a
+click on the name of a column, which then has an arrow, as in `price ↑`.
+
+`f` opens a line for a condition, as behind a `where`. It begins with the value
+under the cursor, and you go on from there: >
+
+     where status = 'open' and price > 100
+<
+    Enter       show only these rows. An empty line shows all of them again
+    Tab         take a name from the list, or open the list
+    Ctrl-U      empty the line
+    Esc         leave the rows as they are
+
+Another `f` changes the condition, and so does a click on it. The first line
+says what you see: >
+
+     shop  30 of 120 rows · where status = 'open' · sorted by price ↓
+<
+These rows stay in their tab and can be changed as before. If some have changes
+that aren't saved, Querent asks first. Your file stays as it is, and when you
+run the statement again from there, it begins with all rows.
+
+The condition is SQL of this database, about the columns of the result: with
+`price * 2 as total`, it is `total > 10`. The second of two columns with the
+same name is `name_2`, and the fourth column without a name is `column_4`. The
+list has all of them. If something is wrong, the line comes back with the error
+below it and the cursor at its place. A condition that you have cancelled is
+there again at the next `f`.
+
+If Querent has all rows, it sorts them itself. If there are more, the statement
+runs again and the database sorts, because the first 5,000 rows don't have to
+be those with the lowest prices. Filtering always runs the statement again. So
+both are about the whole table, also for the first rows that `r` shows in the
+list of connections. In Querent, small and capital letters stand together. How
+a database sorts texts depends on the column.
+
+Only what certainly reads runs again. The rows of `show` or of an `update` with
+`returning` can be sorted, if all of them are here, but not filtered, and it is
+the same with Redis. A function in a condition has to be one that Querent
+knows, because others could change something.
+
 ==============================================================================
 7. CHANGING ROWS                                           *querent-editing*
 
@@ -611,6 +654,8 @@ your files a mapping of yours always wins, also a global one;
     open             `<CR>`      show the whole value, or go to the error
     next_cell        `<Tab>`     next column
     previous_cell    `<S-Tab>`   previous column
+    sort             `S`         sort by this column, see |querent-filter|
+    filter           `f`         show only the rows with a condition
     edit             `i` `e`     change the value, see |querent-editing|
     append           `a`         change it, behind the letter
     append_end       `A`         change it, at its end
@@ -726,6 +771,8 @@ darker. To change one, set the group after the color scheme.
     The files of yesterday        open again    `:Querent`, then `Enter`
     Back to a closed file         recent files  `gb`
     Values for `:id`              a window      a window, |querent-parameters|
+    Sort the rows                 click a name  the same, or `S` in the column
+    Filter the rows               WHERE line    `f` opens it, |querent-filter|
     Type a new value in the rows  just type     `s`, and `Ctrl-S` saves
     Change the value there        double click  `i`, and `Ctrl-S` saves
     Keep a result                 pin the tab   `Ctrl-W b`, `gp`, `Ctrl-W k`
