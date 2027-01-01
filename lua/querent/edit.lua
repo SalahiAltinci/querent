@@ -175,6 +175,11 @@ local function why_gone(tab)
   return tab.gone and 'the engine doesn\'t have these rows any more' or nil
 end
 
+--- Whether changes of these rows can still be saved.
+function M.can_save(tab)
+  return not why_gone(tab)
+end
+
 --- What `querent/origin` says about a result. Has to be called with `async.go`.
 local function learn(tab)
   if tab.origin then

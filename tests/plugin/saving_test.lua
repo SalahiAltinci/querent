@@ -238,8 +238,10 @@ return {
       equal(names(), 'AdaX Eva Bo')
       editor:keys('AY<CR>')
       editor:sees('*AdaXY')
+      editor:sees('Ctrl-S saves')
       world.querent('stop')
       editor:until_true([[return not require('querent.client').is_running()]])
+      editor:sees_no('Ctrl-S saves')
       editor:keys(':w<CR>')
       editor:sees('the engine doesn\'t have these rows any more')
       editor:sees('*AdaXY')
@@ -274,6 +276,16 @@ return {
       editor:type('i')
       editor:sees('the engine doesn\'t have these rows any more')
       editor:sees_no('has ended')
+    end,
+  },
+  {
+    'the line above the rows names no key that changes them once the engine has ended',
+    function()
+      people()
+      local editor = open()
+      world.querent('stop')
+      editor:sees_no('i change')
+      editor:sees('whole value')
     end,
   },
   {

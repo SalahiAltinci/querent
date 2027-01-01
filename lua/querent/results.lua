@@ -294,9 +294,14 @@ local function info(tab)
       ) do
         local key = hint[1] == ':w' and ':w' or keys.first('results', hint[1])
         -- Only where it is certain that it works.
-        local is_certain = hint[1] ~= 'edit' and hint[1] ~= 'new_row'
-          or hint[1] == 'edit' and edit.is_editable(tab)
-          or hint[1] == 'new_row' and edit.only_adds(tab)
+        local is_certain = true
+        if hint[1] == 'edit' then
+          is_certain = edit.is_editable(tab)
+        elseif hint[1] == 'new_row' then
+          is_certain = edit.only_adds(tab)
+        elseif hint[2] == 'saves' then
+          is_certain = edit.can_save(tab)
+        end
         if key and is_certain then
           table.insert(shown, { key .. ' ' .. hint[2], hint[1] })
         end
@@ -2685,6 +2690,11 @@ events.on('sessions', function()
   -- What to do about a transaction is of no use after its end. What became of it is.
   for _, tab in pairs(by_buffer) do
     local session = tab.session
+    if tab.gone and tab.hints and not tab.is_shown_gone then
+      -- The first line still names the keys that change and save.
+      tab.is_shown_gone = true
+      show_info(tab)
+    end
     if tab.in_transaction and session.transaction == 'idle' then
       -- Changes of its rows were saved in there.
       tab.in_transaction = nil
