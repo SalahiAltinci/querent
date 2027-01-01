@@ -380,6 +380,8 @@ return {
       world.fill()
       local editor = world.with('shop', 'delete from t where id = :id;\nabc\n', { env = world.fresh_home() })
       editor:type('A')
+      -- Right behind another key, as on a busy computer, it would count as pasted.
+      editor:until_true([[return vim.api.nvim_get_mode().mode == 'i']])
       editor:keys('<C-j>')
       editor:sees('Values for shop')
       -- Faster than anybody could read.
@@ -475,6 +477,7 @@ return {
     function()
       local editor = world.with('live', '\n', { env = world.fresh_home() })
       editor:type('idelete from orders where id = 0')
+      editor:until_true('return vim.api.nvim_get_current_line() == "delete from orders where id = 0"')
       editor:keys('<C-j>')
       editor:sees('This statement may change')
       editor:answers('<CR>')
@@ -489,6 +492,7 @@ return {
     function()
       local editor = world.with('shop', '\n', { env = world.fresh_home() })
       editor:type('iselect 4')
+      editor:until_true('return vim.api.nvim_get_current_line() == "select 4"')
       editor:keys('<C-j>')
       editor:sees('1 row,')
       editor:type('2')

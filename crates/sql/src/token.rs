@@ -55,6 +55,8 @@ pub(crate) struct Lexer<'a> {
     pub backslash: bool,
     /// Whether `"` surrounds a name. In MySQL it is a string, unless the server is set to this.
     pub quoted_names: bool,
+    /// Whether `$$` is a quote in MySQL. MariaDB reads it as a name.
+    pub dollar_quotes: bool,
     /// Nothing behind here ends a `$$`, so nobody has to look again.
     no_dollars: bool,
 }
@@ -86,6 +88,7 @@ impl<'a> Lexer<'a> {
             reach: start,
             backslash: dialect == Dialect::Mysql,
             quoted_names: dialect != Dialect::Mysql,
+            dollar_quotes: true,
             no_dollars: false,
         }
     }
@@ -150,7 +153,7 @@ impl<'a> Lexer<'a> {
             }
             b'$' if dialect == Dialect::Postgres => self.dollar(),
             // The body of a function in another language, since version 9.
-            b'$' if dialect == Dialect::Mysql && self.dollar_quote_ends() => {
+            b'$' if dialect == Dialect::Mysql && self.dollar_quotes && self.dollar_quote_ends() => {
                 self.pos += 2;
                 (Kind::String, self.until(b"$$"))
             }

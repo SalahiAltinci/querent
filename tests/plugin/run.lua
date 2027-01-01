@@ -31,6 +31,7 @@ local FILES = {
   'typing',
   'install',
   'release',
+  'format',
 }
 
 local skipped = vim.split(vim.env.QUERENT_TEST_SKIP or '', ',', { trimempty = true })

@@ -69,6 +69,20 @@ join pg_catalog.pg_namespace n on n.oid operator(pg_catalog.=) c.relnamespace";
 pub const RESULTS: &str = "\
 select p.oid, pg_catalog.pg_get_function_result(p.oid) from pg_catalog.pg_proc p";
 
+/// What has a say in what becomes of the values of a table.
+pub const STRUCTURE: &str = "\
+select a.attnum, c.relkind, c.oid, a.attname, a.atttypid, a.atttypmod, a.attnotnull, a.attgenerated,
+    a.attidentity, t.typbasetype, t.typtypmod, (
+        select pg_catalog.array_agg(e.enumlabel order by e.enumsortorder)
+        from pg_catalog.pg_enum e where e.enumtypid operator(pg_catalog.=) t.oid
+    )
+from pg_catalog.pg_attribute a
+join pg_catalog.pg_type t on t.oid operator(pg_catalog.=) a.atttypid
+join pg_catalog.pg_class c on c.oid operator(pg_catalog.=) a.attrelid
+where a.attrelid operator(pg_catalog.=) $1::pg_catalog.text::pg_catalog.regclass
+    and not a.attisdropped
+order by a.attnum";
+
 /// About the server and the session.
 pub const SESSION: &str = "\
 select pg_catalog.current_setting('server_version'), pg_catalog.current_setting('search_path'),
@@ -250,6 +264,7 @@ mod tests {
             TYPES,
             SOURCES,
             RESULTS,
+            STRUCTURE,
             SESSION,
             SET_PATH,
             LOCK_READ_ONLY,

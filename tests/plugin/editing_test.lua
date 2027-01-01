@@ -478,7 +478,7 @@ return {
       editor:sees('*Gr1cae Ü')
       editor:keys('u0<Tab>llla2<CR>')
       editor:sees('*Grca2e Ü')
-      editor:keys('u0<Tab>$F│hhhhi3<CR>')
+      editor:keys('u0<Tab>$T│hhhhhi3<CR>')
       editor:sees('*Grcae3 Ü')
       editor:keys('uA4<CR>')
       editor:sees('*Grcae Ü4')

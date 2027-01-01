@@ -26,12 +26,14 @@ use querent_protocol::{
     methods::{
         Arrange, ArrangeParams, CellResult, ChangeStatement, Changes, ChangesResult, Close,
         CompleteCondition, ConditionResult, ConnectionInfo, Connections, ConnectionsResult,
-        Definition, DefinitionResult, Empty, EndTransaction, ExactResult, ExactValue, Export, Fill,
-        FillResult, GetCatalog, GetCell, GetCondition, GetExact, GetOrigin, GetRelation,
-        InitializationOptions, Open, OpenResult, Outline, ProfileVersion, ReadKey, ReadKeyResult,
-        RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown, Sort,
-        SortResult, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
-        StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        Convert, Definition, DefinitionResult, Empty, EndTransaction, ExactResult, ExactValue,
+        Export, Fill, FillResult, GetCatalog, GetCell, GetCondition, GetExact, GetOrigin,
+        GetRelation, GetStructure, Import, ImportEnd, ImportParams, ImportResult, ImportRows,
+        InitializationOptions, More, Open, OpenResult, Outline, ProfileVersion, Read, ReadKey,
+        ReadKeyResult, RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown,
+        Sort, SortResult, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
+        StatementsResult, Status, StatusResult, StructureResult, TestAgentLogin,
+        TestAgentLoginResult, Unlock,
     },
 };
 use querent_sql::{
@@ -69,6 +71,7 @@ use crate::{
     room::{Room, Taken},
     save::Order,
     session::{MAY_HIDE, Session, limits},
+    transfer::{self, Transfers},
     tunnel::{self, Login},
 };
 
@@ -183,6 +186,7 @@ struct Client {
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
     /// Where somebody is typing a password or a code for an SSH server.
     logins: Mutex<HashMap<u64, Login>>,
+    transfers: Transfers,
 }
 
 struct Hello {
@@ -250,6 +254,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         ends_engine: AtomicBool::new(false),
         sessions: Mutex::default(),
         logins: Mutex::default(),
+        transfers: Transfers::default(),
     });
 
     let mut messages = FrameReader::new(input);
@@ -410,8 +415,20 @@ impl Client {
             Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
             Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
-        let waits_for_database =
-            [Run::NAME, EndTransaction::NAME, Save::NAME, Arrange::NAME].contains(&method);
+        let waits_for_database = [
+            Run::NAME,
+            EndTransaction::NAME,
+            Save::NAME,
+            Arrange::NAME,
+            Read::NAME,
+            More::NAME,
+            GetStructure::NAME,
+            Convert::NAME,
+            Import::NAME,
+            ImportRows::NAME,
+            ImportEnd::NAME,
+        ]
+        .contains(&method);
         let ends_engine = method == Shutdown::NAME;
         let client = Arc::clone(self);
         self.tasks.spawn(async move {
@@ -520,6 +537,7 @@ impl Client {
                 let session = lock(&self.sessions)
                     .remove(&params.session)
                     .ok_or_else(|| no_session(params.session))?;
+                self.transfers.forget(params.session);
                 let closed = session.close();
                 work(async move {
                     closed.await;
@@ -825,6 +843,72 @@ impl Client {
                     Reply { answer, room }
                 })
             }
+            Read::NAME => {
+                let params = read::<Read>(params)?;
+                let session = self.session(params.session)?;
+                let cancel = cancel.clone();
+                work(async move {
+                    let session = (params.session, session);
+                    let stops = (&cancel, &client.gone);
+                    let transfers = &client.transfers;
+                    transfer::read(&client.engine, transfers, session, params.sql, stops).await
+                })
+            }
+            More::NAME => {
+                let params = read::<More>(params)?;
+                let reading = self.transfers.reading(params.reading)?;
+                let cancel = cancel.clone();
+                Box::pin(async move {
+                    let (number, transfers) = (params.reading, &client.transfers);
+                    let more = match reading.more(number, transfers, &cancel).await {
+                        Ok(more) => more,
+                        Err(error) => return Err(error).into(),
+                    };
+                    let answer = raw(&more).and_then(|json| {
+                        if json.get().len() <= MAX_ANSWER {
+                            return Ok(json);
+                        }
+                        // There is more than one row only when they are far smaller.
+                        reading.stop(number, transfers);
+                        Err(internal(
+                            "a row is over the limit of 64 MB for one message. Leave out the \
+                             column with the large values, or that row",
+                        ))
+                    });
+                    answer.into()
+                })
+            }
+            GetStructure::NAME => {
+                let params = read::<GetStructure>(params)?;
+                let session = self.session(params.session)?;
+                let cancel = cancel.clone();
+                work(async move {
+                    let structure = transfer::structure(&session, params.table, &cancel).await?;
+                    Ok(StructureResult { structure })
+                })
+            }
+            Convert::NAME => {
+                let params = read::<Convert>(params)?;
+                let session = self.session(params.session)?;
+                let cancel = cancel.clone();
+                work(async move {
+                    let converted = transfer::convert(&session, params, &cancel).await?;
+                    if raw(&converted)?.get().len() > MAX_ANSWER {
+                        return Ok(transfer::too_long_to_compare());
+                    }
+                    Ok(converted)
+                })
+            }
+            Import::NAME => self.import(read::<Import>(params)?, cancel)?,
+            ImportRows::NAME => {
+                let params = read::<ImportRows>(params)?;
+                let (import, rows) = (params.import, params.rows);
+                work(self.transfers.import_rows(import, rows, cancel.clone())?)
+            }
+            ImportEnd::NAME => {
+                let params = read::<ImportEnd>(params)?;
+                work(self.transfers.import_end(params.import, params.rows)?)
+            }
             _ => {
                 let answer = self
                     .hello
@@ -841,6 +925,37 @@ impl Client {
                 }
             }
         })
+    }
+
+    fn session(&self, number: u64) -> Result<Arc<Session>, RpcError> {
+        let session = lock(&self.sessions).get(&number).cloned();
+        session.ok_or_else(|| no_session(number))
+    }
+
+    fn import(
+        self: &Arc<Self>,
+        params: ImportParams,
+        cancel: &CancellationToken,
+    ) -> Result<Work, RpcError> {
+        let session = self.session(params.session)?;
+        let order = RunParams {
+            connection: Some(params.connection.clone()),
+            version: Some(params.version),
+            ..RunParams::new(params.session, String::new())
+        };
+        check_order(&session, &order)?;
+        transfer::check_import(&session.rules, &params)?;
+        let (client, cancel) = (Arc::clone(self), cancel.clone());
+        let check = client
+            .check_again(Role::User, params.session, &session, true)
+            .boxed();
+        Ok(work(async move {
+            let session = (params.session, session);
+            let (engine, transfers) = (&client.engine, &client.transfers);
+            let import =
+                transfer::begin_import(engine, transfers, session, params, cancel, check).await?;
+            Ok(ImportResult { import })
+        }))
     }
 
     /// Puts a statement in the queue of its session, before the next message is read.

@@ -61,6 +61,36 @@ async fn a_result_can_be_read_in_parts_until_it_is_released() {
     assert_eq!(written.affected, Some(5));
 }
 
+/// It can only read then, and nobody would know why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_with_the_statement_whose_rows_went_into_a_file() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Cli).await;
+    let session = open(&client, "demo").await.unwrap();
+    let params = ReadParams {
+        session,
+        sql: "select rows(3)".to_owned(),
+    };
+    let reading = client.request::<Read>(params).unwrap().await.unwrap();
+    let mut count = 0;
+    loop {
+        let params = MoreParams {
+            reading: reading.reading,
+        };
+        let more = client.request::<More>(params).unwrap().await.unwrap();
+        count += more.rows.len();
+        if more.done {
+            break;
+        }
+    }
+    assert_eq!(count, 3);
+    let error = rpc(run(&client, session, "select 1").await);
+    assert_eq!(error.code, code::NOT_FOUND);
+    assert!(error.message.contains("Open a new one"), "{error}");
+    let close = client.request::<Close>(CloseParams { session }).unwrap();
+    close.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn limits_apply_to_rows_cells_and_memory() {
     let engine = TestEngine::start();

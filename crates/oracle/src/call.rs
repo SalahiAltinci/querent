@@ -173,6 +173,49 @@ pub fn execute(fields: u8, call: &Execute<'_>) -> Writer {
     request
 }
 
+/// A statement that runs once for each row of values.
+pub struct Many<'a> {
+    pub text: &'a str,
+    pub columns: &'a [BoundColumn],
+    /// `None` is NULL.
+    pub rows: &'a [Vec<Option<Vec<u8>>>],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BoundColumn {
+    pub travel: Travel,
+    /// Of the longest value, in bytes.
+    pub size: u64,
+}
+
+pub fn execute_many(fields: u8, call: &Many<'_>) -> Writer {
+    let options = OPTION_PARSE | OPTION_EXECUTE | OPTION_NOT_PLSQL | OPTION_BIND;
+    let mut request = function(fields, EXECUTE);
+    request
+        .number(options)
+        .number(0)
+        .u8(1)
+        .length(call.text.len());
+    execute_head(&mut request, fields, 0, call.columns.len(), 0);
+    request.bytes(call.text.as_bytes()).number(1);
+    execute_tail(
+        &mut request,
+        false,
+        u32::try_from(call.rows.len()).unwrap_or(u32::MAX),
+    );
+    for column in call.columns {
+        let form = u8::from(matches!(column.travel, Travel::VARCHAR | Travel::LONG));
+        write_format(&mut request, fields, column.travel, form, column.size, None);
+    }
+    for row in call.rows {
+        request.u8(MESSAGE_ROW);
+        for value in row {
+            request.bytes(value.as_deref().unwrap_or_default());
+        }
+    }
+    request
+}
+
 /// Tells the server in which form the values of a query should travel, and gets the first rows.
 /// Only then does it send large values, and at most `longest` characters of each.
 pub fn define(fields: u8, cursor: u16, columns: &[Column], rows: u32, longest: u32) -> Writer {

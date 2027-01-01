@@ -94,7 +94,12 @@ pub fn statement(
             truncated: false,
         });
     }
-    let truncated = send_rows(connection, control, &mut statement, first, limits, output)?;
+    let writer = Writer {
+        connection,
+        limit: limits.cell,
+        for_files: guard.for_files.load(Ordering::Relaxed),
+    };
+    let truncated = send_rows(&writer, control, &mut statement, first, limits, output)?;
     Ok(Summary {
         affected: changed(),
         truncated,
@@ -181,9 +186,27 @@ fn column(header: Header, value: Option<ValueRef<'_>>) -> Column {
     }
 }
 
+/// Writes values as texts.
+struct Writer<'a> {
+    connection: &'a Connection,
+    /// In characters.
+    limit: usize,
+    /// With all digits.
+    for_files: bool,
+}
+
+/// The kinds of values that a column has, for what a file can't tell apart.
+#[derive(Default, Clone, Copy)]
+struct Kinds {
+    numbers: bool,
+    /// Texts that look like a number, or like bytes.
+    doubtful_texts: bool,
+    bytes: bool,
+}
+
 /// Returns whether rows are left out.
 fn send_rows(
-    connection: &Connection,
+    writer: &Writer<'_>,
     control: &Control,
     statement: &mut Statement<'_>,
     text: &str,
@@ -193,6 +216,14 @@ fn send_rows(
     let sql_error = |error| from_sqlite(error, text);
     let headers = headers(statement, text)?;
     let width = headers.len();
+    let names: Vec<(String, bool)> = headers
+        .iter()
+        .map(|header| {
+            let declared = header.declared.as_deref().unwrap_or_default();
+            let holds_text = kind_of(declared) == Some(ValueKind::Text);
+            (header.name.clone(), holds_text)
+        })
+        .collect();
     let reading = !limits.may_write && statement.readonly();
     let mut rows = statement.raw_query();
     let mut current = rows.next().map_err(sql_error)?;
@@ -207,12 +238,16 @@ fn send_rows(
     let mut sent = 0;
     let mut truncated = false;
     let mut garbled = false;
+    let mut kinds = vec![Kinds::default(); width];
     while let Some(row) = current {
         if open && sent < limits.rows {
             let mut cells = Vec::with_capacity(width);
-            for at in 0..width {
+            for (at, kinds) in kinds.iter_mut().enumerate() {
                 let value = row.get_ref(at).map_err(sql_error)?;
-                let cell = cell(connection, value, limits.cell, &mut garbled).map_err(sql_error)?;
+                let cell = writer.cell(value, &mut garbled).map_err(sql_error)?;
+                if writer.for_files {
+                    kinds.note(value, &cell);
+                }
                 bytes += cell.as_str().map_or(0, str::len) + 8;
                 cells.push(cell);
             }
@@ -247,6 +282,26 @@ fn send_rows(
     if open && !batch.is_empty() {
         open = output.blocking_send(Output::Rows(batch)).is_ok();
     }
+    if garbled && writer.for_files {
+        return Err(Error::new(
+            ErrorKind::Statement,
+            "some texts aren't valid UTF-8, so a file can't have them as they are",
+        )
+        .hint("`hex(column)` gives the bytes"));
+    }
+    for ((name, holds_text), kinds) in names.iter().zip(&kinds) {
+        if let Some(message) = kinds.what_is_lost(name, *holds_text)
+            && open
+        {
+            let _ = output.blocking_send(Output::Notice(Notice {
+                severity: "WARNING".to_owned(),
+                code: None,
+                message,
+                detail: None,
+                hint: None,
+            }));
+        }
+    }
     if garbled && open {
         let _ = output.blocking_send(Output::Notice(Notice {
             severity: "WARNING".to_owned(),
@@ -259,28 +314,67 @@ fn send_rows(
     Ok(truncated || !open)
 }
 
-fn cell(
-    connection: &Connection,
-    value: ValueRef<'_>,
-    limit: usize,
-    garbled: &mut bool,
-) -> rusqlite::Result<Cell> {
-    Ok(match value {
-        ValueRef::Null => Cell::Null,
-        ValueRef::Integer(number) => Cell::text(&number.to_string(), limit),
-        // SQLite writes numbers in its own way, so it is asked.
-        ValueRef::Real(number) => {
-            let mut cast = connection.prepare_cached("select cast(?1 as text)")?;
-            let text: String = cast.query_row([number], |row| row.get(0))?;
-            Cell::text(&text, limit)
+impl Kinds {
+    fn note(&mut self, value: ValueRef<'_>, shown: &Cell) {
+        match value {
+            ValueRef::Integer(_) | ValueRef::Real(_) => self.numbers = true,
+            ValueRef::Blob(_) => self.bytes = true,
+            ValueRef::Text(_) => {
+                let text = shown.as_str().unwrap_or_default();
+                self.doubtful_texts |= text.starts_with("X'")
+                    || (text.starts_with(|c: char| c == '-' || c == '.' || c.is_ascii_digit())
+                        && text.parse::<f64>().is_ok());
+            }
+            ValueRef::Null => {}
         }
-        ValueRef::Text(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
-            *garbled |= matches!(text, Cow::Owned(_));
-            Cell::text(&text, limit)
+    }
+
+    /// Any column of SQLite can hold any kind of value.
+    fn what_is_lost(&self, name: &str, holds_text: bool) -> Option<String> {
+        let other = match (self.bytes, self.numbers) {
+            (true, _) => "bytes",
+            (_, true) => "numbers",
+            _ => return None,
+        };
+        if self.bytes && holds_text {
+            return Some(format!(
+                "`{name}` is a column for texts and also has bytes, which the file shows as a text \
+                 such as `X'0AFF'`"
+            ));
         }
-        ValueRef::Blob(bytes) => blob(bytes, limit),
-    })
+        self.doubtful_texts.then(|| {
+            format!(
+                "`{name}` has {other} and also texts that look like {other}, which nobody can \
+                 tell apart in the file"
+            )
+        })
+    }
+}
+
+impl Writer<'_> {
+    fn cell(&self, value: ValueRef<'_>, garbled: &mut bool) -> rusqlite::Result<Cell> {
+        let limit = self.limit;
+        Ok(match value {
+            ValueRef::Null => Cell::Null,
+            ValueRef::Integer(number) => Cell::text(&number.to_string(), limit),
+            // The shortest text that gives the same number again.
+            ValueRef::Real(number) if self.for_files && number.is_finite() => {
+                Cell::text(&format!("{number:?}"), limit)
+            }
+            // SQLite writes numbers in its own way, so it is asked.
+            ValueRef::Real(number) => {
+                let mut cast = self.connection.prepare_cached("select cast(?1 as text)")?;
+                let text: String = cast.query_row([number], |row| row.get(0))?;
+                Cell::text(&text, limit)
+            }
+            ValueRef::Text(bytes) => {
+                let text = String::from_utf8_lossy(bytes);
+                *garbled |= matches!(text, Cow::Owned(_));
+                Cell::text(&text, limit)
+            }
+            ValueRef::Blob(bytes) => blob(bytes, limit),
+        })
+    }
 }
 
 /// As a literal of SQL, `X'0AFF'`.
