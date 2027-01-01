@@ -22,6 +22,7 @@ local function open(connection, before)
   if before then
     editor:keys('<CR>')
     editor:sees('transaction open')
+    editor:is_done()
     editor:keys('j')
   end
   editor:keys('<CR>')
@@ -998,6 +999,7 @@ return {
         local other = world.with('shop', "begin;\nupdate p set name = 'Other' where id = 3;\ncommit;\n")
         other:keys('<CR>')
         other:sees('transaction open')
+        other:is_done()
         other:keys('j<CR>')
         other:sees('1 row')
         other:is_done()

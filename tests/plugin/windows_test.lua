@@ -386,6 +386,7 @@ return {
       local editor = world.with('shop', 'begin;\n', { width = 120 })
       editor:keys('<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       editor:command('edit ' .. world.file('beside.sql', 'select 1;\n'))
       editor:command('Querent connect shop')
       editor:sees('shop Tx')
