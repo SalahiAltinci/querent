@@ -153,7 +153,7 @@ async fn exec_says_when_it_or_a_command_in_it_did_nothing() {
         assert!(
             done.notices[0]
                 .message
-                .starts_with("1 command of the transaction failed")
+                .starts_with("Command 3 of the transaction failed")
         );
         assert!(done.notices[0].message.contains("not an integer"));
         assert_eq!(value(s, &format!("get {p}:v")).await, "1");

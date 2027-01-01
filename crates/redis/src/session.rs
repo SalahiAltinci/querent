@@ -180,6 +180,18 @@ impl Cancel for Canceler {
     }
 }
 
+/// `Command 3`, or `2 commands (3, 5)`.
+fn numbered(failed: &[usize]) -> String {
+    const SHOWN: usize = 10;
+    if let [only] = failed {
+        return format!("Command {only}");
+    }
+    let shown = failed.iter().take(SHOWN).map(ToString::to_string);
+    let shown = shown.collect::<Vec<_>>().join(", ");
+    let more = if failed.len() > SHOWN { ", …" } else { "" };
+    format!("{} commands ({shown}{more})", failed.len())
+}
+
 #[async_trait]
 impl Session for RedisSession {
     async fn run(
@@ -253,12 +265,12 @@ impl Session for RedisSession {
                 }
                 table.answer(head, shape).await?;
                 if let Some((failed, first)) = table.failures.take()
-                    && failed > 0
+                    && !failed.is_empty()
                 {
-                    let commands = if failed == 1 { "command" } else { "commands" };
                     let message = format!(
-                        "{failed} {commands} of the transaction failed, and what the others \
-                         changed stays changed. The first error: {first}"
+                        "{} of the transaction failed, and what the others changed stays \
+                         changed. The first error: {first}",
+                        numbered(&failed)
                     );
                     notify(&output, &message).await;
                 }
