@@ -335,6 +335,14 @@ local tests = {
       -- What was typed is there again.
       opens_line(editor)
       editor:sees(' where pg_sleep(1) is not null ')
+      editor:keys('<CR>')
+      world.until_it_runs('select * from (')
+      -- It would take two minutes, and nobody waits for it any more.
+      editor:command('Querent close')
+      editor:is_done()
+      editor:sees_no('running')
+      editor:sees_no('cancelled')
+      editor:sees_no('where pg_sleep')
     end,
   },
   {

@@ -261,7 +261,8 @@ local function info(tab, is_short)
     table.insert(parts, tab.renewed)
   end
   local name = (tab.production and ' PRODUCTION %s ' or ' %s '):format(tab.connection)
-  local cancel = keys.first('results', 'cancel')
+  -- What the engine does by itself is over soon, and nothing can cancel it.
+  local cancel = (tab.is_saving or tab.is_awaited) and keys.first('results', 'cancel')
   local busy = (tab.is_saving or tab.is_arranging)
       and ('    %s%s'):format(tab.is_arranging or 'saving…', cancel and ('  %s cancels it'):format(cancel) or '')
     or ''
@@ -1507,6 +1508,7 @@ end
 --- - `newer`: rows of the same statement that came meanwhile
 --- - `may_go`: the user has given up the changes for the rows that are on their way
 --- - `arranged`: the `filter` and the `order` of its rows, if somebody wants them, see `arrange.lua`
+--- - `is_awaited`: the database is just being asked for rows with these, which take its place
 local function new_tab(order, statement, options)
   local session = sessions.home(order.session)
   return {
@@ -1922,13 +1924,21 @@ end
 
 --- Closes a tab, after a question if it has changes that aren't saved.
 local function close_safely(tab)
-  if tab.unsaved == 0 then
+  local function go()
+    -- Nobody waits for the rows any more that were to take its place. In PostgreSQL, a cancel can end an
+    -- open transaction, and that isn't worth it.
+    if tab.is_awaited and tab.session.transaction == 'idle' then
+      sessions.cancel(tab.session)
+    end
     close(tab)
+  end
+  if tab.unsaved == 0 then
+    go()
     return
   end
   async.go(function()
     if edit.settle(tab, 'Close this result') and not tab.closed then
-      close(tab)
+      go()
     end
   end)
 end

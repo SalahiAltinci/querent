@@ -188,7 +188,10 @@ local function in_database(tab, wanted, options)
   end
   local err
   local function run(more)
-    return require('querent.run').run(
+    local its = tab
+    its.is_awaited = true
+    results().show_info(its)
+    local worked = require('querent.run').run(
       tab.session,
       { text = tab.sql },
       vim.tbl_extend('error', more, {
@@ -201,6 +204,8 @@ local function in_database(tab, wanted, options)
         end,
       })
     )
+    its.is_awaited = nil
+    return worked
   end
   local worked = run({ arranged = wanted })
   if err and err.code == client.OUTDATED and tab.class == 'read' and not (tab.closed or tab.gone) then
@@ -251,7 +256,7 @@ local function is_free(tab)
     end, 1500)
   end
   if tab.is_saving or tab.is_arranging then
-    local key = keys.first('results', 'cancel')
+    local key = (tab.is_saving or tab.is_awaited) and keys.first('results', 'cancel')
     util.warn(
       ('these rows are just being %s.%s'):format(
         tab.is_saving and 'saved' or tab.is_arranging == SORTING and 'sorted' or 'filtered',
@@ -301,7 +306,9 @@ local function apply(tab, wanted, is_sort, done)
   end
   local function finish()
     if err and is_cancelled(err) then
-      util.say('cancelled. These are the rows of before')
+      if not tab.closed then
+        util.say('cancelled. These are the rows of before')
+      end
       err = nil
     end
     done(worked, err)
