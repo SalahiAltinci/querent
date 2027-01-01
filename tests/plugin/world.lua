@@ -389,6 +389,8 @@ function Editor:keys(keys)
     :gsub('<S%-Tab>', '\27[Z')
     :gsub('<S%-Down>', '\27[1;2B')
     :gsub('<S%-Up>', '\27[1;2A')
+    :gsub('<F1>', '\27OP')
+    :gsub('<F2>', '\27OQ')
   self:sends(vim.api.nvim_replace_termcodes(keys, true, true, true))
 end
 
@@ -474,21 +476,26 @@ function Editor:goes_to_results()
   self:until_true([[return vim.api.nvim_get_current_win() == require('querent.results').window()]])
 end
 
---- Clicks on a text, `more` columns behind its beginning.
-function Editor:click(text, more, count)
+--- Uses a button or the wheel of the mouse on a text, `more` columns behind its beginning.
+function Editor:mouse(button, actions, text, more)
   for row, line in ipairs(self:lines()) do
     local at = line:find(text, 1, true)
     if at then
       local column = vim.api.nvim_strwidth(line:sub(1, at - 1)) + (more or 0)
-      for _ = 1, count or 1 do
-        for _, action in ipairs({ 'press', 'release' }) do
-          vim.rpcrequest(self.channel, 'nvim_input_mouse', 'left', action, '', 0, row - 1, column)
-        end
+      for _, action in ipairs(actions) do
+        vim.rpcrequest(self.channel, 'nvim_input_mouse', button, action, '', 0, row - 1, column)
       end
       return
     end
   end
-  error(('there is no `%s` to click on'):format(text), 2)
+  error(('there is no `%s` for the mouse'):format(text), 3)
+end
+
+--- Clicks on a text, `more` columns behind its beginning.
+function Editor:click(text, more, count)
+  for _ = 1, count or 1 do
+    self:mouse('left', { 'press', 'release' }, text, more)
+  end
 end
 
 function Editor:has_ended()
