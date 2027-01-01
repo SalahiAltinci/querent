@@ -1766,6 +1766,8 @@ function M.add_error(order, statement, err, options)
     source = options.buffer,
     line = err.line,
   })
+  -- What has failed has measured nothing.
+  tab.title = tab.title:gsub('^measured: ', 'plan: ')
   local session = tab.session
   local display = add(tab, options.buffer)
   local lines = { info(tab), '' }

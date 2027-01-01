@@ -20,6 +20,12 @@ local MEASURES = { postgres = true, mysql = true }
 --- What has plans.
 local PLANS = { postgres = true, mysql = true, sqlite = true, oracle = true }
 
+--- Whether this measures in the way of MySQL, which finds the rows that a statement would change and
+--- changes none. MariaDB writes `analyze` alone, and runs all of it.
+local function only_reads(order, text)
+  return order.rules.kind == 'mysql' and vim.startswith(text, 'explain analyze ')
+end
+
 --- The statement to run for the plan of another one, or nothing and the reason. `how` is `shown` or
 --- `measured`. Has to be called with `async.go`.
 ---
@@ -43,7 +49,7 @@ function M.statement(order, statement, how)
     range = statement.range,
     class = answer.class,
     is_doubtful = answer.doubtful,
-    everyRow = not is_shown and statement.everyRow or nil,
+    everyRow = not is_shown and not only_reads(order, answer.text) and statement.everyRow or nil,
     mayCommit = not is_shown and statement.mayCommit or nil,
     secret = statement.secret,
     with = statement.with,
@@ -60,7 +66,11 @@ function M.warning(order, statement)
       order.rules.kind == 'oracle' and 'While Oracle plans a statement, a SQL macro in it can write:'
         or 'Querent isn\'t certain that planning this changes nothing:'
   end
-  return (order.rules.production and 'PRODUCTION: ' or 'Measure on ') .. order.connection,
+  local title = (order.rules.production and 'PRODUCTION: ' or 'Measure on ') .. order.connection
+  if only_reads(order, statement.text) then
+    return title, 'To measure it, MySQL reads what this statement reads. It changes no row, but the functions in it run:'
+  end
+  return title,
     order.session.transaction == 'open'
         and 'To measure it, the database runs this statement. It changes what the open transaction keeps or undoes:'
       or 'To measure it, the database runs this statement, and what it changes stays:'

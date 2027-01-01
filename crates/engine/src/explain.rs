@@ -7,7 +7,9 @@
 
 use querent_core::{
     Access, Cell, Column, DatabaseKind, Error, ErrorKind, Limits, Row, Session as Database,
-    StatementClass, TransactionState, plan,
+    StatementClass, TransactionState,
+    catalog::{Catalog, RelationKind},
+    plan,
 };
 use querent_protocol::{
     RpcError, code,
@@ -33,10 +35,11 @@ const READ_ONLY_SESSION: &str = "ORA-28193";
 /// The statement that shows the plan of another one. `server` is its name and version.
 pub fn explain(
     kind: DatabaseKind,
-    server: &str,
+    catalog: Option<&Catalog>,
     sql: &str,
     how: PlanKind,
 ) -> Result<ExplainResult, RpcError> {
+    let is_maria = catalog.is_some_and(|catalog| catalog.server.contains("MariaDB"));
     let text = match (how, kind) {
         (PlanKind::Shown, _) => plan::statement(kind, sql),
         (PlanKind::Measured, DatabaseKind::Sqlite) => Err(
@@ -47,7 +50,15 @@ pub fn explain(
             "Querent can't measure statements of Oracle. `:Querent explain` shows the plan"
                 .to_owned(),
         ),
-        (PlanKind::Measured, _) => plan::measured(kind, sql, server.contains("MariaDB")),
+        (PlanKind::Measured, DatabaseKind::Mysql)
+            if !is_maria && catalog.is_some_and(|catalog| changes_one_table(sql, catalog)) =>
+        {
+            Err(
+                "MySQL can't measure a change of one table. `:Querent explain` shows its plan"
+                    .to_owned(),
+            )
+        }
+        (PlanKind::Measured, _) => plan::measured(kind, sql, is_maria),
     };
     let text = match kind {
         DatabaseKind::Postgres => has_plan(sql).and(text),
@@ -64,6 +75,52 @@ pub fn explain(
         class,
         doubtful,
     })
+}
+
+/// Whether this is certainly a change of one table without a query in it. MySQL finds these rows in
+/// another way than those of a query, which it can't measure. Of all others only MySQL knows, also of
+/// a view, which can have several tables.
+fn changes_one_table(sql: &str, catalog: &Catalog) -> bool {
+    const OTHERS: [&str; 7] = [
+        "select",
+        "table",
+        "values",
+        "with",
+        "using",
+        "join",
+        "straight_join",
+    ];
+    const MODIFIERS: [&str; 3] = ["low_priority", "quick", "ignore"];
+    let words: Vec<String> = sql
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    // In a text these say nothing, and a comment can have any word. Then it is only asked as before.
+    let has_comment = ["/*", "--", "#"].iter().any(|one| sql.contains(one));
+    if has_comment || words.iter().any(|word| OTHERS.contains(&&**word)) {
+        return false;
+    }
+    let text = sql.to_lowercase();
+    let mut relations = catalog.schemas.iter().flat_map(|schema| &schema.relations);
+    if relations.any(|it| it.kind == RelationKind::View && text.contains(&it.name.to_lowercase())) {
+        return false;
+    }
+    let mut behind = words.iter().skip(1).map(String::as_str);
+    match words.first().map(String::as_str) {
+        Some("delete") => behind.find(|word| !MODIFIERS.contains(word)) == Some("from"),
+        Some("update") => {
+            for part in sql.split_whitespace() {
+                if part.eq_ignore_ascii_case("set") {
+                    return true;
+                } else if part.contains([',', '(']) {
+                    return false;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Whether PostgreSQL has a plan of this. It calls everything else a mistake in the statement, and
@@ -274,7 +331,16 @@ async fn step(
     run(database, sql, limits, cancel, &mut Collector::default()).await
 }
 
-/// What a client shows of an answer with a plan.
+/// The error for a statement that the database should measure and didn't run.
+pub fn not_measured(kind: DatabaseKind, sql: &str, rows: &[Row]) -> Option<Error> {
+    plan::did_not_run(kind, sql, rows).then(|| {
+        let message = "MySQL can't measure this statement, so it did not run. `:Querent explain` \
+                       shows its plan";
+        Error::new(ErrorKind::Unsupported, message)
+    })
+}
+
+/// What a client shows of an answer with a plan, and whether a part of the plan is missing there.
 pub fn answer(
     kind: DatabaseKind,
     how: PlanKind,
@@ -330,7 +396,7 @@ mod tests {
 
     #[test]
     fn what_has_no_plan_is_not_called_a_mistake() {
-        let explain = |sql| explain(DatabaseKind::Postgres, "", sql, PlanKind::Shown);
+        let explain = |sql| explain(DatabaseKind::Postgres, None, sql, PlanKind::Shown);
         for sql in [
             "(select 1)",
             "TABLE t",
@@ -353,6 +419,59 @@ mod tests {
         ] {
             let error = explain(sql).unwrap_err();
             assert!(error.message.contains("begins with select"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_one_table_is_not_measured_by_mysql() {
+        use querent_core::catalog::{Relation, Schema};
+
+        let catalog = |server: &str| {
+            let view = Relation {
+                name: "Both".to_owned(),
+                kind: RelationKind::View,
+                ..Relation::default()
+            };
+            Catalog {
+                server: server.to_owned(),
+                schemas: vec![Schema {
+                    relations: vec![Relation::default(), view],
+                    ..Schema::default()
+                }],
+                ..Catalog::default()
+            }
+        };
+        let (mysql, mariadb) = (catalog("MySQL 8.4.13"), catalog("MariaDB 11.8.3"));
+        let explain =
+            |catalog, sql| explain(DatabaseKind::Mysql, Some(catalog), sql, PlanKind::Measured);
+        for sql in [
+            "delete from t",
+            "DELETE QUICK FROM shop.t where id = 1 limit 3",
+            "update t set a = 1",
+            "update low_priority `t` as x\nSET x.a = 1, b = f(2) where x.id in (1, 2)",
+        ] {
+            let error = explain(&mysql, sql).unwrap_err();
+            assert!(error.message.contains("a change of one table"), "{error}");
+            assert!(explain(&mariadb, sql).is_ok(), "{sql}");
+        }
+        // MySQL measures these, or only it knows.
+        for sql in [
+            "delete t from t where id = 1",
+            "delete from t using t join u on t.id = u.id",
+            "delete from t where id in (select id from u)",
+            "update t, u set t.a = 1 where t.id = u.id",
+            "update t join u using (id) set t.a = 1",
+            "update (t, u) set t.a = 1",
+            "update t /* set */, u set t.a = 1",
+            "update t set a = (select max(a) from u)",
+            "with c as (select 1 as id) update t, c set t.a = 1",
+            "insert into t set a = 1",
+            "replace into t values (1)",
+            // A view can have several tables.
+            "update both set a = 1",
+            "select 1",
+        ] {
+            assert!(explain(&mysql, sql).is_ok(), "{sql}");
         }
     }
 

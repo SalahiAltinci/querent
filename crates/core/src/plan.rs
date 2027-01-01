@@ -93,6 +93,17 @@ pub fn explained(kind: DatabaseKind, text: &str) -> Option<&str> {
     })
 }
 
+/// Whether MySQL has answered that it can't measure a statement, which did not run then. `text` is
+/// from [`measured`], and `rows` are the answer.
+pub fn did_not_run(kind: DatabaseKind, text: &str, rows: &[Row]) -> bool {
+    // The words can also be a part of the statement, so only the whole answer counts.
+    let mut cells = rows.iter().flatten().filter_map(Cell::as_str);
+    kind == DatabaseKind::Mysql
+        && text.starts_with(MYSQL_MEASURES)
+        && cells.next().is_some_and(|first| first.trim() == NOT_RUN)
+        && cells.next().is_none()
+}
+
 /// What has become of a statement that was measured, for the user. `text` is from [`measured`], and
 /// `rows` are the answer.
 pub fn ran(kind: DatabaseKind, text: &str, rows: &[Row]) -> &'static str {
@@ -102,10 +113,9 @@ pub fn ran(kind: DatabaseKind, text: &str, rows: &[Row]) -> &'static str {
     let Some(sql) = sql.filter(|_| kind == DatabaseKind::Mysql) else {
         return RAN;
     };
-    // The words can also be a part of the statement, so only the whole answer counts.
     let mut cells = rows.iter().flatten().filter_map(Cell::as_str);
     let first = cells.next().map_or("", str::trim);
-    if first == NOT_RUN && cells.next().is_none() {
+    if did_not_run(kind, text, rows) {
         "MySQL can only measure queries and changes of several tables. The statement did not run."
     } else if is_change(sql, first) {
         "MySQL changes no row when it measures a change. Functions that the statement calls may \

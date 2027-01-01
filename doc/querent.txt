@@ -315,7 +315,8 @@ statement with a function that it doesn't know.
 
     PostgreSQL    a tree, and with `analyze` the same with times
     MySQL         a table, and with `analyze` a tree with times. It changes no
-                  row for that, and says when it did not run a statement
+                  row for that. A change of one table can't be measured, such
+                  as `delete from orders`, unless it has a query in `in (...)`
     MariaDB       a table, and with `analyze` the same with what was found
     SQLite        a tree. Nothing is measured
     Oracle        a table. Nothing is measured

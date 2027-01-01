@@ -539,6 +539,14 @@ impl Worker {
             }
             _ => run(database, &params.sql, limits, cancel, &mut collector).await,
         };
+        let ended = match ended {
+            Ended::Normally(Ok(_)) if params.plan == Some(PlanKind::Measured) => {
+                let (kind, sql) = (self.rules.kind, &params.sql);
+                let problem = explain::not_measured(kind, sql, &collector.rows);
+                problem.map_or(ended, |error| Ended::Normally(Err(error)))
+            }
+            ended => ended,
+        };
         // A function in the statement can have changed it, and then nobody knows when.
         let schema = schema.filter(|before| database.current_schema().as_ref() == Some(before));
         let elapsed_ms = started.elapsed().as_millis() as u64;

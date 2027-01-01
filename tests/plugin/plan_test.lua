@@ -404,7 +404,14 @@ for _, name in ipairs({ 'mysql', 'mariadb', 'oracle' }) do
       world.querent('run', name, ('create table %s (id int primary key, note varchar(20))'):format(t))
       local ok, problem = xpcall(function()
         world.querent('run', name, ("insert into %s values (1, 'a')"):format(t))
-        local editor = world.with(name, ('select * from %s where note = \'a\' order by note;\ndelete from %s;\n'):format(t, t), { width = 120 })
+        local text = {
+          ("select * from %s where note = 'a' order by note;"):format(t),
+          ('delete from %s;'):format(t),
+          ("update %s set note = (select 'b');"):format(t),
+          ('delete a from %s as a where a.id in (select id from (select id from %s) as b);'):format(t, t),
+          '',
+        }
+        local editor = world.with(name, table.concat(text, '\n'), { width = 120 })
         explain(editor)
         editor:sees('planned, not run')
         if name == 'oracle' then
@@ -427,14 +434,30 @@ for _, name in ipairs({ 'mysql', 'mariadb', 'oracle' }) do
         editor:keys('2G')
         explain(editor)
         editor:sees('plan: delete')
-        if name ~= 'oracle' then
+        if name == 'mariadb' then
           explain(editor, 'analyze')
-          editor:sees('To measure it')
+          editor:sees('To measure it, the database runs this statement')
           editor:answers('y')
           editor:sees('measured: delete')
-        end
-        if name == 'mysql' then
-          editor:sees('The statement did not run.')
+        elseif name == 'mysql' then
+          -- Of one table, without a question: there would be nothing to see.
+          explain(editor, 'analyze')
+          editor:sees("MySQL can't measure a change of one table. `:Querent explain` shows its plan")
+          -- This only MySQL knows.
+          editor:keys('3G')
+          explain(editor, 'analyze')
+          editor:sees('It changes no row, but the functions in it run:')
+          editor:answers('y')
+          editor:sees("MySQL can't measure this statement, so it did not run.")
+          editor:sees('plan: update')
+          editor:is_done()
+          equal(editor:screen():find('measured: update', 1, true), nil)
+          editor:keys('4G')
+          explain(editor, 'analyze')
+          editor:sees('To measure it, MySQL reads what this statement reads')
+          editor:answers('y')
+          editor:sees('measured: delete')
+          editor:sees('MySQL changes no row when it measures a change.')
         end
         local left = world.querent('run', name, 'select count(*) from ' .. t):match('\n%s*(%d+)')
         equal(left, name == 'mariadb' and '0' or '1')

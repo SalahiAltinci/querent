@@ -564,14 +564,14 @@ impl Client {
                 work(async move {
                     let name = &params.connection;
                     let profile = client.engine.profile(role, name, Need::Rows).await?;
-                    // Only MariaDB spells it another way.
-                    let server = match (params.how, profile.kind) {
+                    // MariaDB spells it another way, and MySQL can't measure everything.
+                    let catalog = match (params.how, profile.kind) {
                         (PlanKind::Measured, DatabaseKind::Mysql) => {
-                            host.catalog(name, false).await?.server.clone()
+                            Some(host.catalog(name, false).await?)
                         }
-                        _ => String::new(),
+                        _ => None,
                     };
-                    explain(profile.kind, &server, &params.sql, params.how)
+                    explain(profile.kind, catalog.as_deref(), &params.sql, params.how)
                 })
             }
             Fill::NAME => {
