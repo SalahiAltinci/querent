@@ -497,7 +497,8 @@ async fn until_it_runs(other: &mut dyn Session, pid: &str) {
             sleep(Duration::from_millis(20)).await;
         }
     };
-    timeout(Duration::from_secs(30), running).await.unwrap();
+    let has_begun = timeout(Duration::from_secs(30), running).await;
+    assert!(has_begun.is_ok(), "the statement never ran");
 }
 
 #[tokio::test]

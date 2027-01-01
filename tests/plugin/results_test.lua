@@ -149,6 +149,7 @@ return {
         local editor = world.with('shop', 'begin;\nselect 5 as five;\n')
         editor:keys('<CR>')
         editor:sees('transaction open')
+        editor:is_done()
         editor:keys('<C-w>j')
         editor:command(how)
         editor:until_true([[return #require('querent.session').all[1].tabs == 0]])

@@ -329,7 +329,8 @@ return {
         editor:is_done()
         editor:sees('transaction lost')
         editor:keys('2G<CR>')
-        editor:sees('The database has undone its changes')
+        -- The result says the same about the changes.
+        editor:sees('What runs now is kept at once')
         editor:answers('n')
         editor:sees('nothing was run')
         editor:keys('4G<CR>')
