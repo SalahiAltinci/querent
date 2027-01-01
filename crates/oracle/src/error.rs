@@ -133,6 +133,10 @@ fn advice(error: &ServerError, text: &str) -> Option<&'static str> {
             "Querent can't show what `dbms_sql.return_result` returns. Print it with \
              `dbms_output`, or put the query into a function and select from that.",
         ),
+        (1000, _) => Some(
+            "This session has too many open cursors, and a new one begins without them. In \
+             Neovim, `:Querent disconnect` and then `:Querent connect` begin one.",
+        ),
         (1008, _) => {
             Some("The statement has variables such as `:a`, for which there are no values.")
         }
@@ -215,6 +219,12 @@ mod tests {
         assert_eq!(result.position, Some(14));
         let message = "PLS-00201: identifier 'NOPE' (line 3, column 3)";
         assert_eq!(result.message, message);
+    }
+
+    #[test]
+    fn whoever_has_too_many_open_cursors_learns_the_way_out() {
+        let result = of_statement(&error(1000, 0, "ORA-01000: x"), "select 1 from dual");
+        assert!(result.hint.unwrap().contains(":Querent disconnect"));
     }
 
     #[test]
