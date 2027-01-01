@@ -29,6 +29,20 @@ pub const OTHER_COLUMNS: &str =
 /// behind them.
 const LONGEST_VALUE: usize = 60;
 const LONGEST_START: usize = 30;
+/// What can follow a condition in a statement, but not in a line that is nothing else.
+const CLAUSES: [&str; 11] = [
+    "join",
+    "left join",
+    "where",
+    "group by",
+    "having",
+    "order by",
+    "limit",
+    "union",
+    "union all",
+    "returning",
+    "for update",
+];
 
 /// What goes around a statement.
 #[derive(Debug, Clone, Copy, Default)]
@@ -560,6 +574,11 @@ pub fn condition(
     } else {
         value
     };
+    // Every date of Oracle has a time, which most people don't use.
+    let value = match value.strip_suffix(" 00:00:00") {
+        Some(day) if dialect == Dialect::Oracle && is(&["date"]) => day,
+        _ => value,
+    };
     // Without an operator that says whether two values are the same.
     let only_text = dialect == Dialect::Postgres
         && is(&[
@@ -653,10 +672,19 @@ pub fn complete_condition(
     text.push_str(condition);
     let mut found = complete(&text, start + cursor, dialect, index);
     found.replace = found.replace.start.max(start) - start..found.replace.end.max(start) - start;
-    // Nobody knows that name.
-    found
-        .items
-        .retain(|item| item.kind != ItemKind::Alias || item.label != name);
+    let mut lexer = Lexer::new(&condition[..cursor], 0, dialect);
+    let depth = std::iter::from_fn(|| lexer.next()).fold(0_usize, |depth, token| {
+        (depth + usize::from(token.is(b'('))).saturating_sub(usize::from(token.is(b')')))
+    });
+    found.items.retain(|item| match item.kind {
+        // Nobody knows that name.
+        ItemKind::Alias => item.label != name,
+        // In parentheses there can be a query.
+        ItemKind::Keyword => {
+            depth > 0 || !CLAUSES.contains(&item.label.to_ascii_lowercase().as_str())
+        }
+        _ => true,
+    });
     let columns_there = found.items.iter_mut();
     for item in columns_there.filter(|item| item.kind == ItemKind::Column) {
         let is_it = |name: &String| *name == item.insert;
@@ -1140,6 +1168,20 @@ mod tests {
             (Oracle, "DATE", Time, "2024-01-31", "x = date '2024-01-31'"),
             (
                 Oracle,
+                "DATE",
+                Time,
+                "2024-01-31 00:00:00",
+                "x = date '2024-01-31'",
+            ),
+            (
+                Oracle,
+                "DATE",
+                Time,
+                "2024-01-31 12:30:00",
+                "x = to_date('2024-01-31 12:30:00', 'YYYY-MM-DD HH24:MI:SS')",
+            ),
+            (
+                Oracle,
                 "TIMESTAMP(6)",
                 Time,
                 "2024-01-31 12:30:00.5",
@@ -1191,6 +1233,16 @@ mod tests {
             assert_eq!(found.replace, 11..14);
             let names = complete("res").items;
             assert!(names.iter().all(|item| item.label != "result"));
+            let offers = |typed: &str, wanted: &str| {
+                let items = complete(typed).items;
+                items.iter().any(|item| item.label == wanted)
+            };
+            assert!(offers("id ", "and") && offers("id ", "is null"));
+            for clause in CLAUSES {
+                assert!(!offers("id ", clause), "{kind:?}: {clause}");
+            }
+            assert!(offers("id in (select x from t where x ", "group by"));
+            assert!(!offers("id in (select 1) or id ", "group by"));
         }
     }
 }
