@@ -182,7 +182,8 @@ impl Runner<'_> {
                     is_too_much: false,
                 })
             }
-            Ended::GivenUp => Err(Failure {
+            // The second is only for the plan of a statement.
+            Ended::GivenUp | Ended::NotUndone => Err(Failure {
                 error: Box::new(Error::new(
                     ErrorKind::Lost,
                     "the statement did not react to cancelling, so its connection was dropped",

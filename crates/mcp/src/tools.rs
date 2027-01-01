@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use querent_core::{AgentAccess, Cell, DatabaseKind, catalog::Catalog};
+use querent_core::{AgentAccess, Cell, DatabaseKind, catalog::Catalog, plan};
 use querent_protocol::{
     Client, ClientError, ClientKind, Connector, Method, REQUESTS,
     methods::{
@@ -35,7 +35,7 @@ use crate::{
     change,
     objects::{self, Details},
     output::{Answer, MAX_DATA, json, json_line, notices, shorten, table},
-    plan, problem,
+    problem,
 };
 
 const INSTRUCTIONS: &str = "Querent gives you read-only access to the databases of the user. Start \

@@ -95,14 +95,6 @@ function M.set(buffer, problem)
   })
 end
 
---- Where the last statement has failed: line and column from 0.
-function M.failed(buffer)
-  local problem = vim.diagnostic.get(buffer, { namespace = failed })[1]
-  if problem then
-    return problem.lnum, problem.col
-  end
-end
-
 local function is_ours(buffer)
   return vim.api.nvim_buf_is_loaded(buffer) and vim.b[buffer].querent ~= nil
 end

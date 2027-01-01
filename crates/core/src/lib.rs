@@ -9,6 +9,7 @@ mod error;
 pub mod facts;
 mod load;
 pub mod paths;
+pub mod plan;
 mod profile;
 mod secret;
 mod statement;

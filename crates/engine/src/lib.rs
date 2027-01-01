@@ -5,6 +5,7 @@ mod approval;
 pub mod caller;
 mod catalogs;
 mod client;
+mod explain;
 pub mod export;
 mod fenced;
 mod host;

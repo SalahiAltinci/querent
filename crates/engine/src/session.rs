@@ -14,11 +14,13 @@ use std::{
 use futures_util::{FutureExt, future::BoxFuture};
 use querent_core::{
     Access, Cancel, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Notice, Row,
-    Session as Database, TransactionState,
+    Session as Database, TransactionState, plan,
 };
 use querent_protocol::{
     RpcError, code,
-    methods::{ConnectionRules, RunParams, RunResult, SaveOutcome, SaveResult, TableName},
+    methods::{
+        ConnectionRules, PlanKind, RunParams, RunResult, SaveOutcome, SaveResult, TableName,
+    },
 };
 use querent_sql::{Dialect, StatementClass, single_table};
 use serde_json::json;
@@ -33,6 +35,7 @@ use tracing::info;
 use crate::{
     Engine,
     catalogs::{Change, Version},
+    explain::{self, show},
     language::Unseen,
     policy,
     results::{Collector, FIRST_ROWS, Results},
@@ -273,6 +276,8 @@ pub enum Ended {
     Normally(Result<querent_core::Summary, Error>),
     /// It ignored all requests to stop.
     GivenUp,
+    /// It was the plan of a statement, and what the session did for it can't be taken back.
+    NotUndone,
 }
 
 impl Worker {
@@ -527,12 +532,26 @@ impl Worker {
         let started = Instant::now();
         let mut collector = Collector::default();
         let schema = database.current_schema();
-        let ended = run(database, &params.sql, limits, cancel, &mut collector).await;
+        let ended = match params.plan {
+            Some(PlanKind::Shown) => {
+                let (sql, rules) = (&params.sql, &self.rules);
+                show(database, rules, sql, limits, cancel, &mut collector).await
+            }
+            _ => run(database, &params.sql, limits, cancel, &mut collector).await,
+        };
+        let ended = match ended {
+            Ended::Normally(Ok(_)) if params.plan == Some(PlanKind::Measured) => {
+                let (kind, sql) = (self.rules.kind, &params.sql);
+                let problem = explain::not_measured(kind, sql, &collector.rows);
+                problem.map_or(ended, |error| Ended::Normally(Err(error)))
+            }
+            ended => ended,
+        };
         // A function in the statement can have changed it, and then nobody knows when.
         let schema = schema.filter(|before| database.current_schema().as_ref() == Some(before));
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let rows = collector.rows.len();
-        let usable = !matches!(ended, Ended::GivenUp) && !database.is_lost();
+        let usable = matches!(ended, Ended::Normally(_)) && !database.is_lost();
         // Without a connection there is none, whatever the driver has seen last.
         let transaction = if usable {
             database.transaction()
@@ -544,8 +563,14 @@ impl Worker {
                 info!(session = self.session, elapsed_ms, rows, "statement done");
                 let columns = collector.columns.clone();
                 let notices_size = collector.notices_size;
-                let notices = collector.take_notices();
-                let truncated = summary.truncated || collector.full;
+                let mut notices = collector.take_notices();
+                let answer = params.plan.map(|how| {
+                    notices = plan::remarks(std::mem::take(&mut notices));
+                    let columns = columns.as_deref().unwrap_or_default();
+                    explain::answer(self.rules.kind, how, &params.sql, columns, &collector.rows)
+                });
+                let (plan, is_cut) = answer.unzip();
+                let truncated = summary.truncated || collector.full || is_cut == Some(true);
                 let mut stored =
                     collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
                 stored.may_hide = may_hide;
@@ -559,7 +584,9 @@ impl Worker {
                 let page = stored.page(0, FIRST_ROWS);
                 // The next statement has to wait too. Otherwise a client that doesn't read
                 // could pile up any number of answers.
-                let taken = room.take(page.size + notices_size).await;
+                let plan_size = plan.as_ref().and_then(|plan| plan.text.as_ref());
+                let plan_size = plan_size.map_or(0, String::len);
+                let taken = room.take(page.size + notices_size + plan_size).await;
                 let table = Dialect::of(self.rules.kind)
                     .and_then(|dialect| single_table(columns.as_deref()?, &params.sql, dialect))
                     .map(|source| TableName {
@@ -577,6 +604,7 @@ impl Worker {
                     elapsed_ms,
                     notices,
                     transaction,
+                    plan,
                 };
                 return ((Ok(result), taken), usable);
             }
@@ -585,6 +613,11 @@ impl Worker {
                 ErrorKind::Lost,
                 "the statement did not react to cancelling, so its connection was dropped. Whether \
                  it took effect is unknown",
+            ),
+            Ended::NotUndone => Error::new(
+                ErrorKind::Lost,
+                "what it took to plan the statement could not be taken back, so its connection was \
+                 dropped. With it, the database undoes what wasn't saved",
             ),
         };
         info!(

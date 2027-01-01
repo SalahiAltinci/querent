@@ -40,6 +40,8 @@ M.all = {}
 --- Values longer than this are cut in tables. The engine keeps all of them up to `MAX_CELL`.
 local SHOW_CELL = 300
 local MAX_CELL = 1000000
+--- Of a plan, whose lines are no rows. `max_rows` is about those.
+local MAX_PLAN = 100000
 
 local CANCELLED = { code = 'stopped', message = 'cancelled', data = { kind = 'cancelled' } }
 
@@ -104,18 +106,22 @@ function M.warns(answer)
 end
 
 --- Notes what became of a transaction that was `before` and isn't there any more. `answer` is
---- nothing after an error.
-local function settle(session, statement, before, answer)
+--- nothing after an error, which is then `err`.
+local function settle(session, statement, before, answer, err)
   local how = statement.how or statement.step
   local ends = how == 'commit' or how == 'rollback'
+  -- The database has said no, for example because of a deferred key, and has rolled back.
+  local is_refused = ends and not answer and type(err.data) == 'table' and err.data.kind == 'statement'
   if not ends and (not answer or not statement.mayCommit) then
     -- The database has ended it with an error, or while the statement ran.
     lose(session)
-  elseif not ends or not answer then
+  elseif not ends then
     session.ended = nil
-  elseif before == 'failed' then
+  elseif is_refused and not session.mixed or before == 'failed' and (answer or is_refused) then
     -- Whatever was asked for, there was nothing to keep.
     session.ended = 'rollback'
+  elseif not answer then
+    session.ended = nil
   elseif session.mixed or M.warns(answer) then
     session.ended = how == 'commit' and 'committed' or 'rolled_back'
   else
@@ -224,6 +230,13 @@ local function is_special(statement)
   return not is_plain or statement.text:lower():find('set_config', 1, true) ~= nil
 end
 
+--- Whether it only sets or forgets a savepoint. While the transaction goes on after that, nothing of
+--- it was committed or undone.
+local function is_savepoint(statement)
+  local first = statement.text and statement.text:lower():match('^%a+')
+  return first == 'savepoint' or first == 'release'
+end
+
 --- Runs one statement of an order and waits for its answer. `confirmed` means that the user has
 --- just agreed to this very statement. With `statement.how` instead of a text, ends the transaction
 --- with whatever the database has for that.
@@ -247,7 +260,8 @@ local function execute(order, statement, options)
       version = order.version,
       sql = statement.text,
       needsEscapes = statement.needsEscapes,
-      maxRows = options.max_rows or config.options.max_rows,
+      plan = statement.plan,
+      maxRows = statement.plan and MAX_PLAN or options.max_rows or config.options.max_rows,
       maxCell = MAX_CELL,
       showCell = SHOW_CELL,
     }
@@ -310,11 +324,11 @@ local function execute(order, statement, options)
     local state = answer and answer.transaction or type(err.data) == 'table' and err.data.transaction or nil
     if state and not is_lost then
       if state == 'idle' and before ~= 'idle' then
-        settle(session, statement, before, answer)
+        settle(session, statement, before, answer, err)
         if err then
           err.advice = session.lost and util.sentence(M.LOST[session.lost]) or 'The transaction has ended with this error.'
         end
-      elseif state ~= 'idle' and before ~= 'idle' and statement.mayCommit then
+      elseif state ~= 'idle' and before ~= 'idle' and statement.mayCommit and not is_savepoint(statement) then
         session.mixed = true
       end
     end

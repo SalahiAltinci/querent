@@ -120,6 +120,8 @@ pub struct Recorder {
     pub events: Arc<Mutex<Vec<String>>>,
     /// Without permits, `catalog` waits.
     pub catalogs: Option<Arc<Semaphore>>,
+    /// The same for `definition`.
+    pub definitions: Option<Arc<Semaphore>>,
     /// The server takes its time to say that the password is wrong.
     pub refuses: AtomicBool,
     /// Somebody has given every table a rule.
@@ -156,6 +158,7 @@ struct Recorded {
     events: Arc<Mutex<Vec<String>>>,
     catalogs: Option<Arc<Semaphore>>,
     has_rules: Arc<AtomicBool>,
+    definitions: Option<Arc<Semaphore>>,
 }
 
 struct RecordedCancel(Arc<dyn Cancel>, Arc<Mutex<Vec<String>>>);
@@ -196,6 +199,7 @@ impl Driver for Recorder {
             events: Arc::clone(&self.events),
             catalogs: self.catalogs.clone(),
             has_rules: Arc::clone(&self.has_rules),
+            definitions: self.definitions.clone(),
         }))
     }
 }
@@ -284,7 +288,12 @@ impl Session for Recorded {
     }
 
     async fn definition(&mut self, object: &ObjectPath) -> Result<String, Error> {
-        self.inner.definition(object).await
+        if let Some(definitions) = &self.definitions {
+            definitions.acquire().await.unwrap().forget();
+        }
+        let found = self.inner.definition(object).await;
+        self.events.lock().unwrap().push("definition".to_owned());
+        found
     }
 
     async fn close(self: Box<Self>) {

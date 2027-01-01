@@ -166,12 +166,28 @@ end
 
 -- Why something can't be changed
 
+--- Why the engine can't change or save these rows any more, or nothing. Their session ends when the file
+--- gets another connection, and with the engine.
+local function why_gone(tab)
+  if tab.connection ~= tab.session.connection then
+    return ('these rows are from %s, and the file has the connection %s now'):format(tab.connection, tab.session.connection)
+  end
+  return tab.gone and 'the engine doesn\'t have these rows any more' or nil
+end
+
+--- Whether changes of these rows can still be saved.
+function M.can_save(tab)
+  return not why_gone(tab)
+end
+
 --- What `querent/origin` says about a result. Has to be called with `async.go`.
 local function learn(tab)
-  if tab.origin then
+  if tab.plan then
+    return nil, 'it is a plan, which the database has written'
+  elseif tab.origin then
     return tab.origin
   elseif tab.gone then
-    return nil, 'the engine has ended since, and with it what it knew about these rows. Run the statement again'
+    return nil, why_gone(tab) .. '. Run the statement again to change them'
   end
   if tab.learning then
     -- Somebody else has asked already.
@@ -212,7 +228,11 @@ end
 --- What it knows by the next key. Waits a moment for the answer, because whatever is typed next
 --- depends on it.
 local function known(tab, milliseconds)
-  if tab.origin and not tab.origin.problem then
+  local gone = why_gone(tab)
+  if gone then
+    -- Nothing could save it.
+    return nil, gone .. '. Run the statement again to change them'
+  elseif tab.origin and not tab.origin.problem then
     return tab.origin
   end
   -- The table can have a key by now, or the engine can have read it.
@@ -230,12 +250,12 @@ local function known(tab, milliseconds)
 end
 
 function M.is_editable(tab)
-  return tab.origin ~= nil and tab.origin.table ~= nil
+  return tab.origin ~= nil and tab.origin.table ~= nil and not why_gone(tab)
 end
 
 --- Whether rows can be added, but not changed, because the table has no key.
 function M.only_adds(tab)
-  return tab.origin ~= nil and tab.origin.table == nil and tab.origin.addsTo ~= nil
+  return tab.origin ~= nil and tab.origin.table == nil and tab.origin.addsTo ~= nil and not why_gone(tab)
 end
 
 --- Why no row can be deleted here, or nothing.
@@ -341,15 +361,17 @@ local function refresh(tab)
   end
 end
 
---- Notes how things are, so that `u` can go back to it.
+--- Notes how things are, so that `u` can go back to it. Returns that.
 local function remember(tab)
   if not tab.edits then
     tab.edits = nothing()
     client.send('querent/origin', { result = tab.id, hold = true }, {}, function() end)
   end
-  table.insert(tab.undo, vim.deepcopy(tab.edits))
+  local before = vim.deepcopy(tab.edits)
+  table.insert(tab.undo, before)
   tab.redo = {}
   tab.turn = tab.turn + 1
+  return before
 end
 
 --- Forgets what was wrong with a row, because the user is about to correct it.
@@ -374,11 +396,20 @@ local function forgive_changed(tab, before)
   end
 end
 
+--- A message about something that was typed. It waits until Neovim has left the insert mode, which
+--- empties the line for messages.
+local function tell(show, text)
+  vim.defer_fn(function()
+    show(text)
+  end, 50)
+end
+
 --- Sets a column in some rows, as one step. Rows that are marked as deleted stay as they are.
 --- `new` is the value, or a function that gives it for a row. `original`: what the database has,
 --- where the table knows only the beginning.
 local function set(tab, rows, column, new, original)
-  remember(tab)
+  local redo = tab.redo
+  local before = remember(tab)
   local edits = tab.edits
   for _, row in ipairs(rows) do
     forgive(tab, row)
@@ -397,19 +428,17 @@ local function set(tab, rows, column, new, original)
       edits.cells[row] = next(its) and its or nil
     end
   end
+  if vim.deep_equal(before, edits) then
+    -- Otherwise the next `u` would do nothing that somebody can see.
+    table.remove(tab.undo)
+    tab.redo = redo
+    tell(util.say, #rows == 1 and 'this is the value already' or 'all of them have this value already')
+  end
   refresh(tab)
 end
 
 --- Values that need more than letters. An empty text is none of them.
 local NEEDS = { number = 'number', time = 'date or time', boolean = 'boolean', json = 'JSON', binary = 'bytes' }
-
---- A message about something that was typed. It waits until Neovim has left the insert mode, which
---- empties the line for messages.
-local function tell(show, text)
-  vim.defer_fn(function()
-    show(text)
-  end, 50)
-end
 
 --- Nothing happens to a row of which nobody can tell where it is now.
 function M.say_changed()
@@ -466,6 +495,10 @@ local function find_again(place)
   return true
 end
 
+--- What `.` repeats: a `value`, which can be null, or how many rows were `deleted`. `is_many`: each row
+--- got a text of its own, which nothing can repeat. Any result can be where it happened.
+local last_change
+
 --- Takes a value that was typed or pasted. `original` is what the database has in the only row, if it
 --- is longer than what the table knows.
 local function take(tab, rows, column, value, original)
@@ -483,6 +516,7 @@ local function take(tab, rows, column, value, original)
     return
   end
   set(tab, rows, column, value, #rows == 1 and original or nil)
+  last_change = { value = value }
   if type(value) == 'string' and value:lower() == 'null' and null then
     tell(util.say, ('this is the word `%s`. %s sets no value at all'):format(value, null))
   end
@@ -559,9 +593,9 @@ function M.change(options)
       util.swallow()
       return false
     end
-    place.window, place.byte, place.width = now.window, now.byte, now.width
+    place.window, place.line, place.byte, place.width = now.window, now.line, now.byte, now.width
   end
-  local why = origin and cell_problem(tab, origin, row, column) or tab.gone and problem
+  local why = origin and cell_problem(tab, origin, row, column) or (tab.gone or tab.plan) and problem
   if why then
     refuse(why, true)
     return false
@@ -612,7 +646,7 @@ function M.change(options)
   end
   window = cell.edit({
     window = place.window,
-    line = results().line_of(row),
+    line = place.line or results().line_of(row),
     byte = place.byte,
     width = place.width,
     value = (not is_cut or options.is_empty) and (is_cut and '' or value) or nil,
@@ -657,6 +691,9 @@ function M.change(options)
         return
       elseif next_step and next_step.columns then
         M.go_on(tab, row, column, next_step.columns)
+      elseif next_step and place.line then
+        -- In the window with one row, the next column is below.
+        results().go_to_cell(tab, row, column + next_step.rows)
       elseif next_step then
         results().go_to_cell(tab, row + next_step.rows, column)
       end
@@ -744,6 +781,7 @@ function M.null(selected)
     local rows = rows_for(place.tab, place.row, place.selected)
     if rows then
       set(place.tab, rows, place.column, vim.NIL)
+      last_change = { value = vim.NIL }
     end
   end)
 end
@@ -764,6 +802,7 @@ local function put_lines(tab, first, column, lines)
     set(tab, vim.tbl_keys(values), column, function(row)
       return values[row]
     end)
+    last_change = { is_many = true }
   end
   if skipped > 0 then
     util.warn(('%s stayed as before: marked as deleted, or without a text where a %s is needed'):format(util.many(skipped, 'row'), NEEDS[its.kind] or 'value'))
@@ -804,6 +843,7 @@ function M.put(value, place, is_exact)
       return
     elseif value == vim.NIL then
       set(tab, rows, column, value)
+      last_change = { value = value }
       return
     end
     local lines = vim.split((value:gsub('\r?\n$', '')), '\r?\n')
@@ -825,6 +865,31 @@ function M.put(value, place, is_exact)
           end
         end
       end)
+    end
+  end)
+end
+
+--- Repeats the last change where the cursor is, as Vim does: the same text or null in the value there,
+--- or as many rows marked as deleted. With a number in front, in so many rows from the cursor on.
+function M.again(selected)
+  local its, count = last_change, vim.v.count
+  if not its or its.is_many then
+    util.say(
+      its and 'the last change gave each row a text of its own, and that can\'t be repeated'
+        or 'there is no change yet to repeat'
+    )
+    return
+  elseif its.deleted then
+    M.delete(selected and selected[1], selected and selected[2], count > 0 and count or its.deleted, true)
+    return
+  end
+  local here = not selected and count > 1 and results().place()
+  with_origin(M.place_for(here and { here.row, here.row + count - 1 } or selected), check_cell, function(place)
+    local rows = rows_for(place.tab, place.row, place.selected)
+    if rows and its.value == vim.NIL then
+      set(place.tab, rows, place.column, vim.NIL)
+    elseif rows then
+      take(place.tab, rows, place.column, its.value)
     end
   end)
 end
@@ -859,8 +924,7 @@ function M.revert(selected)
     util.say(selected and 'these rows have no changes' or 'this row has no changes')
     return
   end
-  local before = tab.edits
-  remember(tab)
+  local before = remember(tab)
   local edits = tab.edits
   for row = math.max(1, from), math.min(to, tab.count) do
     edits.cells[row], edits.deleted[row] = nil, nil
@@ -994,8 +1058,8 @@ function M.copy()
 end
 
 --- Marks rows as deleted, or takes the marks away if all of them have one. New rows just go. Without
---- `first` and `last`, so many rows from the cursor on.
-function M.delete(first, last, count)
+--- `first` and `last`, so many rows from the cursor on. `is_again`: it only ever marks.
+function M.delete(first, last, count, is_again)
   local here = not first and count and count > 1 and results().place()
   if here then
     first, last = here.row, here.row + count - 1
@@ -1012,7 +1076,6 @@ function M.delete(first, last, count)
     return rows_problem(origin)
   end, function()
     local tab = place.tab
-    local before = tab.edits
     local from, to = unpack(place.selected or { place.row, place.row })
     from, to = math.max(1, from), math.min(to, tab.count + M.new_rows(tab))
     if to < from then
@@ -1021,12 +1084,18 @@ function M.delete(first, last, count)
       util.warn(('more than %s rows can\'t be saved at once. A `delete` can do it'):format(util.count(MOST)))
       return
     end
-    remember(tab)
-    local edits = tab.edits
-    local are_marked = true
+    local are_marked = tab.edits ~= nil
     for row = from, math.min(to, tab.count) do
-      are_marked = are_marked and edits.deleted[row] == true
+      are_marked = are_marked and tab.edits.deleted[row] == true
     end
+    if is_again and are_marked and to <= tab.count then
+      util.say(from == to and 'this row is marked as deleted already' or 'these rows are marked as deleted already')
+      return
+    elseif to > tab.count or not are_marked then
+      last_change = { deleted = to - from + 1 }
+    end
+    local before = remember(tab)
+    local edits = tab.edits
     for row = from, math.min(to, tab.count) do
       edits.deleted[row] = not are_marked or nil
     end
@@ -1116,18 +1185,26 @@ local function clear(tab)
   tab.problems, tab.overwrites, tab.vanished = {}, {}, {}
 end
 
+--- New values of a row as the engine wants them.
+local function values_to_send(tab, its)
+  local found = {}
+  for column in ipairs(tab.grid.columns) do
+    if its[column] ~= nil then
+      table.insert(found, { column = column - 1, value = its[column] })
+    end
+  end
+  return found
+end
+
+--- What the user has made of a row and not saved yet.
+function M.unsaved_of(tab, row)
+  local edits = tab.edits
+  return values_to_send(tab, edits and (row > tab.count and edits.new[row - tab.count] or edits.cells[row]) or {})
+end
+
 --- The changes as the engine wants them, and the row on the screen of each.
 local function changes_of(tab)
   local list, rows = {}, {}
-  local function values(its)
-    local found = {}
-    for column in ipairs(tab.grid.columns) do
-      if its[column] ~= nil then
-        table.insert(found, { column = column - 1, value = its[column] })
-      end
-    end
-    return found
-  end
   local numbers = vim.tbl_keys(tab.edits.deleted)
   for row in pairs(tab.edits.cells) do
     if not tab.edits.deleted[row] then
@@ -1140,12 +1217,12 @@ local function changes_of(tab)
     table.insert(
       list,
       tab.edits.deleted[row] and { kind = 'delete', row = row - 1 }
-        or { kind = 'update', row = row - 1, values = values(tab.edits.cells[row]) }
+        or { kind = 'update', row = row - 1, values = values_to_send(tab, tab.edits.cells[row]) }
     )
   end
   for index, its in ipairs(tab.edits.new) do
     table.insert(rows, tab.count + index)
-    table.insert(list, { kind = 'insert', values = values(its) })
+    table.insert(list, { kind = 'insert', values = values_to_send(tab, its) })
   end
   return list, rows
 end
@@ -1212,7 +1289,7 @@ local function note_problems(tab, list, rows)
       tab.overwrites[row] = tab.overwrites[row] or {}
       tab.overwrites[row][its.column + 1] = its.value == nil and vim.NIL or its.value
     end
-    tab.problems[row] = { lines = lines }
+    tab.problems[row] = { lines = lines, column = tab.problems[row] and tab.problems[row].column or problem.column and problem.column + 1 }
     if not first or row < first.row then
       first = { row = row, column = problem.column and problem.column + 1, message = reason }
     end
@@ -1667,7 +1744,7 @@ local function carry_out(order, tab)
       renewed = answer.problems
     end
     if entry then
-      history.finish_save(entry, #found.statements, answer, err, renewed)
+      history.finish_save(entry, session, #found.statements, answer, err, renewed)
     end
     if renewed then
       tab.is_saving = false
@@ -1758,11 +1835,8 @@ function M.save(tab, within)
   elseif tab.unsaved == 0 then
     util.say('there is nothing to save. The rows are as they were read')
     return true
-  elseif tab.gone then
-    util.warn('the engine has ended since these rows were read, so they can\'t be saved from here. ' .. STILL_HERE .. ' to read and copy')
-    return false
-  elseif tab.connection ~= tab.session.connection then
-    util.warn(('these rows are from %s, but the file has the connection %s now'):format(tab.connection, tab.session.connection))
+  elseif why_gone(tab) then
+    util.warn(('%s, so they can\'t be saved from here. %s to read and copy'):format(why_gone(tab), STILL_HERE))
     return false
   end
   local session = tab.session
