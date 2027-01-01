@@ -15,7 +15,7 @@ use querent_protocol::{
     },
 };
 use querent_sql::{Dialect, fit::Reading};
-use tokio::time::{Instant as Moment, MissedTickBehavior, interval, interval_at};
+use tokio::time::{Instant as Moment, MissedTickBehavior, interval, interval_at, timeout};
 
 use super::{
     Failure,
@@ -36,6 +36,8 @@ const ENOUGH: usize = 1024 * 1024;
 const AHEAD: usize = 2;
 /// A table that is free is locked long before.
 const QUIET: Duration = Duration::from_secs(1);
+/// A database that listens ends a statement long before. Oracle often doesn't while it waits.
+pub const REACTS: Duration = Duration::from_secs(1);
 const CANCELLED: &str = "cancelled. Nothing was imported.";
 
 /// The rows on their way into the database.
@@ -61,12 +63,8 @@ struct Sent {
 }
 
 impl Load<'_> {
-    pub async fn run(
-        &self,
-        params: ImportParams,
-        rows: &mut Rows,
-        stop: &mut Stop,
-    ) -> Result<(), Failure> {
+    /// Waits until the table is free, and leads to the number of the import.
+    pub async fn begin(&self, params: ImportParams, stop: &mut Stop) -> Result<u64, Failure> {
         let begun = self.client.request::<Import>(params);
         let mut begun = begun.map_err(|error| not_kept(error, self.plan))?;
         let mut ticks = interval_at(Moment::now() + QUIET, Duration::from_millis(100));
@@ -75,23 +73,20 @@ impl Load<'_> {
             tokio::select! {
                 begun = &mut begun => break begun,
                 () = stop.wait() => {
-                    begun.cancel();
-                    // It can have been faster, and must not go on all the same.
-                    return Err(match begun.await {
-                        Err(error) if !is_cancelled(&error) => self.not_begun(error),
-                        _ => CANCELLED.into(),
-                    });
+                    return Err(self.leave(&mut begun).await);
                 }
                 _ = ticks.tick(), if self.is_shown => self.show_waiting(),
             }
         };
-        let import = begun
-            .map_err(|error| match error {
-                // Nobody has sent a row yet.
-                ClientError::Closed => "the engine has ended. Nothing was imported".into(),
-                error => self.not_begun(error),
-            })?
-            .import;
+        match begun {
+            Ok(begun) => Ok(begun.import),
+            // Nobody has sent a row yet.
+            Err(ClientError::Closed) => Err("the engine has ended. Nothing was imported".into()),
+            Err(error) => Err(self.not_begun(error)),
+        }
+    }
+
+    pub async fn run(&self, import: u64, rows: &mut Rows, stop: &mut Stop) -> Result<(), Failure> {
         rows.again()?;
         let mut sent: VecDeque<Sent> = VecDeque::new();
         let mut count = 0;
@@ -162,6 +157,32 @@ impl Load<'_> {
         match done.failure {
             Some(failure) => Err(self.failed(&failure, None)),
             None => Ok(()),
+        }
+    }
+
+    async fn leave(&self, begun: &mut Pending<Import>) -> Failure {
+        begun.cancel();
+        let answer = match timeout(REACTS, &mut *begun).await {
+            Ok(answer) => answer,
+            // There is nothing yet that could stay, and the engine takes care of the connection.
+            Err(_) if self.plan.create.is_none() => return CANCELLED.into(),
+            Err(_) => {
+                self.show_cancelling();
+                begun.await
+            }
+        };
+        match answer {
+            Err(error) if !is_cancelled(&error) => self.not_begun(error),
+            // It can have been faster, and must not go on all the same.
+            _ => CANCELLED.into(),
+        }
+    }
+
+    fn show_cancelling(&self) {
+        if self.is_shown {
+            progress_line(
+                "Cancelling. The database has 30 s to react, then its connection is given up.",
+            );
         }
     }
 
@@ -252,6 +273,10 @@ impl Load<'_> {
                 answer = &mut *answer => return Ok((answer?, false)),
                 () = stop.wait() => {
                     answer.cancel();
+                    if let Ok(answer) = timeout(REACTS, &mut *answer).await {
+                        return Ok((answer?, true));
+                    }
+                    self.show_cancelling();
                     return Ok((answer.await?, true));
                 }
                 _ = ticks.tick(), if self.is_shown => self.show(taken),

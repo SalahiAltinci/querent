@@ -1,10 +1,13 @@
-//! An import next to others who use, change or guard the same table. None of these tests depends on
-//! time: the server says when somebody waits.
+//! An import next to others who use, change or guard the same table. The server says when
+//! somebody waits, so that no test has to guess.
 #![allow(clippy::unwrap_used)]
 
 mod common;
 
-use std::{fs, thread};
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
 
 use querent_core::{DatabaseKind, Profile, demo::test_database};
 
@@ -180,6 +183,34 @@ fn whoever_waits_for_a_table_can_leave() {
     other.run("rollback");
     assert_eq!(other.run(&format!("select count(*) from {table}")), "0");
     other.run(&format!("drop table {table}"));
+    other.close();
+}
+
+/// The server for the tests doesn't listen while it waits for a lock, as many others.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn whoever_waits_for_a_table_of_oracle_can_leave_although_it_does_not_listen() {
+    let home = Home::new("");
+    add_server(&home, "ora", "oracle", 15219);
+    let table = unique("lock");
+    let mut other = Server::connect(DatabaseKind::Oracle, 15219);
+    other.run(&format!("create table {table} (v number(10,2))"));
+    let mut terminal = import(&home, "ora", &table);
+    other.run(&format!("lock table {table} in exclusive mode"));
+    terminal.press(b"y\n");
+    terminal.wait_for("Ctrl-C leaves.");
+    terminal.press(CTRL_C);
+    let pressed = Instant::now();
+    let (status, seen) = terminal.end();
+    // After 30 seconds the engine gives up the connection, and nobody should wait for that.
+    assert!(pressed.elapsed() < Duration::from_secs(20), "{seen}");
+    assert!(!status.success(), "{seen}");
+    assert!(seen.contains("cancelled. Nothing was imported."), "{seen}");
+    other.run("rollback");
+    // The engine may still have to give up what it got now.
+    other.run("alter session set ddl_lock_timeout = 300");
+    assert_eq!(other.run(&format!("select count(*) from {table}")), "0");
+    other.run(&format!("drop table {table} purge"));
     other.close();
 }
 

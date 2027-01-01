@@ -29,12 +29,13 @@ use querent_sql::{
     Dialect,
     fit::{DayOrder, Numbers, Reading},
 };
+use tokio::time::timeout;
 
 pub(crate) use self::advice::in_shell;
 use self::{
     advice::Change,
     columns::Map,
-    load::Load,
+    load::{Load, REACTS},
     open::Open as OpenValues,
     plan::{Plan, plan_known, plan_new},
     rows::{Form, Rows},
@@ -441,12 +442,22 @@ async fn import(mut args: Args, format: Format, mut rows: Rows) -> Result<(), Fa
         is_shown: io::stderr().is_terminal(),
         unit: rows.unit,
     };
-    let done = load.run(params, &mut rows, &mut stop).await;
+    let begun = load.begin(params, &mut stop).await;
+    let has_begun = begun.is_ok();
+    let done = match begun {
+        Ok(import) => load.run(import, &mut rows, &mut stop).await,
+        Err(failure) => Err(failure),
+    };
     if done.is_err() {
-        // Its answer comes when everything is taken back.
         let session = opened.session;
         if let Ok(closed) = client.request::<Close>(CloseParams { session }) {
-            let _ = closed.await;
+            if has_begun {
+                // The answer comes when everything is taken back.
+                let _ = closed.await;
+            } else {
+                // There is nothing to take back, and the database may still not react.
+                let _ = timeout(REACTS, closed).await;
+            }
         }
     }
     if load.is_shown {
