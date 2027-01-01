@@ -590,6 +590,75 @@ impl Around {
         };
         Some((message, place(table.start)))
     }
+
+    /// A column right behind a value, as in `status = 'open' total > 3`. Outside of parentheses nothing
+    /// can have a name of its own, so an `and` is missing, or a sign.
+    fn without_connection(&self, condition: &str, tokens: &[Token]) -> Option<(String, usize)> {
+        // What goes on with the value in front of it, or begins one. A column can have most of these
+        // names.
+        const OTHERS: [&str; 34] = [
+            "and",
+            "or",
+            "not",
+            "is",
+            "in",
+            "like",
+            "likec",
+            "like2",
+            "like4",
+            "between",
+            "escape",
+            "collate",
+            "at",
+            "to",
+            "year",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
+            "multiset",
+            "member",
+            "submultiset",
+            "of",
+            "over",
+            "within",
+            "keep",
+            "prior",
+            "case",
+            "when",
+            "then",
+            "else",
+            "end",
+            "any",
+        ];
+        let text = |token: &Token| &condition[token.start..token.end];
+        let is_column = |token: &Token| {
+            let word = text(token).to_lowercase();
+            token.kind == Kind::Word
+                && !OTHERS.contains(&word.as_str())
+                && self
+                    .names
+                    .iter()
+                    .any(|(_, name)| name.to_lowercase() == word)
+        };
+        let mut depth = 0;
+        let mut ends_value = false;
+        for token in tokens {
+            if depth == 0 && ends_value && is_column(token) {
+                let name = text(token);
+                let message =
+                    format!("something is missing in front of `{name}`, such as an `and`");
+                return Some((message, condition[..token.start].chars().count()));
+            }
+            depth += i32::from(token.is(b'(')) - i32::from(token.is(b')'));
+            ends_value = matches!(token.kind, Kind::String | Kind::Number)
+                || token.is(b')')
+                || text(token).eq_ignore_ascii_case("null")
+                || is_column(token);
+        }
+        None
+    }
 }
 
 /// The tokens of a condition without comments.
@@ -673,7 +742,9 @@ pub fn doubt(condition: &str, around: &Around, kind: DatabaseKind) -> Error {
         }
         let message = format!("`{name}` is no column of this result");
         (Some(name), message)
-    } else if let Some((message, place)) = without_condition(condition, &tokens) {
+    } else if let Some((message, place)) = without_condition(condition, &tokens)
+        .or_else(|| around.without_connection(condition, &tokens))
+    {
         // It doesn't run either, but for another reason.
         return Error::new(ErrorKind::Statement, message).position(place);
     } else {
@@ -1098,6 +1169,25 @@ mod tests {
                 "id = 1 and o.name = 'x'",
                 "write `name` without `o.`",
                 Some(11),
+            ),
+            (
+                DatabaseKind::Oracle,
+                "name = 'ä' id > 3",
+                "something is missing in front of `id`",
+                Some(11),
+            ),
+            (
+                DatabaseKind::Oracle,
+                "id in (1, 2) name is null",
+                "something is missing in front of `name`",
+                Some(13),
+            ),
+            // `id` is the name of a query here, and what is wrong is something else.
+            (
+                DatabaseKind::Oracle,
+                "id in (select 1 from (select 2 from dual) id) 5",
+                "can't tell whether this only reads",
+                None,
             ),
         ] {
             let dialect = Dialect::of(kind).unwrap();
