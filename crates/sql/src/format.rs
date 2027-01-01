@@ -137,6 +137,8 @@ enum Before {
     Formatted(usize),
     /// It stays as it is, so nothing next to it changes.
     Left(usize),
+    /// It is of a kind without a layout, such as `commit`. Only the line behind it may end.
+    Plain(usize),
     /// It isn't a part of the range.
     Unselected,
 }
@@ -206,7 +208,7 @@ pub fn format(
             continue;
         }
         let mut gap_start = match before {
-            Some(Before::Formatted(end) | Before::Left(end)) => end,
+            Some(Before::Formatted(end) | Before::Left(end) | Before::Plain(end)) => end,
             _ if number == 0 => 0,
             _ => piece.start,
         };
@@ -221,7 +223,7 @@ pub fn format(
             gap_start = block.end.min(body.start);
         }
         let gap = gap_start..body.start;
-        let left_before = matches!(before, Some(Before::Left(_)));
+        let left_before = matches!(before, Some(Before::Left(_) | Before::Plain(_)));
         let between = !behind_data && (number == 0 || matches!(before, Some(Before::Formatted(_))));
         // Whether the statement begins a line, or will after the edits of the gap. Only what
         // stands in the gap is looked at: a line can be the whole file. This has to agree with
@@ -229,14 +231,20 @@ pub fn format(
         let gap_text = &text[gap.clone()];
         let after_line = gap_text.trim_end_matches([' ', '\t', '\r']);
         // `;` puts it on a line of its own.
-        let moves = between
-            && !delimited[number]
+        let behind_semicolon = !delimited[number]
             && after_line.ends_with(';')
             && !gap_text.contains('\n')
             && !gap_text.contains("/*");
+        // Two statements of one line, of which at least one has no layout. Nothing but blanks
+        // may stand between them, and not a line of data behind it.
+        let parted = behind_semicolon
+            && matches!(before, Some(Before::Formatted(_) | Before::Plain(_)))
+            && gap_text.trim_matches([' ', '\t']) == ";"
+            && !data.begins_below(end_of_line(gap_start));
+        let moves = behind_semicolon && (between || parted);
         let begins_line =
             after_line.ends_with('\n') || after_line.is_empty() && (gap_start == 0 || behind_data);
-        let indented = !left_before && (moves || begins_line);
+        let indented = (!left_before || parted) && (moves || begins_line);
         // Next to a statement that stays, the blanks in front stay too, and the further lines
         // are indented in the same way.
         let base = match left_before && begins_line {
@@ -274,6 +282,7 @@ pub fn format(
             match outcome.left {
                 Some((_, Why::NoLayout(_))) if !cut_alike => Outcome {
                     new: None,
+                    plain: false,
                     ..outcome
                 },
                 _ if !cut_alike => Outcome::stays(0, Why::Unsure),
@@ -292,6 +301,19 @@ pub fn format(
             _ => outcome,
         };
         let stays = outcome.left.is_some();
+        let plain = outcome.plain;
+        // Where either of the two is laid out, the gap has its edits already.
+        if parted && (plain || !stays) && (stays || left_before) {
+            let blanks = gap_start + after_line.len()..body.start;
+            changes.push(Change {
+                edit: Edit {
+                    range: blanks,
+                    text: newline.to_owned(),
+                },
+                statement: number,
+                gap: true,
+            });
+        }
         if let Some((at, why)) = outcome.left {
             result.left.push(Left {
                 at: body.start + at,
@@ -337,6 +359,7 @@ pub fn format(
             }));
         }
         before = Some(match stays {
+            true if plain => Before::Plain(body.end),
             true => Before::Left(body.end),
             false => Before::Formatted(body.end),
         });
@@ -822,6 +845,8 @@ struct Outcome {
     /// Why it isn't laid out, with the place of the reason in it. There can be both: a kind
     /// without a layout whose keywords have changed their case.
     left: Option<(usize, Why)>,
+    /// Its kind has no layout, and nothing else is the matter with it.
+    plain: bool,
 }
 
 impl Outcome {
@@ -829,6 +854,7 @@ impl Outcome {
         Self {
             new: None,
             left: Some((at, why)),
+            plain: false,
         }
     }
 
@@ -892,18 +918,19 @@ fn statement(body: &str, dialect: Dialect, known: bool, style: &Style, place: &P
         case: style.keywords,
     };
     let Some(doc) = layout.statement(&nodes) else {
-        let what = Why::NoLayout(kind_of(&atoms));
         // The words that are keywords where they stand still get their case.
         let new = (style.keywords != KeywordCase::Keep).then(|| layout.recased());
         return Outcome {
             new,
-            left: Some((0, what)),
+            left: Some((0, Why::NoLayout(kind_of(&atoms)))),
+            plain: true,
         };
     };
     // Whether it still means the same is checked at the end, on the whole text.
     Outcome {
         new: Some(print(&doc, style, place)),
         left: None,
+        plain: false,
     }
 }
 

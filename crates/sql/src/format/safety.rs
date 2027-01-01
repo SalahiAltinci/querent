@@ -515,6 +515,13 @@ impl Data {
         let next = self.blocks.partition_point(|block| block.end <= at);
         self.blocks.get(next).is_some_and(|block| block.start <= at)
     }
+
+    /// Whether the data of a `copy` begins below the line that ends at `line_end`.
+    pub fn begins_below(&self, line_end: usize) -> bool {
+        self.blocks
+            .binary_search_by_key(&(line_end + 1), |block| block.start)
+            .is_ok()
+    }
 }
 
 /// Only PostgreSQL has these.

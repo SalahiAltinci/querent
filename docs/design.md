@@ -518,7 +518,7 @@ The engine is a language server for editors: buffers with incremental changes, c
 - In MySQL and SQLite, and without a known database, an item without an alias in the list of an inner `select` (a subquery, a common table expression, a view) stays as written, whatever it is, also `(a+b)`, `case` or a query as a value: its text is the name of the column there.
 - Commas stand at the end of a line. Comments keep their place among the tokens, so a comma that follows a `--` comment begins the next line.
 - Columns aren't aligned: one long name would move every line.
-- Between statements at most two empty lines stay, and each statement begins a line.
+- Between statements at most two empty lines stay, and each statement begins a line. Several on one line get a line each when only blanks and the `;` stand between two of them, neither has a mistake or is left alone for its meaning, and no data of `copy` begins below.
 - Keywords keep their case unless `keyword_case` (`--keywords`) says `upper` or `lower`, also those of kinds without a layout and those that are keywords only together, as `on conflict` or `at time zone`. Names, functions and types keep theirs, and so does a word that stands where a name does, as `key` in `where key = 1`. In MySQL, where names can depend on their case, only reserved words change, and without a known database only words that MySQL reserves too.
 - Lines end as in Windows only when every line of the text does.
 

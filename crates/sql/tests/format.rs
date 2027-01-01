@@ -754,6 +754,46 @@ fn a_first_line_ending_in_a_hyphen_is_not_made_for_oracle() {
 }
 
 #[test]
+fn statements_that_share_a_line_get_one_each() {
+    let style = Style::default();
+    for (dialect, before, after) in [
+        (
+            Dialect::Postgres,
+            "begin; update t set a=1; commit;",
+            "begin;\nupdate t set a = 1;\ncommit;",
+        ),
+        // One that has no layout moves too.
+        (
+            Dialect::Postgres,
+            "select   1; drop table t;   select   2;",
+            "select 1;\ndrop table t;\nselect 2;",
+        ),
+        // One that stays keeps what stands around it.
+        (
+            Dialect::Postgres,
+            "select   1; selec 2;   select   3;",
+            "select 1; selec 2;   select 3;",
+        ),
+        // Where more than blanks stands between, they stay together.
+        (
+            Dialect::Postgres,
+            "select   1; /* c */ select   2;",
+            "select 1; /* c */ select 2;",
+        ),
+    ] {
+        assert_eq!(check(before, dialect, &style, true), after);
+    }
+    // The data begins on the next line, and everything up to it belongs to the first.
+    let copy = "copy t from stdin; select   2;\n1\n\\.\n";
+    let done = format(copy, Dialect::Postgres, true, None, &style);
+    assert!(
+        apply(copy, &done.edits).starts_with("copy t from stdin; select"),
+        "{:?}",
+        done.edits
+    );
+}
+
+#[test]
 fn mysql_strings_with_escaped_quotes_are_formatted() {
     let text =
         "select  * from t where a='it\\'s' and b='that\\'s';\nvalues ('O\\'Neil','O\\'Hara');";
