@@ -751,6 +751,18 @@ fn a_first_line_ending_in_a_hyphen_is_not_made_for_oracle() {
 }
 
 #[test]
+fn a_line_of_oracle_that_ends_in_a_hyphen_is_not_broken_between_statements() {
+    let style = Style::default();
+    // The second and third statement don't change, and stay on the line all the same.
+    for text in [
+        "create table :: from ;`a;  b`-- ---",
+        "select   1 from t;x;y -- -",
+    ] {
+        assert_eq!(check(text, Dialect::Oracle, &style, true), text);
+    }
+}
+
+#[test]
 fn signs_stick_to_their_value_also_behind_an_operator() {
     let style = Style::default();
     for (dialect, tight, right) in [
@@ -846,6 +858,15 @@ fn statements_that_share_a_line_get_one_each() {
     ] {
         assert_eq!(check(before, dialect, &style, true), after);
     }
+    // In front of a `copy`, a new line moves nothing into its data.
+    let narrow = styles()[1];
+    let new = check(
+        ",; select insert into a+b# a;  ;copy t from stdin;\n",
+        Dialect::Postgres,
+        &narrow,
+        true,
+    );
+    assert!(new.starts_with(",;\nselect"), "{new:?}");
     // The data begins on the next line, and everything up to it belongs to the first.
     let copy = "copy t from stdin; select   2;\n1\n\\.\n";
     let done = format(copy, Dialect::Postgres, true, None, &style);

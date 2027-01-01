@@ -178,6 +178,7 @@ pub fn format(
         }
     }
     let data = copy_data(text, &statements, dialect);
+    let oracle = !known || dialect == Dialect::Oracle;
     let agreed = (!known).then(|| cut_by_all(text));
     let mut result = Formatted::default();
     let mut changes = Vec::new();
@@ -228,8 +229,16 @@ pub fn format(
         // `gap_edits`, or the next run would measure the width from another column.
         let gap_text = &text[gap.clone()];
         let after_line = gap_text.trim_end_matches([' ', '\t', '\r']);
+        // SQL*Plus joins the next line to one that ends in `-`. Such a line isn't broken, also
+        // between statements that don't change, or the next run would find a shorter one.
+        let joined = oracle
+            && !gap_text.contains('\n')
+            && text[gap_start..end_of_line(gap_start)]
+                .trim_end()
+                .ends_with('-');
         // `;` puts it on a line of its own.
-        let behind_semicolon = !delimited[number]
+        let behind_semicolon = !joined
+            && !delimited[number]
             && after_line.ends_with(';')
             && !gap_text.contains('\n')
             && !gap_text.contains("/*");
@@ -238,7 +247,7 @@ pub fn format(
         let parted = behind_semicolon
             && matches!(before, Some(Before::Formatted(_) | Before::Plain(_)))
             && gap_text.trim_matches([' ', '\t']) == ";"
-            && !data.begins_below(end_of_line(gap_start));
+            && !data.follows(gap_start, end_of_line(gap_start));
         let moves = behind_semicolon && (between || parted);
         let begins_line =
             after_line.ends_with('\n') || after_line.is_empty() && (gap_start == 0 || behind_data);
@@ -287,7 +296,6 @@ pub fn format(
                 _ => outcome,
             }
         };
-        let oracle = !known || dialect == Dialect::Oracle;
         let outcome = match &outcome.new {
             Some(new)
                 if oracle && new != part && {
@@ -346,7 +354,7 @@ pub fn format(
         }
         if !stays && !left_before && !delimited[number] {
             let style = GapStyle {
-                between,
+                between: between && !joined,
                 at_start: gap_start == 0,
                 indented,
                 newline,

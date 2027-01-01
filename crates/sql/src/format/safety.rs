@@ -596,6 +596,8 @@ fn splits(text: &str, tokens: &[Token], at: usize, dialect: Dialect) -> bool {
 pub(super) struct Data {
     /// Data without an end reaches to the end of the text.
     pub blocks: Vec<Range<usize>>,
+    /// Where the `copy` of each block ends.
+    commands: Vec<usize>,
 }
 
 impl Data {
@@ -604,11 +606,12 @@ impl Data {
         self.blocks.get(next).is_some_and(|block| block.start <= at)
     }
 
-    /// Whether the data of a `copy` begins below the line that ends at `line_end`.
-    pub fn begins_below(&self, line_end: usize) -> bool {
+    /// Whether the data of a `copy` that stands before `at` begins below the line that ends at
+    /// `line_end`. A new line from `at` on would then be a part of the data.
+    pub fn follows(&self, at: usize, line_end: usize) -> bool {
         self.blocks
             .binary_search_by_key(&(line_end + 1), |block| block.start)
-            .is_ok()
+            .is_ok_and(|block| self.commands[block] <= at)
     }
 }
 
@@ -660,6 +663,7 @@ pub(super) fn copy_data(text: &str, statements: &[&Piece], dialect: Dialect) -> 
         });
         data.blocks
             .push(start..if found { end } else { text.len() });
+        data.commands.push(piece.body.end);
         if !found {
             break;
         }
