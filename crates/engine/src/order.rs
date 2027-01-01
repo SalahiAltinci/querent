@@ -51,7 +51,12 @@ pub fn sorted(
 
 /// A value as it is compared. Those of different kinds stand in the order of this list.
 enum Key<'a> {
-    Number(f64, Cow<'a, str>),
+    Number {
+        value: f64,
+        text: Cow<'a, str>,
+        /// It has so few digits that no other number with so few has the same `value`.
+        is_short: bool,
+    },
     /// In billionths of a second.
     Time(i128),
     Address(IpAddr, u8),
@@ -61,10 +66,22 @@ enum Key<'a> {
     List(Vec<Key<'a>>),
 }
 
-impl Key<'_> {
+impl<'a> Key<'a> {
+    fn number(value: f64, text: Cow<'a, str>) -> Self {
+        // An `f64` tells 15 digits apart, but not with an exponent such as in `1e-400`.
+        let is_short = text.len() <= 15 && !text.bytes().any(|byte| byte.is_ascii_alphabetic());
+        Self::Number {
+            value,
+            text,
+            is_short,
+        }
+    }
+
+    /// With many rows, reading the texts is what takes time. So they are only read when nothing else
+    /// tells two values apart.
     fn compare(&self, other: &Self) -> Ordering {
         let rank = |key: &Self| match key {
-            Self::Number(..) => 0,
+            Self::Number { .. } => 0,
             Self::Time(_) => 1,
             Self::Address(..) => 2,
             Self::Text(..) => 3,
@@ -72,17 +89,35 @@ impl Key<'_> {
         };
         match (self, other) {
             // Different numbers can become the same `f64`, but never change their order.
-            (Self::Number(one, text), Self::Number(other, other_text)) => {
-                let exact = || compare_numbers(text, other_text).unwrap_or(Ordering::Equal);
-                one.total_cmp(other).then_with(exact)
-            }
+            (
+                Self::Number {
+                    value,
+                    text,
+                    is_short,
+                },
+                Self::Number {
+                    value: other,
+                    text: other_text,
+                    is_short: other_is_short,
+                },
+            ) => value.total_cmp(other).then_with(|| {
+                if *is_short && *other_is_short || text == other_text {
+                    return Ordering::Equal;
+                }
+                compare_numbers(text, other_text).unwrap_or(Ordering::Equal)
+            }),
             (Self::Time(one), Self::Time(other)) => one.cmp(other),
             (Self::Address(one, size), Self::Address(other, other_size)) => {
                 (one, size).cmp(&(other, other_size))
             }
-            (Self::Text(one, text), Self::Text(other, other_text)) => one
-                .cmp(other)
-                .then_with(|| letters(text).cmp(letters(other_text))),
+            (Self::Text(one, text), Self::Text(other, other_text)) => {
+                one.cmp(other).then_with(|| {
+                    if text == other_text {
+                        return Ordering::Equal;
+                    }
+                    letters(text).cmp(letters(other_text))
+                })
+            }
             (Self::List(one), Self::List(other)) => {
                 let mut pairs = one.iter().zip(other);
                 let different = pairs.find_map(|(one, other)| {
@@ -149,7 +184,7 @@ fn number(text: &str) -> Option<Key<'_>> {
         // Otherwise `-0` would be smaller than `0`.
         value => value + 0.0,
     };
-    Some(Key::Number(value, Cow::Borrowed(text)))
+    Some(Key::number(value, Cow::Borrowed(text)))
 }
 
 /// `-$1,234.50`. All values have the same digits behind the point, which can also be a comma.
@@ -157,7 +192,7 @@ fn money(text: &str) -> Option<Key<'_>> {
     let digits: String = text.chars().filter(char::is_ascii_digit).collect();
     let sign = if text.contains(['-', '(']) { "-" } else { "" };
     let number = format!("{sign}{digits}");
-    Some(Key::Number(number.parse().ok()?, Cow::Owned(number)))
+    Some(Key::number(number.parse().ok()?, Cow::Owned(number)))
 }
 
 fn address(text: &str) -> Option<Key<'_>> {
@@ -178,7 +213,7 @@ fn list(text: &str) -> Option<Key<'_>> {
     let parts = inside.split(',').enumerate();
     let keys = parts.map(|(at, part)| match (at, part) {
         // A range without a beginning.
-        (0, "") => Key::Number(f64::NEG_INFINITY, Cow::Borrowed("")),
+        (0, "") => Key::number(f64::NEG_INFINITY, Cow::Borrowed("")),
         (_, part) => number(part).unwrap_or_else(|| as_text(part)),
     });
     Some(Key::List(keys.collect()))
@@ -410,7 +445,8 @@ mod tests {
                 "-10",
                 "-9.5",
                 "0",
-                "0.10",
+                "0.1",
+                "0.1000000000000000055",
                 "2",
                 "10",
                 "9007199254740992",
@@ -431,7 +467,7 @@ mod tests {
             Oracle,
             "BINARY_DOUBLE",
             number,
-            &["-Inf", "0.1", "1e20", "Inf", "Nan"],
+            &["-Inf", "0", "1e-401", "1e-400", "0.1", "1e20", "Inf", "Nan"],
         );
         // SQLite keeps whatever somebody has written into the column.
         stays(
