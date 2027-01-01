@@ -84,12 +84,13 @@ return {
         editor:keys('gg<Tab>AX<CR>')
         editor:sees('1 changed')
         editor:keys('<C-w>k')
+        editor:until_true('return vim.w.querent == nil')
       end
       local function begin(column, is_typing)
         go(editor, math.min(column, #sql))
         if is_typing then
           editor:keys(column > #sql and 'a' or 'i')
-          vim.wait(60)
+          editor:until_true([[return vim.api.nvim_get_mode().mode == 'i']])
         end
       end
       editor:keys('<CR>')
@@ -245,6 +246,7 @@ return {
       editor:keys('j<CR>')
       has_run(editor, 'select 1')
       local column = #'select 7; select * from cust'
+      editor:knows_the_table_at(0, column)
       go(editor, column, true)
       -- As a terminal with the keyboard protocol of kitty sends Cmd-E and Cmd-B.
       editor:keys('\27[101;9u')

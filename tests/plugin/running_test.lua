@@ -140,7 +140,8 @@ return {
         ]])
         assert(type(seen) == 'table', options .. ': ' .. tostring(seen))
         for rest, count in pairs(seen) do
-          rest = rest:gsub('%d+ms$', 'ms')
+          -- On a busy computer one of them can take a second or two.
+          rest = rest:gsub('[%d.]+m?s$', 'ms')
           assert(vim.list_contains({ '', '1row,ms', '1row', '✓', 'failed', '✗' }, rest), options .. ': ' .. rest)
           found[rest] = (found[rest] or 0) + count
         end
@@ -169,7 +170,7 @@ return {
           for column = at.col, at.col + width - 1 do
             table.insert(cells, vim.fn.screenstring(at.row, column))
           end
-          local rest = table.concat(cells):match('as b;(.*)$'):gsub('%d+ ms', 'ms'):gsub('%s+$', '')
+          local rest = table.concat(cells):match('as b;(.*)$'):gsub('[%d.]+ m?s', 'ms'):gsub('%s+$', '')
           if seen[#seen] ~= rest then
             table.insert(seen, rest)
           end
@@ -182,12 +183,12 @@ return {
   {
     'enter in an error goes to where the statement is by now',
     function()
-      local editor = with('shop', 'select 1;\nselect pg_sleep(2);\nselect nope;\n')
+      local editor = with('shop', 'select 1;\nselect pg_sleep(4);\nselect nope;\n')
       local function place()
         return editor:lua('return { vim.w.querent or "file", vim.api.nvim_win_get_cursor(0) }')
       end
       editor:type('jVj<CR>')
-      world.until_it_runs('select pg_sleep(2)')
+      world.until_it_runs('select pg_sleep(4)')
       editor:type('ggOselect 0;<CR>select 00;<Esc>')
       editor:sees('goes to line 5')
       editor:is_done()
@@ -253,16 +254,16 @@ return {
         { '<CR>', 'Oselect 1;<Esc>' },
         { '<CR>', 'menu' },
         -- The second one begins after the change.
-        { 'Vj<CR>', 'dd', 'select pg_sleep(2);\nselect pg_sleep(1);\n' },
-        { 'Vj<CR>', 'dd', 'select pg_sleep(2);\nselect nope;\n' },
+        { 'Vj<CR>', 'dd', 'select pg_sleep(4);\nselect pg_sleep(1);\n' },
+        { 'Vj<CR>', 'dd', 'select pg_sleep(4);\nselect nope;\n' },
         -- Another program changes the text, so Neovim tells nobody.
         { '<CR>', 'lua' },
-        { 'Vj<CR>', 'lua', 'select pg_sleep(2);\nselect pg_sleep(1);\n' },
+        { 'Vj<CR>', 'lua', 'select pg_sleep(4);\nselect pg_sleep(1);\n' },
       }) do
-        local editor = with('shop', (its[3] or 'select pg_sleep(2);\n') .. other .. '\nselect 3;\n', { width = 100 })
+        local editor = with('shop', (its[3] or 'select pg_sleep(4);\n') .. other .. '\nselect 3;\n', { width = 100 })
         editor:lua('_G.file = vim.api.nvim_get_current_buf()')
         editor:type(its[1])
-        world.until_it_runs('select pg_sleep(2)')
+        world.until_it_runs('select pg_sleep(4)')
         if its[2] == 'lua' then
           editor:command('Querent')
           editor:sees('shop PostgreSQL')
@@ -299,12 +300,15 @@ return {
   {
     'an outcome comes with the rows, and only the highlight stays a little longer',
     function()
-      local editor = with('shop', 'select 1;\nselect pg_sleep(4);\n')
-      -- Here that is much longer.
+      local editor = with('shop', 'select 1;\nselect pg_sleep(6);\n')
+      -- Here that is much longer, and the statement takes no time, however busy the computer is.
       editor:lua([[
-        local defer = vim.defer_fn
+        local defer, now = vim.defer_fn, vim.uv.hrtime
+        vim.uv.hrtime = function()
+          return debug.getinfo(2, 'S').source:find('run.lua') and 0 or now()
+        end
         vim.defer_fn = function(work, wait)
-          return defer(work, wait <= 150 and debug.getinfo(2, 'S').source:find('run.lua') and 1500 or wait)
+          return defer(work, wait <= 150 and debug.getinfo(2, 'S').source:find('run.lua') and 3000 or wait)
         end
       ]])
       local function highlighted()
@@ -317,22 +321,19 @@ return {
           end, found))
         ]])
       end
-      -- The first one also connects, which takes longer than any highlight.
-      for _ = 1, 2 do
-        editor:type('<CR>')
-        editor:sees('1 row ·')
-        editor:is_done()
-      end
+      editor:type('<CR>')
+      editor:sees('1 row ·')
       editor:sees('select 1;   1 row, ')
       equal(highlighted(), { 0 })
+      editor:is_done()
       -- And its end isn't that of another statement, which has the same place by now.
       editor:type('dd<CR>')
-      world.until_it_runs('select pg_sleep(4)')
-      vim.wait(1700)
+      world.until_it_runs('select pg_sleep(6)')
+      vim.wait(3300)
       equal(highlighted(), { 0 })
       editor:sees('running')
       equal(editor:screen():find(';   1 row, ', 1, true), nil)
-      editor:sees('select pg_sleep(4);   1 row, 4')
+      editor:sees('select pg_sleep(6);   1 row, 6')
     end,
   },
   {

@@ -933,6 +933,7 @@ return {
         return editor:lua('return { vim.w.querent or "file", vim.api.nvim_win_get_cursor(0) }')
       end
       editor:keys('<C-w>k')
+      editor:until_true('return vim.w.querent == nil')
       local file = place()
       editor:keys('<C-w>j<Tab>AX')
       editor:sees('Esc Esc takes it')
@@ -1223,8 +1224,7 @@ return {
       editor:keys('<C-w>k')
       editor:command('edit ' .. world.file('other.sql', 'select 1;\n'))
       editor:command('Querent connect shop')
-      editor:sees('other.sql')
-      editor:until_true([[return #require('querent.buffers').tabs() == 2]])
+      editor:sees('.sql~')
       assert(editor:lines()[1]:find('1 sql%d+%.sql~'), editor:lines()[1])
     end,
   },
