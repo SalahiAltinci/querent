@@ -65,7 +65,7 @@ async fn a_table_that_does_more_than_it_is_told_is_not_simple() {
 #[tokio::test]
 async fn triggers_and_the_keys_of_other_tables_are_told() {
     let file = File::new(
-        "create table A (id integer primary key, n text);
+        "create table A (id integer primary key, n text, m integer as (id + 1) stored);
          create table b (a_id integer references a on delete cascade);
          create table c (x integer references \"a\" (id) on delete set null on update cascade);
          create table d (a_id integer references a (id) on delete restrict);
@@ -75,7 +75,8 @@ async fn triggers_and_the_keys_of_other_tables_are_told() {
     let mut session = file.user().await;
     let a = all(ask(&mut *session, &["a"]).await).remove(0);
     assert_eq!((a.doubt, &*a.name), (None, "A"));
-    assert_eq!(a.columns, ["id", "n"]);
+    assert_eq!(a.columns, ["id", "n", "m"]);
+    assert_eq!(a.also_change, ["m"]);
     assert!(a.triggers.contains(&Change::Insert) && a.triggers.contains(&Change::Delete));
     assert_eq!(a.triggers.len(), 2);
     let references: Vec<_> = a

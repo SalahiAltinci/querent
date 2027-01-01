@@ -7,6 +7,8 @@
 
 use std::{collections::HashSet, sync::LazyLock};
 
+use querent_core::DatabaseKind;
+
 use crate::Dialect;
 
 type Set = LazyLock<HashSet<&'static str>>;
@@ -103,6 +105,40 @@ impl Dialect {
         }
         .split_whitespace()
     }
+}
+
+/// Built-in functions that run what their arguments name, or look into tables that they name. They
+/// only read by themselves, but the check of a domain or a view can call a function of somebody.
+const REACHES: [(Dialect, &str); 2] = [
+    (Dialect::Postgres, "pg_input_is_valid"),
+    // `fn:collection("oradb:/SHOP/ORDERS")` in an XQuery reads a table or view, and a document
+    // can name another one.
+    (
+        Dialect::Oracle,
+        "extractvalue xmlcast xmlexists xmlparse xmlquery xmlroot xmlsequence xmlserialize
+        xmltable xmltype",
+    ),
+];
+
+impl Dialect {
+    /// Whether this function can run something that stands only in the values of its arguments.
+    pub(crate) fn reaches_further(self, word: &str) -> bool {
+        let mut all = REACHES.iter().filter(|(dialect, _)| *dialect == self);
+        all.any(|(_, words)| words.split_whitespace().any(|one| one == word))
+    }
+}
+
+/// For a test that compares them with a server.
+#[doc(hidden)]
+pub fn functions_that_compute(kind: DatabaseKind) -> Vec<&'static str> {
+    let list = match Dialect::of(kind) {
+        Some(Dialect::Postgres) => POSTGRES_FUNCTIONS,
+        Some(Dialect::Mysql) => MYSQL_FUNCTIONS,
+        Some(Dialect::Oracle) => ORACLE_FUNCTIONS,
+        Some(Dialect::Sqlite) => SQLITE_FUNCTIONS,
+        None => "",
+    };
+    list.split_whitespace().collect()
 }
 
 const POSTGRES_COMMON: &str = "\
@@ -518,6 +554,12 @@ mod tests {
             let rows = live::rows(&mut *session, &query).await.unwrap();
             let words = sorted(rows.iter().map(|row| row[0].as_str()));
             assert_eq!(words, sorted(list.split_whitespace()), "{kinds}");
+        }
+
+        for name in crate::strict::common_types(Dialect::Postgres) {
+            let query = format!("select coalesce(to_regtype('{name}')::oid < 16384, false)::text");
+            let rows = live::rows(&mut *session, &query).await.unwrap();
+            assert_eq!(rows[0][0], "true", "{name}");
         }
 
         let query =

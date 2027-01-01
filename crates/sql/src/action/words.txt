@@ -334,3 +334,63 @@ r del "a b" 'c'
     run DEL on “a?b”, “c”
 r del a b c d
     run DEL on “a”, “b”, “c”, 1 more
+p delete from nodes where id = 1
+    delete rows of “nodes” and the rows of “nodes” below them, MAYBE ALL
+p delete from nodes
+    delete EVERY ROW of “nodes”
+p update nodes set note = 'x' where id = 1
+    update rows of “nodes” (note), MAYBE ALL
+p delete from staff where id = 1
+    delete rows of “staff” and change the rows of “staff” that refer to them, MAYBE ALL
+p update staff set id = 5 where id = 1
+    update rows of “staff” (id) and change the rows of “staff” that refer to them, MAYBE ALL
+p insert into staff (id) values (1) on conflict (id) do update set id = 5
+    insert or update 1 row of “staff” (id) and change the rows of “staff” that refer to them
+p delete from "left" where id = 1
+    delete rows of “left” and what refers to them in “left”, “right”, MAYBE ALL
+p delete from hubs where id = 3
+    delete rows of “hubs” and what refers to them in “lines”, “parts_of” with its triggers, MAYBE ALL
+p update made_of set id = 5 where id = 1
+    update rows of “made_of” (id) and what refers to them in “uses”, “last”, MAYBE ALL
+p update made_of set note = 'x' where id = 1
+    update rows of “made_of” (note) and what refers to them in “uses”, “last”, MAYBE ALL
+p delete from a where pg_input_is_valid(note, 'dom') and id = 1
+    delete rows of “a”, MAYBE ALL, MAYBE MORE
+p insert into a (b) values ('x'::double)
+    insert 1 row into “a”, MAYBE MORE
+p insert into a (b) values ('x'::double precision)
+    insert 1 row into “a”
+p insert into a (b) values ('x'::serial)
+    insert 1 row into “a”, MAYBE MORE
+p create table n (id serial, b double precision)
+    create table “n”
+p create index i on a (wipe(b))
+    call the function “wipe” + create index “i” on “a”
+p alter table a rename to o
+    rename table “a” to “o”
+m alter table a rename to other.a
+    rename table “a” to “other.a”
+m alter table a rename other.a
+    rename table “a” to “other.a”
+m alter table a rename o
+    rename table “a” to “o”
+m replace into nodes (id) values (1)
+    insert or replace 1 row of “nodes” and delete the rows that it collides with and the rows of “nodes” below them
+o delete from nodes where id = 1
+    delete rows of “nodes” and the rows of “nodes” below them, MAYBE ALL
+o delete from a where id = 3 and xmlexists('fn:collection("oradb:/S/V")')
+    delete rows of “a”, MAYBE ALL, MAYBE MORE
+o create index other.i on a (b)
+    create index “other.i” on “a”
+s drop table nodes
+    drop table “nodes”
+s drop table hubs
+    drop table “hubs” and what refers to it in “lines”, “parts_of” with its triggers
+s drop table "left"
+    drop table “left” and what refers to it in “right”
+r set "rv4:\x61" 1
+    run SET on “rv4?a”
+r set 'it\'s' 1
+    run SET on “it?s”
+r mset a 1 b 2 c 3 d 4
+    run MSET on “a”, “b”, “c”, 1 more

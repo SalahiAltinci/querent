@@ -148,6 +148,8 @@ pub(crate) fn describe(statement: &str, kind: DatabaseKind, world: &mut World) -
             && !rows.is_joined
             // Otherwise it is every row.
             && (rows.condition.is_some() || rows.limit.is_some())
+            // Oracle numbers the rows that it has found, so no other ones can be looked for.
+            && !(dialect == Dialect::Oracle && reader.words.iter().any(|word| word == "rownum"))
         {
             count = Some(count_of(statement, rows, dialect));
         }
@@ -263,14 +265,31 @@ fn words(strict: &Strict, found: &Found, reader: &Reader) -> Vec<Action> {
         .map(|table| shown(&table.name))
         .collect();
     let first = tables.first().map_or(String::new(), |name| quoted(name));
+    let is_all = |rows: &Rows| rows.condition.is_none() && rows.limit.is_none();
     let mut besides = String::new();
-    if !found.followers.is_empty() {
-        besides += &format!(" and what refers to them in {}", list(&found.followers));
+    let mut followers = found.followers.clone();
+    // Nothing of the table is left that could follow.
+    let is_gone = match &strict.what {
+        What::Delete(rows) => is_all(rows),
+        What::Drop { .. } | What::Truncate { .. } => true,
+        _ => false,
+    };
+    if !is_gone {
+        if found.own_rows_go {
+            besides += &format!(" and the rows of {first} below them");
+        }
+        if found.own_rows_change {
+            besides += &format!(" and change the rows of {first} that refer to them");
+        }
+        // In front, where it can't be one of `2 more`.
+        followers.splice(0..0, found.comes_back.clone());
+    }
+    if !followers.is_empty() {
+        besides += &format!(" and what refers to them in {}", list(&followers));
     }
     if found.fires_triggers {
         besides += " with its triggers";
     }
-    let is_all = |rows: &Rows| rows.condition.is_none() && rows.limit.is_none();
     let maybe_all = |rows: &Rows| match is_all(rows) {
         true => ChangedRows::Every,
         false => ChangedRows::MaybeAll,
@@ -350,10 +369,10 @@ fn words(strict: &Strict, found: &Found, reader: &Reader) -> Vec<Action> {
         }
         What::CreateIndex(name) => {
             let name = name.as_ref();
-            let name = name.map_or(String::new(), |name| format!(" {}", quoted(&[&name.shown])));
+            let name = name.map_or(String::new(), |name| format!(" {}", quoted(&shown(name))));
             vec![Action::new(format!("create index{name} on {first}"), ADDS)]
         }
-        What::Alter(parts) => alterations(parts, &first),
+        What::Alter(parts) => alterations(parts, &first, found.new_home.as_deref()),
         What::Drop {
             object,
             names,
@@ -407,7 +426,8 @@ fn words(strict: &Strict, found: &Found, reader: &Reader) -> Vec<Action> {
 }
 
 /// What `alter table` does, with the same kind of change of several columns in one.
-fn alterations(parts: &[Part], table: &str) -> Vec<Action> {
+/// `home`: the schema that a new name without one means, when it is another one than before.
+fn alterations(parts: &[Part], table: &str, home: Option<&str>) -> Vec<Action> {
     // Before the names, behind them, and the rank.
     let mut found: Vec<(&str, String, u8, Vec<Vec<String>>)> = Vec::new();
     let mut single = Vec::new();
@@ -430,7 +450,7 @@ fn alterations(parts: &[Part], table: &str) -> Vec<Action> {
             Part::DropIndex(Some(name)) => ("drop index", of, CHANGES, name),
             Part::DropPartition(name) => ("drop partition", of, DESTROYS, name),
             other => {
-                single.push(alteration(other, table));
+                single.push(alteration(other, table, home));
                 continue;
             }
         };
@@ -450,7 +470,7 @@ fn alterations(parts: &[Part], table: &str) -> Vec<Action> {
     found.chain(single).collect()
 }
 
-fn alteration(part: &Part, table: &str) -> Action {
+fn alteration(part: &Part, table: &str, home: Option<&str>) -> Action {
     let switch = |what: &str, is_on: bool| {
         let to = if is_on { "on" } else { "OFF" };
         Action::new(format!("switch {what} of {table} {to}"), RIGHTS)
@@ -461,7 +481,9 @@ fn alteration(part: &Part, table: &str) -> Action {
             Action::new(format!("rename column {old} of {table} to {new}"), CHANGES)
         }
         Part::Rename(new) => {
-            let new = quoted(&[&new.shown]);
+            let home = home.filter(|_| new.len() == 1).into_iter();
+            let new: Vec<&str> = home.chain(new.iter().map(|part| &*part.shown)).collect();
+            let new = quoted(&new);
             Action::new(format!("rename table {table} to {new}"), CHANGES)
         }
         Part::AddConstraint => Action::new(format!("add a constraint to {table}"), ADDS),
@@ -1183,7 +1205,58 @@ pub(crate) mod tests {
             on_delete: FollowUp::Cascade,
             on_update: FollowUp::Nothing,
         };
+        let refers = |child: &str, column: &str, target: &str, on_delete, on_update| Reference {
+            name: name(child),
+            columns: vec![name(column)],
+            target_columns: vec![name(target)],
+            on_delete,
+            on_update,
+            schema: name("s"),
+        };
+        let (none, cascade, set) = (FollowUp::Nothing, FollowUp::Cascade, FollowUp::Set);
         let tables = [
+            TableFacts {
+                referred_by: vec![refers("nodes", "up", "id", cascade, none)],
+                ..table("nodes", "id up note")
+            },
+            TableFacts {
+                referred_by: vec![refers("staff", "boss", "id", set, cascade)],
+                ..table("staff", "id boss note")
+            },
+            TableFacts {
+                referred_by: vec![refers("left", "other", "id", cascade, none)],
+                ..table("right", "id other")
+            },
+            TableFacts {
+                referred_by: vec![refers("right", "other", "id", cascade, none)],
+                ..table("left", "id other")
+            },
+            TableFacts {
+                referred_by: vec![
+                    refers("lines", "b", "id", cascade, none),
+                    refers("lines", "a", "id", set, none),
+                ],
+                ..table("hubs", "id note")
+            },
+            TableFacts {
+                referred_by: vec![refers("parts_of", "line", "id", cascade, none)],
+                ..table("lines", "id a b")
+            },
+            TableFacts {
+                triggers: vec![Change::Delete],
+                ..table("parts_of", "id line")
+            },
+            TableFacts {
+                also_change: vec![name("k")],
+                referred_by: vec![refers("uses", "k", "k", none, cascade)],
+                ..table("made_of", "id k note")
+            },
+            TableFacts {
+                also_change: vec![name("at")],
+                referred_by: vec![refers("last", "at", "at", none, set)],
+                ..table("uses", "id k at")
+            },
+            table("last", "at"),
             table("a", "id b c d note"),
             table("b", "id a_id c"),
             table("log", "id b note"),

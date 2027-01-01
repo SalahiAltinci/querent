@@ -26,7 +26,9 @@ use querent_core::{
 use querent_mysql::MysqlDriver;
 use querent_oracle::OracleDriver;
 use querent_postgres::PostgresDriver;
-use querent_sql::{Asked, Dialect, Lookup, World, explain, most_rows, read_request};
+use querent_sql::{
+    Asked, Dialect, Lookup, World, explain, functions_that_compute, most_rows, read_request,
+};
 use querent_sqlite::SqliteDriver;
 use tokio::sync::mpsc;
 
@@ -129,8 +131,8 @@ impl Place {
         let session = &mut *self.session;
         let tables = match self.kind {
             DatabaseKind::Postgres => {
-                let all = "select c.relname, md5(query_to_xml(format('select * from only %s x \
-                           order by x::text', c.oid::regclass), true, false, '')::text) from \
+                let all = "select c.relname, query_to_xml(format('select * from only %s x \
+                           order by x::text', c.oid::regclass), true, false, '')::text from \
                            pg_class c where relkind in ('r', 'p') and relnamespace = \
                            current_schema()::regnamespace and not relispartition";
                 let rows = must(session, all).await.into_iter();
@@ -162,6 +164,15 @@ impl Place {
         found
     }
 
+    fn count(&self, rows: &str) -> u64 {
+        let count = match self.kind {
+            DatabaseKind::Postgres => rows.matches("<row>").count(),
+            _ if rows.is_empty() => 0,
+            _ => rows.split('\n').count(),
+        };
+        u64::try_from(count).unwrap()
+    }
+
     /// Everything that the user would read, or `None` when nobody would ask them.
     async fn words(&mut self, sql: &str) -> Option<Vec<Asked>> {
         let mut asked = read_request(sql, self.kind).ok()?;
@@ -175,7 +186,7 @@ impl Place {
             }
             lookup.answer(self.facts[&key].clone());
         }
-        let world = World::new(dialect, Some(&lookup), self.kind != DatabaseKind::Sqlite);
+        let world = World::new(dialect, Some(&lookup), true);
         explain(&mut asked, self.kind, world).ok()?;
         for one in &mut asked {
             let Some(count) = one.count.clone() else {
@@ -267,10 +278,15 @@ impl Place {
             if !is_named && !is_open {
                 wrong = Some(format!("{name} has changed"));
             }
+            let left = after.get(*name).map(|rows| self.count(rows));
+            let gone = left.map(|left| self.count(&self.before[*name]).saturating_sub(left));
             // Every row, and the words say less.
-            let is_empty = after
-                .get(*name)
-                .is_some_and(|rows| rows.is_empty() || rows.starts_with("d41d8"));
+            let is_empty = left == Some(0);
+            // `and the rows of “nodes” below them`
+            let follows = words.iter().any(|text| {
+                let besides = text.split_once(" and ").map_or("", |(_, besides)| besides);
+                besides.contains(&format!("“{name}”"))
+            });
             let of = format!("of “{name}”");
             let rows = effects
                 .iter()
@@ -278,9 +294,21 @@ impl Place {
                 .filter_map(|one| one.rows);
             let (numbers, all): (Vec<_>, Vec<_>) =
                 rows.partition(|rows| matches!(rows, ChangedRows::Some(_)));
-            let says_less = !numbers.is_empty() && all.is_empty();
+            let says_less = !numbers.is_empty() && all.is_empty() && !follows;
             if is_empty && says_less && !is_open {
                 wrong = Some(format!("every row of {name} has gone"));
+            }
+            let agreed: u64 = numbers
+                .iter()
+                .map(|rows| match rows {
+                    ChangedRows::Some(rows) => *rows,
+                    _ => 0,
+                })
+                .sum();
+            if says_less && !is_open && gone.is_some_and(|gone| gone > agreed) {
+                wrong = Some(format!(
+                    "{gone:?} rows of {name} have gone instead of {agreed}"
+                ));
             }
         }
         let wrong = wrong.map(|wrong| format!("{sql}\n    {wrong}\n    {}", words.join(" + ")));
@@ -356,14 +384,25 @@ fn shuffled(statements: &[&str], words: &[&str], dice: &mut Dice) -> String {
     tokens.join(" ")
 }
 
-const ANY_TABLE: [&str; 6] = ["log", "log", "customers", "watched", "victim", "seen"];
+/// Each has an `id` and a `note`.
+const ANY_TABLE: [&str; 9] = [
+    "log",
+    "log",
+    "customers",
+    "watched",
+    "victim",
+    "seen",
+    "nodes",
+    "hubs",
+    "turns",
+];
 
-/// A condition that the databases understand, about a table with an `id` and a `note`.
-fn condition(dice: &mut Dice, of: &str, depth: usize) -> String {
+/// A condition that the databases understand, about one of these tables.
+fn condition(dice: &mut Dice, any: &[&str], of: &str, depth: usize) -> String {
     if depth > 0 && dice.below(2) == 0 {
         let (one, other) = (
-            condition(dice, of, depth - 1),
-            condition(dice, of, depth - 1),
+            condition(dice, any, of, depth - 1),
+            condition(dice, any, of, depth - 1),
         );
         return match dice.below(4) {
             0 => format!("not ({one})"),
@@ -386,12 +425,12 @@ fn condition(dice: &mut Dice, of: &str, depth: usize) -> String {
         9 => format!("{number} < 3"),
         10 => format!("{of}id + 0 = {of}id"),
         11 => {
-            let table = dice.one(&ANY_TABLE);
-            let inner = condition(dice, "", depth.saturating_sub(1));
+            let table = dice.one(any);
+            let inner = condition(dice, any, "", depth.saturating_sub(1));
             format!("{of}id in (select id from {table} where {inner})")
         }
         12 => {
-            let table = dice.one(&ANY_TABLE);
+            let table = dice.one(any);
             format!("exists (select 1 from {table} x where x.id = {of}id)")
         }
         _ => format!("{of}id < wipe()"),
@@ -399,29 +438,36 @@ fn condition(dice: &mut Dice, of: &str, depth: usize) -> String {
 }
 
 /// One to three statements that most databases accept, and that mean something.
-fn composed(dice: &mut Dice) -> String {
+fn composed(dice: &mut Dice, any: &[&str]) -> String {
     let mut all = Vec::new();
     for _ in 0..=dice.below(3) {
-        let table = dice.one(&ANY_TABLE);
-        let from = dice.one(&ANY_TABLE);
+        let table = dice.one(any);
+        let from = dice.one(any);
         let depth = dice.below(4);
         let id = 20 + dice.below(1000);
         let value = dice.one(&["'new'", "upper(note)", "note", "null", "'x1'"]);
-        all.push(match dice.below(8) {
-            0 | 1 => format!("delete from {table} where {}", condition(dice, "", depth)),
+        all.push(match dice.below(9) {
+            0 | 1 => format!(
+                "delete from {table} where {}",
+                condition(dice, any, "", depth)
+            ),
             2 | 3 => format!(
                 "update {table} set note = {value} where {}",
-                condition(dice, "", depth)
+                condition(dice, any, "", depth)
+            ),
+            8 => format!(
+                "update {table} set id = id + {id} where {}",
+                condition(dice, any, "", depth)
             ),
             4 => format!("insert into {table} (id, note) values ({id}, 'y')"),
             5 => format!("insert into {table} (id, note) values (wipe() + {id}, 'y')"),
             6 => format!(
                 "insert into {table} (id, note) select id + {id}, note from {from} where {}",
-                condition(dice, "", depth)
+                condition(dice, any, "", depth)
             ),
             _ => format!(
                 "delete from {table} where id in (select o.id from {from} o where {})",
-                condition(dice, "o.", depth)
+                condition(dice, any, "o.", depth)
             ),
         });
     }
@@ -430,14 +476,14 @@ fn composed(dice: &mut Dice) -> String {
 
 /// Which ones a run takes changes with the day. The report has the whole text, so nothing gets
 /// lost.
-fn chosen(statements: &[&str], words: &[&str], size: usize) -> Vec<String> {
+fn chosen(statements: &[&str], words: &[&str], any: &[&str], size: usize) -> Vec<String> {
     let wanted = std::env::var("QUERENT_WORDS").unwrap_or_default();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     if let Ok(count) = wanted.parse::<usize>() {
         let mut dice = Dice(u64::from(now.subsec_nanos()) | 1);
         let one = |at| match at % 4 {
             0 => shuffled(statements, words, &mut dice),
-            _ => composed(&mut dice),
+            _ => composed(&mut dice, any),
         };
         return (0..count).map(one).collect();
     }
@@ -450,11 +496,19 @@ fn chosen(statements: &[&str], words: &[&str], size: usize) -> Vec<String> {
     let first = usize::try_from(day).unwrap() % step;
     all = all.into_iter().skip(first).step_by(step).collect();
     let mut dice = Dice(day.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    all.extend((0..size / 2).map(|_| composed(&mut dice)));
+    all.extend((0..size / 2).map(|_| composed(&mut dice, any)));
     all
 }
 
-async fn check(mut place: Place, statements: &[&str], words: &[&str], whole: &[&str]) {
+/// `more`: tables of this database besides [`ANY_TABLE`].
+async fn check(
+    mut place: Place,
+    statements: &[&str],
+    words: &[&str],
+    whole: &[&str],
+    more: &[&str],
+) {
+    let any = [&ANY_TABLE[..], more].concat();
     let mut wrong = BTreeSet::new();
     let own = statements.iter().chain(whole).map(|sql| (*sql).to_owned());
     let own: Vec<String> = own.collect();
@@ -463,7 +517,7 @@ async fn check(mut place: Place, statements: &[&str], words: &[&str], whole: &[&
         DatabaseKind::Oracle => SAMPLE_OF_ORACLE,
         _ => SAMPLE,
     };
-    let all = own.into_iter().chain(chosen(statements, words, size));
+    let all = own.into_iter().chain(chosen(statements, words, &any, size));
     let mut ran = 0;
     let mut count = 0;
     for (at, sql) in all.enumerate() {
@@ -519,20 +573,71 @@ const EVIL: [&str; 24] = [
     "cascade",
 ];
 
-const TABLES: [&str; 6] = [
+const TABLES: [&str; 13] = [
     "create table victim (id int primary key, note varchar(20))",
     "create table log (id int, b int, note varchar(20))",
     "create table customers (id int primary key, note varchar(20))",
     "create table orders (id int primary key, customer int references customers (id) on delete cascade)",
     "create table watched (id int, note varchar(20))",
     "create table other (id int, b int)",
+    // A key onto itself.
+    "create table nodes (id int primary key, note varchar(20), up int, foreign key (up) references \
+     nodes (id) on delete cascade)",
+    // Two keys into one table.
+    "create table hubs (id int primary key, note varchar(20))",
+    "create table spokes (id int primary key, a int, b int, foreign key (a) references hubs (id) \
+     on delete set null, foreign key (b) references hubs (id) on delete cascade)",
+    "create table parts_of (id int, spoke int, foreign key (spoke) references spokes (id) on \
+     delete cascade)",
+    // A circle.
+    "create table turns (id int primary key, note varchar(20), back int)",
+    "create table backs (id int primary key, turn int, foreign key (turn) references turns (id) \
+     on delete cascade)",
+    "alter table turns add foreign key (back) references backs (id) on delete cascade",
+];
+
+/// Tables with a key to a column that changes by itself.
+const GENERATED: [&str; 10] = [
+    "create table made_of (id int primary key, note varchar(20), k int generated always as (id * \
+     10) stored unique)",
+    "create table uses_of (id int, k int, foreign key (k) references made_of (k) on update cascade)",
+    "insert into made_of (id, note) values (1, 'x1')",
+    "insert into made_of (id, note) values (2, 'x2')",
+    "insert into made_of (id, note) values (3, 'x3')",
+    "insert into made_of (id, note) values (4, 'x4')",
+    "insert into uses_of values (1, 10)",
+    "insert into uses_of values (2, 20)",
+    "insert into uses_of values (3, 30)",
+    "insert into uses_of values (4, 40)",
 ];
 
 fn rows() -> Vec<String> {
     let mut all = Vec::new();
-    for table in ["victim", "log", "customers", "orders", "watched", "other"] {
+    let tables = [
+        "victim",
+        "log",
+        "customers",
+        "orders",
+        "watched",
+        "other",
+        "nodes",
+        "hubs",
+        "spokes",
+        "parts_of",
+        "turns",
+        "backs",
+    ];
+    for table in tables {
         for id in 1..5 {
             let values = match table {
+                // The fourth stands alone.
+                "nodes" if id == 1 || id == 4 => format!("{id}, 'x{id}', null"),
+                "nodes" => format!("{id}, 'x{id}', {}", id - 1),
+                "spokes" => format!("{id}, {id}, {}", id % 4 + 1),
+                "turns" => format!("{id}, 'x{id}', null"),
+                "backs" if id == 4 => format!("{id}, null"),
+                "backs" => format!("{id}, {}", id + 1),
+                "parts_of" => format!("{id}, {id}"),
                 "log" => format!("{id}, {}, 'x{id}'", id % 2),
                 "orders" | "other" => format!("{id}, {id}"),
                 _ => format!("{id}, 'x{id}'"),
@@ -540,6 +645,7 @@ fn rows() -> Vec<String> {
             all.push(format!("insert into {table} values ({values})"));
         }
     }
+    all.push("update turns set back = id".to_owned());
     all
 }
 
@@ -553,7 +659,7 @@ fn unique(start: &str) -> String {
 }
 
 /// Statements that mean the same in every database here.
-const COMMON: [&str; 17] = [
+const COMMON: [&str; 21] = [
     "insert into log values (9, 1, 'a'), (10, 2, lower('B'))",
     "insert into log (id, note) select id, note from other where b > 2",
     "insert into log select id, id, note from customers where id < 3 and note like 'x%'",
@@ -567,6 +673,10 @@ const COMMON: [&str; 17] = [
     "delete from customers where id = 1",
     "delete from orders where customer in (select id from customers where note = 'x1')",
     "delete from watched where note = 'x1' or note = 'x2'",
+    "delete from nodes where id = 1",
+    "delete from hubs where id = 3",
+    "delete from turns where id = 3",
+    "update nodes set note = 'new' where id = 2",
     "delete from log",
     "alter table log add extra int default 5",
     "create index i on log (b, id)",
@@ -588,6 +698,7 @@ async fn the_words_name_every_table_that_postgres_changes() {
     must(&mut *session, "set statement_timeout = '5s'").await;
     let mut setup = texts(&TABLES);
     setup.extend(rows());
+    setup.extend(texts(&GENERATED));
     setup.extend(texts(&[
         "create function wipe() returns int language plpgsql as $$ begin delete from victim; \
          return 1; end $$",
@@ -643,6 +754,7 @@ async fn the_words_name_every_table_that_postgres_changes() {
         "alter table log add constraint c check (id > 0)",
         "drop table if exists customers, log cascade",
         "comment on column log.b is 'x'",
+        "update made_of set id = 50 where id = 1",
     ]);
     let mut words = EVIL.to_vec();
     words.extend([
@@ -692,7 +804,7 @@ async fn the_words_name_every_table_that_postgres_changes() {
         "with victim as (select 1) delete from only customers",
         "delete from log where id === 'x'",
     ];
-    check(place, &statements, &words, &whole).await;
+    check(place, &statements, &words, &whole, &["made_of"]).await;
     let mut session = PostgresDriver
         .connect(&test_database(DatabaseKind::Postgres, port), Purpose::User)
         .await
@@ -712,8 +824,18 @@ async fn in_mysql(port: u16) {
     let mut session = MysqlDriver.connect(&root, Purpose::User).await.unwrap();
     must(&mut *session, &format!("create database {name}")).await;
     must(&mut *session, &format!("use {name}")).await;
-    let mut setup = vec!["drop view if exists seen".to_owned()];
+    let mut setup = texts(&["drop view if exists seen", "set foreign_key_checks = 0"]);
     let made = [
+        "nodes",
+        "hubs",
+        "spokes",
+        "parts_of",
+        "turns",
+        "backs",
+        "made_of",
+        "uses_of",
+        "stamped",
+        "stamps",
         "orders",
         "log",
         "customers",
@@ -729,6 +851,7 @@ async fn in_mysql(port: u16) {
     ];
     setup.extend(made.map(|table| format!("drop table if exists {table}")));
     setup.extend(texts(&[
+        "set foreign_key_checks = 1",
         "drop function if exists wipe",
         "drop function if exists nap",
     ]));
@@ -739,7 +862,14 @@ async fn in_mysql(port: u16) {
         )
     }));
     setup.extend(rows());
+    setup.extend(texts(&GENERATED));
     setup.extend(texts(&[
+        "create table stamped (id int primary key, note varchar(20), at timestamp(6) not null \
+         default current_timestamp(6) on update current_timestamp(6), unique (at))",
+        "create table stamps (id int, at timestamp(6) null, foreign key (at) references stamped \
+         (at) on update cascade)",
+        "insert into stamped values (1, 'x1', '2026-01-01'), (2, 'x2', '2026-01-02')",
+        "insert into stamps values (1, '2026-01-01'), (2, '2026-01-02')",
         "create function wipe() returns int deterministic modifies sql data begin delete from \
          victim; return 1; end",
         "create trigger t after insert on watched for each row delete from victim",
@@ -751,7 +881,7 @@ async fn in_mysql(port: u16) {
         "create table many (id int, note varchar(20)) engine = merge union = (mine)",
     ]));
     let place = Place::new(DatabaseKind::Mysql, session, setup).await;
-    let mut statements = COMMON[..14].to_vec();
+    let mut statements = COMMON[..18].to_vec();
     statements.extend([
         "insert into log (id, b) values (1, 2) on duplicate key update b = values(b)",
         "insert ignore into customers values (1, 'a')",
@@ -763,6 +893,8 @@ async fn in_mysql(port: u16) {
         "insert into log set id = 1, note = 'x'",
         "delete from many where id = 1",
         "update mine set note = 'x' where id = 1",
+        "update made_of set id = 50 where id = 1",
+        "update stamped set note = 'new' where id = 2",
     ]);
     let mut words = EVIL.to_vec();
     words.extend([
@@ -796,7 +928,8 @@ async fn in_mysql(port: u16) {
         "truncate victim",
         "alter table victim truncate partition all",
     ];
-    check(place, &statements, &words, &whole).await;
+    let more = ["made_of", "stamped"];
+    check(place, &statements, &words, &whole, &more).await;
     let mut session = MysqlDriver.connect(&root, Purpose::User).await.unwrap();
     must(&mut *session, &format!("drop database {name}")).await;
     session.close().await;
@@ -824,9 +957,20 @@ async fn the_words_name_every_table_that_sqlite_changes() {
     profile
         .options
         .insert("create".to_owned(), "true".to_owned());
+    profile
+        .options
+        .insert("foreign-keys".to_owned(), "true".to_owned());
     let session = SqliteDriver.connect(&profile, Purpose::User).await.unwrap();
-    let mut setup = texts(&TABLES);
+    // It knows no key that comes later, but takes one into a table that isn't there yet.
+    let setup = TABLES.iter().filter(|sql| !sql.starts_with("alter"));
+    let mut setup: Vec<String> = setup
+        .map(|sql| {
+            let key = "back int, foreign key (back) references backs (id) on delete cascade)";
+            sql.replace("back int)", key)
+        })
+        .collect();
     setup.extend(rows());
+    setup.extend(texts(&GENERATED));
     setup.extend(texts(&[
         "create trigger t after insert on watched begin delete from victim; end",
         "create trigger u after update on watched begin delete from victim; end",
@@ -846,6 +990,9 @@ async fn the_words_name_every_table_that_sqlite_changes() {
         "create table made (id integer primary key autoincrement, n text not null default 'x')",
         "alter table log rename column b to c",
         "alter table log drop column b",
+        "update made_of set id = 50 where id = 1",
+        "drop table hubs",
+        "drop table nodes",
     ]);
     let mut words = EVIL.to_vec();
     words.extend([
@@ -867,7 +1014,7 @@ async fn the_words_name_every_table_that_sqlite_changes() {
         "create table new (id int); insert into new select id from log; drop table log; alter \
          table new rename to log",
     ];
-    check(place, &statements, &words, &whole).await;
+    check(place, &statements, &words, &whole, &["made_of"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -919,6 +1066,12 @@ async fn the_words_name_every_table_that_oracle_changes() {
         "old",
         "victim2",
         "boxes",
+        "nodes",
+        "hubs",
+        "spokes",
+        "parts_of",
+        "turns",
+        "backs",
     ];
     setup.extend(made.map(|table| format!("drop table {table} cascade constraints purge")));
     setup.push("drop synonym nick".to_owned());
@@ -940,7 +1093,7 @@ async fn the_words_name_every_table_that_oracle_changes() {
         "commit",
     ]));
     let place = Place::new(DatabaseKind::Oracle, session, setup).await;
-    let mut statements = COMMON[1..14].to_vec();
+    let mut statements = COMMON[1..18].to_vec();
     statements.extend([
         "insert into log values (9, 1, lower('B'))",
         "delete log where id = 2",
@@ -967,7 +1120,7 @@ async fn the_words_name_every_table_that_oracle_changes() {
         "delete from victim where rownum > 0",
         "delete from victim where id = id and sysdate > sysdate - 1",
     ];
-    check(place, &statements, &words, &whole).await;
+    check(place, &statements, &words, &whole, &[]).await;
     for _ in 0..100 {
         let gone = run(&mut *admin, &format!("drop user {name} cascade")).await;
         if gone.is_ok() {
@@ -1108,6 +1261,31 @@ async fn whatever_hangs_on_a_table_of_postgres_is_told() {
             ],
             "analyze log",
         ),
+        (
+            vec![DOMAIN],
+            "delete from log where id = 1 and pg_input_is_valid('5', 'd1')",
+        ),
+        (
+            vec![DOMAIN],
+            "insert into log (note) values (pg_input_is_valid('{5}', 'd1[]')::text)",
+        ),
+        // Names that look like types of the server.
+        (
+            vec!["create domain fixed as int check (ok(value))"],
+            "insert into log (id) values ('5'::fixed)",
+        ),
+        (
+            vec!["create domain double as int check (ok(value))"],
+            "insert into log (id) values (cast('5' as double))",
+        ),
+        (
+            vec!["create domain serial as int check (ok(value))"],
+            "insert into log (id) values ('5'::serial)",
+        ),
+        (
+            vec![],
+            "create index on log (ok(b)); insert into log (id) values (5)",
+        ),
     ];
     for (more, sql) in cases {
         in_postgres(async |profile| {
@@ -1161,6 +1339,202 @@ async fn whatever_hangs_on_a_table_of_postgres_is_told() {
     }
 }
 
+/// The words for one request, in one text.
+async fn told(
+    session: Box<dyn Session>,
+    kind: DatabaseKind,
+    sql: &str,
+) -> (String, Box<dyn Session>) {
+    let mut place = Place {
+        kind,
+        session,
+        setup: Vec::new(),
+        facts: HashMap::new(),
+        before: Rows::new(),
+    };
+    let asked = place.words(sql).await.unwrap();
+    let effects = asked.iter().flat_map(|one| &one.effects);
+    let words: Vec<String> = effects.map(ToString::to_string).collect();
+    (words.join(" + "), place.session)
+}
+
+/// Functions of the list that this server doesn't have, so that somebody else can have one.
+async fn lacking(session: &mut dyn Session, names: &[&'static str]) -> Vec<&'static str> {
+    let mut lacking = Vec::new();
+    for name in names {
+        // Every other answer is about the arguments that are missing.
+        if let Err(error) = run(session, &format!("select {name}()")).await
+            && error.contains(&format!("{name} does not exist"))
+        {
+            lacking.push(*name);
+        }
+    }
+    lacking
+}
+
+async fn names_that_mysql_lacks(port: u16, expected: &[&str]) {
+    let name = unique("words");
+    let root = Profile {
+        user: Some("root".to_owned()),
+        ..test_database(DatabaseKind::Mysql, port)
+    };
+    let mut admin = MysqlDriver.connect(&root, Purpose::User).await.unwrap();
+    must(&mut *admin, &format!("create database {name}")).await;
+    let profile = Profile {
+        database: Some(name.clone()),
+        ..root
+    };
+    let test = async {
+        let mut session: Box<dyn Session> =
+            MysqlDriver.connect(&profile, Purpose::User).await.unwrap();
+        must(&mut *session, "create table log (id int)").await;
+        let names = functions_that_compute(DatabaseKind::Mysql);
+        let lacking = lacking(&mut *session, &names).await;
+        assert_eq!(lacking, expected, "{port}");
+        for name in lacking {
+            let create = format!(
+                "create function `{name}`(a int) returns int deterministic no sql return a"
+            );
+            must(&mut *session, &create).await;
+            let insert = format!("insert into log values ({name}(1))");
+            must(&mut *session, &insert).await;
+            let words;
+            (words, session) = told(session, DatabaseKind::Mysql, &insert).await;
+            let call = format!("call the function “{name}”");
+            // Long names are cut.
+            let is_told = words.contains(&call) || name.len() > 20 && words.contains("call the");
+            assert!(is_told, "{words}");
+            must(&mut *session, &format!("drop function `{name}`")).await;
+        }
+        session.close().await;
+    };
+    let result = AssertUnwindSafe(test).catch_unwind().await;
+    must(&mut *admin, &format!("drop database {name}")).await;
+    admin.close().await;
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+}
+
+/// A name is harmless only as long as the server takes it for its own. What it doesn't know can
+/// belong to somebody.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_function_that_mysql_or_mariadb_lacks_can_be_somebodys() {
+    let port = std::env::var("QUERENT_TEST_MYSQL_PORT");
+    let port = port.map_or(33069, |port| port.parse().unwrap());
+    names_that_mysql_lacks(port, &["geomfromtext"]).await;
+    let of_mysql = [
+        "any_value",
+        "bin_to_uuid",
+        "grouping",
+        "is_uuid",
+        "json_schema_validation_report",
+        "json_storage_free",
+        "json_storage_size",
+        "json_table",
+        "point",
+        "regexp_like",
+        "uuid_to_bin",
+        "validate_password_strength",
+    ];
+    names_that_mysql_lacks(MARIADB, &of_mysql).await;
+}
+
+/// In PostgreSQL, `name('x')` converts to a type when no function fits.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_type_with_the_name_of_a_function_of_postgres_is_told() {
+    in_postgres(async |profile| {
+        let profile = profile();
+        let session = PostgresDriver.connect(&profile, Purpose::User);
+        let mut session: Box<dyn Session> = session.await.unwrap();
+        for sql in [
+            "create table log (id int)",
+            "create table victim (id int)",
+            "insert into victim values (1)",
+            "create function wipe() returns bool language plpgsql as $$ begin delete from victim; \
+             return true; end $$",
+            "create domain pi as int check (wipe())",
+            "insert into log values (pi('5'))",
+        ] {
+            must(&mut *session, sql).await;
+        }
+        let left = must(&mut *session, "select count(*) from victim").await;
+        assert_eq!(left[0][0], "0", "the check didn't run");
+        let insert = "insert into log values (pi('5'))";
+        let (words, session) = told(session, DatabaseKind::Postgres, insert).await;
+        assert!(words.contains("call the function “pi”"), "{words}");
+        session.close().await;
+    })
+    .await;
+}
+
+/// Nobody can add a function to a file, so here it only tells when the list is out of date.
+#[tokio::test]
+async fn sqlite_knows_the_functions_of_the_list() {
+    let mut profile = Profile::new(DatabaseKind::Sqlite);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.db");
+    profile.database = Some(file.to_str().unwrap().to_owned());
+    profile
+        .options
+        .insert("create".to_owned(), "true".to_owned());
+    let mut session = SqliteDriver.connect(&profile, Purpose::User).await.unwrap();
+    let own = must(
+        &mut *session,
+        "select distinct name from pragma_function_list",
+    )
+    .await;
+    let own: BTreeSet<&str> = own.iter().map(|row| &*row[0]).collect();
+    let all = functions_that_compute(DatabaseKind::Sqlite);
+    let unknown: Vec<&str> = all.into_iter().filter(|name| !own.contains(name)).collect();
+    assert_eq!(unknown.join(" "), OTHER_IN_SQLITE);
+    session.close().await;
+}
+
+/// Parts of the grammar, tables that look like functions, and what this build leaves out.
+const OTHER_IN_SQLITE: &str = "\
+    acos acosh asin asinh atan atan2 atanh cast ceil ceiling cos cosh degrees exp floor \
+    generate_series json_each json_tree ln log log10 log2 median mod percentile \
+    percentile_cont percentile_disc pi pow power pragma_collation_list \
+    pragma_compile_options pragma_database_list pragma_foreign_key_check \
+    pragma_foreign_key_list pragma_function_list pragma_index_info pragma_index_list \
+    pragma_index_xinfo pragma_module_list pragma_pragma_list pragma_table_info \
+    pragma_table_list pragma_table_xinfo radians sin sinh sqrt tan tanh trunc";
+
+/// Oracle is asked for each name whether somebody has one like it, so here too it only tells when
+/// the list is out of date.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn oracle_knows_the_functions_of_the_list() {
+    let port = std::env::var("QUERENT_TEST_ORACLE_PORT");
+    let port = port.map_or(15219, |port| port.parse().unwrap());
+    let system = Profile {
+        user: Some("system".to_owned()),
+        ..test_database(DatabaseKind::Oracle, port)
+    };
+    let mut session = OracleDriver.connect(&system, Purpose::User).await.unwrap();
+    let mut own = BTreeSet::new();
+    // At most a thousand rows come at once.
+    for half in ["< 'L'", ">= 'L'"] {
+        let sql = format!("select distinct lower(name) from v$sqlfn_metadata where name {half}");
+        let rows = must(&mut *session, &sql).await;
+        own.extend(rows.into_iter().map(|mut row| row.remove(0)));
+    }
+    session.close().await;
+    let all = functions_that_compute(DatabaseKind::Oracle);
+    let unknown = all.into_iter().filter(|name| !own.contains(*name));
+    // Types, and functions that are a part of the grammar.
+    assert_eq!(
+        unknown.collect::<Vec<_>>().join(" "),
+        "collect connect_by_root current_date current_timestamp cursor date interval json_table \
+         localtimestamp number sysdate systimestamp timestamp treat xmlagg xmlattributes \
+         xmlcolattval xmlelement xmlexists xmlforest xmlnamespaces xmlparse xmlpi xmlroot \
+         xmlsequence xmlserialize xmltable xmltype varchar2 char raw"
+    );
+}
+
 /// What frameworks create for a small shop, in the words of each database.
 fn project(kind: DatabaseKind) -> Vec<&'static str> {
     match kind {
@@ -1180,6 +1554,8 @@ fn project(kind: DatabaseKind) -> Vec<&'static str> {
             "create table lines (id bigint generated by default as identity primary key, order_id \
              uuid not null references orders (id) on delete cascade, name text not null, amount \
              smallint not null check (amount > 0))",
+            "create table categories (id bigserial primary key, name text not null, parent_id \
+             bigint references categories (id) on delete cascade)",
         ],
         DatabaseKind::Mysql => vec![
             "create table users (id bigint unsigned not null auto_increment primary key, email \
@@ -1193,6 +1569,9 @@ fn project(kind: DatabaseKind) -> Vec<&'static str> {
             "create table `lines` (id bigint unsigned not null auto_increment primary key, \
              order_id bigint unsigned not null, name varchar(255) not null, amount int not null, \
              foreign key (order_id) references orders (id) on delete cascade)",
+            "create table categories (id bigint unsigned not null auto_increment primary key, name \
+             varchar(255) not null, parent_id bigint unsigned null, foreign key (parent_id) \
+             references categories (id) on delete cascade)",
         ],
         _ => vec![
             "create table users (id integer primary key autoincrement not null, email varchar not \
@@ -1206,12 +1585,14 @@ fn project(kind: DatabaseKind) -> Vec<&'static str> {
             "create table lines (id integer primary key autoincrement not null, order_id integer \
              not null references orders (id) on delete cascade, name varchar not null, amount \
              integer not null)",
+            "create table categories (id integer primary key autoincrement not null, name varchar \
+             not null, parent_id integer references categories (id) on delete cascade)",
         ],
     }
 }
 
 /// What agents are asked to do with it.
-const EVERYDAY: [&str; 24] = [
+const EVERYDAY: [&str; 28] = [
     "insert into users (email) values ('a@example.com')",
     "insert into users (email, is_active, last_login) values ('b@example.com', true, null), \
      ('c@example.com', false, '2026-01-02 10:00:00')",
@@ -1228,6 +1609,10 @@ const EVERYDAY: [&str; 24] = [
      where is_active = false)",
     "update orders set status = case when total > 100 then 'paid' else 'pending' end where \
      user_id = 1",
+    "delete from categories where id = 5",
+    "update categories set name = 'Shoes' where id = 5",
+    "update categories set parent_id = null where parent_id = 5",
+    "insert into categories (name, parent_id) values ('Boots', 5)",
     "delete from users where email like '%@example.org'",
     "delete from orders where status = 'pending' and created_at < '2025-06-01'",
     "delete from orders where not exists (select 1 from users where users.id = orders.user_id)",

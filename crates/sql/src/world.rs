@@ -45,6 +45,16 @@ pub struct World<'a> {
     /// A statement before can have changed what the others mean.
     is_in_doubt: bool,
     has_new_followers: bool,
+    /// Keys still name the old one.
+    has_new_names: bool,
+}
+
+/// What becomes of the rows of one table, as far as it was followed.
+#[derive(Default)]
+struct Fate {
+    go: bool,
+    /// Columns that change.
+    columns: HashSet<String>,
 }
 
 /// What the names of one statement turned out to be.
@@ -57,6 +67,14 @@ pub(crate) struct Found {
     pub fires_triggers: bool,
     /// Tables whose rows follow.
     pub followers: Vec<Vec<String>>,
+    /// Other rows of the table itself go, because a key of it leads to itself.
+    pub own_rows_go: bool,
+    /// The same for rows that change.
+    pub own_rows_change: bool,
+    /// The table itself, when keys lead back to it over others.
+    pub comes_back: Option<Vec<String>>,
+    /// The schema that a new name without one means, when the table is in another one.
+    pub new_home: Option<String>,
     /// Its condition can be tried without running anything of other people, and means now what it
     /// will mean then.
     pub can_count: bool,
@@ -80,6 +98,7 @@ impl<'a> World<'a> {
             is_all_touched: false,
             is_in_doubt: false,
             has_new_followers: false,
+            has_new_names: false,
         }
     }
 
@@ -170,6 +189,12 @@ impl<'a> World<'a> {
                 found.call(vec![name.clone()]);
             }
         }
+        for name in &strict.reaching {
+            found.doubt(format!(
+                "{} can run what stands only in its values",
+                quoted(&[name])
+            ));
+        }
         let facts = self.lookup.and_then(Lookup::facts);
         if facts.is_none() {
             found.doubt("nobody has asked the database what its names stand for");
@@ -199,6 +224,9 @@ impl<'a> World<'a> {
                 }
                 if self.dialect == Dialect::Sqlite {
                     // It deletes the rows first, and what refers to them follows.
+                    if self.has_new_names {
+                        found.doubt("a statement before it gives a table another name");
+                    }
                     self.follow(&key, None, &mut found);
                 }
             }
@@ -263,6 +291,19 @@ impl<'a> World<'a> {
             if parts.iter().any(is_other) {
                 found.doubt("this engine can keep the rows elsewhere, or lose them");
             }
+            let mut new_names = parts.iter().filter_map(|part| match part {
+                Part::Rename(name) if name.len() == 1 => Some(name),
+                _ => None,
+            });
+            // MySQL moves the table into the current schema then.
+            if self.dialect == Dialect::Mysql
+                && let Some(new) = new_names.next_back()
+                && let Some(table) = strict.tables.first()
+                && let Some((key, _)) = self.find(&table.name)
+            {
+                let home = self.new_key(new).0;
+                found.new_home = (home != key.0).then_some(home);
+            }
             // One part can use what another one adds.
             columns.extend(parts.iter().filter_map(|part| match part {
                 Part::AddColumn(name) | Part::RenameColumn(_, name) => Some(name.key.clone()),
@@ -302,6 +343,9 @@ impl<'a> World<'a> {
         if self.has_new_followers {
             found.doubt("rows can follow along a key that a statement before it creates");
         }
+        if self.has_new_names {
+            found.doubt("a statement before it gives a table another name");
+        }
         let tables = match strict.what {
             What::Truncate { .. } => &strict.tables[..],
             _ => strict.tables.get(..1).unwrap_or_default(),
@@ -337,10 +381,11 @@ impl<'a> World<'a> {
         schema.into_iter().chain([name.to_owned()]).collect()
     }
 
-    /// Notes a table whose rows follow, and returns what is known about it.
+    /// Notes a table whose rows follow those of `target`, and returns what is known about it.
     fn follower(
         &self,
         (schema, name): (&str, &str),
+        target: &Key,
         start: &Key,
         kind: Change,
         found: &mut Found,
@@ -350,9 +395,17 @@ impl<'a> World<'a> {
             return None;
         }
         let shown = self.shown(schema, name);
-        if key != *start && !found.follower_keys.contains(&key) {
-            found.followers.push(shown.clone());
-            found.follower_keys.push(key.clone());
+        if key != *start {
+            if !found.follower_keys.contains(&key) {
+                found.followers.push(shown.clone());
+                found.follower_keys.push(key.clone());
+            }
+        } else if target != start {
+            found.comes_back = Some(shown.clone());
+        } else if kind == Change::Delete {
+            found.own_rows_go = true;
+        } else {
+            found.own_rows_change = true;
         }
         match self.lookup.and_then(|lookup| lookup.exact(schema, name)) {
             Some(facts) => {
@@ -375,16 +428,38 @@ impl<'a> World<'a> {
     }
 
     /// Rows that go or change together with those of this table. `updated` are the columns that
-    /// change, `None` when rows go.
+    /// change, `None` when rows go. A table can be reached on several ways, and come to another end
+    /// on each of them, so each table is left only when nothing new happens to it.
     fn follow(&self, start: &Key, updated: Option<&[Ident]>, found: &mut Found) {
         if !self.follows_keys {
             return;
         }
         let key = |name: &String| self.dialect.catalog_key(name);
-        let keys = |columns: &[Ident]| columns.iter().map(|one| one.key.clone()).collect();
-        let mut open: Vec<(Key, Option<Vec<String>>)> = vec![(start.clone(), updated.map(keys))];
-        let mut seen: HashSet<Key> = HashSet::new();
+        let changed = |table: &Key, named: Vec<String>| -> Vec<String> {
+            let besides = self.facts_of(table).into_iter();
+            let besides = besides.flat_map(|facts| facts.also_change.iter().map(key));
+            named.into_iter().chain(besides).collect()
+        };
+        let named = updated.map(|columns| columns.iter().map(|one| one.key.clone()).collect());
+        let first = named.map(|named| changed(start, named));
+        let mut open: Vec<(Key, Option<Vec<String>>)> = vec![(start.clone(), first)];
+        let mut fates: HashMap<Key, Fate> = HashMap::new();
         while let Some((target, updated)) = open.pop() {
+            let fate = fates.entry(target.clone()).or_default();
+            let updated = match updated {
+                None if fate.go => continue,
+                None => {
+                    fate.go = true;
+                    None
+                }
+                Some(mut columns) => {
+                    columns.retain(|column| fate.columns.insert(column.clone()));
+                    if columns.is_empty() {
+                        continue;
+                    }
+                    Some(columns)
+                }
+            };
             let references = self.facts_of(&target).map(|facts| &facts.referred_by);
             for reference in references.into_iter().flatten() {
                 let action = match &updated {
@@ -403,13 +478,12 @@ impl<'a> World<'a> {
                 let goes = action == FollowUp::Cascade && updated.is_none();
                 let kind = if goes { Change::Delete } else { Change::Update };
                 let name = (&*reference.schema, &*reference.name);
-                let Some(other) = self.follower(name, start, kind, found) else {
+                let Some(other) = self.follower(name, &target, start, kind, found) else {
                     continue;
                 };
-                if seen.insert(other.clone()) {
-                    let changed = reference.columns.iter().map(key).collect();
-                    open.push((other, (!goes).then_some(changed)));
-                }
+                let named = reference.columns.iter().map(key).collect();
+                let columns = (!goes).then(|| changed(&other, named));
+                open.push((other, columns));
             }
         }
     }
@@ -422,7 +496,7 @@ impl<'a> World<'a> {
             let references = self.facts_of(&target).map(|facts| &facts.referred_by);
             for reference in references.into_iter().flatten() {
                 let name = (&*reference.schema, &*reference.name);
-                if let Some(other) = self.follower(name, start, Change::Truncate, found)
+                if let Some(other) = self.follower(name, &target, start, Change::Truncate, found)
                     && seen.insert(other.clone())
                 {
                     open.push(other);
@@ -459,12 +533,24 @@ impl<'a> World<'a> {
                 let columns = columns.as_ref();
                 let columns =
                     columns.map(|columns| columns.iter().map(|one| one.key.clone()).collect());
-                // What is wrong with its columns is wrong with every later change too.
-                let doubt = (!found.doubts.is_empty()).then_some("isn't simple");
+                // What its columns call, every later change calls too. A query has run only once.
+                let doubt = match found.doubts.is_empty() {
+                    true => columns.as_ref().and_then(|_| lasting_doubt(found)),
+                    false => lasting_doubt(found),
+                };
                 self.create(&first, columns, doubt);
             }
-            What::CreateIndex(_) | What::Care => self.is_all_touched |= is_unclear,
-            What::Alter(parts) => self.alter(&first, parts, is_unclear),
+            What::Care => self.is_all_touched |= is_unclear,
+            What::CreateIndex(_) => {
+                self.is_all_touched |= is_unclear;
+                if let (Some(doubt), Some((key, mut known))) =
+                    (lasting_doubt(found), self.find(&first))
+                {
+                    known.doubt = known.doubt.or(Some(doubt));
+                    self.changed.insert(key, Some(known));
+                }
+            }
+            What::Alter(parts) => self.alter(&first, parts, lasting_doubt(found)),
             What::Drop { object, names, .. } => {
                 if object != "table" {
                     return;
@@ -511,15 +597,14 @@ impl<'a> World<'a> {
         self.changed.insert(key, Some(known));
     }
 
-    fn alter(&mut self, name: &Name, parts: &[Part], is_unclear: bool) {
-        self.is_all_touched |= is_unclear;
+    /// `doubt`: what is wrong with the table from now on.
+    fn alter(&mut self, name: &Name, parts: &[Part], doubt: Option<&'static str>) {
+        self.is_all_touched |= doubt.is_some();
         let Some((mut key, mut known)) = self.find(name) else {
             self.is_in_doubt = true;
             return;
         };
-        if is_unclear {
-            known.doubt = known.doubt.or(Some("isn't simple"));
-        }
+        known.doubt = known.doubt.or(doubt);
         self.touched.insert(key.clone());
         for part in parts {
             let columns = known.columns.iter_mut();
@@ -538,14 +623,26 @@ impl<'a> World<'a> {
                 }
                 Part::Rename(new) => {
                     self.changed.insert(key.clone(), None);
-                    key.1.clone_from(&self.new_key(&vec![new.clone()]).1);
+                    let (home, name) = self.new_key(new);
+                    let moves = new.len() > 1 || self.dialect == Dialect::Mysql;
+                    key = (if moves { home } else { key.0 }, name);
                     self.touched.insert(key.clone());
+                    self.has_new_names = true;
                 }
                 Part::Triggers(_) | Part::RowSecurity(_) => self.is_in_doubt = true,
                 _ => {}
             }
         }
         self.changed.insert(key, Some(known));
+    }
+}
+
+/// Why a table isn't simple any more after a statement that has changed what belongs to it.
+fn lasting_doubt(found: &Found) -> Option<&'static str> {
+    match (found.doubts.is_empty(), found.functions.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some("calls a function since a statement before"),
+        (false, _) => Some("isn't simple since a statement before"),
     }
 }
 

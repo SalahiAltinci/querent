@@ -1,6 +1,6 @@
 //! The statements that create, change and drop objects.
 
-use super::{Conflict, Ident, Parser, What};
+use super::{Conflict, Ident, Name, Parser, What, is_serial};
 use crate::{Dialect, token::Kind};
 
 /// What `alter table` does, one after the other.
@@ -11,7 +11,7 @@ pub(crate) enum Part {
     DropColumn(Ident, bool),
     RenameColumn(Ident, Ident),
     /// The table itself.
-    Rename(Ident),
+    Rename(Name),
     /// Whether it can be empty, and the like.
     ChangeColumn(Ident),
     ChangeType(Ident),
@@ -377,7 +377,9 @@ impl Parser<'_> {
         ];
         let has_type = matches!(self.kind(), Some(Kind::Word | Kind::Quoted))
             && !NO_TYPE.contains(&self.word());
-        if has_type {
+        if self.dialect == Dialect::Postgres && is_serial(self.word()) {
+            self.at += 1;
+        } else if has_type {
             self.type_name()?;
         } else if self.dialect != Dialect::Sqlite {
             return None;
@@ -463,7 +465,7 @@ impl Parser<'_> {
         self.if_not_exists();
         let name = match self.word() {
             "on" => None,
-            _ => self.name()?.pop(),
+            _ => Some(self.name()?),
         };
         self.need("on")?;
         self.only();
@@ -688,7 +690,7 @@ impl Parser<'_> {
 
     fn rename_part(&mut self) -> Option<Part> {
         if self.eat_one(&["to", "as"]) {
-            return Some(Part::Rename(self.name()?.pop()?));
+            return Some(Part::Rename(self.name()?));
         }
         if self.eat_one(&["constraint", "index", "key"]) {
             self.ident()?;
@@ -697,9 +699,11 @@ impl Parser<'_> {
             return Some(Part::Other("rename a constraint or index"));
         }
         let has_word = self.eat("column");
+        let begins = self.at;
         let old = self.ident()?;
         if self.dialect == Dialect::Mysql && !has_word && self.word() != "to" {
-            return Some(Part::Rename(old));
+            self.at = begins;
+            return Some(Part::Rename(self.name()?));
         }
         self.need("to")?;
         self.own(&old);

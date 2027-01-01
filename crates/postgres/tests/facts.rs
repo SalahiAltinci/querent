@@ -206,7 +206,8 @@ async fn triggers_and_the_keys_of_other_tables_are_told() {
             session,
             &[
                 "create function t() returns trigger language plpgsql as 'begin return null; end'",
-                "create table a (id int primary key, n int unique)",
+                "create table a (id int primary key, n int unique, m int generated always as (id \
+                 + 1) stored)",
                 "create table b (id int, a_id int references a on delete cascade)",
                 "create table c (n int references a (n) on delete set null on update cascade)",
                 "create table d (a_id int references a)",
@@ -219,7 +220,8 @@ async fn triggers_and_the_keys_of_other_tables_are_told() {
         .await;
         let a = table(session, "a").await;
         assert_eq!((a.doubt, &*a.schema, &*a.name), (None, schema, "a"));
-        assert_eq!(a.columns, ["id", "n"]);
+        assert_eq!(a.columns, ["id", "n", "m"]);
+        assert_eq!(a.also_change, ["m"]);
         assert_eq!(
             a.triggers,
             [Change::Insert, Change::Delete, Change::Truncate]
@@ -389,6 +391,8 @@ async fn names_that_look_built_in_are_looked_for() {
                 "create function lower(int) returns text language sql as 'select null::text'",
                 "create function wipe() returns int language sql as 'select 1'",
                 "create type mood as enum ('a')",
+                "create domain rank as int",
+                "create table abs (id int)",
                 "create domain small as int check (value < 9)",
                 "create domain own as int check (pg_catalog.length(wipe()::text) > 0)",
                 "create sequence numbers",
@@ -400,7 +404,7 @@ async fn names_that_look_built_in_are_looked_for() {
         let question = Question {
             types: names(&["mood", "small", "own", "int4", "nothing"]),
             sequences: names(&["numbers", "a", "nothing"]),
-            routines: ["lower", "upper", "wipe", "id"]
+            routines: ["lower", "upper", "wipe", "id", "rank", "abs", "mood"]
                 .map(ToOwned::to_owned)
                 .to_vec(),
             ..Question::default()
@@ -411,7 +415,7 @@ async fn names_that_look_built_in_are_looked_for() {
         assert_eq!(facts.sequences, [true, false, false]);
         let mut routines = facts.routines.clone();
         routines.sort();
-        assert_eq!(routines, ["lower", "wipe"]);
+        assert_eq!(routines, ["lower", "rank", "wipe"]);
     })
     .await;
 }

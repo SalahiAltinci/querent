@@ -37,6 +37,8 @@ async fn only_tables_with_transactions_and_rows_of_their_own_are_simple() {
     in_database(async |session, database| {
         for statement in [
             "create table a (id int primary key, n int as (id + 1), t datetime default now())",
+            "create table moves (a int default 1, b int as (a + 1) stored, c datetime, d datetime \
+             default now() on update now(), `on update` int)",
             "create table parts (id int) partition by hash (id) partitions 2",
             "create table plain (id int) engine = myisam",
             "create table many (id int) engine = merge union = (plain)",
@@ -61,7 +63,10 @@ async fn only_tables_with_transactions_and_rows_of_their_own_are_simple() {
             }
             assert_eq!(found.doubt, doubt, "{name}");
         }
-        assert_eq!(table(session, "a").await.columns, ["id", "n", "t"]);
+        let a = table(session, "a").await;
+        assert_eq!(a.columns, ["id", "n", "t"]);
+        assert_eq!(a.also_change, ["n"]);
+        assert_eq!(table(session, "moves").await.also_change, ["b", "d"]);
         let facts = ask(session, &["nothing", "no.where", "it's \\ not"]).await;
         assert_eq!(facts.tables, [None, None, None]);
         assert_eq!(facts.new_schema, database);
@@ -172,6 +177,40 @@ async fn a_login_that_may_not_see_triggers_is_told_so() {
                 user.close().await;
             })
             .await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn functions_of_somebody_are_known_by_their_names() {
+    in_database(async |session, _| {
+        run(
+            session,
+            "create function Lower_Of(a int) returns int deterministic no sql return a",
+        )
+        .await;
+        let question = Question {
+            routines: ["lower_of", "lower", "it's"]
+                .map(ToOwned::to_owned)
+                .to_vec(),
+            ..Question::default()
+        };
+        let facts = session.facts(&question).await.unwrap();
+        assert_eq!(facts.routines, ["lower_of"]);
+        let is_mariadb = value(session, "select version()").await.contains("MariaDB");
+        if is_mariadb {
+            run(session, "create sequence numbers").await;
+            run(session, "create table n (id int default nextval(numbers))").await;
+            run(
+                session,
+                "create table s (id int default setval(numbers, 5))",
+            )
+            .await;
+            assert_eq!(table(session, "n").await.doubt, None);
+            let doubt = Some("has a default that sets a sequence");
+            assert_eq!(table(session, "s").await.doubt, doubt);
         }
     })
     .await;

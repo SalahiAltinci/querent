@@ -96,7 +96,13 @@ fn is_known_function(id: &str) -> String {
     )
 }
 
-const TABLES: &str = "\
+fn tables(version: u32) -> String {
+    let generated = match version {
+        12.. => "s.attgenerated <> ''",
+        _ => "false",
+    };
+    format!(
+        "\
 select c.oid, n.nspname, c.relname,
     case
         when c.oid < 16384 then 'belongs to the database itself'
@@ -117,11 +123,15 @@ select c.oid, n.nspname, c.relname,
     (select json_agg(s.attname order by s.attnum) from pg_attribute s
         where s.attrelid = c.oid and s.attnum > 0 and not s.attisdropped),
     (select json_agg(distinct s.atttypid::text) from pg_attribute s
-        where s.attrelid = c.oid and s.attnum > 0 and not s.attisdropped)
+        where s.attrelid = c.oid and s.attnum > 0 and not s.attisdropped),
+    (select json_agg(s.attname) from pg_attribute s
+        where s.attrelid = c.oid and s.attnum > 0 and not s.attisdropped and {generated})
 from pg_class c
 join pg_namespace n on n.oid = c.relnamespace
 left join pg_am a on a.oid = c.relam and a.oid < 16384
-where c.oid = any ($1::oid[])";
+where c.oid = any ($1::oid[])"
+    )
+}
 
 /// What the server computes when rows change, or when it counts for its statistics.
 fn expressions(version: u32) -> String {
@@ -265,12 +275,17 @@ select
     )
 }
 
+/// `name('x')` is also a conversion to a type of this name, when no function fits. Tables and enums
+/// aren't meant: nothing converts to the first, and the others run nothing.
 fn routines() -> String {
     format!(
         "\
-select distinct p.proname from pg_proc p
+select p.proname from pg_proc p
 where p.proname = any (array(select json_array_elements_text($1::json)))
-    and p.oid >= 16384 and not {}",
+    and p.oid >= 16384 and not {}
+union select t.typname from pg_type t
+where t.typname = any (array(select json_array_elements_text($1::json)))
+    and t.oid >= 16384 and t.typrelid = 0 and t.typtype <> 'e'",
         is_known_function("p.oid")
     )
 }
@@ -485,13 +500,14 @@ async fn table_facts(
         return Ok((known, used));
     }
     let wanted = array(ids.iter().copied());
-    for row in wire.query(TABLES, &[&wanted]).await? {
+    for row in wire.query(&tables(wire.version), &[&wanted]).await? {
         let id = number(at(&row, 0));
         let table = TableFacts {
             schema: at(&row, 1).cloned().unwrap_or_default(),
             name: at(&row, 2).cloned().unwrap_or_default(),
             doubt: at(&row, 3).map(|text| doubt(text)),
             columns: list(at(&row, 4)),
+            also_change: list(at(&row, 6)),
             ..TableFacts::default()
         };
         let types = list(at(&row, 5));

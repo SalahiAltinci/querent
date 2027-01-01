@@ -138,7 +138,7 @@ pub fn explain(asked: &mut [Asked], kind: DatabaseKind, mut world: World) -> Res
         if let Some(cut) = described
             .actions
             .iter()
-            .find(|one| one.is_cut && needs_room(&one.effect))
+            .find(|one| one.is_cut && (needs_room(&one.effect) || kind == DatabaseKind::Redis))
         {
             return Err(format!(
                 "statement {}: the user has to see each name before they agree, and the window has \
@@ -566,7 +566,7 @@ fn check_together(asked: &[Asked], dialect: Option<Dialect>) -> Result<(), Strin
             // A new name of a column is none for a table.
             Some(What::Alter(parts)) => {
                 new_names.extend(parts.iter().filter_map(|part| match part {
-                    Part::Rename(name) => Some(name.key.to_lowercase()),
+                    Part::Rename(name) => name.last().map(|name| name.key.to_lowercase()),
                     _ => None,
                 }));
             }

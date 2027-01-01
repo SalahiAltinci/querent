@@ -65,5 +65,6 @@ pub use transfer::{
     written_name, written_table,
 };
 pub use unlimited::changes_every_row;
+pub use words::functions_that_compute;
 pub use world::World;
 pub use write::{Insert, select_all, single_table};

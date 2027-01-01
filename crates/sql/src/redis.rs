@@ -87,32 +87,53 @@ const KEYS: [(Keys, &str); 7] = [
     (Keys::Second, "BITOP"),
 ];
 
-/// The words of a command, as the driver reads them. What stands behind a backslash stays as it is
-/// written.
+/// The words of a command, as the driver reads them: in `"..."`, `\x61` is an `a`, and `'...'` has
+/// only `\'`. A byte that is no text becomes a sign that nobody takes for a letter.
 fn words(line: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
-    let mut word: Option<String> = None;
+    let mut word: Option<Vec<u8>> = None;
     let mut quote = None;
-    let mut characters = line.chars();
-    while let Some(c) = characters.next() {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
         match quote {
-            None if c.is_ascii_whitespace() => words.extend(word.take()),
-            None if matches!(c, '"' | '\'') => {
-                quote = Some(c);
+            None if byte.is_ascii_whitespace() || byte == 0x0b => words.extend(word.take()),
+            None if matches!(byte, b'"' | b'\'') => {
+                quote = Some(byte);
                 word.get_or_insert_default();
             }
-            Some(open) if c == open => quote = None,
-            _ => {
-                let word = word.get_or_insert_default();
-                word.push(c);
-                if quote.is_some() && c == '\\' {
-                    word.push(characters.next()?);
-                }
+            Some(open) if byte == open => quote = None,
+            Some(b'"') if byte == b'\\' => {
+                let next = *bytes.get(at)?;
+                at += 1;
+                let hex = bytes.get(at..at + 2).filter(|_| next == b'x');
+                let hex = hex.and_then(|digits| std::str::from_utf8(digits).ok());
+                let hex = hex.filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()));
+                let value = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                at += if value.is_some() { 2 } else { 0 };
+                let meant = value.unwrap_or(match next {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'b' => 0x08,
+                    b'a' => 0x07,
+                    other => other,
+                });
+                word.get_or_insert_default().push(meant);
             }
+            Some(_) if byte == b'\\' && bytes.get(at) == Some(&b'\'') => {
+                at += 1;
+                word.get_or_insert_default().push(b'\'');
+            }
+            _ => word.get_or_insert_default().push(byte),
         }
     }
     words.extend(word);
-    quote.is_none().then_some(words)
+    let text = |word: Vec<u8>| String::from_utf8_lossy(&word).into_owned();
+    quote
+        .is_none()
+        .then(|| words.into_iter().map(text).collect())
 }
 
 /// Every key that a command writes, also one that it empties. `None` when that isn't known.

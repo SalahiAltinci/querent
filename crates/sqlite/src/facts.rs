@@ -115,6 +115,12 @@ fn table(
             .iter()
             .map(|one| one.name.clone())
             .collect(),
+        also_change: relation
+            .columns
+            .iter()
+            .filter(|one| one.generated.is_some())
+            .map(|one| one.name.clone())
+            .collect(),
         doubt,
         triggers,
         referred_by: references(schema, &relation.name),

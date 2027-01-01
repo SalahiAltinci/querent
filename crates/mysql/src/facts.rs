@@ -1,10 +1,12 @@
 //! Whether a table is simple: a change of its rows then reaches no others than its keys say, runs
 //! nothing but triggers, which are told, and can be undone. Generated columns, defaults and checks
-//! can't call functions of people here.
+//! can't call functions of people here. Only a default of MariaDB can set a sequence.
 
 use querent_core::{
     Error,
-    facts::{Change, Doubt, Facts, FollowUp, ObjectName, Question, Reference, TableFacts},
+    facts::{
+        Change, Doubt, Facts, FollowUp, ObjectName, Question, Reference, TableFacts,
+    },
 };
 
 use crate::{
@@ -62,7 +64,14 @@ impl Names {
     /// The server finds more than it means: some of its tables compare without capitals and marks
     /// although two tables can differ in nothing else.
     fn is_same(&self, one: &str, other: &str) -> bool {
-        one == other || self.ignores_case && one.to_lowercase() == other.to_lowercase()
+        self.folded(one) == self.folded(other)
+    }
+
+    fn folded(&self, text: &str) -> String {
+        match self.ignores_case {
+            true => text.to_lowercase(),
+            false => text.to_owned(),
+        }
     }
 }
 
@@ -85,14 +94,33 @@ pub async fn load(wire: &mut Wire, question: &Question) -> Result<Facts, Error> 
         // Nobody can define one.
         types: vec![Some("isn't a type that Querent knows"); question.types.len()],
         sequences: vec![false; question.sequences.len()],
-        // Without a schema or a space in front of its bracket, no function of somebody is called
-        // by the name of one of the server.
-        routines: Vec::new(),
+        routines: routines(wire, &question.routines).await?,
         doubt: None,
         definition_doubt: None,
         ignores_case: names.ignores_case,
         new_schema: names.schema,
     })
+}
+
+/// Functions of somebody with one of these names. The server calls its own one when it has one, but
+/// which it has depends on its version, and MariaDB lacks some of MySQL. Without a schema in front,
+/// only those of the current one are meant. One that this login may not call isn't there.
+async fn routines(wire: &mut Wire, names: &[String]) -> Result<Vec<String>, Error> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list: Vec<String> = names.iter().map(|name| literal(name)).collect();
+    let sql = format!(
+        "select routine_name from information_schema.routines \
+         where routine_schema = database() and routine_name in ({})",
+        list.join(", ")
+    );
+    let rows = wire.query(&sql).await?;
+    let is_there = |name: &&String| {
+        let name = name.to_lowercase();
+        rows.iter().any(|row| at(row, 0).to_lowercase() == name)
+    };
+    Ok(names.iter().filter(is_there).cloned().collect())
 }
 
 async fn table(
@@ -139,13 +167,24 @@ async fn table(
     };
 
     let sql = format!(
-        "select table_schema, table_name, column_name from information_schema.columns \
+        "select table_schema, table_name, column_name, extra, column_default \
+         from information_schema.columns \
          where table_schema = {} and table_name = {} order by ordinal_position",
         place.0, place.1
     );
     let rows = wire.query(&sql).await?;
-    let rows = rows.iter().filter(|row| is_it(row, 0, 1));
-    table.columns = rows.map(|row| at(row, 2).to_owned()).collect();
+    for row in rows.iter().filter(|row| is_it(row, 0, 1)) {
+        let (name, extra) = (at(row, 2).to_owned(), at(row, 3).to_lowercase());
+        // `DEFAULT_GENERATED` is only a default.
+        let computed = ["virtual", "stored", "persistent", "on update"];
+        if computed.iter().any(|word| extra.contains(word)) {
+            table.also_change.push(name.clone());
+        }
+        table.columns.push(name);
+        if wire.mariadb && at(row, 4).to_lowercase().contains("setval(") {
+            table.doubt = table.doubt.or(Some("has a default that sets a sequence"));
+        }
+    }
 
     let sql = format!(
         "select event_object_schema, event_object_table, event_manipulation \
@@ -246,12 +285,7 @@ fn sees_triggers(rights: &[String], schema: &str, table: &str, names: &Names) ->
         let mut privileges = privileges.iter();
         privileges.any(|one| matches!(&**one, "TRIGGER" | "ALL PRIVILEGES" | "ALL"))
     };
-    let letters = |text: &str| -> Vec<char> {
-        match names.ignores_case {
-            true => text.to_lowercase().chars().collect(),
-            false => text.chars().collect(),
-        }
-    };
+    let letters = |text: &str| -> Vec<char> { names.folded(text).chars().collect() };
     let (mut everywhere, mut here) = (false, false);
     // Of several names of databases that fit, the server takes one, and it isn't easy to say which.
     let mut for_schema = Vec::new();

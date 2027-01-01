@@ -254,6 +254,7 @@ When the agent wants to change something, this shows the database, what each sta
 - `delete EVERY ROW of “customers”`: none is left, also when there is a condition.
 - `MAYBE ALL`: Querent couldn't count the rows, so it can be every one.
 - `MAYBE MORE`: this can change more than Querent can tell. The terminal says why, for example that the table has rules. Read the statement as if nobody had explained it.
+- `and the rows of “nodes” below them`: the table refers to itself, and these rows go too. Querent doesn't know how many.
 - `with its triggers`, or `call the function “x”`: something runs that Querent names but doesn't know.
 
 If that isn't what you want, cancel. Then all statements run once, in one transaction where the database can do that, with your own login, and the agent hears how many rows they changed.

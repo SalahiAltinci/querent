@@ -87,7 +87,7 @@ pub(crate) enum What {
         if_missing: bool,
         is_temporary: bool,
     },
-    CreateIndex(Option<Ident>),
+    CreateIndex(Option<Name>),
     Alter(Vec<Part>),
     Drop {
         object: String,
@@ -122,6 +122,8 @@ pub(crate) struct Strict {
     /// The built-in ones. A function of a user with the same name and other arguments can take
     /// their place.
     pub built_in: Vec<String>,
+    /// Built-in ones that can run what stands only in a value.
+    pub reaching: Vec<String>,
     /// Without those that every database of this kind has.
     pub types: Vec<Name>,
     pub sequences: Vec<Name>,
@@ -139,6 +141,7 @@ pub(crate) fn read(statement: &str, dialect: Dialect) -> Option<Strict> {
         columns: parser.columns,
         functions: parser.functions,
         built_in: parser.built_in,
+        reaching: parser.reaching,
         types: parser.types,
         sequences: parser.sequences,
         has_followers: parser.has_followers,
@@ -320,6 +323,7 @@ pub(super) struct Parser<'a> {
     columns: Vec<ColumnUse>,
     functions: Vec<Name>,
     built_in: Vec<String>,
+    reaching: Vec<String>,
     types: Vec<Name>,
     sequences: Vec<Name>,
     has_followers: bool,
@@ -352,6 +356,7 @@ impl<'a> Parser<'a> {
             columns: Vec::new(),
             functions: Vec::new(),
             built_in: Vec::new(),
+            reaching: Vec::new(),
             types: Vec::new(),
             sequences: Vec::new(),
             has_followers: false,
@@ -1252,6 +1257,9 @@ impl<'a> Parser<'a> {
             true => self.built_in.push(word.clone()),
             false => self.functions.push(name),
         }
+        if is_built_in && self.dialect.reaches_further(&word) {
+            self.reaching.push(word.clone());
+        }
         self.need_sign(b'(')?;
         if matches!(&*word, "timestampdiff" | "timestampadd") {
             self.eat_one(UNITS).then_some(())?;
@@ -1354,7 +1362,7 @@ impl<'a> Parser<'a> {
             ("long", "raw"),
         ];
         let first = self.word().to_owned();
-        let is_known = is_common_type(&first, self.dialect);
+        let is_known = is_common_type(&first, self.word_at(self.at + 1), self.dialect);
         if is_known && !self.is_sign_at(self.at + 1, b'.') {
             self.at += 1;
             if TWO_WORDS.contains(&(&*first, self.word())) {
@@ -1408,56 +1416,41 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn is_common_type(word: &str, dialect: Dialect) -> bool {
-    const MORE: &[&str] = &[
-        "int",
-        "character",
-        "dec",
-        "int2",
-        "int4",
-        "int8",
-        "float4",
-        "bool",
-        "bpchar",
-        "bit",
-        "varbit",
-        "money",
-        "xml",
-        "cidr",
-        "macaddr",
-        "point",
-        "tsvector",
-        "tsquery",
-        "oid",
-        "regclass",
-        "smallserial",
-        "decimal",
-        "integer",
-        "smallint",
-        "numeric",
-        "real",
-        "fixed",
-        "longblob",
-        "double",
-        "national",
-        "nchar",
-        "nclob",
-        "long",
-        "bfile",
-        "rowid",
-        "timetz",
-        "mediumtext",
-        "tinytext",
-        "tinyblob",
-        "mediumblob",
-        "geometry",
-        "daterange",
-        "tstzrange",
-        "tsrange",
-        "int4range",
-        "int8range",
-        "numrange",
-    ];
-    // PostgreSQL looks at its own types first. Elsewhere, nobody can define one that converts.
-    dialect.common_types().any(|one| one == word) || MORE.contains(&word)
+/// Types of the server itself, which nobody can define a second time. For any other name in
+/// PostgreSQL and Oracle, the server has to be asked: a domain can be called `double`.
+fn is_common_type(word: &str, next: &str, dialect: Dialect) -> bool {
+    // These are two words, and by themselves nothing that the server knows.
+    let second = match word {
+        "double" => "precision",
+        "national" => "character",
+        _ => "",
+    };
+    if matches!(dialect, Dialect::Postgres | Dialect::Oracle) && !second.is_empty() {
+        return next == second;
+    }
+    common_types(dialect).any(|one| one == word)
+}
+
+pub(crate) fn common_types(dialect: Dialect) -> impl Iterator<Item = &'static str> {
+    const POSTGRES: &str = "int character dec int2 int4 int8 float float4 bool bpchar bit varbit \
+        money xml cidr macaddr point tsvector tsquery oid regclass decimal nchar timetz daterange \
+        tstzrange tsrange int4range int8range numrange";
+    const ORACLE: &str = "int character dec decimal smallint numeric real nchar nclob long bfile \
+        rowid varchar";
+    const ELSEWHERE: &str = "int character dec bool bit decimal integer smallint numeric real \
+        fixed longblob double nchar long mediumtext tinytext tinyblob mediumblob geometry point \
+        int2 int4 int8 float4 national";
+    let more = match dialect {
+        Dialect::Postgres => POSTGRES,
+        Dialect::Oracle => ORACLE,
+        Dialect::Mysql | Dialect::Sqlite => ELSEWHERE,
+    };
+    // Only in `create table` more than a name.
+    let all = dialect.common_types().chain(more.split_whitespace());
+    all.filter(move |word| dialect != Dialect::Postgres || !is_serial(word))
+}
+
+/// A whole number with a sequence of its own.
+fn is_serial(word: &str) -> bool {
+    matches!(word, "serial" | "bigserial" | "smallserial")
 }

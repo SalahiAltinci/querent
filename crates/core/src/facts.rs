@@ -53,6 +53,9 @@ pub struct TableFacts {
     pub schema: String,
     pub name: String,
     pub columns: Vec<String>,
+    /// Those that can change although no statement names them: computed from others, or set to the
+    /// time of the change.
+    pub also_change: Vec<String>,
     /// `None` when the table is simple.
     pub doubt: Option<Doubt>,
     /// Changes that run a trigger.
