@@ -859,6 +859,73 @@ fn statements_that_share_a_line_get_one_each() {
     );
 }
 
+/// Without backslash escapes the server's second statement begins inside a string of ours.
+#[test]
+fn a_statement_that_mysql_begins_in_the_middle_of_another_is_compared() {
+    let new = check(
+        "select 'C:\\' as a, ';\nselect 2, ' as b; select '  from   t   where   x =  ' as d; -- ';",
+        Dialect::Mysql,
+        &Style::default(),
+        true,
+    );
+    assert!(new.contains("'  from   t   where   x =  '"), "{new}");
+}
+
+#[test]
+fn a_statement_that_postgres_begins_in_the_middle_of_another_is_compared() {
+    let new = check(
+        "select 'it\\'s;\nselect 2, ' as b; select '  from   t   where   x =  ' as d; -- ';",
+        Dialect::Postgres,
+        &Style::default(),
+        true,
+    );
+    assert!(new.contains("'  from   t   where   x =  '"), "{new}");
+}
+
+#[test]
+fn what_the_parser_does_not_know_is_compared_all_the_same() {
+    let new = check(
+        "select 'C:\\' as a, ';  select   1;  x' as b from s for system_time all; -- don't",
+        Dialect::Mysql,
+        &Style::default(),
+        true,
+    );
+    assert!(new.contains("';  select   1;  x'"), "{new}");
+}
+
+#[test]
+fn a_statement_ended_by_a_command_of_mysql_is_compared() {
+    let new = check(
+        "select 'C:\\' as a, ';  select   1;  x' as b\\G -- don't",
+        Dialect::Mysql,
+        &Style::default(),
+        true,
+    );
+    assert!(new.contains("';  select   1;  x'"), "{new}");
+}
+
+#[test]
+fn a_statement_ended_by_a_command_of_psql_is_compared() {
+    let new = check(
+        "select 'it\\'s;  select   1;  x' as b \\g\n-- don't",
+        Dialect::Postgres,
+        &Style::default(),
+        true,
+    );
+    assert!(new.contains("'it\\'s;  select   1;  x'"), "{new}");
+}
+
+#[test]
+fn two_dollars_are_a_name_in_mariadb_and_open_nothing() {
+    let new = check(
+        "select 1 as $$, ' $$;  select   1;  x' as b; -- don't",
+        Dialect::Mysql,
+        &Style::default(),
+        true,
+    );
+    assert!(new.contains("' $$;  select   1;  x'"), "{new}");
+}
+
 #[test]
 fn mysql_strings_with_escaped_quotes_are_formatted() {
     let text =

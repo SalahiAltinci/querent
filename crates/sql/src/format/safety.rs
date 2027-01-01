@@ -10,15 +10,15 @@
 //!
 //! A server with another setting, such as one with backslash escapes, gets the statements one
 //! by one. So each is compared by itself, all of it, as far as that setting takes it: a quote
-//! without end is a token to the end of the text. Only a difference in what such a server
-//! refuses anyway, before and after, doesn't count.
+//! without end is a token to the end of the text, and where it stops behind the statement, it
+//! begins the next one. Only a difference in what such a server refuses anyway, before and
+//! after, doesn't count: with a quote left open or a stray `\`.
 
 use std::{collections::HashSet, ops::Range};
 
 use super::{Edit, apply, phrase_word, takes_a_space};
 use crate::{
     Dialect,
-    marks::has_mistake,
     split::{Piece, split},
     token::{Kind, Lexer, Token},
 };
@@ -30,24 +30,31 @@ pub(super) const DIALECTS: [Dialect; 4] = [
     Dialect::Sqlite,
 ];
 
-/// A way of reading: the dialect, whether `\` escapes, and whether `"` surrounds a name.
-type Reading = (Dialect, bool, bool);
+/// A way of reading: the dialect, whether `\` escapes, whether `"` surrounds a name, and whether
+/// `$$` is a quote.
+type Reading = (Dialect, bool, bool, bool);
 
-/// The settings of a server that change how text is cut into tokens. The first is the usual one.
+/// The settings and kinds of a server that change how text is cut into tokens. The first is the
+/// usual one.
 fn settings(dialect: Dialect) -> &'static [Reading] {
     match dialect {
         Dialect::Mysql => &[
-            (Dialect::Mysql, true, false),
-            (Dialect::Mysql, false, false),
-            (Dialect::Mysql, true, true),
-            (Dialect::Mysql, false, true),
+            (Dialect::Mysql, true, false, true),
+            (Dialect::Mysql, false, false, true),
+            (Dialect::Mysql, true, true, true),
+            (Dialect::Mysql, false, true, true),
+            // MariaDB, where `$$` is a name.
+            (Dialect::Mysql, true, false, false),
+            (Dialect::Mysql, false, false, false),
+            (Dialect::Mysql, true, true, false),
+            (Dialect::Mysql, false, true, false),
         ],
         Dialect::Postgres => &[
-            (Dialect::Postgres, false, true),
-            (Dialect::Postgres, true, true),
+            (Dialect::Postgres, false, true, true),
+            (Dialect::Postgres, true, true, true),
         ],
-        Dialect::Oracle => &[(Dialect::Oracle, false, true)],
-        Dialect::Sqlite => &[(Dialect::Sqlite, false, true)],
+        Dialect::Oracle => &[(Dialect::Oracle, false, true, true)],
+        Dialect::Sqlite => &[(Dialect::Sqlite, false, true, true)],
     }
 }
 
@@ -57,15 +64,16 @@ fn readings(dialect: Dialect, known: bool, old: &str, new: &str) -> Vec<Reading>
     let dialects: &[Dialect] = if known { &[dialect] } else { &DIALECTS };
     let backslash = old.contains('\\') || new.contains('\\');
     let quote = old.contains('"') || new.contains('"');
+    let dollars = old.contains("$$") || new.contains("$$");
     let mut all = Vec::new();
     for &dialect in dialects {
         let settings = settings(dialect);
         let usual = settings[0];
-        for (at, &reading) in settings.iter().enumerate() {
-            if at == 0 || reading.1 != usual.1 && backslash || reading.2 != usual.2 && quote {
-                all.push(reading);
-            }
-        }
+        all.extend(settings.iter().filter(|reading| {
+            (reading.1 == usual.1 || backslash)
+                && (reading.2 == usual.2 || quote)
+                && (reading.3 == usual.3 || dollars)
+        }));
     }
     all
 }
@@ -74,6 +82,7 @@ fn lexer(text: &str, start: usize, reading: Reading) -> Lexer<'_> {
     let mut lexer = Lexer::new(text, start, reading.0);
     lexer.backslash = reading.1;
     lexer.quoted_names = reading.2;
+    lexer.dollar_quotes = reading.3;
     lexer
 }
 
@@ -204,21 +213,53 @@ pub(super) fn difference(
     found.into_iter().next().unwrap_or_default()
 }
 
+/// Where the next statement begins, when this token ends one: behind a `;`, and behind a command
+/// of a client, such as `\G` of `mysql` and `\g` of psql.
+fn ends_statement(text: &str, token: &Token, dialect: Dialect) -> Option<usize> {
+    if token.is(b';') {
+        return Some(token.end);
+    }
+    if !token.is(b'\\') {
+        return None;
+    }
+    let command = |byte: &&u8| byte.is_ascii_alphabetic() || matches!(byte, b'!' | b'.');
+    let rest = text.as_bytes()[token.end..].iter();
+    let length = match dialect {
+        // One letter, and the next statement can begin right behind it.
+        Dialect::Mysql => rest.take(1).filter(command).count(),
+        Dialect::Postgres => rest.take_while(command).count(),
+        _ => 0,
+    };
+    (length > 0).then_some(token.end + length)
+}
+
 /// All tokens of the statement that begins at `start`, as this way of reading takes it: to `end`
-/// when that leaves nothing open, else on to the first `;` at or behind `end`. A quote or comment
-/// without end is a token that reaches to the end of the text. Also says how far it has read.
-fn own_tokens(text: &str, start: usize, end: usize, reading: Reading) -> (Vec<Token>, usize) {
+/// when that leaves nothing open, else on to where it ends a statement at or behind `end`. A quote
+/// or comment without end is a token that reaches to the end of the text. Also says how far it
+/// has read, and where the next statement begins when it has gone past `end`.
+fn own_tokens(
+    text: &str,
+    start: usize,
+    end: usize,
+    reading: Reading,
+) -> (Vec<Token>, usize, Option<usize>) {
     let mut lexer_to_end = lexer(&text[..end], start, reading);
     let tokens: Vec<Token> = std::iter::from_fn(|| lexer_to_end.next()).collect();
     if tokens.iter().all(|token| token.closed) {
-        return (tokens, 0);
+        return (tokens, 0, None);
     }
     let mut lexer = lexer(text, start, reading);
+    let mut next = None;
     let tokens: Vec<Token> = std::iter::from_fn(|| lexer.next())
-        .take_while(|token| !(token.is(b';') && token.start >= end))
+        .take_while(|token| {
+            if token.start >= end {
+                next = ends_statement(text, token, reading.0);
+            }
+            next.is_none()
+        })
         .collect();
-    let read = tokens.last().map_or(0, |token| token.end - start);
-    (tokens, read)
+    let read = next.or(tokens.last().map(|token| token.end));
+    (tokens, read.map_or(0, |read| read - start), next)
 }
 
 /// Each statement by itself, all of it. A difference counts unless the server refuses what it is
@@ -237,6 +278,8 @@ fn by_statement(
     // A quote out of step makes a statement as long as the text, and many of them would take
     // for ever. When this much has been read that way, the rest stays.
     let mut budget = 8 * old.len() + (1 << 22);
+    // Where the server has begun a statement of its own.
+    let mut begun = HashSet::new();
     for (one, two) in statements {
         if budget == 0 {
             if old[one.clone()] != new[two.clone()] {
@@ -244,29 +287,57 @@ fn by_statement(
             }
             continue;
         }
-        let (before, read) = own_tokens(old, one.start, one.end, reading);
-        let (after, _) = own_tokens(new, two.start, two.end, reading);
-        budget = budget.saturating_sub(read);
-        let mut olds = (0..0, false);
-        let mut news = (0..0, false);
-        for at in compare(old, &before, new, &after, reading.0, case) {
-            if before.len() == after.len()
-                && !runs(old, &before, at, reading.0, usual.0, &mut olds)
-                && !runs(new, &after, at, reading.0, usual.1, &mut news)
-            {
-                continue;
+        let mut from = (one.start, two.start);
+        let mut to = (one.end, two.end);
+        loop {
+            let (before, read, next_old) = own_tokens(old, from.0, to.0, reading);
+            let (after, _, next_new) = own_tokens(new, from.1, to.1, reading);
+            budget = budget.saturating_sub(match from.0 == one.start {
+                true => read,
+                false => read.max(to.0 - from.0),
+            });
+            let mut olds = (0..0, false);
+            let mut news = (0..0, false);
+            for at in compare(old, &before, new, &after, reading.0, case) {
+                if before.len() == after.len()
+                    && !runs(old, &before, at, reading.0, usual.0, &mut olds)
+                    && !runs(new, &after, at, reading.0, usual.1, &mut news)
+                {
+                    continue;
+                }
+                match before.get(at) {
+                    Some(token) => seen_by_token(token, edits, &mut places),
+                    None => places.push(from.0),
+                }
             }
-            match before.get(at) {
-                Some(token) => seen_by_token(token, edits, &mut places),
-                None => places.push(one.start),
+            // A server that has read past the statement begins its next one where it stopped,
+            // which can be in the middle of one as the usual setting has it.
+            let (Some(next_old), Some(next_new)) = (next_old, next_new) else {
+                break;
+            };
+            let later = statements.partition_point(|statement| statement.0.end <= next_old);
+            let Some((old_one, new_one)) = statements.get(later) else {
+                break;
+            };
+            // Behind the `;` of a statement, both are in step again.
+            let in_step = later.checked_sub(1).is_some_and(|last| {
+                let end = statements[last].0.end;
+                end < next_old && old[end..next_old].trim() == ";"
+            });
+            if in_step || budget == 0 || !begun.insert(next_old) {
+                break;
             }
+            from = (next_old, next_new);
+            to = (old_one.end, new_one.end.max(next_new));
         }
     }
     places
 }
 
-/// Whether the token at `at` is in a statement that a server could run, one that ends at a `;` as
-/// this reading has it. `last` keeps the answer for the other tokens of that statement.
+/// Whether the token at `at` is in a statement that a server could run: one with no quote or
+/// comment left open and no stray `\`. `last` keeps the answer for the other tokens of it.
+///
+/// What a parser calls a mistake isn't asked: it doesn't know everything that a server runs.
 fn runs(
     text: &str,
     tokens: &[Token],
@@ -276,24 +347,16 @@ fn runs(
     last: &mut (Range<usize>, bool),
 ) -> bool {
     if !last.0.contains(&at) {
-        let semicolon = |token: &Token| token.is(b';');
-        let start = tokens[..at]
-            .iter()
-            .rposition(semicolon)
-            .map_or(0, |at| at + 1);
+        let ends = |token: &Token| ends_statement(text, token, dialect).is_some();
+        let start = tokens[..at].iter().rposition(ends).map_or(0, |at| at + 1);
         let end = tokens[at..]
             .iter()
-            .position(semicolon)
+            .position(ends)
             .map_or(tokens.len(), |length| at + length);
-        let part = &tokens[start..end];
-        let broken = part
+        let broken = tokens[start..end]
             .iter()
             .any(|token| !token.closed || token.is(b'\\') && !usual.contains(&token.start));
-        let code = part.iter().filter(|token| !token.is_comment()).copied();
-        *last = (
-            start..end + 1,
-            !broken && !has_mistake(text, code.collect(), dialect),
-        );
+        *last = (start..end + 1, !broken);
     }
     last.1
 }
@@ -700,6 +763,7 @@ mod tests {
     fn seen_by(old: &str, new: &str, dialect: Dialect) -> Vec<(bool, bool)> {
         settings(dialect)
             .iter()
+            .filter(|reading| reading.3)
             .filter(|&&reading| {
                 let usual = (backslashes(old, dialect), backslashes(new, dialect));
                 let (before, one) = run(old, 0, reading, &usual.0);
