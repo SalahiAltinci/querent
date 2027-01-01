@@ -230,14 +230,22 @@ local function report(left, what, is_bare, changed)
   else
     text = ('%d kept. Line %d: %s'):format(#shown, first.line, first.why)
   end
+  -- More than this would open a window over the text.
+  local room = math.max(30, vim.o.columns - 39)
   -- Without a connection the file was read as PostgreSQL, which it may not be. The reason comes
-  -- first, because most of the time it is a plain mistake.
+  -- first, because most of the time it is a plain mistake. The hint is said as long as there is
+  -- room for the whole of it, in fewer words if need be.
   if is_bare and key and (first.kind == 'mistake' or first.kind == 'unsure') then
     local stop = text:find('[.?!]$') and '' or '.'
-    text = ('%s%s `%s` picks its database'):format(text, stop, key)
+    for _, hint in ipairs({ '`%s` picks its database', '`%s` connects' }) do
+      local whole = ('%s%s %s'):format(text, stop, hint:format(key))
+      if util.width(whole) <= room then
+        text = whole
+        break
+      end
+    end
   end
-  -- More than this would open a window over the text.
-  util.say(util.shorten(text, math.max(30, vim.o.columns - 39)))
+  util.say(util.shorten(text, room))
 end
 
 --- Formats a buffer: all of it, or what `part` says with `lines`, the first and the last from 1,

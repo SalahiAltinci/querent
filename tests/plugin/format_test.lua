@@ -266,7 +266,15 @@ return {
       editor:keys('j.')
       wait_for(editor, { 'select 1;', 'select 2;', 'selec 3;' })
       editor:keys('j.')
-      editor:sees('not formatted: `selec` begins no statement. Did you mean `select`? `gs` picks')
+      editor:sees('not formatted: `selec` begins no statement. Did you mean `select`? `gs` connects')
+    end,
+  },
+  {
+    'at 100 columns the hint is still whole, in fewer words',
+    function()
+      local editor = bare('select (1;\n', { width = 100 })
+      editor:keys('ggg=')
+      editor:sees('not formatted: There is no `)` for this `(`. `gs` connects')
     end,
   },
   {
