@@ -199,6 +199,11 @@ function M.stop_later(env)
   table.insert(others, env)
 end
 
+--- Stops the engine of another environment.
+function M.stop(env)
+  vim.system({ program, 'stop' }, { env = env }):wait()
+end
+
 --- Everything lives in a folder with a short name, because the path of a socket has a limit.
 function M.set_up(root)
   M.root = root
@@ -241,7 +246,7 @@ function M.tear_down()
   -- First, because a Neovim that still runs starts the engine again.
   M.close_all()
   for _, env in ipairs(others) do
-    vim.system({ program, 'stop' }, { env = env }):wait()
+    M.stop(env)
   end
   if M.database then
     databases[M.database] = true

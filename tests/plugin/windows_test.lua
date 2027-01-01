@@ -347,6 +347,22 @@ return {
     end,
   },
   {
+    'the list has its keys again after somebody has deleted it',
+    function()
+      local editor = world.with('shop', 'select 5 as five;\n')
+      for _, how in ipairs({ 'bdelete', 'bunload', 'bwipeout' }) do
+        editor:command('Querent')
+        editor:sees('shop PostgreSQL')
+        editor:keys('g?')
+        editor:sees('Write SQL for this connection')
+        editor:keys('q')
+        editor:sees_no('Write SQL for this connection')
+        editor:command(how)
+        editor:sees_no('shop PostgreSQL')
+      end
+    end,
+  },
+  {
     'the list opens and closes with the arrows and remembers its place',
     function()
       local editor = world.editor({ width = 130, height = 40 })

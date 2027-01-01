@@ -214,12 +214,12 @@ return {
       editor:command('Querent unlock')
       editor:sees('Passphrase')
       editor:sees('Open the SSH key')
-      -- Nor can one begin here.
+      -- Nor can one begin here: the keys go to the program, which forgets them again.
       editor:keys('<C-\\><C-n>')
       editor:sees_no('-- TERMINAL --')
-      editor:keys('qwi')
+      editor:keys('qw')
       editor:sees('-- TERMINAL --')
-      editor:keys('secret42<CR>')
+      editor:keys('<BS><BS>secret42<CR>')
       editor:sees_no('Passphrase')
       equal(editor:lua([[return { vim.fn.reg_recording(), vim.fn.getreg('q'), vim.fn.getreg('w') }]]), { '', '', '' })
       -- The one that the user believes to need for the end of theirs.

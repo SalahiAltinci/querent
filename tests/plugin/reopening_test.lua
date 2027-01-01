@@ -37,6 +37,22 @@ local function make_older(path, days)
   vim.fn.writefile({ vim.json.encode(list) }, path)
 end
 
+--- So many letters of a computer's name are in a swap file.
+local KEPT = 39
+
+--- As if another computer had written a swap file.
+local function name_computer(path, name)
+  local own = vim.uv.os_gethostname():sub(1, KEPT)
+  local file = assert(io.open(path, 'r+b'))
+  -- The name has its place in the first block.
+  file:seek('set', 68)
+  equal(file:read(#own), own)
+  file:seek('set', 68)
+  name = name:sub(1, KEPT)
+  file:write(name .. ('\0'):rep(KEPT + 1 - #name))
+  file:close()
+end
+
 return {
   {
     'the files of yesterday come back in their order, with connections and cursors',
@@ -259,6 +275,32 @@ return {
     end,
   },
   {
+    'a computer with a long name knows what its own crash has left',
+    function()
+      local env = world.fresh_home()
+      local options = { env = env }
+      local first = world.editor(options)
+      first:command('set swapfile')
+      open_files(first, 'long', { 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      local path = first:lua('return vim.fn.swapfilelist()')[1]
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      local name = ('a-name-that-somebody-else-gives'):rep(2)
+      name_computer(path, name)
+      options.before = ('vim.uv.os_gethostname = function() return %q end'):format(name)
+      local second = world.editor(options)
+      second:command('Querent')
+      second:sees('Enter reopens long1')
+      second:type('<CR>')
+      second:sees('Its Neovim has ended without saving it.')
+      second:answers('r')
+      second:until_true('return vim.fn.getline(1) == "select 777;"')
+    end,
+  },
+  {
     'nothing of another computer is deleted, and one hears that a file may be open there',
     function()
       local env = world.fresh_home()
@@ -274,13 +316,7 @@ return {
       assert(first:has_ended())
       equal(#paths, 3)
       for _, path in ipairs(paths) do
-        -- The name of the computer has its place in the first block of the file.
-        local file = assert(io.open(path, 'r+b'))
-        file:seek('set', 68)
-        equal(file:read(#vim.uv.os_gethostname()), vim.uv.os_gethostname())
-        file:seek('set', 68)
-        file:write('faraway' .. ('\0'):rep(33))
-        file:close()
+        name_computer(path, 'faraway')
       end
       local function all_there(editor)
         for _, path in ipairs(paths) do
