@@ -447,8 +447,20 @@ pub(crate) fn is_sqlplus(word: &str) -> bool {
 /// Commands of `mysql` that take what follows them on the line, and begin with a word that no
 /// statement of a server begins with, but for `help`. `use` is missing, as it often shares its
 /// line with statements.
-const MYSQL: [&str; 11] = [
-    "charset", "connect", "help", "nopager", "notee", "pager", "prompt", "source", "system", "tee",
+const MYSQL: [&str; 14] = [
+    "?",
+    "charset",
+    "connect",
+    "help",
+    "nopager",
+    "notee",
+    "pager",
+    "prompt",
+    "query_attributes",
+    "source",
+    "ssl_session_data_print",
+    "system",
+    "tee",
     "warnings",
 ];
 
@@ -655,12 +667,14 @@ fn command_line(
 ) -> Option<Command> {
     // Not `\'` and the like: `mysql` skips those two and reads on.
     let backslash = || token.is(b'\\') && !text[token.end..].starts_with(['\'', '"', '`']);
+    // `?` is no word.
+    let of_mysql = || is_mysql_line(word) || is_mysql_line(&text[token.start..token.end]);
     let command = match dialect {
         Dialect::Mysql if word == "delimiter" => Command::Delimiter,
-        Dialect::Mysql if backslash() || is_mysql_line(word) => Command::Other,
+        Dialect::Mysql if backslash() || of_mysql() => Command::Other,
         Dialect::Sqlite if token.is(b'.') => Command::Other,
         Dialect::Postgres if token.is(b'\\') => Command::Other,
-        Dialect::Postgres if guess && (token.is(b'.') || token.is(b'!') || is_mysql_line(word)) => {
+        Dialect::Postgres if guess && (token.is(b'.') || token.is(b'!') || of_mysql()) => {
             Command::Other
         }
         Dialect::Oracle if token.is(b'@') || token.is(b'!') || is_sqlplus(word) => Command::Other,
