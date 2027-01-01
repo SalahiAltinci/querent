@@ -429,9 +429,9 @@ fn a_statement_of_more_than_a_megabyte_is_data_and_stays() {
 fn five_megabytes_of_statements_take_less_than_a_second() {
     let (file, _) = file(DatabaseKind::Postgres);
     let text = file.repeat(5_000_000 / file.len() + 1);
-    let took = time(&text, true);
+    let took = time(&text, true, 1);
     println!("{} bytes: {took:?}", text.len());
-    println!("without a database: {:?}", time(&text, false));
+    println!("without a database: {:?}", time(&text, false, 1));
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
