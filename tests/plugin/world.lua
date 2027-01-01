@@ -199,6 +199,11 @@ function M.stop_later(env)
   table.insert(others, env)
 end
 
+--- Stops the engine of another environment.
+function M.stop(env)
+  vim.system({ program, 'stop' }, { env = env }):wait()
+end
+
 --- Everything lives in a folder with a short name, because the path of a socket has a limit.
 function M.set_up(root)
   M.root = root
@@ -241,7 +246,7 @@ function M.tear_down()
   -- First, because a Neovim that still runs starts the engine again.
   M.close_all()
   for _, env in ipairs(others) do
-    vim.system({ program, 'stop' }, { env = env }):wait()
+    M.stop(env)
   end
   if M.database then
     databases[M.database] = true
@@ -311,11 +316,17 @@ function M.editor(options)
         vim.uv.sleep(5000)
         vim.uv.kill(own, 'sigkill')
       end, %d, vim.fn.getpid())
+      -- For `Editor:command`.
+      vim.api.nvim_create_autocmd('CmdlineLeave', {
+        callback = function()
+          vim.fn.writefile({ vim.fn.getcmdline() }, %q, 'a')
+        end,
+      })
       vim.opt.rtp:prepend(%q)
       vim.o.swapfile = false
       %s
       require('querent').setup(%s)
-    ]]):format(socket .. '.pid', vim.fn.getpid(), M.root, options.before or '', vim.inspect(setup))
+    ]]):format(socket .. '.pid', vim.fn.getpid(), socket .. '.commands', M.root, options.before or '', vim.inspect(setup))
   )
   local command = { vim.v.progpath, '--listen', socket, '-u', init }
   if not options.keeps then
@@ -361,6 +372,21 @@ function Editor:lua(code, ...)
   return vim.rpcrequest(self.channel, 'nvim_exec_lua', code, { ... })
 end
 
+--- Keys go through the process that draws the screen, and what a test asks goes straight to Neovim.
+--- So on a busy computer the answer can come before the keys do. They always come late here, in
+--- milliseconds: a test that doesn't wait for what its keys do fails every time, not now and then.
+local LATE = 15
+
+--- Sends what a terminal sends.
+function Editor:sends(bytes)
+  vim.defer_fn(function()
+    if not self.ended then
+      -- It can be about to end.
+      pcall(vim.fn.chansend, self.job, bytes)
+    end
+  end, LATE)
+end
+
 --- Presses keys, as named in mappings.
 function Editor:keys(keys)
   -- As a terminal sends them.
@@ -369,7 +395,9 @@ function Editor:keys(keys)
     :gsub('<S%-Tab>', '\27[Z')
     :gsub('<S%-Down>', '\27[1;2B')
     :gsub('<S%-Up>', '\27[1;2A')
-  vim.fn.chansend(self.job, vim.api.nvim_replace_termcodes(keys, true, true, true))
+    :gsub('<F1>', '\27OP')
+    :gsub('<F2>', '\27OQ')
+  self:sends(vim.api.nvim_replace_termcodes(keys, true, true, true))
 end
 
 --- Types as a person does, one key after the other.
@@ -425,9 +453,20 @@ function Editor:until_true(code, ...)
   end
 end
 
---- Runs an Ex command. Waits until the screen is ready for it.
+--- Types an Ex command. Waits until Neovim has begun it, so what a test asks next comes after it.
 function Editor:command(command)
+  local function count()
+    local ok, lines = pcall(vim.fn.readfile, self.socket .. '.commands')
+    return ok and #lines or 0
+  end
+  local before = count()
   self:keys('<Esc>:' .. command .. '<CR>')
+  local ok = vim.wait(PATIENCE, function()
+    return count() > before
+  end, 5)
+  if not ok then
+    error(('Neovim does not run `:%s`'):format(command), 2)
+  end
 end
 
 --- What the current result says, and where it is from.
@@ -448,21 +487,47 @@ function Editor:is_done()
   self:until_true([[return require('querent.buffers').current_session().order == nil]])
 end
 
---- Clicks on a text, `more` columns behind its beginning.
-function Editor:click(text, more, count)
+--- Waits until the engine has read the tables of the connection, which begins when a file gets one.
+--- `line` and `column` count from zero and lie in the name of a table.
+function Editor:knows_the_table_at(line, column)
+  self:until_true(
+    [[
+      local client = vim.lsp.get_clients({ name = 'querent' })[1]
+      local at = { uri = vim.uri_from_bufnr(0), position = { line = select(1, ...), character = select(2, ...) } }
+      local found = client and client:request_sync('querent/tableAt', at, 2000, 0)
+      return found ~= nil and type(found.result) == 'table'
+    ]],
+    line,
+    column
+  )
+end
+
+--- Goes to the rows, and waits until the cursor is there.
+function Editor:goes_to_results()
+  self:keys('<C-w>j')
+  self:until_true([[return vim.api.nvim_get_current_win() == require('querent.results').window()]])
+end
+
+--- Uses a button or the wheel of the mouse on a text, `more` columns behind its beginning.
+function Editor:mouse(button, actions, text, more)
   for row, line in ipairs(self:lines()) do
     local at = line:find(text, 1, true)
     if at then
       local column = vim.api.nvim_strwidth(line:sub(1, at - 1)) + (more or 0)
-      for _ = 1, count or 1 do
-        for _, action in ipairs({ 'press', 'release' }) do
-          vim.rpcrequest(self.channel, 'nvim_input_mouse', 'left', action, '', 0, row - 1, column)
-        end
+      for _, action in ipairs(actions) do
+        vim.rpcrequest(self.channel, 'nvim_input_mouse', button, action, '', 0, row - 1, column)
       end
       return
     end
   end
-  error(('there is no `%s` to click on'):format(text), 2)
+  error(('there is no `%s` for the mouse'):format(text), 3)
+end
+
+--- Clicks on a text, `more` columns behind its beginning.
+function Editor:click(text, more, count)
+  for _ = 1, count or 1 do
+    self:mouse('left', { 'press', 'release' }, text, more)
+  end
 end
 
 function Editor:has_ended()

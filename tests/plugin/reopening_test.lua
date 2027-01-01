@@ -37,6 +37,22 @@ local function make_older(path, days)
   vim.fn.writefile({ vim.json.encode(list) }, path)
 end
 
+--- So many letters of a computer's name are in a swap file.
+local KEPT = 39
+
+--- As if another computer had written a swap file.
+local function name_computer(path, name)
+  local own = vim.uv.os_gethostname():sub(1, KEPT)
+  local file = assert(io.open(path, 'r+b'))
+  -- The name has its place in the first block.
+  file:seek('set', 68)
+  equal(file:read(#own), own)
+  file:seek('set', 68)
+  name = name:sub(1, KEPT)
+  file:write(name .. ('\0'):rep(KEPT + 1 - #name))
+  file:close()
+end
+
 return {
   {
     'the files of yesterday come back in their order, with connections and cursors',
@@ -259,6 +275,32 @@ return {
     end,
   },
   {
+    'a computer with a long name knows what its own crash has left',
+    function()
+      local env = world.fresh_home()
+      local options = { env = env }
+      local first = world.editor(options)
+      first:command('set swapfile')
+      open_files(first, 'long', { 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      local path = first:lua('return vim.fn.swapfilelist()')[1]
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      local name = ('a-name-that-somebody-else-gives'):rep(2)
+      name_computer(path, name)
+      options.before = ('vim.uv.os_gethostname = function() return %q end'):format(name)
+      local second = world.editor(options)
+      second:command('Querent')
+      second:sees('Enter reopens long1')
+      second:type('<CR>')
+      second:sees('Its Neovim has ended without saving it.')
+      second:answers('r')
+      second:until_true('return vim.fn.getline(1) == "select 777;"')
+    end,
+  },
+  {
     'nothing of another computer is deleted, and one hears that a file may be open there',
     function()
       local env = world.fresh_home()
@@ -274,13 +316,7 @@ return {
       assert(first:has_ended())
       equal(#paths, 3)
       for _, path in ipairs(paths) do
-        -- The name of the computer has its place in the first block of the file.
-        local file = assert(io.open(path, 'r+b'))
-        file:seek('set', 68)
-        equal(file:read(#vim.uv.os_gethostname()), vim.uv.os_gethostname())
-        file:seek('set', 68)
-        file:write('faraway' .. ('\0'):rep(33))
-        file:close()
+        name_computer(path, 'faraway')
       end
       local function all_there(editor)
         for _, path in ipairs(paths) do
@@ -505,6 +541,25 @@ return {
     end,
   },
   {
+    'the outcome of the first statement in a new console stays when Neovim looks at its files',
+    function()
+      world.add_connection('fresh')
+      local editor = world.editor({ env = world.fresh_home() })
+      editor:command('Querent console fresh')
+      editor:until_true('return vim.b.querent == "fresh"')
+      editor:type('iselect 5;<Esc><CR>')
+      editor:sees('1 row,')
+      editor:is_done()
+      equal(editor:lua([[
+        local before = { vim.b.changedtick, vim.bo.modified }
+        -- It does so by itself when a file has changed, and when one comes back to its window.
+        vim.cmd.checktime()
+        return { vim.b.changedtick - before[1], before[2], vim.uv.fs_stat(vim.api.nvim_buf_get_name(0)).mode % 512 }
+      ]]), { 0, false, tonumber('600', 8) })
+      editor:sees('1 row,')
+    end,
+  },
+  {
     'a new name of a connection that differs only in its letters loses nothing',
     function()
       world.add_connection('mixed')
@@ -557,13 +612,7 @@ return {
     function()
       local text = 'select o.id\nfrom orders o\njoin cheap c on true;\nselect relname from pg_class;\n'
       local editor = world.with('shop', text, { env = world.fresh_home(), height = 40 })
-      -- Completion knows the tables once the catalog is there.
-      editor:until_true([[
-        local client = vim.lsp.get_clients({ name = 'querent' })[1]
-        local at = { uri = vim.uri_from_bufnr(0), position = { line = 1, character = 6 } }
-        local found = client and client:request_sync('querent/tableAt', at, 2000, 0)
-        return found ~= nil and type(found.result) == 'table'
-      ]])
+      editor:knows_the_table_at(1, 6)
       -- On the other name of the table: to where it stands first, as in every file.
       editor:type('2G$gd')
       editor:until_true('return vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 7 })')
@@ -589,7 +638,7 @@ return {
       editor:until_true('return vim.b.querent == "shop"')
       editor:command('call cursor(3, 6)')
       editor:type('i')
-      vim.fn.chansend(editor.job, '\27[98;9u')
+      editor:sends('\27[98;9u')
       editor:until_true('return vim.api.nvim_get_current_line():find("▾ cheap", 1, true) ~= nil')
       equal(editor:lua('return vim.api.nvim_buf_get_lines(vim.fn.bufnr("sql"), 2, 3, false)'), { 'join cheap c on true;' })
     end,

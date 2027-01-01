@@ -171,6 +171,18 @@ local function time_of(path)
   return found and ('%d.%d.%d'):format(found.mtime.sec, found.mtime.nsec, found.size)
 end
 
+--- Lets only the user read a file, and makes it if it isn't there. Before Neovim writes the text:
+--- rights that change later look to it like a change from outside, so it reads the file again, and
+--- everything that is drawn into the text is gone.
+local function make_private(path)
+  local rights = tonumber('600', 8)
+  local file = vim.uv.fs_open(path, 'a', rights)
+  if file then
+    vim.uv.fs_close(file)
+    vim.uv.fs_chmod(path, rights)
+  end
+end
+
 --- Writes the text without a word, unless another Neovim has written its own in between.
 function M.save(buffer)
   if not vim.api.nvim_buf_is_loaded(buffer) or not vim.bo[buffer].modified then
@@ -187,12 +199,12 @@ function M.save(buffer)
     return
   end
   vim.fn.mkdir(vim.fs.dirname(path), 'p', tonumber('700', 8))
+  make_private(path)
   local is_typing = vim.startswith(vim.api.nvim_get_mode().mode, 'i')
   vim.api.nvim_buf_call(buffer, function()
     -- While somebody types, no plugin may format the text under their hands.
     vim.cmd((is_typing and 'noautocmd ' or '') .. 'silent! lockmarks write!')
   end)
-  vim.uv.fs_chmod(path, tonumber('600', 8))
   seen[buffer] = time_of(path)
   saved[buffer] = vim.b[buffer].changedtick
 end

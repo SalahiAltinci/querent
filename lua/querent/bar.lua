@@ -203,9 +203,9 @@ function M.sql()
     -- `Tx` as in DataGrip: this one has changes that aren't kept yet.
     local open = buffers.state[other].session.transaction ~= 'idle' and { ' Tx', 'QuerentTabOpen' }
     local title = buffers.title(other)
-    -- Also for rows that aren't saved yet: they belong to this file.
+    -- The text isn't saved, or rows aren't, which belong to this file. They have this mark too.
     local has_rows = #require('querent.session').unsaved(buffers.state[other].session) > 0
-    local changed = (vim.bo[other].modified or has_rows) and '+' or ''
+    local changed = (vim.bo[other].modified and '+' or '') .. (has_rows and '~' or '')
     local connected = {
       (its_production and ' !' or ' ') .. its,
       its_production and 'QuerentTabProduction' or 'QuerentTabDim',
@@ -270,7 +270,7 @@ function M.results()
       number = other.number,
       parts = {
         { index .. ' ', 'QuerentTabDim' },
-        { (other.kept and '• ' or '') .. other.title .. (other.unsaved > 0 and ' +' or ''), other.kind == 'error' and 'QuerentTabError' or nil },
+        { (other.kept and '• ' or '') .. other.title .. (other.unsaved > 0 and ' ~' or ''), other.kind == 'error' and 'QuerentTabError' or nil },
       },
     })
   end

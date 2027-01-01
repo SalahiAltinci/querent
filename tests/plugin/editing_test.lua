@@ -68,7 +68,7 @@ return {
       editor:keys('o9<Tab>dd<Tab>new<CR>')
       editor:sees('+        9 │ dd')
       editor:sees('3 changed, 1 new, 1 deleted, not saved')
-      editor:sees(' +')
+      editor:sees('p order by id ~ ×')
       equal(rows(), BEFORE, 'nothing is saved yet')
       editor:keys(':w<CR>')
       editor:sees('Save on shop')
@@ -491,7 +491,9 @@ return {
       editor:keys('0lli')
       editor:sees('leaves it')
       equal(editor:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]]), 1)
-      editor:keys('<C-c><Tab>f2i')
+      editor:keys('<C-c>')
+      editor:sees_no('leaves it')
+      editor:keys('<Tab>f2i')
       editor:sees('leaves it')
       equal(editor:lua([[
         local at = vim.api.nvim_win_get_cursor(0)
@@ -733,6 +735,85 @@ return {
     end,
   },
   {
+    'whoever stays at the question about the transaction sees the rows from before again',
+    function()
+      people()
+      local editor = world.with('shop', 'begin;\n' .. PEOPLE .. ';\nselect 77 as other;\n')
+      editor:keys('<CR>')
+      editor:sees('transaction open')
+      editor:keys('j<CR>')
+      editor:sees('row 1 ')
+      editor:is_done()
+      editor:keys('<C-w>j')
+      editor:sees('i change')
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      editor:keys('<C-w>kj<CR>')
+      editor:sees('other')
+      editor:is_done()
+      editor:sees_no('*AdaX')
+      for _, keys in ipairs({ ':qa<CR>', ':q<CR>', ':Querent close<CR>', ':Querent connect live<CR>' }) do
+        editor:keys(keys)
+        editor:sees('Throw them away')
+        editor:sees('*AdaX')
+        editor:answers('d')
+        editor:sees('has an open transaction')
+        editor:answers('<CR>')
+        editor:sees_no('has an open transaction')
+        editor:sees_no('*AdaX')
+        editor:sees('77')
+      end
+      -- Whoever stays because of the rows looks at them.
+      editor:keys(':Querent close<CR>')
+      editor:sees('Throw them away')
+      editor:answers('<CR>')
+      editor:sees_no('Throw them away')
+      editor:sees('*AdaX')
+      -- A window that wasn't there is gone again.
+      editor:keys('<C-w>jq')
+      editor:sees_no('*AdaX')
+      editor:keys(':Querent close<CR>')
+      editor:sees('Throw them away')
+      editor:answers('d')
+      editor:sees('has an open transaction')
+      editor:answers('<CR>')
+      editor:sees_no('has an open transaction')
+      editor:sees_no('*AdaX')
+      equal(editor:lua('return #vim.api.nvim_tabpage_list_wins(0)'), 1)
+    end,
+  },
+  {
+    'rolling back also gives up the rows that somebody wanted to save, and says so before',
+    function()
+      people()
+      for _, keys in ipairs({ ':Querent connect reports<CR>', ':qa<CR>' }) do
+        local editor = world.with('shop', 'begin;\n' .. PEOPLE .. ';\n')
+        editor:keys('<CR>')
+        editor:sees('transaction open')
+        editor:is_done()
+        editor:keys('j<CR>')
+        editor:sees('row 1 ')
+        editor:keys('<C-w>j')
+        editor:sees('i change')
+        editor:keys('<Tab>AX<CR>')
+        editor:sees('*AdaX')
+        editor:keys('<C-w>k' .. keys)
+        editor:sees('Throw them away')
+        editor:answers('s')
+        editor:sees('Roll back: undo them, and the rows aren\'t saved either')
+        editor:answers('r')
+        if keys == ':qa<CR>' then
+          assert(editor:has_ended())
+        else
+          editor:sees(' reports ')
+          editor:sees_no('*AdaX')
+          equal(editor:screen():find('Save on shop', 1, true), nil)
+        end
+        equal(rows(), BEFORE)
+      end
+    end,
+  },
+  {
     'nothing happens before the last question is answered',
     function()
       people()
@@ -819,6 +900,7 @@ return {
           editor:sees('shop PostgreSQL')
           editor:keys('5<C-w>><C-w>l<C-w>k')
         end
+        editor:until_true([[return vim.bo.filetype == 'sql']])
         equal(places(editor)[2]:match('%.sql$'), '.sql')
         for _, keys in ipairs({ ':q<CR>', ':qa<CR>', 'ZZ', ':wq<CR>', ':x<CR>' }) do
           stays(editor, keys, enter)
@@ -827,18 +909,101 @@ return {
         stays(editor, ':q<CR>', no)
         stays(editor, ':qa<CR>', no)
         -- From the rows too, and with another file.
-        editor:keys('<C-w>j')
+        editor:goes_to_results()
         stays(editor, ':qa<CR>', enter)
         editor:keys('<C-w>k')
         editor:command('edit ' .. world.file('second.sql', 'select 2;\n'))
         editor:command('Querent connect shop')
         editor:sees('second.sql shop')
         editor:command('buffer #')
+        editor:until_true([[return not vim.api.nvim_buf_get_name(0):find('second')]])
         editor:sees('*AdaX')
         stays(editor, ':qa<CR>', enter)
         stays(editor, ':qa<CR>', no)
         world.close_all()
       end
+    end,
+  },
+  {
+    'after the first Esc, a key for another window takes the value and goes there at once',
+    function()
+      people()
+      local editor = rows_of(PEOPLE, { env = world.fresh_home() })
+      local function place()
+        return editor:lua('return { vim.w.querent or "file", vim.api.nvim_win_get_cursor(0) }')
+      end
+      editor:keys('<C-w>k')
+      editor:until_true('return vim.w.querent == nil')
+      local file = place()
+      editor:keys('<C-w>j<Tab>AX')
+      editor:sees('Esc Esc takes it')
+      -- All at once, as somebody types it.
+      editor:keys('<Esc><C-w>k')
+      editor:sees('*AdaX')
+      editor:until_true('return vim.w.querent == nil')
+      equal(place(), file)
+      equal(value_of(editor, 1, 2), 'AdaX')
+      editor:keys('<C-w>jAY')
+      editor:sees('Esc Esc takes it')
+      editor:keys('<Esc>gh')
+      editor:sees('Type to search')
+      editor:keys('<Esc>')
+      editor:sees_no('Type to search')
+      editor:sees('*AdaXY')
+      equal(place()[1], 'results')
+      editor:keys('AZ<Esc>gb')
+      editor:sees('Results')
+      editor:keys('<Esc>')
+      editor:sees('*AdaXYZ')
+      -- While typing, the key is the one of insert mode.
+      editor:keys('A one<C-w><CR>')
+      editor:sees('*AdaXYZ␣')
+      equal(rows(), BEFORE)
+    end,
+  },
+  {
+    'keys that close a window close only that of the value, and a number stays with its key',
+    function()
+      people()
+      local editor = world.with('shop', 'select 1 as first;\nselect 2 as second;\n' .. PEOPLE .. ';\n')
+      for _, name in ipairs({ 'first', 'second', 'name' }) do
+        editor:keys('<CR>')
+        editor:sees(' ' .. name .. ' ')
+        editor:is_done()
+        editor:keys('j')
+      end
+      editor:keys('<C-w>j')
+      editor:sees('i change')
+      local count = editor:lua('return #vim.api.nvim_list_wins()')
+      for index, keys in ipairs({ '<C-w>c', '<C-w>q', '<C-w><C-q>' }) do
+        editor:keys('gg0<Tab>A' .. index)
+        editor:sees('Esc Esc takes it')
+        editor:keys('<Esc>' .. keys)
+        editor:sees('*Ada' .. ('123'):sub(1, index))
+        editor:until_true('return vim.w.querent == "results"')
+        equal(editor:lua('return #vim.api.nvim_list_wins()'), count, keys)
+      end
+      -- Ctrl-W and then nothing leaves the window open.
+      editor:keys('A4')
+      editor:sees('Esc Esc takes it')
+      editor:keys('<Esc><C-w><Esc>')
+      vim.wait(200)
+      editor:sees('i goes on typing')
+      editor:keys('1gb')
+      editor:sees(' first ')
+      editor:keys('3gb')
+      editor:sees('*Ada1234')
+      editor:keys('A5')
+      editor:sees('Esc Esc takes it')
+      local height = editor:lua('return vim.api.nvim_win_get_height(require("querent.results").window())')
+      editor:keys('<Esc><C-w>3-')
+      editor:sees('*Ada12345')
+      editor:until_true('return vim.api.nvim_win_get_height(require("querent.results").window()) == ...', height - 3)
+      editor:keys('A6')
+      editor:sees('Esc Esc takes it')
+      editor:keys('<Esc>3<C-w>+')
+      editor:until_true('return vim.api.nvim_win_get_height(require("querent.results").window()) == ...', height)
+      equal(value_of(editor, 1, 2), 'Ada123456')
     end,
   },
   {
@@ -1059,9 +1224,8 @@ return {
       editor:keys('<C-w>k')
       editor:command('edit ' .. world.file('other.sql', 'select 1;\n'))
       editor:command('Querent connect shop')
-      editor:sees('other.sql')
-      editor:until_true([[return #require('querent.buffers').tabs() == 2]])
-      assert(editor:lines()[1]:find('1 sql%d+%.sql%+'), editor:lines()[1])
+      editor:sees('.sql~')
+      assert(editor:lines()[1]:find('1 sql%d+%.sql~'), editor:lines()[1])
     end,
   },
   {
@@ -1411,8 +1575,10 @@ return {
       editor:keys('<C-r>')
       -- A longer value in a column at the left, undone and done again.
       editor = fresh()
-      editor:keys('<S-Tab>A and a much longer name<CR><Tab>ll')
-      editor:sees('row 2 · email')
+      editor:keys('<S-Tab>A and a much longer name<CR>')
+      editor:sees('1 changed')
+      editor:keys('<Tab>ll')
+      editor:until_true([[return require('querent.results').place().letters == 2]])
       equal(at(editor), { 2, 3, 2, 'f' })
       editor:keys('gg')
       editor:keys('u')
@@ -1612,11 +1778,26 @@ return {
             local tab = results.tab_of(vim.api.nvim_win_get_buf(window))
             if tab and vim.api.nvim_win_get_config(window).relative == '' then
               local row = vim.api.nvim_win_get_cursor(window)[1] - 2
-              table.insert(found, results.cells(tab, row)[1])
+              table.insert(found, (results.cells(tab, row) or {})[1] or 'not read yet')
             end
           end
           return found
         ]])
+      end
+      --- The windows go back to their rows a moment after these have come. `false` means any row.
+      local function shows(editor, wanted)
+        vim.wait(20000, function()
+          local found = rows_shown(editor)
+          return #found == #wanted
+            and vim.iter(ipairs(wanted)):all(function(index, row)
+              return not row or found[index] == row
+            end)
+        end, 50)
+        local found = rows_shown(editor)
+        for index, row in ipairs(wanted) do
+          wanted[index] = row or found[index]
+        end
+        equal(found, wanted)
       end
       people()
       local editor = rows_of('select p.*, 1 as one from p order by name', { height = 44, width = 110 })
@@ -1625,7 +1806,7 @@ return {
       editor:sees('row 4 · ')
       editor:keys('<C-w>j2G')
       editor:sees('row 2 · ')
-      equal(rows_shown(editor), { '2', '3' })
+      shows(editor, { '2', '3' })
       -- Bo goes to the end, and the statement runs again by itself.
       editor:keys('<Tab>sZoe<CR>:w<CR>')
       editor:sees('Save on shop')
@@ -1634,7 +1815,7 @@ return {
       editor:is_done()
       editor:until_true([[return require('querent.results').cells(require('querent.buffers').current_session().current, 4)[2] == 'Zoe'
         and #vim.fn.win_findbuf(vim.api.nvim_get_current_buf()) == 2]])
-      equal(rows_shown(editor), { '2', '3' })
+      shows(editor, { '2', '3' })
       editor:keys('dd')
       editor:sees('1 deleted')
       editor:keys(':w<CR>')
@@ -1648,14 +1829,14 @@ return {
       editor:answers('y')
       editor:sees('1 row saved')
       editor:is_done()
-      equal(rows_shown(editor)[2], '3')
+      shows(editor, { false, '3' })
       -- The statement runs again from the file.
       sql("insert into p values (0, 'Aaa', null)")
       editor:lua([[vim.api.nvim_set_current_win(vim.fn.bufwinid(require('querent.buffers').tabs()[1]))]])
       editor:keys('<CR>')
       editor:sees('Aaa')
       editor:is_done()
-      equal(rows_shown(editor)[2], '3')
+      shows(editor, { false, '3' })
       -- And all changes are taken back.
       editor:lua([[
         local wins = vim.fn.win_findbuf(require('querent.buffers').current_session().current.buffer)
@@ -1668,7 +1849,7 @@ return {
       editor:sees('Take back')
       editor:answers('y')
       editor:sees_no('not saved')
-      equal(rows_shown(editor), before)
+      shows(editor, before)
       world.close_all()
 
       -- More rows.
@@ -1681,12 +1862,12 @@ return {
       editor:keys('M')
       editor:sees('6,000 rows')
       editor:is_done()
-      equal(rows_shown(editor), { '300', '20' })
+      shows(editor, { '300', '20' })
       editor:keys('5900G')
       editor:sees('row 5,900 · ')
       -- These rows are read only now.
       editor:sees(' 5900 │')
-      equal(rows_shown(editor), { '300', '5900' })
+      shows(editor, { '300', '5900' })
     end,
   },
 }
