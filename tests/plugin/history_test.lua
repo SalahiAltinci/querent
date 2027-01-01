@@ -55,6 +55,189 @@ return {
     end,
   },
   {
+    'the history opens from the rows and from the tree, and the statement goes into the file',
+    function()
+      local editor = world.with('shop', 'select 1 as first;\nselect 2 as second;\n', { env = world.fresh_home() })
+      run(editor, '<CR>', '1 row,')
+      run(editor, 'j<CR>', 'second')
+      local function takes(keys)
+        editor:type(keys)
+        editor:sees('Type to search')
+        editor:type('first')
+        editor:sees_no('1 row  select 2')
+        editor:type('<CR>')
+        editor:sees_no('Type to search')
+        editor:until_true('return vim.w.querent == nil and vim.fn.getline(".") == "select 1 as first;"')
+      end
+      takes('<C-w>jgh')
+      takes('<C-w>j\27[101;9u')
+      editor:command('Querent')
+      editor:sees('shop PostgreSQL')
+      takes('gg\27[101;9u')
+      equal(editor:lua([[
+        local found = 0
+        for _, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+          found = found + (line == 'select 1 as first;' and 1 or 0)
+        end
+        return found
+      ]]), 4)
+    end,
+  },
+  {
+    'saved rows are in the history, one entry for each save, and a password is not',
+    function()
+      world.querent('run', 'shop', 'drop table if exists kept')
+      world.querent('run', 'shop', 'create table kept (id int primary key, name text, password text)')
+      world.querent('run', 'shop', "insert into kept values (1, 'Ada', 'a'), (2, 'Eva', 'b')")
+      local env, home = world.fresh_home()
+      local editor = world.with('shop', 'select id, name from kept order by id;\nselect * from kept;\n', { env = env, width = 120 })
+      local path = home .. '/history/shop.jsonl'
+      local function opens(keys)
+        editor:type(keys)
+        editor:sees('row 1 ')
+        editor:is_done()
+        editor:type('<C-w>j')
+        editor:sees('i change')
+      end
+      local function save(answer, outcome)
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers(answer)
+        editor:sees(outcome)
+      end
+      opens('<CR>')
+      editor:type('gg<Tab>AX<CR>jAY<CR>')
+      editor:sees('2 changed')
+      save('<CR>', 'nothing was saved')
+      equal(#lines_of(path), 1)
+      save('y', '2 rows saved')
+      editor:is_done()
+      local entry = lines_of(path)[2]
+      equal({ entry.changed, entry.saved }, { 2, true })
+      local first, second = entry.sql:match('^(.-);\n(.*)$')
+      assert(first:find("name = 'AdaX'", 1, true) and second:find("name = 'EvaY'", 1, true), entry.sql)
+      -- One that the database refuses.
+      editor:type('o1<Tab>Bo<CR>')
+      editor:sees('1 new')
+      save('y', 'not saved')
+      editor:is_done()
+      equal(lines_of(path)[3].failed, 'failed')
+      editor:type('U<C-w>k')
+      opens('j<CR>')
+      editor:type('gg<Tab><Tab>sgeheim<CR>')
+      editor:sees('1 changed')
+      save('y', '1 row saved')
+      editor:is_done()
+      local last = lines_of(path)
+      last = last[#last]
+      equal({ last.withheld, last.sql, last.saved, last.changed }, { 'update', nil, true, 1 })
+      assert(not table.concat(vim.fn.readfile(path)):find('geheim'))
+      editor:type('<C-w>kgh')
+      editor:sees('2 changed  rows: update')
+      editor:sees('1 changed  rows: update ... not kept')
+      editor:type('AdaX')
+      editor:sees('-- From changed rows of a result')
+      editor:sees_no('not kept')
+      editor:type('<CR>')
+      editor:until_true([[return table.concat(vim.fn.getline(1, '$'), ' '):find("'EvaY'", 1, true) ~= nil]])
+      editor:command('Querent history off shop')
+      editor:sees('nothing more is written down')
+      local count = #lines_of(path)
+      opens('<C-w>j:1<CR><C-w>kgg<CR>')
+      editor:type('gg<Tab>AZ<CR>')
+      editor:sees('1 changed')
+      save('y', '1 row saved')
+      editor:is_done()
+      equal(#lines_of(path), count)
+    end,
+  },
+  {
+    'a password in a saved row is not in the history when the word for it is only beside it',
+    function()
+      local function sql(statement)
+        world.querent('run', 'shop', statement)
+      end
+      sql('drop table if exists settings')
+      sql('create table settings (id int primary key, name text, value text, note text)')
+      sql([[insert into settings values (1, 'smtp_password', 'geheim1', null), (2, 'color', 'geheim2', null),
+        (3, 'it''s */ -- \\ "a" $$ '' api' || chr(10) || 'key', 'geheim3', null), (4, 'size', 'geheim4', 'token'),
+        (5, 'long', 'geheim5', repeat('x ', 400)), (6, 'plain', 'old6', null), (7, 'plain', 'old7', 'it''s; select ''a \\')]])
+      sql('drop table if exists hints')
+      sql('create table hints (id int primary key, value text, password_hint text)')
+      sql("insert into hints values (1, 'geheim8', null)")
+      local env, home = world.fresh_home()
+      local path = home .. '/history/shop.jsonl'
+      local all = 'select * from settings order by id'
+      local text = {
+        "select id, value from settings where name = 'smtp_password'",
+        "select id, value from settings where id = 2 and name <> 'password'",
+        all,
+        'select id, value, password_hint as h from hints',
+      }
+      local editor = world.with('shop', table.concat(text, ';\n') .. ';\n', { env = env, width = 120 })
+      local function opens(line)
+        editor:type('<C-w>k' .. line .. 'G<CR>')
+        editor:sees('row 1 ')
+        editor:is_done()
+        editor:type('<C-w>j')
+        editor:sees('i change')
+      end
+      --- Saves what the keys do, and returns the newest entry.
+      local function saves(keys)
+        local count = #lines_of(path)
+        editor:type(keys)
+        editor:sees('not saved')
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers('y')
+        editor:sees('saved')
+        editor:is_done()
+        editor:sees_no('not saved')
+        editor:sees('i change')
+        -- A key that comes with the new rows does nothing.
+        vim.wait(300)
+        local entries = lines_of(path)
+        equal(#entries, count + 1, keys)
+        equal(entries[#entries].saved, true)
+        return entries[#entries]
+      end
+      local function is_withheld(entry, what)
+        equal({ entry.sql, entry.withheld ~= nil }, { nil, true }, what)
+      end
+      -- The word is only in the statement of the result.
+      for line = 1, 2 do
+        opens(line)
+        is_withheld(saves('gg<Tab>sgeheimA<CR>'), 'statement ' .. line)
+      end
+      -- It is in another column of the row, whatever else is there.
+      opens(3)
+      for _, row in ipairs({ 1, 3, 4, 5 }) do
+        is_withheld(saves(row .. 'G0<Tab><Tab>sgeheimB<CR>'), 'row ' .. row)
+      end
+      -- It was there, and it will be.
+      is_withheld(saves('7G0<Tab>stoken<CR>'), 'the new value')
+      is_withheld(saves('7G0<Tab>splain<CR>'), 'the old value')
+      is_withheld(saves('1Gdd'), 'a deleted row')
+      is_withheld(saves('o8<Tab>api_key<Tab>geheimC<CR>'), 'a new row')
+      -- One row with it is enough for all of them.
+      is_withheld(saves('3G0<Tab><Tab>sgeheimD<CR>5G0<Tab><Tab>snewer<CR>'), 'two rows')
+      -- Only the name of a column says it, and only in the table.
+      opens(4)
+      is_withheld(saves('gg<Tab>sgeheimE<CR>'), 'a column')
+      -- Others are kept, whatever signs are in them.
+      opens(3)
+      editor:sees('old7')
+      local row = editor:lua([[return vim.fn.search('old7', 'nw') - 2]])
+      local entry = saves(row .. 'G0<Tab><Tab>snewest<CR>')
+      assert(entry.sql and entry.sql:find("'newest'", 1, true), vim.inspect(entry))
+      for _, name in ipairs(vim.fn.glob(home .. '/**/*', false, true)) do
+        if vim.fn.isdirectory(name) == 0 then
+          equal(table.concat(vim.fn.readfile(name), '\n'):find('geheim'), nil, name)
+        end
+      end
+    end,
+  },
+  {
     'only the user can read the history, and it holds no password',
     function()
       local env, home = world.fresh_home()

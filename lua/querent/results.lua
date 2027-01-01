@@ -105,6 +105,11 @@ end
 
 M.window_of = own_window
 
+--- The statements that have run before. What is taken goes into the file with the SQL.
+local function show_history()
+  require('querent.history').show()
+end
+
 --- A few words for a statement. What it reads from says more than `select`.
 local function title(sql)
   local text = sql:gsub('%-%-[^\n]*', ' '):gsub('/%*.-%*/', ' ')
@@ -1262,6 +1267,7 @@ local function add(tab, buffer, instead)
     close = M.close,
     more = M.more,
     messages = M.messages,
+    history = show_history,
     cancel = function()
       require('querent.session').cancel(session)
     end,
@@ -1277,7 +1283,7 @@ local function add(tab, buffer, instead)
       return says({ { 'delete_row', 'deletes the row' } })
     end,
     g = function()
-      return says({ { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'help', 'shows all keys' } })
+      return says({ { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'history', 'shows what has run' }, { 'help', 'shows all keys' } })
     end,
   }, {
     -- The row may still be on its way.
@@ -1472,6 +1478,8 @@ local function new_tab(order, statement, options)
     -- As it was written, with parameters. The rows for other values take its place.
     written = statement.source or options.instead and options.instead.written,
     class = statement.class,
+    -- It could hold a password, so nothing about its rows is written down either.
+    secret = statement.secret or options.instead and options.instead.secret,
     of = options.of,
     lines = 0,
   }
@@ -1771,6 +1779,7 @@ function M.follow(session)
     nothing = util.scratch('querent://result/nothing', 'querent-results')
     keys.map(nothing, 'results', {
       hide = M.hide,
+      history = show_history,
       help = function()
         keys.help('results')
       end,
@@ -1886,6 +1895,29 @@ function M.bring(tab)
     put(window, tab)
   else
     show(tab)
+  end
+end
+
+--- Remembers what is in front, before a question brings other rows there. Returns a function that
+--- puts it back, for a user who stays.
+function M.remember()
+  local window = M.window()
+  local tab = window and by_buffer[vim.api.nvim_win_get_buf(window)]
+  local before = vim.tbl_map(function(session)
+    return { session = session, current = session.current }
+  end, sessions.all)
+  return function()
+    for _, its in ipairs(before) do
+      if its.current and vim.list_contains(its.session.tabs, its.current) then
+        its.session.current = its.current
+      end
+    end
+    local now = M.window()
+    if now and tab and not tab.closed then
+      put(now, tab)
+    elseif now and not window and #vim.api.nvim_tabpage_list_wins(0) > 1 then
+      vim.api.nvim_win_close(now, false)
+    end
   end
 end
 

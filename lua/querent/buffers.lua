@@ -391,8 +391,12 @@ end
 --- Asks everything about a session that has to be known before `what` happens, and does nothing yet:
 --- whoever stays after the last question has lost nothing. Returns the answers for `M.carry` and
 --- `M.discard`, or nothing when the user wants to stay. Has to be called with `async.go`.
+---
+--- A question about rows brings them to the front. They stay there for whoever stays because of them,
+--- but not after a later question, which is about something else.
 function M.decide(session, what)
   local plan = { session = session, what = what, tabs = {} }
+  local put_back = require('querent.results').remember()
   for _, tab in ipairs(sessions.unsaved(session)) do
     local choice = require('querent.edit').decide(tab, what)
     if not choice then
@@ -424,11 +428,16 @@ function M.decide(session, what)
       }, done)
     end)
     if not choice then
+      put_back()
       return nil
     end
     plan.cancels = true
   end
-  return M.decide_transaction(plan) and plan or nil
+  if not M.decide_transaction(plan) then
+    put_back()
+    return nil
+  end
+  return plan
 end
 
 --- Asks how an open transaction ends. Returns false when the user wants to stay.
@@ -437,6 +446,9 @@ function M.decide_transaction(plan)
   if session.transaction ~= 'open' or plan.how then
     return true
   end
+  local saves = vim.iter(plan.tabs):any(function(its)
+    return its.choice == 'save'
+  end)
   plan.how = async.wait(function(done)
     float.ask({
       title = plan.what,
@@ -446,7 +458,11 @@ function M.decide_transaction(plan)
       },
       choices = {
         { key = 'c', text = 'Commit: keep the changes', value = 'commit' },
-        { key = 'r', text = 'Roll back: undo them', value = 'rollback' },
+        {
+          key = 'r',
+          text = 'Roll back: undo them' .. (saves and ', and the rows aren\'t saved either' or ''),
+          value = 'rollback',
+        },
       },
       no = 'Stay here, change nothing',
       danger = connections.is_production(session.connection),
@@ -462,6 +478,12 @@ function M.carry(plan)
   if plan.cancels then
     sessions.cancel(session)
     sessions.wait(session)
+  end
+  if plan.how == 'rollback' and session.transaction ~= 'idle' then
+    -- They would be saved in the transaction that is undone right after that.
+    for _, its in ipairs(plan.tabs) do
+      its.choice = its.choice == 'save' and 'discard' or its.choice
+    end
   end
   for _, its in ipairs(plan.tabs) do
     -- The statements are shown first, and the user can still say no.
@@ -612,8 +634,9 @@ local function order_now(buffer, part)
     local state = M.state[buffer]
     local running = client.is_running() and client.get()
     if state and running and (state.problem or not vim.lsp.buf_is_attached(buffer, running.id)) then
-      -- The key was locked, or the engine gone.
-      attach(buffer)
+      -- The key was locked, or the engine gone. Whoever has just closed the question for the
+      -- passphrase isn't asked again: this one would run nothing.
+      attach(buffer, true)
     end
     is_ready = true
   end)
@@ -1139,7 +1162,8 @@ vim.api.nvim_create_autocmd('BufDelete', {
   end),
 })
 
-vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+-- The last one while the menu of the completion is open.
+vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'TextChangedP' }, {
   group = group,
   callback = function(event)
     if M.state[event.buf] and not consoles.is_only_saved(event.buf) then
