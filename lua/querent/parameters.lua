@@ -123,8 +123,9 @@ vim.paste = function(lines, phase)
   return true
 end
 
---- Opens the window. Calls `done` with the answer of the engine, or with nothing.
-local function open(connection, statements, fields, uses, done)
+--- Opens the window. Calls `done` with the answer of the engine, or with nothing. `does` is what comes
+--- after it: `runs`, for example.
+local function open(connection, statements, fields, uses, does, done)
   local production = connections.is_production(connection)
   local widest = 0
   for _, field in ipairs(fields) do
@@ -148,8 +149,8 @@ local function open(connection, statements, fields, uses, done)
   local at_once = require('querent.keys').first('sql', 'run_typing') or 'Ctrl-Enter'
   local config = float.place(width, count + #help + 2 + below, {
     title = title,
-    footer = #fields > 1 and ('Enter goes on and then runs it, %s runs it now, Esc leaves'):format(at_once)
-      or 'Enter runs it, Esc leaves',
+    footer = #fields > 1 and ('Enter goes on and then %s it, %s %s it now, Esc leaves'):format(does, at_once, does)
+      or ('Enter %s it, Esc leaves'):format(does),
   })
   width = config.width
   local before = typing.remember()
@@ -515,13 +516,13 @@ end
 --- typed, and `with` the same as a text for the screen.
 ---
 --- `on_open` is called when the window is there.
-function M.fill(order, statements, on_open)
+function M.fill(order, statements, on_open, does)
   local fields, uses = fields_of(statements, order.connection)
   if #fields == 0 then
     return statements
   end
   local answer = async.wait(function(done)
-    open(order.connection, statements, fields, uses, done)
+    open(order.connection, statements, fields, uses, does or 'runs', done)
     on_open()
   end)
   if not answer then

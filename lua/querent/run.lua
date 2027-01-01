@@ -8,6 +8,7 @@ local edit = require('querent.edit')
 local float = require('querent.float')
 local history = require('querent.history')
 local parameters = require('querent.parameters')
+local plan = require('querent.plan')
 local problems = require('querent.problems')
 local results = require('querent.results')
 local sessions = require('querent.session')
@@ -15,7 +16,7 @@ local util = require('querent.util')
 
 local execute = sessions.take_execute()
 -- What decides whether a write runs. Others can't exchange these for their own any more.
-local ask, wait, stopped = float.ask, async.wait, sessions.stopped
+local ask, wait, stopped, as_plan = float.ask, async.wait, sessions.stopped, plan.statement
 
 local M = {}
 
@@ -76,7 +77,11 @@ local function agree(order, statements)
     table.insert(lines, text)
     list[#lines] = { { 0, #text, 'QuerentWarning' } }
   end
-  if production then
+  local title, why = (production and 'PRODUCTION: ' or 'Every row: ') .. connection, nil
+  if statements[1].plan then
+    title, why = plan.warning(order, statements[1])
+    say(why)
+  elseif production then
     say(
       #statements == 1 and 'This statement may change the production database:'
         or ('These %d statements may change the production database:'):format(#statements)
@@ -102,7 +107,7 @@ local function agree(order, statements)
   end
   lines[#lines] = nil
   return put_question(order, {
-    title = (production and 'PRODUCTION: ' or 'Every row: ') .. connection,
+    title = title,
     lines = lines,
     marks = list,
     choices = { { key = 'y', text = 'Yes, run it on ' .. connection, value = true } },
@@ -114,6 +119,9 @@ end
 --- Where a position in the statement is in the buffer: line and byte, from 0. `position` counts
 --- characters from 0.
 local function place(statement, position)
+  if statement.plan then
+    statement, position = statement.explains, position - statement.ahead
+  end
   position = parameters.source_position(statement, position)
   local before = vim.fn.strcharpart(statement.source or statement.text, 0, position)
   local _, breaks = before:gsub('\n', '')
@@ -333,9 +341,11 @@ local function mark_end(buffer, statement, forms, group)
 end
 
 --- What became of a statement, with and without its time.
-local function outcome(answer)
+local function outcome(answer, statement)
   local what = 'done'
-  if answer.columns then
+  if statement.plan then
+    what = statement.plan == 'shown' and 'planned, not run' or 'measured'
+  elseif answer.columns then
     what = (answer.truncated and 'first ' or '') .. util.many(answer.rowCount, 'row')
   elseif answer.affected then
     what = util.many(answer.affected, 'row') .. ' changed'
@@ -362,7 +372,7 @@ local function show_error(order, statement, err, options)
   elseif buffer then
     local cancelled = data.kind == 'cancelled'
     local became = cancelled and 'cancelled' or err.is_unknown and 'nobody knows whether it worked' or 'failed'
-    if data.position and data.position ~= vim.NIL and not cancelled then
+    if data.position and data.position ~= vim.NIL and data.position >= (statement.ahead or 0) and not cancelled then
       local line, column = place(statement, data.position)
       statement.is_asked_for = true
       err.where = function()
@@ -478,6 +488,10 @@ local function prepare(order, statements)
   local questions = order.rules.production and writes
     or config.options.ask_without_where and every
     or {}
+  local first_one = statements[1]
+  if first_one.plan == 'measured' and may_write(first_one) or first_one.is_doubtful and order.rules.production then
+    questions = statements
+  end
   if #questions > 0 then
     if not agree(order, questions) then
       return false, 'nothing was run'
@@ -535,13 +549,14 @@ local function run_all(order, statements, agreed, options)
     statement.began, statement.is_one_of_many = vim.uv.hrtime(), #statements > 1
     highlight(buffer, statement, true)
     local before = order.session.transaction
-    local entry = options.is_from_file and history.begin(order, statement)
+    local entry = options.is_noted and history.begin(order, statement)
     local answer, err = execute(order, statement, {
       confirmed = agreed[statement],
       max_rows = options.max_rows,
     })
     if entry then
-      history.finish(entry, answer, err)
+      -- The lines of a plan are no rows.
+      history.finish(entry, answer and statement.plan and {} or answer, err)
     end
     local about = {
       of = #statements > 1 and { number, #statements } or nil,
@@ -550,6 +565,7 @@ local function run_all(order, statements, agreed, options)
       row = options.row,
       column = options.column,
       instead = options.instead,
+      from = options.from,
       -- Some databases end a statement normally that somebody has cancelled.
       cancelled = order.cancelled,
     }
@@ -573,7 +589,7 @@ local function run_all(order, statements, agreed, options)
       show_error(order, statement, err, about)
       return false
     end
-    local long, short = outcome(answer)
+    local long, short = outcome(answer, statement)
     mark_end(buffer, statement, forms_of(statement, long, short, '✓'), 'QuerentOutcome')
     local lost = before == 'open' and order.session.lost
     totals.affected = totals.affected + (answer.affected or 0)
@@ -603,6 +619,7 @@ end
 local function carry_out(order, what, options)
   -- What the plugin runs by itself, such as the first rows of a table, isn't for the history.
   options.is_from_file = options.buffer ~= nil
+  options.is_noted = (options.is_from_file or options.is_noted) and options.plan ~= 'shown'
   local found, err = client.request('querent/statements', {
     connection = order.connection,
     text = what.text,
@@ -632,19 +649,36 @@ local function carry_out(order, what, options)
   if #statements == 0 then
     util.say('there is no statement here')
     return false
+  elseif options.plan and #statements > 1 then
+    util.say(('a plan is for one statement, and there are %d in these lines'):format(#statements))
+    return false
   end
   if options.is_from_file and config.options.ask_parameters then
     -- First, so that every question and the history have the statement that runs.
     local why
-    statements, why = parameters.fill(order, statements, what.on_ready)
+    local does = { shown = 'explains', measured = 'measures' }
+    statements, why = parameters.fill(order, statements, what.on_ready, does[options.plan])
     why = why or stopped(order)
     if not statements or why then
       util.say(why)
       return false
     end
   end
+  if options.plan then
+    local statement, why = as_plan(order, statements[1], options.plan)
+    why = why or stopped(order)
+    if why then
+      util.warn(why)
+      return false
+    end
+    statements = { statement }
+  end
   what.on_ready()
-  if options.is_from_file then
+  if what.needs_escapes then
+    statements[1].needsEscapes = true
+  end
+  statements[1].title = what.title
+  if options.is_noted then
     history.prepare(order.connection)
   end
   local buffer = options.buffer
@@ -701,7 +735,7 @@ end
 ---
 --- `what` has the `text` as it was when the user asked for it, and maybe a `position` for the
 --- statement there, or a `range`. The engine finds the statements in it, not in a copy of the
---- buffer that it has from before.
+--- buffer that it has from before. `needs_escapes`: see `querent/follow`. `title` is for the tab.
 ---
 --- `what.on_ready` is called when the user can go on: a window waits for them, or nothing more does.
 ---
@@ -710,6 +744,9 @@ end
 --- - `max_rows`: instead of the usual limit
 --- - `row` and `column`: where the cursor goes in the results
 --- - `instead`: the result whose place the rows take
+--- - `from`: the result from which the user has come, see `follow.lua`
+--- - `is_noted`: for the history, also without a `buffer`
+--- - `plan`: `shown` or `measured`. Not the statement itself, but how the database runs it, see `plan.lua`
 --- - `version`: of the connection that the user means, if it isn't the present one
 ---
 --- Returns whether all of them worked.

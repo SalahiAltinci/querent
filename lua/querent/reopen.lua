@@ -64,6 +64,39 @@ local function go_to(window, place)
   vim.api.nvim_win_set_cursor(window, { line, math.max(0, place[2]) })
 end
 
+-- The name of this computer
+
+--- As a swap file has it: of a longer name only so many letters.
+local function own_name()
+  return vim.uv.os_gethostname():sub(1, 39)
+end
+
+local computer
+if jit and jit.os == 'OSX' then
+  -- Each network can give a Mac another name, so what tells it from others is a number that it keeps.
+  -- Elsewhere names stay, and containers can share what should be unique.
+  pcall(function()
+    local ffi = require('ffi')
+    ffi.cdef('int gethostuuid(unsigned char id[16], const void *wait);')
+    local id, second = ffi.new('unsigned char[16]'), ffi.new('long[2]', 1, 0)
+    if ffi.C.gethostuuid(id, second) == 0 then
+      computer = vim.fn.sha256(table.concat({ ffi.string(id, 16):byte(1, 16) }, '.')):sub(1, 16)
+    end
+  end)
+end
+
+--- Writes down what this Mac is called now, for the time when it has another name.
+local function keep_name()
+  if computer and not memory.names_of(computer)[own_name()] then
+    memory.add_name(computer, own_name())
+  end
+end
+
+--- Whether a name in a swap file is one of this computer.
+local function is_own(name)
+  return name == own_name() or computer ~= nil and memory.names_of(computer)[name] == true
+end
+
 -- The list of this Neovim
 
 --- The file on the screen, also when the cursor is in another window.
@@ -126,6 +159,7 @@ local function save(is_ending)
     vim.uv.fs_unlink(mine)
     return
   end
+  keep_name()
   memory.write(
     mine,
     vim.json.encode({ pid = PROCESS, at = os.time(), ended = is_ending or nil, current = current, files = files })
@@ -229,9 +263,6 @@ local function has_same_text(path, file)
   return ok and answer.code == 77
 end
 
---- So many letters of the name of its computer are in a swap file.
-local HOST = 39
-
 --- What the swap files say about some `files`, by file, each with a `path` to its swap file:
 ---
 --- - `text`: has text that was never saved, with the `time` of the last change
@@ -246,7 +277,6 @@ local function swaps(files)
     wanted_files[its.file] = true
   end
   local found = {}
-  local here = vim.uv.os_gethostname():sub(1, HOST)
   for _, path in ipairs(vim.fn.swapfilelist()) do
     local info = vim.fn.swapinfo(path)
     local file = type(info.fname) == 'string' and info.fname:gsub('^~[^/]*', vim.uv.os_homedir()) or ''
@@ -254,7 +284,7 @@ local function swaps(files)
     if not info.error and wanted_files[file] then
       local about = found[file] or { needless = {} }
       found[file] = about
-      local host = info.host ~= here and info.host or nil
+      local host = not is_own(info.host) and info.host or nil
       local stat = vim.uv.fs_stat(path)
       local swap = { path = path, host = host, time = stat and stat.mtime.sec or info.mtime }
       if not host and info.pid ~= 0 or host and info.dirty == 0 then

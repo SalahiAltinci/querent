@@ -380,6 +380,63 @@ return {
     end,
   },
   {
+    'a capital letter in what is typed counts',
+    function()
+      local editor = world.with('shop', "select 'Ada';\nselect 'ada';\nSELECT 3;\n", { env = world.fresh_home() })
+      run(editor, 'gg<CR>', '1 row,')
+      run(editor, 'j<CR>', "2 select 'ada'")
+      run(editor, 'j<CR>', '3 SELECT 3')
+      editor:type('gh')
+      editor:sees('1 row  SELECT 3')
+      editor:type('ada')
+      editor:sees_no('1 row  SELECT 3')
+      editor:sees("select 'Ada'")
+      editor:sees("select 'ada'")
+      editor:type('<C-u>SE')
+      editor:sees_no("select 'Ada'")
+      editor:sees('1 row  SELECT 3')
+      -- As in Neovim, one capital letter counts for all that is typed.
+      editor:type('<C-u>select A')
+      editor:sees("1 row  select 'Ada'")
+      editor:sees_no("select 'ada'")
+      editor:sees_no('SELECT 3')
+      editor:type('<C-u>select a')
+      editor:sees("1 row  select 'ada'")
+      editor:type('<Esc>')
+      editor:sees_no('Type to search')
+    end,
+  },
+  {
+    'the name of a connection shows what has run there, also when it is gone',
+    function()
+      local env = world.fresh_home()
+      local editor = world.with('shop', 'SELECT 3;\n', { env = env })
+      run(editor, '<CR>', '1 row,')
+      local live = world.with('live', 'select 12345;\n', { env = env })
+      run(live, '<CR>', '1 row,')
+      editor:command('Querent history live')
+      editor:sees('History of live')
+      editor:sees('1 row  select 12345')
+      editor:sees_no('SELECT 3 ')
+      editor:type('<Esc>')
+      editor:sees_no('Type to search')
+      editor:command('Querent history nowhere')
+      editor:sees('there is no connection `nowhere`')
+      local function completes(line)
+        return editor:lua('return vim.fn.getcompletion(..., "cmdline")', line)
+      end
+      assert(vim.list_contains(completes('Querent history '), 'off'))
+      equal(completes('Querent history li'), { 'live' })
+      equal(completes('Querent history off li'), { 'live' })
+      equal(completes('Querent history live li'), {})
+      -- One that is gone still has its history.
+      editor:lua('require("querent.memory").append("history/gone", { at = 1, sql = "select 777" }, 100)')
+      equal(completes('Querent history go'), { 'gone' })
+      editor:command('Querent history gone')
+      editor:sees('select 777')
+    end,
+  },
+  {
     'only the user can read the history, and it holds no password',
     function()
       local env, home = world.fresh_home()

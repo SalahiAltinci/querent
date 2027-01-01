@@ -40,6 +40,8 @@ M.all = {}
 --- Values longer than this are cut in tables. The engine keeps all of them up to `MAX_CELL`.
 local SHOW_CELL = 300
 local MAX_CELL = 1000000
+--- Of a plan, whose lines are no rows. `max_rows` is about those.
+local MAX_PLAN = 100000
 
 local CANCELLED = { code = 'stopped', message = 'cancelled', data = { kind = 'cancelled' } }
 
@@ -258,7 +260,8 @@ local function execute(order, statement, options)
       version = order.version,
       sql = statement.text,
       needsEscapes = statement.needsEscapes,
-      maxRows = options.max_rows or config.options.max_rows,
+      plan = statement.plan,
+      maxRows = statement.plan and MAX_PLAN or options.max_rows or config.options.max_rows,
       maxCell = MAX_CELL,
       showCell = SHOW_CELL,
     }

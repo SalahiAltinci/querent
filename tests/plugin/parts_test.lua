@@ -46,7 +46,9 @@ return {
         local names = {}
         for _, entry in ipairs(places[place]) do
           names[entry[1]] = true
-          assert(keys[entry[1]] ~= nil, place .. '.' .. entry[1] .. ' has no key')
+          -- The window with one row also has keys of the results.
+          local is_known = keys[entry[1]] ~= nil or place == 'record' and config.options.keys.results[entry[1]] ~= nil
+          assert(is_known, place .. '.' .. entry[1] .. ' has no key')
         end
         for name in pairs(keys) do
           assert(names[name], place .. '.' .. name .. ' has no text')

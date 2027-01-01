@@ -350,6 +350,44 @@ return {
     end,
   },
   {
+    'a Mac knows its swap files again when a network has given it another name',
+    function()
+      local is_mac = vim.uv.os_uname().sysname == 'Darwin'
+      local env, home = world.fresh_home()
+      local before = 'vim.o.directory = "' .. env.XDG_STATE_HOME .. '//"'
+      local first = world.editor({
+        env = env,
+        before = before .. " vim.uv.os_gethostname = function() return 'mac.home' end",
+      })
+      first:command('set swapfile')
+      open_files(first, 'moved', { 'shop', 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      first:until_true('return #vim.fn.glob(vim.fn.stdpath("state") .. "/querent/open/*.json") > 0')
+      local paths = first:lua('return vim.fn.swapfilelist()')
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      for _, path in ipairs(paths) do
+        name_computer(path, 'mac.home')
+      end
+      local second = world.editor({ env = env, before = before })
+      second:command('Querent')
+      second:sees('Enter reopens moved1')
+      second:type('<CR>')
+      if is_mac then
+        second:sees('Its Neovim has ended without saving it.')
+        equal(second:screen():find('mac.home', 1, true), nil)
+        -- The name is one of this Mac only, whoever else uses the same folder.
+        local known = vim.json.decode(assert(io.open(home .. '/computers.json')):read('*a'))
+        equal(vim.tbl_count(known), 1)
+        equal(vim.tbl_count(select(2, next(known))) >= 1, true)
+      else
+        second:sees('the computer mac.home')
+      end
+    end,
+  },
+  {
     'a file that is open already keeps its text when it is reopened next to an old swap file',
     function()
       local env = world.fresh_home()
@@ -557,6 +595,77 @@ return {
         return { vim.b.changedtick - before[1], before[2], vim.uv.fs_stat(vim.api.nvim_buf_get_name(0)).mode % 512 }
       ]]), { 0, false, tonumber('600', 8) })
       editor:sees('1 row,')
+    end,
+  },
+  {
+    'a console that another Neovim has deleted or renamed keeps its text when it gets another name here',
+    function()
+      local env, home = world.fresh_home()
+      local folder = home .. '/consoles/more/shop'
+      local editor = world.with('shop', 'select 1;\n', { env = env })
+      editor:command('Querent console shop notes')
+      editor:sees('console notes')
+      editor:type('iselect 5;<CR>select 6;<Esc>')
+      assert(vim.wait(5000, function()
+        return vim.uv.fs_stat(folder .. '/notes.sql') ~= nil
+      end, 20))
+      editor:until_true('return not vim.bo.modified')
+      local function rename(from, to)
+        editor:lua(
+          [[
+            local from, to = ...
+            vim.ui.input = function(_, done) done(to) end
+            require('querent.consoles').rename_one('shop', from)
+          ]],
+          from,
+          to
+        )
+        return editor:lua([[return { vim.fn.expand('%:t'), vim.fn.getline(1, '$'), vim.bo.modified }]])
+      end
+      vim.uv.fs_rename(folder .. '/notes.sql', folder .. '/elsewhere.sql')
+      equal(rename('notes', 'other'), { 'other.sql', { 'select 5;', 'select 6;' }, false })
+      equal(vim.fn.readfile(folder .. '/other.sql'), { 'select 5;', 'select 6;' })
+      equal(vim.fn.readfile(folder .. '/elsewhere.sql'), { 'select 5;', 'select 6;' })
+      -- It goes on being saved, and a second time it just moves.
+      editor:type('Goselect 7;<Esc>')
+      assert(vim.wait(5000, function()
+        return #vim.fn.readfile(folder .. '/other.sql') == 3
+      end, 20))
+      equal(rename('other', 'third'), { 'third.sql', { 'select 5;', 'select 6;', 'select 7;' }, false })
+      equal(vim.uv.fs_stat(folder .. '/other.sql'), nil)
+      -- With text that isn't saved yet.
+      vim.uv.fs_unlink(folder .. '/third.sql')
+      editor:lua([[vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'select 8;' })]])
+      equal(rename('third', 'fourth'), { 'fourth.sql', { 'select 8;' }, false })
+      equal(vim.fn.readfile(folder .. '/fourth.sql'), { 'select 8;' })
+    end,
+  },
+  {
+    'a console that can not be saved says so once, and is saved when that works again',
+    function()
+      local env, home = world.fresh_home()
+      local folder = home .. '/consoles/more/shop'
+      local path = folder .. '/notes.sql'
+      local editor = world.with('shop', 'select 1;\n', { env = env })
+      editor:command('Querent console shop notes')
+      editor:sees('console notes')
+      vim.uv.fs_chmod(folder, tonumber('500', 8))
+      editor:type('iselect 5;')
+      editor:sees("this console can't be saved")
+      editor:sees('E212')
+      -- Typing goes on.
+      editor:type(' -- more<Esc>')
+      editor:lua([[require('querent.util').clear_message()]])
+      editor:sees_no("can't be saved")
+      editor:type('A, again<Esc>')
+      vim.wait(800)
+      equal(editor:screen():find("can't be saved", 1, true), nil, 'it is said once')
+      editor:sees('console notes+ shop')
+      equal(vim.uv.fs_stat(path), nil)
+      vim.uv.fs_chmod(folder, tonumber('700', 8))
+      editor:type('A.<Esc>')
+      editor:until_true('return not vim.bo.modified')
+      equal(vim.fn.readfile(path), { 'select 5; -- more, again.' })
     end,
   },
   {
