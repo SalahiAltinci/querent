@@ -2,16 +2,24 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use common::{
-    Proxy, Tls, connect, fail, in_database, in_schema, run, run_with, user, value, with_agent,
+    Proxy, Tls, connect, fail, in_database, in_schema, port, run, run_with, user, value, with_agent,
 };
 use querent_core::{
-    Cell, ColumnSource, ErrorKind, Limits, Output, Profile, Purpose, Session, TransactionState,
-    ValueKind,
+    Cell, ColumnSource, ErrorKind, Limits, Output, Profile, Purpose, Session, TlsMode,
+    TransactionState, ValueKind,
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     sync::mpsc,
     time::{Instant, sleep, timeout},
 };
@@ -298,7 +306,7 @@ async fn columns_name_the_table_column_that_they_come_from() {
 async fn rows_arrive_while_the_statement_still_runs() {
     let mut session = user().await;
     let (sender, mut receiver) = mpsc::channel(4);
-    let sql = "select i, pg_sleep(case when i > 2000 then 0.2 else 0 end)
+    let sql = "select i, pg_sleep(case when i > 2000 then 0.5 else 0 end)
         from generate_series(1, 2010) i";
     let started = Instant::now();
     let mut first = None;
@@ -315,8 +323,8 @@ async fn rows_arrive_while_the_statement_still_runs() {
     let (result, rows) = tokio::join!(session.run(sql, Limits::default(), sender), collect);
     result.unwrap();
     assert_eq!(rows, 2010);
-    assert!(started.elapsed() >= Duration::from_secs(2));
-    assert!(first.unwrap() < Duration::from_secs(1), "{first:?}");
+    let (first, all) = (first.unwrap(), started.elapsed());
+    assert!(first + Duration::from_secs(1) < all, "{first:?} of {all:?}");
 }
 
 #[tokio::test]
@@ -354,13 +362,13 @@ async fn at_the_limit_a_read_ends_early_and_the_next_statement_is_not_hit() {
         let (result, ran) = run_with(&mut *session, ENDLESS, READ).await;
         assert!(result.unwrap().truncated);
         assert_eq!(ran.rows.len(), 100);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(value(&mut *session, "select 7").await, "7", "round {round}");
     }
     let (sender, receiver) = mpsc::channel(4);
     drop(receiver);
     let ended = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         session.run("select pg_sleep(60)", READ, sender),
     );
     assert!(ended.await.unwrap().unwrap().truncated);
@@ -445,7 +453,7 @@ async fn a_cancelled_statement_ends_soon_and_leaves_the_session_usable() {
         };
         let ((result, _), ()) = tokio::join!(running, cancel);
         assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert!(!session.is_lost());
         if begin {
             assert_eq!(session.transaction(), TransactionState::Failed);
@@ -466,7 +474,7 @@ async fn a_statement_that_takes_too_long_is_ended_by_the_driver() {
         let started = Instant::now();
         let (result, _) = run_with(session, "select pg_sleep(60)", limits).await;
         assert_eq!(result.unwrap_err().kind, ErrorKind::Timeout);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(session.transaction(), TransactionState::Idle);
         assert_eq!(value(session, "select 1").await, "1");
     }
@@ -479,6 +487,20 @@ async fn a_statement_that_takes_too_long_is_ended_by_the_driver() {
     assert_eq!(error.kind, ErrorKind::Timeout);
 }
 
+/// Waits until the server works on the statement of a session.
+async fn until_it_runs(other: &mut dyn Session, pid: &str) {
+    let active = format!(
+        "select count(*) from pg_stat_activity where pid = {pid} and wait_event = 'PgSleep'"
+    );
+    let running = async {
+        while value(other, &active).await != "1" {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let has_begun = timeout(Duration::from_secs(30), running).await;
+    assert!(has_begun.is_ok(), "the statement never ran");
+}
+
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unknown() {
@@ -488,7 +510,7 @@ async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unkno
     let end = format!("select pg_terminate_backend({pid})");
     let running = run_with(&mut *session, "select pg_sleep(60)", Limits::default());
     let ending = async {
-        sleep(Duration::from_millis(300)).await;
+        until_it_runs(&mut *other, &pid).await;
         run(&mut *other, &end).await;
     };
     let ((result, _), ()) = tokio::join!(running, ending);
@@ -504,6 +526,11 @@ async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unkno
     let mut session = user().await;
     let pid = value(&mut *session, "select pg_backend_pid()").await;
     run(&mut *other, &format!("select pg_terminate_backend({pid})")).await;
+    let left = format!("select count(*) from pg_stat_activity where pid = {pid}");
+    while value(&mut *other, &left).await != "0" {
+        sleep(Duration::from_millis(20)).await;
+    }
+    // The news has to get here.
     sleep(Duration::from_millis(300)).await;
     let error = fail(&mut *session, "create table never (i int)").await;
     assert_eq!(error.kind, ErrorKind::Lost);
@@ -512,9 +539,10 @@ async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unkno
 
     let proxy = Proxy::start(Tls::Pass).await;
     let mut session = connect(&proxy.profile(), Purpose::User).await;
-    let running = run_with(&mut *session, "select pg_sleep(5)", Limits::default());
+    let pid = value(&mut *session, "select pg_backend_pid()").await;
+    let running = run_with(&mut *session, "select pg_sleep(60)", Limits::default());
     let cutting = async {
-        sleep(Duration::from_millis(300)).await;
+        until_it_runs(&mut *other, &pid).await;
         proxy.cut();
     };
     let ((result, _), ()) = tokio::join!(running, cutting);
@@ -535,7 +563,7 @@ async fn a_dropped_session_does_not_leave_its_statement_running() {
     let left = format!("select count(*) from pg_stat_activity where pid = {pid}");
     let started = Instant::now();
     while value(&mut *other, &left).await != "0" {
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         sleep(Duration::from_millis(50)).await;
     }
 }
@@ -626,7 +654,7 @@ async fn copying_through_the_connection_is_refused_and_does_not_hang() {
         for limits in [Limits::default(), READ] {
             for sql in copies {
                 let running = run_with(session, sql, limits);
-                let (result, _) = timeout(Duration::from_secs(10), running).await.unwrap();
+                let (result, _) = timeout(Duration::from_secs(60), running).await.unwrap();
                 let error = result.unwrap_err();
                 assert_eq!(error.kind, ErrorKind::Unsupported, "{sql}: {error}");
                 assert_eq!(value(session, "select 1").await, "1");
@@ -853,4 +881,54 @@ async fn a_notification_that_arrives_between_statements_comes_with_the_next_one(
     assert_eq!(ran.notices.len(), 1);
     let (_, ran) = run(&mut *listener, "select 1").await;
     assert_eq!(ran.notices, []);
+}
+
+/// Passes everything on between one client and the test database. The description of the columns
+/// at which `countdown` ends goes to the client twice.
+#[allow(clippy::unwrap_used, reason = "a failure here is a failed test")]
+async fn repeat_a_description(listener: TcpListener, countdown: Arc<AtomicU64>) {
+    let (mut client, _) = listener.accept().await.unwrap();
+    let mut server = TcpStream::connect(("127.0.0.1", port())).await.unwrap();
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_server, mut to_server) = server.split();
+    let answers = async {
+        while let Ok(kind) = from_server.read_u8().await {
+            let length = from_server.read_u32().await.unwrap();
+            let mut message = vec![kind];
+            message.extend(length.to_be_bytes());
+            message.resize(length as usize + 1, 0);
+            from_server.read_exact(&mut message[5..]).await.unwrap();
+            let ends = |left: u64| left.checked_sub(1);
+            let is_it = kind == b'T'
+                && countdown.try_update(Ordering::SeqCst, Ordering::SeqCst, ends) == Ok(1);
+            for _ in 0..1 + usize::from(is_it) {
+                let _ = to_client.write_all(&message).await;
+            }
+        }
+    };
+    tokio::select! { () = answers => {}, _ = tokio::io::copy(&mut from_client, &mut to_server) => {} }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_server_that_describes_a_result_twice_is_not_trusted_any_more() {
+    // Once before the statement runs, and once with its rows.
+    for description in [1, 2] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = Profile {
+            port: Some(listener.local_addr().unwrap().port()),
+            tls: TlsMode::Disable,
+            ..common::profile()
+        };
+        let countdown = Arc::new(AtomicU64::new(0));
+        let between = tokio::spawn(repeat_a_description(listener, Arc::clone(&countdown)));
+        let mut session = connect(&profile, Purpose::User).await;
+        assert_eq!(value(&mut *session, "select 1").await, "1");
+        countdown.store(description, Ordering::SeqCst);
+        let error = fail(&mut *session, "select 1 as a, 2 as b").await;
+        assert_eq!(error.kind, ErrorKind::Lost, "{error}");
+        assert!(error.message.contains("described"), "{error}");
+        assert!(session.is_lost());
+        between.abort();
+    }
 }

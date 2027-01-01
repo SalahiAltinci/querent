@@ -241,7 +241,7 @@ return {
           editor:keys('3G<CR>')
         end
         editor:sees('running')
-        vim.wait(300)
+        world.until_it_runs('commit')
         if how == 'engine' then
           world.kill_engine()
           editor:sees('Look whether the last changes are kept')
@@ -294,7 +294,7 @@ return {
         require('querent.async').go(function()
           -- Shows what it gets, letter by letter, and ends after five.
           _G.worked = require('querent.terminal').run(
-            { 'sh', '-c', 'stty raw -echo; echo ready; dd bs=1 count=5 2>/dev/null | od -An -tx1' },
+            { 'sh', '-c', 'stty raw -echo; echo ready; dd bs=1 count=5 2>/dev/null | od -An -tx1 | tr -s " "' },
             { title = 'Keys' }
           )
           _G.ended = true
@@ -305,7 +305,7 @@ return {
       vim.wait(100)
       equal(editor:lua('return vim.api.nvim_get_mode().mode'), 't')
       editor:keys('<Up>q')
-      editor:sees('1b  1b  5b  41  71')
+      editor:sees('1b 1b 5b 41 71')
       editor:sees('Enter closes this')
       -- Only now it closes the window.
       editor:keys('<Esc>')
@@ -330,7 +330,8 @@ return {
         editor:is_done()
         editor:sees('transaction lost')
         editor:keys('2G<CR>')
-        editor:sees('The database has undone its changes')
+        -- The result says the same about the changes.
+        editor:sees('What runs now is kept at once')
         editor:answers('n')
         editor:sees('nothing was run')
         editor:keys('4G<CR>')
@@ -350,14 +351,14 @@ return {
       for _, how in ipairs({ 'answer', 'engine' }) do
         local editor = world.with(
           how == 'answer' and 'drops' or 'shop',
-          how == 'answer' and 'insert into t values (99);\n' or 'insert into t select 98 from pg_sleep(1);\n',
+          how == 'answer' and 'insert into t values (99);\n' or 'insert into t select 98 from pg_sleep(5);\n',
           { width = 120 }
         )
         arm()
         editor:keys('<CR>')
         if how == 'engine' then
           editor:sees('running')
-          vim.wait(400)
+          world.until_it_runs('insert into t select 98')
           world.kill_engine()
         end
         editor:sees('Nobody knows whether it took effect. Look before you run it again.')
@@ -365,8 +366,13 @@ return {
         equal(editor:screen():find('failed', 1, true), nil, how)
         world.close_all()
       end
-      -- Both are there.
-      vim.wait(1200)
+      -- Both are there, the second one when its five seconds are over.
+      for _ = 1, 40 do
+        if world.count() == 12 then
+          break
+        end
+        vim.wait(250)
+      end
       equal(world.count(), 12)
     end,
   },
@@ -396,7 +402,7 @@ return {
       editor:keys('V2j<CR>')
       editor:sees('1 row changed')
       editor:is_done()
-      editor:keys('<Esc><C-w>jp')
+      editor:keys('<Esc><C-w>jgp')
       editor:sees('•')
       editor:keys('<C-w>k4GV2j<CR>')
       editor:sees('division by zero')

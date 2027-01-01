@@ -16,8 +16,8 @@ use querent_protocol::{
     Client, ClientError, REQUESTS, RpcError, code,
     methods::{
         ApproveChange, ApproveChangeParams, ChangeOutcome, ChangeRequest, ChangeRequests,
-        ChangeRequestsParams, ChangeRequestsResult, ChangeResult, ChangeState, ChangeStatement,
-        ENGINE_ENDS, Empty, RanBefore, RefuseChange, RefuseChangeParams, SilenceChanges,
+        ChangeRequestsParams, ChangeRequestsResult, ChangeResult, ChangeState, ENGINE_ENDS, Empty,
+        RanBefore, RefuseChange, RefuseChangeParams, RequestedStatement, SilenceChanges,
         SilenceChangesParams, TryApproval, Undo,
     },
 };
@@ -445,7 +445,7 @@ async fn approve(
         statements: request
             .statements
             .iter()
-            .map(ChangeStatement::seen)
+            .map(RequestedStatement::seen)
             .collect(),
     };
     let mut answer = client.request::<ApproveChange>(params)?;
@@ -889,7 +889,7 @@ mod tests {
             agent: "claude (process 1, `claude`)".to_owned(),
             folder: Some("/tmp".to_owned()),
             reason: "x\nPRODUCTION DATABASE".to_owned(),
-            statements: vec![ChangeStatement {
+            statements: vec![RequestedStatement {
                 text: text.to_owned(),
                 class: StatementClass::Write,
                 does: vec![effect("update", "of “a” (b)", Some(ChangedRows::MaybeAll))],

@@ -9,7 +9,7 @@
 use querent_core::{ChangedRows, DatabaseKind, Effect, StatementClass};
 
 use crate::{
-    Dialect, Place, World,
+    Dialect, StatementPlace, World,
     action::{self, Action, Count, Reader, needs_room},
     changes_every_row, classify,
     classify::readings,
@@ -202,7 +202,7 @@ impl Asked {
 
 fn read(text: &str, kind: DatabaseKind) -> Result<Asked, String> {
     let place = place(text, kind);
-    if let Place::Refused(why) = place {
+    if let StatementPlace::Refused(why) = place {
         return Err(why.to_owned());
     }
     let class = classify(text, kind);
@@ -215,7 +215,7 @@ fn read(text: &str, kind: DatabaseKind) -> Result<Asked, String> {
             );
         }
         // They would only stand in front of what matters.
-        StatementClass::Read if place == Place::Anywhere => {
+        StatementClass::Read if place == StatementPlace::Anywhere => {
             return Err(
                 "it only reads. A request is for changes, and never returns rows. Run it by \
                  itself, without a request"
@@ -233,8 +233,8 @@ fn read(text: &str, kind: DatabaseKind) -> Result<Asked, String> {
         class,
         effects: Vec::new(),
         every_row,
-        alone: place == Place::Alone,
-        setting: place == Place::Setting,
+        alone: place == StatementPlace::Alone,
+        setting: place == StatementPlace::Setting,
         count: None,
     })
 }
@@ -655,7 +655,7 @@ pub fn question(
         false => format!(" Also: {}.", shown.join(", ")),
     };
     let alone = match statements {
-        [one] if place(one.text, kind) == Place::Alone => " This can't be undone.",
+        [one] if place(one.text, kind) == StatementPlace::Alone => " This can't be undone.",
         _ => "",
     };
     let beginning = statements.get(leading(kind, statements));
@@ -669,7 +669,7 @@ pub fn question(
 
 /// The first statement that is more than a limit for the others.
 fn leading(kind: DatabaseKind, statements: &[Statement]) -> usize {
-    let is_setting = |one: &Statement| place(one.text, kind) == Place::Setting;
+    let is_setting = |one: &Statement| place(one.text, kind) == StatementPlace::Setting;
     statements
         .iter()
         .position(|one| !is_setting(one))

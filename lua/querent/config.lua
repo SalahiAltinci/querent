@@ -3,8 +3,8 @@ local M = {}
 
 --- A key is a text, a list of texts, or false for none.
 M.options = {
-  --- The `querent` program. Without it: the one on the PATH, then the one that
-  --- `cargo build --release` has built in the plugin's own folder.
+  --- The `querent` program. Without it: `bin/querent` in the plugin's folder, the one on the
+  --- PATH, then the one that `cargo build --release` has built in the plugin's folder.
   program = nil,
   --- How many rows of a statement the engine keeps.
   max_rows = 5000,
@@ -15,19 +15,29 @@ M.options = {
   --- Ask before an `update` or `delete` without a `where` changes every row. On a production
   --- database every change asks, whatever this says.
   ask_without_where = true,
+  --- Ask for the values of parameters such as `:id`, `?` and `$1` before a statement runs.
+  ask_parameters = true,
   --- `:quit` in a file closes its tab when there are others, instead of leaving Neovim.
   quit_closes_tab = true,
+  --- Write down what runs in a file, for `:Querent history`.
+  history = true,
   keys = {
     --- In SQL buffers with a connection. A mapping of the user always wins there.
     sql = {
       run = '<CR>',
       run_file = 'g<CR>',
+      run_always = { '<C-CR>', '<D-CR>' },
+      run_typing = '<C-j>',
       cancel = '<C-c>',
       connection = 'gs',
       next = 'L',
       previous = 'H',
       tabs = 'gb',
       close = 'gX',
+      history = 'gh',
+      table = 'gd',
+      history_always = '<D-e>',
+      table_always = '<D-b>',
       help = 'g?',
     },
     results = {
@@ -38,11 +48,28 @@ M.options = {
       copy_selection = 'y',
       next_cell = '<Tab>',
       previous_cell = '<S-Tab>',
+      edit = { 'i', 'e' },
+      append = 'a',
+      append_end = 'A',
+      replace = { 's', 'C' },
+      replace_rows = { 's', 'c' },
+      paste = { 'p', 'P' },
+      null = 'gn',
+      new_row = 'o',
+      copy_to_new = 'yp',
+      delete_row = 'dd',
+      delete_rows = 'd',
+      undo = 'u',
+      redo = '<C-r>',
+      revert = 'U',
+      save = '<C-s>',
+      select_down = '<S-Down>',
+      select_up = '<S-Up>',
       next = 'L',
       previous = 'H',
       tabs = 'gb',
-      keep = 'p',
-      close = { 'x', 'gX' },
+      keep = 'gp',
+      close = 'gX',
       more = 'M',
       messages = 'm',
       cancel = '<C-c>',
@@ -54,6 +81,8 @@ M.options = {
       expand = { '<Right>', 'l' },
       collapse = { '<Left>', 'h' },
       console = 'c',
+      new_console = 'C',
+      history = 'gh',
       use = 'u',
       rows = 'r',
       definition = 'd',

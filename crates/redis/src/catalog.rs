@@ -162,6 +162,7 @@ pub async fn load(
     }
     Ok(Catalog {
         hidden_calls: Vec::new(),
+        exact_names: None,
         server: format!("Redis {}", connection.version)
             .trim_end()
             .to_owned(),

@@ -12,7 +12,7 @@
     reason = "another task can add a field to a type of the catalog"
 )]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 
 use querent_core::{
     Error, ErrorKind,
@@ -36,16 +36,26 @@ const MOST_STEPS: usize = 5;
 // In the queries, `{only}` stands for the condition on `owner` and `table_name`, or on the
 // columns that are named there: `{only:name}` or `{only:name:owner}`.
 
-const RELATIONS: &str = "\
-select owner, table_name, case when partitioned = 'YES' then 'P' else 'T' end, num_rows \
-from sys.all_all_tables \
-where nvl(iot_type, 'IOT') = 'IOT' and nested = 'NO' and secondary = 'N' and dropped = 'NO' \
-and (owner, table_name) not in (select owner, table_name from sys.all_external_tables) \
-and (owner, table_name) not in (select owner, mview_name from sys.all_mviews) and {only} \
-union all select owner, table_name, 'E', null from sys.all_external_tables where {only} \
-union all select owner, view_name, 'V', null from sys.all_views where {only:view_name} \
-union all select owner, mview_name, 'M', null from sys.all_mviews where {only:mview_name} \
-order by 2";
+// The views are large queries themselves, and the server plans what asks them. From the second time
+// on it does that with what it has learned from the first, and can choose worse: all of these in one
+// query, which left out of the tables what the others had found, took it half a minute for a handful
+// of tables. So these ask as little as possible, and `load_relations` does the rest.
+
+const NO_TABLES: &str = "\
+select owner, table_name, 'E' from sys.all_external_tables where {only} \
+union all select owner, view_name, 'V' from sys.all_views where {only:view_name} \
+union all select owner, mview_name, 'M' from sys.all_mviews where {only:mview_name}";
+
+/// Also the external ones, and those behind materialized views.
+const TABLES: &str = "\
+select owner, table_name, partitioned, num_rows, iot_type, nested, secondary, dropped \
+from sys.all_tables where {only}";
+
+/// Those with one object in each row (`create table ... of`) aren't among the others. The server works
+/// longer for this than for all other queries here together, and hardly any schema has such tables.
+const OBJECT_TABLES: &str = "\
+select owner, table_name, partitioned, num_rows, iot_type, nested, secondary, dropped \
+from sys.all_object_tables where {only}";
 
 /// Also columns that `*` leaves out, but not those that the server adds for itself.
 const COLUMNS: &str = "\
@@ -75,7 +85,7 @@ where comments is not null and {only}";
 
 const CONSTRAINTS: &str = "\
 select owner, constraint_name, constraint_type, table_name, r_owner, r_constraint_name, \
-delete_rule, search_condition \
+delete_rule, status, search_condition \
 from sys.all_constraints where constraint_type in ('P', 'U', 'R', 'C') and {only} \
 order by constraint_name";
 
@@ -207,6 +217,22 @@ pub struct Relations {
     identities: HashMap<Path, (String, String)>,
 }
 
+impl Relations {
+    /// If it is there already, that one counts, see `TABLES`.
+    fn add(&mut self, path: Path, kind: RelationKind, row_estimate: Option<u64>) {
+        if let Entry::Vacant(place) = self.found.entry(path) {
+            self.order.push(place.key().clone());
+            let name = place.key().1.clone();
+            place.insert(Relation {
+                name,
+                kind,
+                row_estimate,
+                ..Relation::default()
+            });
+        }
+    }
+}
+
 type Schemas = BTreeMap<String, Schema>;
 
 pub async fn load(server: &mut Server) -> Result<Catalog, Error> {
@@ -262,25 +288,25 @@ pub async fn load_relations(server: &mut Server, only: Only<'_>) -> Result<Relat
         order: Vec::new(),
         identities: HashMap::new(),
     };
-    for row in only.ask(server, RELATIONS).await? {
-        let [owner, name, kind, rows] = row_of(row)?;
-        let path = path_of([owner, name]);
-        let relation = Relation {
-            name: path.1.clone(),
-            kind: match text(kind).as_str() {
-                "P" => RelationKind::PartitionedTable,
-                "E" => RelationKind::ForeignTable,
-                "V" => RelationKind::View,
-                "M" => RelationKind::MaterializedView,
-                _ => RelationKind::Table,
-            },
-            row_estimate: rows.and_then(|rows| rows.parse().ok()),
-            ..Relation::default()
+    for row in only.ask(server, NO_TABLES).await? {
+        let [owner, name, kind] = row_of(row)?;
+        let kind = match text(kind).as_str() {
+            "E" => RelationKind::ForeignTable,
+            "V" => RelationKind::View,
+            _ => RelationKind::MaterializedView,
         };
-        relations.order.push(path.clone());
-        relations.found.insert(path, relation);
+        relations.add(path_of([owner, name]), kind, None);
     }
-    load_columns(server, only, &mut relations).await?;
+    let tables = only.ask(server, TABLES).await?;
+    let left_out = add_tables(tables, &mut relations)?;
+    let columns = only.ask(server, COLUMNS).await?;
+    let is_known = |path: &Path| relations.found.contains_key(path) || left_out.contains(path);
+    if !tables_of(&columns).all(|path| is_known(&path)) {
+        let tables = only.ask(server, OBJECT_TABLES).await?;
+        add_tables(tables, &mut relations)?;
+    }
+    relations.order.sort_by(|a, b| a.1.cmp(&b.1));
+    load_columns(server, only, columns, &mut relations).await?;
     let found = &mut relations.found;
     for row in only.ask(server, TABLE_COMMENTS).await? {
         let [owner, table, comment] = row_of(row)?;
@@ -314,9 +340,51 @@ pub async fn load_relations(server: &mut Server, only: Only<'_>) -> Result<Relat
     Ok(relations)
 }
 
+/// Returns those that only serve others: what belongs to another table or to an index, and what is in
+/// the recycle bin.
+fn add_tables(rows: Rows, relations: &mut Relations) -> Result<HashSet<Path>, Error> {
+    let mut left_out = HashSet::new();
+    for row in rows {
+        let [
+            owner,
+            name,
+            partitioned,
+            rows,
+            part_of,
+            nested,
+            helper,
+            dropped,
+        ] = row_of(row)?;
+        let path = path_of([owner, name]);
+        let is_overflow = part_of.is_some_and(|part| part != "IOT");
+        if is_overflow || is_yes(nested) || is_yes(helper) || is_yes(dropped) {
+            left_out.insert(path);
+            continue;
+        }
+        let kind = if is_yes(partitioned) {
+            RelationKind::PartitionedTable
+        } else {
+            RelationKind::Table
+        };
+        let rows = rows.and_then(|rows| rows.parse().ok());
+        relations.add(path, kind, rows);
+    }
+    Ok(left_out)
+}
+
+/// The tables that these columns belong to. They come table by table.
+fn tables_of(columns: &Rows) -> impl Iterator<Item = Path> {
+    let tables = columns.chunk_by(|a, b| a.get(..2) == b.get(..2));
+    tables.filter_map(|columns| match columns.first().map(Vec::as_slice) {
+        Some([owner, name, ..]) => Some(path_of([owner.clone(), name.clone()])),
+        _ => None,
+    })
+}
+
 async fn load_columns(
     server: &mut Server,
     only: Only<'_>,
+    columns: Rows,
     relations: &mut Relations,
 ) -> Result<(), Error> {
     let schema = server.schema.clone();
@@ -340,7 +408,7 @@ async fn load_columns(
         };
         identities.insert((path, column), identity);
     }
-    for row in only.ask(server, COLUMNS).await? {
+    for row in columns {
         let [
             owner,
             table,
@@ -428,6 +496,7 @@ async fn load_constraints(
             other_owner,
             other,
             on_delete,
+            status,
             condition,
         ] = row_of(row)?;
         let path = path_of([owner, name]);
@@ -459,7 +528,10 @@ async fn load_constraints(
                 }
             }
             _ => {
-                let expression = text(condition).trim().to_owned();
+                let mut expression = text(condition).trim().to_owned();
+                if text(status) == "DISABLED" {
+                    expression.push_str(" disable");
+                }
                 if !only_forbids_null(&expression) {
                     relation.checks.push(Check {
                         name: key.name,

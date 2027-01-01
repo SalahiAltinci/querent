@@ -177,7 +177,11 @@ fn params(shown: &ChangeRequest) -> ApproveChangeParams {
         request: shown.request,
         connection: shown.connection.clone(),
         version: shown.version,
-        statements: shown.statements.iter().map(ChangeStatement::seen).collect(),
+        statements: shown
+            .statements
+            .iter()
+            .map(RequestedStatement::seen)
+            .collect(),
     }
 }
 

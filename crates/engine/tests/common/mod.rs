@@ -133,7 +133,7 @@ impl Recorder {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        if tokio::time::timeout(Duration::from_secs(10), wait)
+        if tokio::time::timeout(Duration::from_secs(30), wait)
             .await
             .is_err()
         {

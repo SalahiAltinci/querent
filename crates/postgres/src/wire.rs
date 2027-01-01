@@ -182,7 +182,7 @@ impl Wire {
         }
     }
 
-    fn broken(&mut self, reason: &str) -> Error {
+    pub fn broken(&mut self, reason: &str) -> Error {
         self.lost = true;
         Error::new(
             ErrorKind::Lost,

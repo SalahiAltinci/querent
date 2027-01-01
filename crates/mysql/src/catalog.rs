@@ -64,6 +64,13 @@ pub async fn load(wire: &mut Wire, agent: bool) -> Result<Catalog, Error> {
         some(name)
     });
 
+    // 0 on Linux as a rule: `Orders` and `orders` are two tables then.
+    let names = wire.query("select @@lower_case_table_names").await?;
+    let exact_names = names.into_iter().next().map(|row| {
+        let [value] = texts(row);
+        value == "0"
+    });
+
     let mut schemas = BTreeMap::new();
     for row in wire
         .query("select schema_name from information_schema.schemata")
@@ -125,6 +132,7 @@ pub async fn load(wire: &mut Wire, agent: bool) -> Result<Catalog, Error> {
     Ok(Catalog {
         hidden_calls: Vec::new(),
         server: format!("{server} {}", wire.version),
+        exact_names,
         default_schemas: current.into_iter().collect(),
         missing: grants::hidden(&lines),
         schemas: schemas.into_values().collect(),
@@ -303,7 +311,8 @@ async fn checks(wire: &mut Wire, relations: &mut Relations) -> Result<(), Error>
         "select constraint_schema, table_name, constraint_name, check_clause \
          from information_schema.check_constraints order by constraint_name"
     } else {
-        "select t.table_schema, t.table_name, t.constraint_name, c.check_clause \
+        "select t.table_schema, t.table_name, t.constraint_name, \
+         concat(c.check_clause, if(t.enforced = 'YES', '', ' not enforced')) \
          from information_schema.table_constraints t \
          join information_schema.check_constraints c \
          on c.constraint_schema = t.constraint_schema and c.constraint_name = t.constraint_name \

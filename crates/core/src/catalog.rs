@@ -13,6 +13,10 @@ pub struct Catalog {
     pub server: String,
     /// Schemas in which the database looks for a name without a schema, in this order.
     pub default_schemas: Vec<String>,
+    /// Whether tables, and schemas, whose names differ only in capitals are different ones. Only for
+    /// a kind of database where that depends on the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_names: Option<bool>,
     /// What this database user may not read, in words for people, for example `triggers`. The
     /// catalog has nothing of these kinds, although there may be some.
     #[serde(skip_serializing_if = "Vec::is_empty")]

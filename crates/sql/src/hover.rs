@@ -7,7 +7,7 @@ use querent_core::catalog::{ArgumentMode, ObjectKind, ObjectPath, Relation, Rout
 use crate::{
     Dialect,
     index::{Index, Lookup, RelationId},
-    parse::{From, Name, Parsed, beginning, parse, span},
+    parse::{From, Name, Parsed, beginning, parse, span, unquote},
     resolve::{Column, Meaning, Resolver},
     token::{Kind, Lexer, Token},
 };
@@ -76,6 +76,23 @@ pub fn hover(text: &str, offset: usize, dialect: Dialect, index: &Index) -> Opti
         .iter()
         .find(|call| call.path.last().is_some_and(hovered))?;
     routines(&index.routines(&call.path), span(&call.path))
+}
+
+/// The table or view whose own name is at a position. Not that of a column, and not another name
+/// that the statement gives it.
+pub fn table_at(text: &str, offset: usize, dialect: Dialect, index: &Index) -> Option<ObjectPath> {
+    let found = hover(text, offset, dialect, index)?;
+    let object = found.object.filter(|it| it.kind == ObjectKind::Relation)?;
+    let mut lexer = Lexer::new(&text[found.at.clone()], 0, dialect);
+    let last = std::iter::from_fn(|| lexer.next())
+        .filter(|token| matches!(token.kind, Kind::Word | Kind::Quoted))
+        .last()?;
+    let written = &text[found.at.start + last.start..found.at.start + last.end];
+    let name = match last.kind {
+        Kind::Quoted => dialect.key(&unquote(written), true),
+        _ => dialect.key(written, false),
+    };
+    (name == dialect.catalog_key(&object.name)).then_some(object)
 }
 
 fn target_columns(parsed: &Parsed, resolver: &Resolver, scope: usize) -> Option<Vec<Column>> {

@@ -20,6 +20,13 @@ name=querent-oracle-urgent
 image=$(sed -n '/^  oracle:/,/image:/s/.*image: *//p' compose.yaml)
 settings=/opt/oracle/oradata/dbconfig/FREE/sqlnet.ora
 
+# Another run would remove this server in the middle of a test, and two don't fit into the memory.
+exec 9>"/tmp/$name.lock"
+if ! flock --nonblock 9; then
+    echo "Another run of these tests is going on. Waiting for its end." >&2
+    flock 9
+fi
+
 stop() { docker rm --force "$name" >/dev/null 2>&1 || true; }
 stop
 trap stop EXIT INT TERM

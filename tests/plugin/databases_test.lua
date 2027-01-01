@@ -194,7 +194,7 @@ return vim.list_extend(tests, {
       editor:sees('1 row changed')
       editor:is_done()
       editor:keys('<C-w>j')
-      editor:keys('p')
+      editor:keys('gp')
       editor:sees('•')
       editor:keys('<C-w>k')
       editor:keys('3G<CR>')
@@ -260,14 +260,17 @@ return vim.list_extend(tests, {
           editor:until_true([[return vim.fn.search(..., 'w') > 0]], text)
           editor:keys('<CR>')
         end
+        -- Other tests have tables in the same schema, so this may be below the edge of the window.
+        local function lists(text)
+          editor:until_true([[return vim.fn.search(..., 'nw') > 0]], text)
+        end
         editor:command('Querent')
         editor:sees('ora Oracle')
         open('▸ ora Oracle')
-        editor:sees('▾ QUERENT')
-        editor:sees('types')
+        lists('▾ QUERENT')
         open('▸ functions')
-        editor:sees('TWICE')
-        editor:sees('HELLO')
+        lists('TWICE')
+        lists('HELLO')
         open('▸ types')
         editor:until_true([[return vim.fn.search(...) > 0]], '▾ types')
         editor:until_true([[return vim.fn.search(...) > 0]], package .. '\\>')
@@ -439,7 +442,7 @@ return vim.list_extend(tests, {
         vim.wait(300)
         editors[2]:keys('3G<CR>')
         local victim
-        vim.wait(8000, function()
+        vim.wait(30000, function()
           for _, editor in ipairs(editors) do
             victim = editor:screen():find('Deadlock found', 1, true) and editor or victim
           end

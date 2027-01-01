@@ -67,6 +67,8 @@ pub struct Terminal {
     seen: String,
     /// How much of it has been answered.
     answered: usize,
+    /// The beginning of a character whose end hasn't arrived yet.
+    piece: Vec<u8>,
 }
 
 impl Terminal {
@@ -88,8 +90,15 @@ impl Terminal {
         let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the two numbers are valid for writing, the size for reading, and the other
         // arguments may be null.
-        let opened =
-            unsafe { libc::openpty(&mut ours, &mut theirs, nothing, nothing.cast(), &mut size) };
+        let opened = unsafe {
+            libc::openpty(
+                &mut ours,
+                &mut theirs,
+                nothing,
+                nothing.cast(),
+                &raw mut size,
+            )
+        };
         assert_eq!(opened, 0);
         // SAFETY: `openpty` has just created both, and nobody else owns them.
         let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
@@ -128,6 +137,7 @@ impl Terminal {
             keyboard_and_screen: ours.into(),
             program,
             seen: String::new(),
+            piece: Vec::new(),
             answered: 0,
         }
     }
@@ -200,7 +210,14 @@ impl Terminal {
         let mut buffer = [0; 4096];
         // Linux reports an error at the end, macOS nothing.
         let length = self.keyboard_and_screen.read(&mut buffer).unwrap_or(0);
-        self.seen += &String::from_utf8_lossy(&buffer[..length]);
+        self.piece.extend(&buffer[..length]);
+        // Of a character that comes in two pieces, the first one waits for the other.
+        let complete = match std::str::from_utf8(&self.piece) {
+            Err(error) if error.error_len().is_none() && length > 0 => error.valid_up_to(),
+            _ => self.piece.len(),
+        };
+        let bytes: Vec<u8> = self.piece.drain(..complete).collect();
+        self.seen += &String::from_utf8_lossy(&bytes);
         length > 0
     }
 

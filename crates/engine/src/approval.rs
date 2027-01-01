@@ -19,7 +19,8 @@ use querent_protocol::{
     RpcError, code,
     methods::{
         ApproveChangeParams, ChangeOutcome, ChangeRequest, ChangeRequestsResult, ChangeResult,
-        ChangeState, ChangeStatement, RefuseChangeParams, RequestChangeParams, TryApprovalResult,
+        ChangeState, RefuseChangeParams, RequestChangeParams, RequestedStatement,
+        TryApprovalResult,
     },
 };
 use querent_sql::{Asked, harmless_question, question, read_request};
@@ -306,8 +307,8 @@ fn check_size(sql: &str, reason: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn statement(asked: &Asked) -> ChangeStatement {
-    ChangeStatement {
+fn statement(asked: &Asked) -> RequestedStatement {
+    RequestedStatement {
         text: asked.text.clone(),
         class: asked.class,
         does: asked.effects.clone(),
@@ -541,7 +542,7 @@ impl Engine {
         let found = self.find_words(&connection, &profile, asked).await?;
         let (asked, is_known) = found.map_err(refusal)?;
         let seen: Vec<_> = asked.iter().map(Asked::shown).collect();
-        let statements: Vec<ChangeStatement> = asked.iter().map(statement).collect();
+        let statements: Vec<RequestedStatement> = asked.iter().map(statement).collect();
         let shown = ChangeRequest {
             request: self.next_id(),
             version: self.catalogs.version(&profile),
@@ -801,7 +802,7 @@ impl Engine {
                 "session of a change did not close in time"
             );
         }
-        let has_schema = |one: &ChangeStatement| {
+        let has_schema = |one: &RequestedStatement| {
             matches!(one.class, StatementClass::Schema | StatementClass::Unknown)
         };
         if result.outcome.may_have_changed() && shown.statements.iter().any(has_schema) {
@@ -895,7 +896,11 @@ mod tests {
                 request: shown.request,
                 connection: shown.connection,
                 version: shown.version,
-                statements: shown.statements.iter().map(ChangeStatement::seen).collect(),
+                statements: shown
+                    .statements
+                    .iter()
+                    .map(RequestedStatement::seen)
+                    .collect(),
             };
             let never = CancellationToken::new();
             let approve = engine.approve_change(params, &never);

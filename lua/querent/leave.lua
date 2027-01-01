@@ -1,4 +1,4 @@
---- Asks before Neovim ends with an open transaction.
+--- Asks before Neovim ends with an open transaction, or with changes in a result that aren't saved.
 local async = require('querent.async')
 local sessions = require('querent.session')
 local util = require('querent.util')
@@ -11,23 +11,71 @@ end
 
 --- Shows the windows again that were closed for leaving, if Neovim has stayed.
 local bring_back
+--- The window in which the user wanted to leave. The question shows the rows that it is about.
+local left_from
 --- Whether a question about leaving is open, or about to be.
 local asking = false
+
+function M.is_asking()
+  return asking
+end
 
 local function stay()
   asking = false
   if bring_back then
     bring_back()
   end
+  if left_from and vim.api.nvim_win_is_valid(left_from) then
+    vim.api.nvim_set_current_win(left_from)
+  end
+  left_from = nil
+end
+
+--- A file that isn't saved, which keeps Neovim from leaving whatever becomes of the rest.
+local function unsaved_file()
+  for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
+    local kind = vim.bo[buffer].buftype
+    if
+      vim.api.nvim_buf_is_loaded(buffer)
+      and vim.bo[buffer].modified
+      and (kind == '' or kind == 'acwrite')
+      and not vim.api.nvim_buf_get_name(buffer):find('^querent://')
+    then
+      return buffer
+    end
+  end
 end
 
 local function ask()
   async.go(function()
+    local buffers = require('querent.buffers')
+    util.clear_message()
+    local file = unsaved_file()
+    if file then
+      -- Before any question: the answers would throw something away, and Neovim would stay.
+      stay()
+      local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(file), ':t')
+      util.warn(('%s has changes that aren\'t saved. `:wqall` saves them and leaves, `:qall!` loses them'):format(name ~= '' and name or 'a file without a name'))
+      return
+    end
+    local plans = {}
     for _, session in ipairs(unsettled()) do
-      if not require('querent.buffers').settle(session, 'Leave Neovim') then
+      local plan = buffers.decide(session, 'Leave Neovim')
+      if not plan then
         stay()
         return
       end
+      table.insert(plans, plan)
+    end
+    for _, plan in ipairs(plans) do
+      if not buffers.carry(plan) then
+        stay()
+        return
+      end
+    end
+    if not buffers.discard_all(plans) then
+      stay()
+      return
     end
     -- Without `!`, so that Neovim still speaks up for files that aren't saved.
     local ok, problem = pcall(vim.cmd.qall)
@@ -43,30 +91,49 @@ end
 vim.api.nvim_create_autocmd('ExitPre', {
   group = vim.api.nvim_create_augroup('querent.leave', {}),
   callback = function()
+    -- What somebody is typing is a change too.
+    require('querent.cell').settle()
     if #unsettled() == 0 then
       return
     end
     asking = true
     local window, before = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+    left_from = window
+    -- Neovim puts the first buffer with changes into this window. With a result it would become a
+    -- window for results, and the file would be without one. So there is only the buffer from here.
+    local hidden = {}
+    for _, session in ipairs(unsettled()) do
+      for _, tab in ipairs(sessions.unsaved(session)) do
+        if vim.bo[tab.buffer].modified then
+          vim.bo[tab.buffer].modified = false
+          table.insert(hidden, tab.buffer)
+        end
+      end
+    end
     -- With this option Neovim would ask a question of its own about the buffer, whose answer can
     -- lose the transaction. `:confirm qall` still does that, so the name says what is right.
     local confirms = vim.o.confirm
     vim.o.confirm = false
     local guard = vim.api.nvim_create_buf(false, false)
-    vim.api.nvim_buf_set_name(guard, 'an open transaction - Cancel keeps it, No loses it')
+    vim.api.nvim_buf_set_name(guard, 'something that is not saved yet - Cancel keeps it, No loses it')
     vim.bo[guard].buftype = 'acwrite'
     vim.bo[guard].modified = true
     vim.api.nvim_create_autocmd('BufWriteCmd', {
       buffer = guard,
       callback = function()
         -- `:wqall` would leave otherwise.
-        error('a transaction is open', 0)
+        error('a transaction is open, or a result has changes', 0)
       end,
     })
     vim.schedule(function()
       vim.o.confirm = confirms
+      for _, buffer in ipairs(hidden) do
+        if vim.api.nvim_buf_is_valid(buffer) then
+          vim.bo[buffer].modified = true
+        end
+      end
       -- Neovim shows the buffer that has kept it from leaving.
-      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == guard then
+      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) ~= before then
         vim.api.nvim_win_set_buf(window, before)
       end
       vim.api.nvim_buf_delete(guard, { force = true })
@@ -136,11 +203,12 @@ vim.api.nvim_create_autocmd('QuitPre', {
     if util.role(window) or util.is_float(window) then
       return
     end
-    local own = {}
+    local own, all = {}, {}
     for _, other in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
       local role = util.role(other)
       if role then
-        own[role] = other
+        own[role] = { width = vim.api.nvim_win_get_width(other), height = vim.api.nvim_win_get_height(other) }
+        table.insert(all, other)
       elseif other ~= window and not util.is_float(other) then
         return
       end
@@ -148,7 +216,8 @@ vim.api.nvim_create_autocmd('QuitPre', {
     if close_tab(window) then
       return
     end
-    for _, other in pairs(own) do
+    local view = vim.fn.winsaveview()
+    for _, other in ipairs(all) do
       vim.api.nvim_win_close(other, false)
     end
     bring_back = function()
@@ -156,14 +225,23 @@ vim.api.nvim_create_autocmd('QuitPre', {
       if not vim.api.nvim_win_is_valid(window) then
         return
       end
+      local sidebar, results = require('querent.sidebar'), require('querent.results')
       if own.sidebar then
-        require('querent.sidebar').show()
+        sidebar.show()
+        vim.api.nvim_win_set_width(0, own.sidebar.width)
         vim.api.nvim_set_current_win(window)
       end
       local state = require('querent.buffers').state[vim.api.nvim_win_get_buf(window)]
       if own.results and state then
-        require('querent.results').open(state.session, vim.api.nvim_win_get_buf(window))
+        results.open(state.session, vim.api.nvim_win_get_buf(window))
+        local below = results.window()
+        if below then
+          vim.api.nvim_win_set_height(below, own.results.height)
+        end
       end
+      vim.api.nvim_win_call(window, function()
+        vim.fn.winrestview(view)
+      end)
     end
     vim.schedule(function()
       if not asking and bring_back then

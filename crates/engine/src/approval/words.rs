@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 use querent_core::{
     Access, DatabaseKind, Effect, Limits, Profile, Purpose, Session, catalog::Catalog,
 };
-use querent_protocol::{RpcError, methods::ChangeStatement};
+use querent_protocol::{RpcError, methods::RequestedStatement};
 use querent_sql::{Asked, Dialect, World, explain};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -69,7 +69,7 @@ impl Engine {
         connection: &str,
         profile: &Profile,
         asked: &[Asked],
-        shown: &[ChangeStatement],
+        shown: &[RequestedStatement],
     ) -> Result<(), &'static str> {
         // Whatever Querent has changed itself since then has made the old one outdated.
         let catalog = self.catalog_for_words(connection, profile, false).await;

@@ -55,6 +55,7 @@ pub fn catalog(sql: &str, kind: DatabaseKind, search: &[&str]) -> Catalog {
         }
     }
     Catalog {
+        exact_names: None,
         server: "Test".to_owned(),
         default_schemas: search.iter().map(|&name| name.to_owned()).collect(),
         schemas,

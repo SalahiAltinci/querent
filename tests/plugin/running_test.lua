@@ -90,6 +90,7 @@ return {
       local editor = with('shop', 'begin;\nupdate customers set name = \'Eve\' where id = 1;\n')
       editor:keys('g<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       for _, how in ipairs({ 'qa', 'q', 'wqa' }) do
         editor:command(how)
         editor:sees('Stay here')
@@ -110,6 +111,7 @@ return {
       local editor = with('shop', 'begin;\nupdate customers set email = \'new\' where id = 2;\n')
       editor:keys('g<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       editor:command('Querent connect reports')
       editor:sees('has an open transaction on shop')
       editor:answers('c')
@@ -125,10 +127,30 @@ return {
       local editor, name = with('shop', 'begin;\nselect 1;\n')
       editor:keys('<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       editor:command('bdelete')
       editor:sees('still has an open transaction')
       editor:command('edit ' .. world.folder .. '/files/' .. name)
       editor:sees('transaction open')
+    end,
+  },
+  {
+    'a file can be closed while its statement runs and right after its end',
+    function()
+      for _, seconds in ipairs({ '0.6', '0' }) do
+        local editor = with('shop', ('select 7 as seven, pg_sleep(%s);\n'):format(seconds))
+        editor:keys('<CR>')
+        editor:until_true([[
+          local session = require('querent.buffers').current_session()
+          return session and session.current and session.current.sql ~= nil
+        ]])
+        editor:command('bdelete')
+        editor:sees(' seven ')
+        -- What became of it is written into the file only some time after its end.
+        vim.wait(400)
+        equal(editor:lua([[return vim.fn.execute('messages')]]):find('Invalid'), nil, seconds)
+        world.close_all()
+      end
     end,
   },
   {
@@ -186,6 +208,7 @@ return {
       editor:sees('no name shop')
       editor:keys('ibegin;<Esc><CR>')
       editor:sees('transaction open')
+      editor:is_done()
       editor:command('write ' .. world.folder .. '/files/later.sql')
       editor:sees('later.sql shop')
       editor:sees('transaction open')

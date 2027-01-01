@@ -9,7 +9,7 @@
 use querent_core::{ChangedRows, DatabaseKind, Effect};
 
 use crate::{
-    Dialect, Place, place,
+    Dialect, StatementPlace, place,
     strict::{self, Conflict, Part, Rows, Strict, What},
     token::{Kind, Lexer, Token},
     unlimited::is_limited,
@@ -120,7 +120,7 @@ pub(crate) fn describe(statement: &str, kind: DatabaseKind, world: &mut World) -
             count: None,
         };
     };
-    if place(statement, kind) == Place::Setting {
+    if place(statement, kind) == StatementPlace::Setting {
         // Only what can't change the meaning of anything is let through as one.
         return Described {
             actions: vec![Action::new("change a setting", SETS)],

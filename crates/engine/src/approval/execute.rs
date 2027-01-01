@@ -8,7 +8,7 @@ use futures_util::FutureExt;
 use querent_core::{
     DatabaseKind, Error, ErrorKind, Limits, Notice, Session, StatementClass, TransactionState,
 };
-use querent_protocol::methods::{ChangeOutcome, ChangeResult, ChangeStatement, Undo};
+use querent_protocol::methods::{ChangeOutcome, ChangeResult, RequestedStatement, Undo};
 use querent_sql::{first_word, may_commit, most_rows};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -34,12 +34,12 @@ pub struct Stops<'a> {
 }
 
 /// Whether this is a single statement that its database refuses in a transaction.
-fn is_alone(statements: &[ChangeStatement]) -> bool {
+fn is_alone(statements: &[RequestedStatement]) -> bool {
     matches!(statements, [one] if one.alone)
 }
 
 /// What is undone when one of these statements fails. The user is told before they agree.
-pub fn undo(statements: &[ChangeStatement], kind: DatabaseKind) -> Undo {
+pub fn undo(statements: &[RequestedStatement], kind: DatabaseKind) -> Undo {
     if kind == DatabaseKind::Redis || is_alone(statements) {
         Undo::Nothing
     } else if statements.iter().any(|one| is_loose(one, kind)) {
@@ -58,7 +58,7 @@ fn is_strict(kind: DatabaseKind) -> bool {
 }
 
 /// Whether a statement could save what was before it, or undo it, by itself.
-fn is_loose(statement: &ChangeStatement, kind: DatabaseKind) -> bool {
+fn is_loose(statement: &RequestedStatement, kind: DatabaseKind) -> bool {
     !is_strict(kind)
         && !statement.setting
         && may_commit(&statement.text, kind)
@@ -67,7 +67,7 @@ fn is_loose(statement: &ChangeStatement, kind: DatabaseKind) -> bool {
 
 /// Whether a loose statement is one that saves what was before it, and does nothing else to the
 /// transaction. A procedure can also undo it.
-fn saves(statement: &ChangeStatement, kind: DatabaseKind) -> bool {
+fn saves(statement: &RequestedStatement, kind: DatabaseKind) -> bool {
     statement.class == StatementClass::Schema || first_word(&statement.text, kind) == "truncate"
 }
 
@@ -91,7 +91,7 @@ struct Failure {
 struct Runner<'a> {
     database: &'a mut dyn Session,
     kind: DatabaseKind,
-    statements: &'a [ChangeStatement],
+    statements: &'a [RequestedStatement],
     stops: Stops<'a>,
     affected: Vec<Option<u64>>,
     notices: Vec<Notice>,
@@ -103,7 +103,7 @@ struct Runner<'a> {
 pub async fn execute(
     database: &mut dyn Session,
     kind: DatabaseKind,
-    statements: &[ChangeStatement],
+    statements: &[RequestedStatement],
     stops: Stops<'_>,
 ) -> (ChangeResult, bool) {
     let mut runner = Runner {
@@ -529,7 +529,7 @@ impl Failure {
     }
 
     /// Rows that came in while the user was reading, or that a condition finds only now.
-    fn too_much(statement: &ChangeStatement, affected: Option<u64>) -> Option<Self> {
+    fn too_much(statement: &RequestedStatement, affected: Option<u64>) -> Option<Self> {
         let agreed = most_rows(&statement.does)?;
         let affected = affected.filter(|rows| *rows > agreed)?;
         let error = format!("it changed {affected} rows, and the user has agreed to {agreed}");
@@ -606,7 +606,7 @@ mod tests {
         Cancel, ChangedRows, Effect, Output, Summary,
         catalog::{Catalog, ObjectPath},
     };
-    use querent_sql::{Place, classify, place};
+    use querent_sql::{StatementPlace, classify, place};
     use tokio::{sync::mpsc, time::timeout};
 
     use super::*;
@@ -713,14 +713,14 @@ mod tests {
         Err(Error::new(kind, "x").code("ORA-1"))
     }
 
-    fn statements(texts: &[&str], kind: DatabaseKind) -> Vec<ChangeStatement> {
-        let one = |text: &&str| ChangeStatement {
+    fn statements(texts: &[&str], kind: DatabaseKind) -> Vec<RequestedStatement> {
+        let one = |text: &&str| RequestedStatement {
             text: (*text).to_owned(),
             class: classify(text, kind),
             does: Vec::new(),
             every_row: false,
-            alone: place(text, kind) == Place::Alone,
-            setting: place(text, kind) == Place::Setting,
+            alone: place(text, kind) == StatementPlace::Alone,
+            setting: place(text, kind) == StatementPlace::Setting,
         };
         texts.iter().map(one).collect()
     }

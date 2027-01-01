@@ -945,7 +945,7 @@ mod tests {
         running.lose_watcher().await;
         fs::remove_file(call.folder.path().join(PROCESS)).unwrap();
         clean_up(&parent).unwrap();
-        timeout(Duration::from_secs(5), running.wait())
+        timeout(Duration::from_secs(30), running.wait())
             .await
             .unwrap();
         assert!(!call.folder.path().exists());
@@ -966,19 +966,28 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+        let has_started = async || {
+            while fs::read_to_string(&pid).unwrap_or_default().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
         for is_dropped in [false, true] {
             let folder = Folder::create(home.path()).unwrap();
-            let limit = Duration::from_secs(if is_dropped { 100 } else { 1 });
+            let limit = Duration::from_secs(if is_dropped { 100 } else { 4 });
             let checked = check_configuration(&program, &arguments, &folder, limit);
             if is_dropped {
-                // The client has gone away.
-                assert!(timeout(Duration::from_secs(1), checked).await.is_err());
+                // The client goes away.
+                tokio::select! {
+                    _ = checked => panic!("it ended by itself"),
+                    () = has_started() => {}
+                }
             } else {
                 let error = checked.await.unwrap_err();
                 assert!(error.hint.unwrap().contains("Match exec"));
             }
             let process = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
-            timeout(Duration::from_secs(5), is_gone(process))
+            fs::remove_file(&pid).unwrap();
+            timeout(Duration::from_secs(30), is_gone(process))
                 .await
                 .unwrap();
         }

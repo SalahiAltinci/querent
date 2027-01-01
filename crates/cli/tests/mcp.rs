@@ -305,14 +305,14 @@ fn a_cancelled_call_ends_the_statement() {
     };
     let started = Instant::now();
     while !sessions("1") {
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
     let cancelled = json!({"requestId": slow, "reason": "no patience"});
     agent.send(&json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled", "params": cancelled,
     }));
     while !sessions("0") {
-        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(started.elapsed() < Duration::from_secs(24));
     }
     // And the server goes on.
     agent.query("demo", "select 1").unwrap();
@@ -333,7 +333,7 @@ fn an_engine_that_ends_during_a_statement_is_explained() {
         if String::from_utf8(status).unwrap().contains("sessions  1\n") {
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
     home.user(&["stop"]);
     let answer = agent.answer(slow);

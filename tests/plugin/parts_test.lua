@@ -85,6 +85,10 @@ return {
         QuerentError = colors.TEXT,
         QuerentWarning = colors.TEXT,
         QuerentOutcome = colors.TEXT,
+        QuerentChanged = colors.TEXT,
+        QuerentNew = colors.TEXT,
+        QuerentDeleted = colors.LESS,
+        QuerentEditing = colors.TEXT,
         QuerentTransaction = colors.TEXT,
         QuerentProduction = colors.TEXT,
         QuerentBar = colors.TEXT,
@@ -134,6 +138,26 @@ return {
       end
       vim.o.background = before[2]
       vim.cmd.colorscheme(before[1])
+    end,
+  },
+  {
+    'a text is shortened and wrapped also where there is no room',
+    function()
+      local util = require('querent.util')
+      -- A loop without an end would stop here.
+      jit.off()
+      debug.sethook(function()
+        error('this does not end', 0)
+      end, '', 50000000)
+      local ok, problem = pcall(function()
+        for _, room in ipairs({ 1, 0, -3 }) do
+          equal(util.shorten('abc', room), '…')
+          equal(util.wrap('a b', room), { 'a', 'b' })
+        end
+      end)
+      debug.sethook()
+      jit.on()
+      assert(ok, problem)
     end,
   },
 }
