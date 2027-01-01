@@ -320,18 +320,19 @@ function M.leave_selection()
 end
 
 --- Lets the engine answer before the next key counts, so that what somebody types without waiting
---- lands where it belongs. Neovim keeps the keys meanwhile. Returns whether `is_done` came true.
+--- lands where it belongs. Neovim keeps the keys meanwhile. Returns whether `is_done` came true, and if
+--- not, whether somebody has pressed Ctrl-C.
 function M.hold(is_done, milliseconds)
   if is_done() then
     return true
   end
   M.holds = (M.holds or 0) + 1
-  local worked = vim.wait(milliseconds or 2000, is_done, 5)
+  local worked, why = vim.wait(milliseconds or 2000, is_done, 5)
   M.holds = M.holds - 1
   if M.holds == 0 and M.when_released then
     vim.schedule(M.when_released)
   end
-  return worked == true
+  return worked == true, why == -2
 end
 
 --- Called some time after the last key was held back.

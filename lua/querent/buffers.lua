@@ -223,6 +223,22 @@ local function also_while_typing(work)
   return { n = work, i = work }
 end
 
+--- A click into the rows or into the list of connections ends typing in the file. Neovim would stay in
+--- insert mode, where nothing works there: letters are keys, and nothing can be changed.
+local function map_click(buffer)
+  local click = '<LeftMouse>'
+  local is_taken = vim.api.nvim_buf_call(buffer, function()
+    return vim.fn.maparg(click, 'i') ~= ''
+  end)
+  if is_taken then
+    return
+  end
+  vim.keymap.set('i', click, function()
+    local window = vim.fn.getmousepos().winid
+    return window ~= 0 and util.role(window) and '<Esc>' .. click or click
+  end, { buffer = buffer, expr = true, desc = 'Querent: Go there' })
+end
+
 local function map(buffer)
   keys.map(buffer, 'sql', {
     run = {
@@ -303,6 +319,7 @@ local function map(buffer)
       keys.help('sql')
     end,
   }, true)
+  map_click(buffer)
 end
 
 --- Neovim's file type for SQL has its own completion, which needs another plugin. Its keys are

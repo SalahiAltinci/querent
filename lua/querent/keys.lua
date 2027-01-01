@@ -38,6 +38,8 @@ M.places = {
     { 'open', 'Show the whole value under the cursor' },
     { 'next_cell', 'Go to the next column' },
     { 'previous_cell', 'Go to the previous column' },
+    { 'sort', 'Sort by this column: up, down, and as it was. So does a click on its name' },
+    { 'filter', 'Show only some rows: write a condition. An empty one shows all again' },
     { 'edit', 'Change the value, at the letter under the cursor' },
     { 'save', 'Show all changes as SQL, and save them after a yes. So does `:w`' },
     { 'replace', 'Write a new value', most = 2 },

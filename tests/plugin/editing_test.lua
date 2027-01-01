@@ -490,7 +490,7 @@ return {
       editor:keys('0lli')
       editor:sees('leaves it')
       equal(editor:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]]), 1)
-      editor:keys('<C-c><Tab>f2i')
+      editor:keys('<C-c><Tab>t2li')
       editor:sees('leaves it')
       equal(editor:lua([[
         local at = vim.api.nvim_win_get_cursor(0)
