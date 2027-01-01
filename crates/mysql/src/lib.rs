@@ -9,6 +9,7 @@ mod connect;
 mod definition;
 mod error;
 mod grants;
+mod load;
 mod session;
 mod statement;
 mod value;

@@ -10,7 +10,7 @@ use std::{
 };
 
 use common::{Recorder, TestEngine, open, run, usual_store};
-use querent_core::{Secret, StatementClass};
+use querent_core::{DatabaseKind, Secret, StatementClass};
 use querent_protocol::{Client, ClientKind, FrameReader, code, encode, methods::*};
 use serde_json::{Value, json};
 use tokio::{
@@ -690,6 +690,8 @@ async fn an_agent_gets_nothing_from_the_language_server() {
     let refused = [
         "textDocument/completion",
         "textDocument/hover",
+        "textDocument/formatting",
+        "textDocument/rangeFormatting",
         "querent/statementAt",
         "workspace/executeCommand",
     ];
@@ -781,6 +783,183 @@ async fn all_statements_of_a_buffer_or_a_selection_come_in_order() {
     let found = answer["result"]["statements"].as_array().unwrap().clone();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["text"], "select 3\n  from x");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_behind_a_line_command_of_a_client_runs_alone() {
+    let store = common::TestStore::new([
+        ("shop", querent_core::Profile::new(DatabaseKind::Mysql)),
+        ("file", querent_core::Profile::new(DatabaseKind::Sqlite)),
+    ]);
+    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
+    let mut editor = Editor::start(&engine).await;
+    for (connection, command) in [
+        ("shop", "prompt it's"),
+        ("shop", r"\! echo it's"),
+        ("shop", "system echo Don't"),
+        ("file", ".print Don't worry"),
+    ] {
+        for newline in ["\n", "\r\n"] {
+            let text = format!("{command}{newline}select 1; -- don't{newline}{command}");
+            // What Enter runs on each of the three lines, and then the whole buffer.
+            for (line, expected) in [
+                (Some(0), vec![command]),
+                (Some(1), vec!["select 1"]),
+                (Some(2), vec![command]),
+                (None, vec![command, "select 1", command]),
+            ] {
+                let mut params = json!({"connection": connection, "text": text});
+                if let Some(line) = line {
+                    params["position"] = json!({"line": line, "character": 2});
+                }
+                let answer = editor.request("querent/statements", params).await;
+                let found = answer["result"]["statements"].as_array();
+                let found: Vec<&str> = found
+                    .unwrap_or_else(|| panic!("{answer}"))
+                    .iter()
+                    .map(|statement| statement["text"].as_str().unwrap())
+                    .collect();
+                assert_eq!(found, expected, "{connection} {text:?}");
+            }
+        }
+    }
+}
+
+// Formatting
+
+/// What the edits of an answer make of a text, for an editor that counts in UTF-16.
+fn edited(text: &str, answer: &Value) -> String {
+    let offset = |position: &Value| {
+        let line = position["line"].as_u64().unwrap() as usize;
+        let mut left = position["character"].as_u64().unwrap() as usize;
+        let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+        let mut chars = text[start..].chars();
+        let mut at = start;
+        while left > 0 {
+            let char = chars.next().unwrap();
+            left -= char.len_utf16();
+            at += char.len_utf8();
+        }
+        at
+    };
+    let mut new = text.to_owned();
+    // They don't overlap and are in order, so the last one goes first.
+    for edit in answer["result"].as_array().unwrap().iter().rev() {
+        let range = offset(&edit["range"]["start"])..offset(&edit["range"]["end"]);
+        new.replace_range(range, edit["newText"].as_str().unwrap());
+    }
+    new
+}
+
+async fn format(editor: &mut Editor, range: Option<[u32; 2]>, options: Value) -> Value {
+    let mut all = json!({"tabSize": 2, "insertSpaces": true});
+    for (name, value) in options.as_object().unwrap() {
+        all[name] = value.clone();
+    }
+    let mut params = json!({"textDocument": {"uri": URI}, "options": all});
+    let method = match range {
+        None => "textDocument/formatting",
+        Some([first, last]) => {
+            let at = |line| json!({"line": line, "character": 0});
+            params["range"] = json!({"start": at(first), "end": at(last)});
+            "textDocument/rangeFormatting"
+        }
+    };
+    editor.request(method, params).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_or_the_statements_of_a_range_are_formatted() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::with(&engine, json!({})).await;
+    assert_eq!(editor.capabilities["documentFormattingProvider"], true);
+    assert_eq!(editor.capabilities["documentRangeFormattingProvider"], true);
+    // The emoji counts as two, as an editor with UTF-16 sees it.
+    let text = "select  '😀', id from orders where id=1 and note is null;\nselect   2;\n";
+    editor.open(text).await;
+    editor.attach("demo").await;
+
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(
+        edited(text, &answer),
+        "select '😀', id from orders where id = 1 and note is null;\nselect 2;\n"
+    );
+    let answer = format(&mut editor, Some([1, 2]), json!({})).await;
+    assert_eq!(answer["result"].as_array().unwrap().len(), 1, "{answer}");
+
+    // The width and the case of keywords come from Querent's plugin.
+    let options = json!({"textWidth": 30, "keywordCase": "upper"});
+    let answer = format(&mut editor, Some([0, 1]), options).await;
+    assert_eq!(
+        edited(text, &answer),
+        "SELECT '😀', id\nFROM orders\nWHERE id = 1 AND note IS NULL;\nselect   2;\n"
+    );
+
+    let answer = format(&mut editor, None, json!({"keywordCase": "loud"})).await;
+    assert_eq!(answer["error"]["code"], code::INVALID_PARAMS, "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn formatting_follows_the_database_of_the_buffer() {
+    let redis = querent_core::Profile::new(querent_core::DatabaseKind::Redis);
+    let store = common::TestStore::new([("cache", redis), ("demo", querent_core::demo::profile())]);
+    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
+    let mut editor = Editor::with(&engine, json!({})).await;
+    // In MySQL `#` begins a comment, in PostgreSQL it is an operator. Without a connection
+    // nobody knows, so a statement that would be laid out differently for the two stays.
+    let text = "select  1 # from t where a\n  and b;\nselect  3;\n";
+    editor.open(text).await;
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(
+        edited(text, &answer),
+        "select  1 # from t where a\n  and b;\nselect 3;\n"
+    );
+
+    editor.attach("demo").await;
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(
+        edited(text, &answer),
+        "select 1 # from t\nwhere a\n  and b;\nselect 3;\n"
+    );
+
+    // Redis has no SQL.
+    editor.attach("cache").await;
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(answer["result"], json!([]), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn very_many_changes_come_as_one() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::with(&engine, json!({})).await;
+    let text = format!(
+        "-- kept\n{}-- kept too\n",
+        "select  a ,b  from t;\n".repeat(1500)
+    );
+    editor.open(&text).await;
+    editor.attach("demo").await;
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(answer["result"].as_array().unwrap().len(), 1);
+    // Only from the first change to the last.
+    assert_eq!(answer["result"][0]["range"]["start"]["line"], 1);
+    let wanted = format!(
+        "-- kept\n{}-- kept too\n",
+        "select a, b from t;\n".repeat(1500)
+    );
+    assert_eq!(edited(&text, &answer), wanted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_of_more_than_16_megabytes_is_not_formatted() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::with(&engine, json!({})).await;
+    editor
+        .open(&"select  1;\n".repeat((16 << 20) / 11 + 1))
+        .await;
+    let answer = format(&mut editor, None, json!({})).await;
+    assert_eq!(answer["error"]["code"], code::INVALID_PARAMS, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("too large"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

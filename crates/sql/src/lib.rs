@@ -7,7 +7,9 @@ mod classify;
 mod complete;
 mod dialect;
 mod document;
+pub mod fit;
 mod follow;
+mod format;
 mod hover;
 mod index;
 mod literal;
@@ -26,6 +28,7 @@ mod secret;
 mod split;
 mod token;
 mod transaction;
+mod transfer;
 mod unlimited;
 mod words;
 mod write;
@@ -36,6 +39,9 @@ pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
 pub use follow::{Related, follow};
+#[doc(hidden)]
+pub use format::verbatim;
+pub use format::{Edit, Formatted, KeywordCase, Left, Style, Why, apply, format};
 pub use hover::{Hover, hover, table_at};
 pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
@@ -46,5 +52,9 @@ pub use querent_core::StatementClass;
 pub use secret::holds_password;
 pub use split::{Piece, piece_at, split};
 pub use transaction::{ending, may_commit, transaction_step};
+pub use transfer::{
+    create_table, find_table, is_table_name, likely_name, load_target, new_column, new_table,
+    written_name, written_table,
+};
 pub use unlimited::changes_every_row;
 pub use write::{Insert, select_all, single_table};

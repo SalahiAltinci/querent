@@ -125,6 +125,12 @@ M.commands = {
       buffers().run_file(vim.api.nvim_get_current_buf())
     end,
   },
+  format = {
+    text = 'Format the SQL of this file, or with a range the statements in these lines',
+    run = function(_, _, options)
+      require('querent.format').command(options)
+    end,
+  },
   cancel = {
     text = 'Cancel what is running',
     run = function()

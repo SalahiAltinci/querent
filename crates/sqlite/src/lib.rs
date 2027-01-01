@@ -5,6 +5,7 @@ mod catalog;
 mod connect;
 mod ddl;
 mod error;
+mod load;
 mod run;
 mod session;
 mod text;

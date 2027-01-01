@@ -3,9 +3,9 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, ChangeProblem, Column, ColumnSource, DatabaseKind, Error, NewValue,
-    Notice, Origin, Row, RowChange, Secret, Span, StatementClass, TransactionEnd, TransactionState,
-    TransactionStep,
+    Access, AgentAccess, Cell, ChangeProblem, Column, ColumnSource, Converted, DatabaseKind, Error,
+    NewValue, Notice, Origin, Row, RowChange, Secret, Span, StatementClass, TransactionEnd,
+    TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -91,6 +91,26 @@ methods! {
     SshLogin = "querent/sshLogin", OpenParams => SshLoginResult;
     /// Tells that the command of `querent/sshLogin` has worked. The engine takes over from there.
     SshLoginDone = "querent/sshLoginDone", SshLoginDoneParams => Empty;
+    /// Runs a statement that only reads, for a file: nothing is kept in the engine, so there can be
+    /// any number of rows. The session ends with the statement, however that ends, because it
+    /// has settings that would surprise everybody else: in Oracle it can only read. A request that
+    /// comes later gets `NOT_FOUND`. Only an open transaction leaves it as it was.
+    Read = "querent/read", ReadParams => ReadResult;
+    /// The next rows of a statement of `querent/read`. The database waits until somebody asks.
+    More = "querent/more", MoreParams => MoreResult;
+    /// Everything about the columns of a table that has a say in what becomes of a value, for
+    /// `querent/import`, which refuses when it isn't the same any more.
+    GetStructure = "querent/structure", StructureParams => StructureResult;
+    /// What the database makes of values, for the types that nobody else understands completely.
+    /// Nothing in the database changes, so it can be asked before the user has agreed. A type that
+    /// wants to write can't be compared.
+    Convert = "querent/convert", ConvertParams => ConvertResult;
+    /// Begins to write rows of a file into a table, in a transaction of its own. The answer comes
+    /// when nobody else can change the table any more, so it can take as long as others use it.
+    Import = "querent/import", ImportParams => ImportResult;
+    ImportRows = "querent/importRows", ImportRowsParams => ImportRowsResult;
+    /// Keeps the rows. Without this request, none of them is kept, however the import ends.
+    ImportEnd = "querent/importEnd", ImportEndParams => ImportEndResult;
 }
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
@@ -873,6 +893,195 @@ pub struct FillProblem {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadParams {
+    /// Without an open transaction.
+    pub session: u64,
+    /// One statement that certainly changes nothing. Any other is refused.
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadResult {
+    pub reading: u64,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoreParams {
+    pub reading: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoreResult {
+    /// With all of their values.
+    pub rows: Vec<Row>,
+    /// These were the last rows, and the statement has ended well.
+    pub done: bool,
+    /// What the database has said since the last answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureParams {
+    /// Without an open transaction.
+    pub session: u64,
+    pub table: TableName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureResult {
+    /// Only good for comparing.
+    pub structure: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertParams {
+    /// Without an open transaction.
+    pub session: u64,
+    pub table: TableName,
+    /// The table is there already.
+    pub exists: bool,
+    pub columns: Vec<ImportColumn>,
+    /// As in `querent/importRows`. Each has as many values as there are columns.
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertResult {
+    /// As many as were sent, unless there is a `failure`. An empty place is one that was empty, or
+    /// that this database can't tell.
+    pub rows: Vec<Vec<Option<Converted>>>,
+    /// The first row that the database refuses, or why it can't tell anything
+    /// (`ErrorKind::Unsupported`). That says nothing about the values: they can all be good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ConvertFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertFailure {
+    pub error: Error,
+    /// From 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportParams {
+    /// Without an open transaction.
+    pub session: u64,
+    /// As in [`RunParams`], but nobody can leave them out.
+    pub connection: String,
+    pub version: ProfileVersion,
+    /// An empty schema leaves it to the database where the table is.
+    pub table: TableName,
+    /// In the order of the values in each row.
+    pub columns: Vec<ImportColumn>,
+    /// From `querent/structure`, before the user has seen what will happen. If the table is another
+    /// one by now, nothing is imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<String>,
+    /// A statement that makes the table first. When the import doesn't end well, the table is
+    /// gone again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<String>,
+    /// The user has agreed. Only a production database insists on it.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportColumn {
+    pub name: String,
+    /// As the catalog spells it.
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub import: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRowsParams {
+    pub import: u64,
+    /// In the forms that `querent_sql::fit` writes.
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRowsResult {
+    /// All rows until now.
+    pub rows: u64,
+    /// Why the import has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ImportFailure>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportEndParams {
+    pub import: u64,
+    /// How many rows were sent. With another number in the table, nothing is kept.
+    pub rows: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportEndResult {
+    pub rows: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ImportFailure>,
+    /// What the database has said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailure {
+    pub error: Error,
+    /// The row that is the reason, among all rows of the import and counted from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    pub left: ImportLeft,
+}
+
+/// What an import that has failed leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportLeft {
+    Nothing,
+    /// The table that it has made, without rows. When the connection has ended, it can be missing
+    /// too.
+    EmptyTable,
+    /// The database says that it couldn't undo everything, such as what a trigger has written into
+    /// a table without transactions.
+    Something,
+    /// The connection ended while the rows were being kept. Nobody knows whether they are.
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,7 +1112,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (8, "a1edf0939877dc16"),
+            (8, "d64807464577935c"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

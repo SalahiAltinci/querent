@@ -6,7 +6,7 @@
 
 mod address;
 mod changes;
-mod console;
+pub(crate) mod console;
 mod datagrip;
 mod import;
 mod login;

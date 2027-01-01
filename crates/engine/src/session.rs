@@ -72,6 +72,24 @@ pub type SaveAnswer = (Result<SaveResult, RpcError>, Option<Taken>);
 /// Whether the client may still do this. Comes last of all, when it is the turn of the statement.
 pub type Check = BoxFuture<'static, Result<(), RpcError>>;
 
+/// Something that has the connection for itself until it is over.
+pub type Work = Box<dyn for<'a> FnOnce(&'a mut dyn Database) -> BoxFuture<'a, After> + Send>;
+
+/// What becomes of the session after such work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    GoesOn,
+    /// The connection is fine, but nobody should use it any more.
+    Ends,
+    Lost,
+}
+
+impl After {
+    pub fn usable(is_usable: bool) -> Self {
+        if is_usable { Self::GoesOn } else { Self::Lost }
+    }
+}
+
 enum Job {
     Run {
         params: Box<RunParams>,
@@ -81,6 +99,7 @@ enum Job {
         check: Check,
         answer: oneshot::Sender<RunAnswer>,
     },
+    Work(Work),
     Save {
         order: Box<Order>,
         /// The number of the result whose place the new one takes, and where it is.
@@ -167,6 +186,12 @@ impl Session {
         }
     }
 
+    /// Puts work in the queue, which has its own way to tell how it went. After the end of the
+    /// session it is dropped.
+    pub fn work(&self, work: Work) {
+        let _ = self.jobs.send(Job::Work(work));
+    }
+
     /// Reads one row in this session. `None` when the database doesn't answer with one.
     pub async fn ask(&self, sql: String) -> Option<Row> {
         let (answer, receiver) = oneshot::channel();
@@ -224,7 +249,9 @@ fn lock(results: &Mutex<Results>) -> MutexGuard<'_, Results> {
 fn lost(connection: &str) -> RpcError {
     RpcError::new(
         code::NOT_FOUND,
-        format!("this session of `{connection}` has lost its connection. Open a new one"),
+        format!(
+            "this session of `{connection}` is over or has lost its connection. Open a new one"
+        ),
     )
 }
 
@@ -269,6 +296,20 @@ impl Worker {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
+                }
+                Job::Work(work) => {
+                    let done = AssertUnwindSafe(work(&mut *database)).catch_unwind().await;
+                    // It has set how values are written, for files.
+                    settings += 1;
+                    match done.unwrap_or(After::Lost) {
+                        After::GoesOn => continue,
+                        After::Ends => break,
+                        After::Lost => {
+                            usable = false;
+                            info!(session = self.session, "session lost its connection");
+                            break;
+                        }
+                    }
                 }
                 Job::Ask { sql, answer } => {
                     let (row, is_usable) = ask(&mut *database, &sql).await;
@@ -585,7 +626,7 @@ impl Worker {
 /// Adds to the error what the client would have learned from a result. A cancelled statement
 /// gets no `code::CANCELLED`: Neovim drops such an answer silently, and then nobody would know
 /// that the statement is over and its transaction has failed.
-fn failure(error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
+pub fn failure(error: Error, transaction: TransactionState, notices: &[Notice]) -> RpcError {
     let mut error = RpcError::from(shortened(error));
     if let Some(data) = &mut error.data {
         data["transaction"] = json!(transaction);
@@ -722,7 +763,7 @@ async fn ask(database: &mut dyn Database, sql: &str) -> (Option<Row>, bool) {
 
 /// Once `cancel` fires, asks the database to stop until `done` fires. A single request can come
 /// before the statement has even reached the database, where it has no effect.
-fn stop_when_cancelled(
+pub fn stop_when_cancelled(
     canceler: Arc<dyn Cancel>,
     cancel: CancellationToken,
     done: CancellationToken,
