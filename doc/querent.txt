@@ -354,41 +354,74 @@ under the cursor, and you go on from there: >
 
      where status = 'open' and price > 100
 <
-    Enter       show only these rows. An empty line shows all of them again
+    Enter       show only these rows
     Tab         take a name from the list, or open the list
-    Ctrl-U      empty the line
+    Up, Down    go through the list, or without one to an earlier condition
+                for these rows and back
+    Ctrl-U      empty the line. Enter then shows all rows again
     Esc         leave the rows as they are
 
-Another `f` changes the condition, and so does a click on it. The first line
-says what you see: >
+`F` takes the filter away. Another `f` changes it, and so does a click on the
+condition. The first line says what you see, and the tab has a `▽`: >
 
      shop  30 of 120 rows · where status = 'open' · sorted by price ↓
 <
-The 120 are how many there were before you filtered, if Querent had all of them.
+The 120 are how many there were before you filtered. They are missing where
+Querent doesn't know that: it didn't have all rows, or you have added or deleted
+some since.
+
 The rows stay in their tab and can be changed as before. What you save stays in
 its place, also if the condition doesn't fit any more, until you sort or filter
 again. If there are changes that aren't saved, Querent asks first. Your file
 stays as it is, and when you run the statement again from there, it begins with
 all rows.
 
+What you type isn't lost. After Esc, a click somewhere else, an error or
+`Ctrl-C`, the next `f` has it again. While a filter runs, you can write the next
+one, which takes its place.
+
 The condition is SQL of this database, about the columns of the result: with
-`price * 2 as total`, it is `total > 10`. The second of two columns with the
-same name is `name_2`, and the fourth column without a name is `column_4`. The
-list has all of them. If something is wrong, the line comes back with the error
-below it and the cursor at its place. A condition that you have cancelled is
-there again at the next `f`.
+`price * 2 as total`, it is `total > 10`, and with `select o.id from orders o`,
+it is `id > 10` without the `o.`. The second of two columns with the same name
+is `name_2`, and the fourth column without a name is `column_4`. The list has
+all of them. If something is wrong, the line comes back with the error below it
+and the cursor at its place.
 
 If Querent has all rows, it sorts them itself. If there are more, the statement
 runs again and the database sorts, because the first 5,000 rows don't have to
-be those with the lowest prices. Filtering always runs the statement again. So
-both are about the whole table, also for the first rows that `r` shows in the
-list of connections. In Querent, small and capital letters stand together. How
-a database sorts texts depends on the column.
+be those with the lowest prices. The first line then says `of all sorted by`.
+Filtering always runs the statement again. So both are about the whole table,
+also for the first rows that `r` shows in the list of connections.
+
+In Querent, small and capital letters stand together. How a database sorts
+texts depends on the column. The values of an `enum` are in the order in which
+the database has them, and not by their letters.
 
 Only what certainly reads runs again. The rows of `show` or of an `update` with
 `returning` can be sorted, if all of them are here, but not filtered, and it is
 the same with Redis. A function in a condition has to be one that Querent
 knows, because others could change something.
+
+A name can mean another table by now: after `use`, after `set search_path`, with
+a temporary table, or in a new session when the connection was lost. Then the
+rows aren't read again, unless Querent can tell that they come from the same
+table. Run the statement again first.
+
+There are limits:
+
+- PostgreSQL can lose the `order by` of the statement under a filter, above all
+  if the condition has a `select` in it. Sort with `S`.
+- Oracle puts capital letters before small ones, and Querent doesn't. So rows
+  can change their places when `M` gets all of them.
+- Where a value has a type with several parts in PostgreSQL, or a column of
+  SQLite has no type, the condition that `f` proposes may find nothing.
+- In the order of rare types Querent can differ from the database: arrays of
+  texts with quotes, ranges, `pg_lsn` and `timetz` in PostgreSQL.
+- A statement with `pivot` in Oracle can't be filtered, and one with
+  `high_priority` in MySQL and MariaDB gets an error about a text that you
+  haven't written.
+- If a trigger changes the current schema or makes a temporary table, Querent
+  doesn't notice that.
 
 ==============================================================================
 7. CHANGING ROWS                                           *querent-editing*
@@ -680,6 +713,7 @@ your files a mapping of yours always wins, also a global one;
     previous_cell    `<S-Tab>`   previous column
     sort             `S`         sort by this column, see |querent-filter|
     filter           `f`         show only the rows with a condition
+    all_rows         `F`         take the filter away
     edit             `i` `e`     change the value, see |querent-editing|
     append           `a`         change it, behind the letter
     append_end       `A`         change it, at its end

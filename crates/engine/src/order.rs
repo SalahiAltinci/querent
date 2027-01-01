@@ -6,7 +6,7 @@
 use std::{borrow::Cow, cmp::Ordering, net::IpAddr};
 
 use querent_core::{Cell, Column, DatabaseKind, Row, RowOrder, ValueKind};
-use querent_sql::compare_numbers;
+use querent_sql::{OwnOrder, compare_numbers};
 use unicode_normalization::UnicodeNormalization;
 
 const SECOND: i128 = 1_000_000_000;
@@ -14,10 +14,12 @@ const DAY: i128 = 24 * 60 * 60 * SECOND;
 
 /// The numbers of the rows in their new order. Rows with the same value keep the order that `place`
 /// has for them. `None` when a time is written in a way that can mean several, as PostgreSQL does
-/// with some settings. Then only the database can sort.
+/// with some settings, or when `own` doesn't say where a value belongs. Then only the database can
+/// sort.
 pub fn sorted(
     rows: &[Row],
     column: &Column,
+    own: &OwnOrder,
     order: RowOrder,
     kind: DatabaseKind,
     place: impl Fn(usize) -> usize,
@@ -26,7 +28,8 @@ pub fn sorted(
     for (at, row) in rows.iter().enumerate() {
         let text = row.get(order.column).and_then(Cell::as_str);
         let key = match text {
-            Some(text) => Some(key(text, column, kind)?),
+            Some(text) if *own == OwnOrder::Usual => Some(key(text, column, kind)?),
+            Some(text) => Some(Key::Place(own.place(text)?)),
             None => None,
         };
         keys.push((key, place(at), at));
@@ -51,6 +54,8 @@ pub fn sorted(
 
 /// A value as it is compared. Those of different kinds stand in the order of this list.
 enum Key<'a> {
+    /// In a type with an order of its own.
+    Place(u64),
     Number {
         value: f64,
         text: Cow<'a, str>,
@@ -81,11 +86,12 @@ impl<'a> Key<'a> {
     /// tells two values apart.
     fn compare(&self, other: &Self) -> Ordering {
         let rank = |key: &Self| match key {
-            Self::Number { .. } => 0,
-            Self::Time(_) => 1,
-            Self::Address(..) => 2,
-            Self::Text(..) => 3,
-            Self::List(_) => 4,
+            Self::Place(_) => 0,
+            Self::Number { .. } => 1,
+            Self::Time(_) => 2,
+            Self::Address(..) => 3,
+            Self::Text(..) => 4,
+            Self::List(_) => 5,
         };
         match (self, other) {
             // Different numbers can become the same `f64`, but never change their order.
@@ -106,6 +112,7 @@ impl<'a> Key<'a> {
                 }
                 compare_numbers(text, other_text).unwrap_or(Ordering::Equal)
             }),
+            (Self::Place(one), Self::Place(other)) => one.cmp(other),
             (Self::Time(one), Self::Time(other)) => one.cmp(other),
             (Self::Address(one, size), Self::Address(other, other_size)) => {
                 (one, size).cmp(&(other, other_size))
@@ -259,8 +266,10 @@ fn time(text: &str) -> Option<i128> {
         .or_else(|| interval(text))
 }
 
+/// A part of a time. None has more digits than this, but in SQLite any text can look like one, and
+/// its nanoseconds wouldn't fit.
 fn digits(text: &str) -> Option<i128> {
-    let all = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let all = matches!(text.len(), 1..=12) && text.bytes().all(|byte| byte.is_ascii_digit());
     all.then(|| text.parse().ok())?
 }
 
@@ -412,7 +421,14 @@ mod tests {
             column: 0,
             descending,
         };
-        sorted(&rows(values), column, wanted, kind, |at| at)
+        sorted(
+            &rows(values),
+            column,
+            &OwnOrder::Usual,
+            wanted,
+            kind,
+            |at| at,
+        )
     }
 
     /// Each of these lists is in order, and comes out of it from any other one.
@@ -591,6 +607,10 @@ mod tests {
             let found = order(DatabaseKind::Postgres, &time, &[Some(text)], false);
             assert_eq!(found, None, "{text}");
         }
+        // No clock, but it has the form of one.
+        let text = format!("{}:00", "9".repeat(38));
+        let found = order(DatabaseKind::Postgres, &time, &[Some(&text)], false);
+        assert_eq!(found, None);
     }
 
     #[test]
@@ -672,6 +692,25 @@ mod tests {
     }
 
     #[test]
+    fn a_type_can_have_an_order_of_its_own() {
+        let column = column("priority", ValueKind::Text);
+        let own = OwnOrder::Enum(["low", "normal", "high"].map(str::to_owned).into());
+        let sorted = |values: &[Option<&str>], descending| {
+            let wanted = RowOrder {
+                column: 0,
+                descending,
+            };
+            let kind = DatabaseKind::Postgres;
+            sorted(&rows(values), &column, &own, wanted, kind, |at| at)
+        };
+        let values = [Some("high"), None, Some("low"), Some("normal")];
+        assert_eq!(sorted(&values, false), Some(vec![2, 3, 0, 1]));
+        assert_eq!(sorted(&values, true), Some(vec![1, 0, 3, 2]));
+        // Nobody here knows where it belongs.
+        assert_eq!(sorted(&[Some("low"), Some("urgent")], false), None);
+    }
+
+    #[test]
     fn null_stands_where_the_database_has_it() {
         let column = column("integer", ValueKind::Number);
         let values = [Some("2"), None, Some("1"), None];
@@ -705,7 +744,14 @@ mod tests {
                 descending,
             };
             // The last one was the first before.
-            let found = sorted(&rows, &column, order, DatabaseKind::Mysql, |at| 9 - at);
+            let found = sorted(
+                &rows,
+                &column,
+                &OwnOrder::Usual,
+                order,
+                DatabaseKind::Mysql,
+                |at| 9 - at,
+            );
             assert_eq!(found.unwrap(), expected);
         }
     }

@@ -61,6 +61,9 @@ pub struct Around {
     pub text: String,
     /// Where the condition is in it, as somebody has written it.
     condition: Range<usize>,
+    /// Each column as the statement calls it, and as a condition does.
+    names: Vec<(String, String)>,
+    dialect: Dialect,
 }
 
 /// The names by which a condition finds the columns of a result: their own, or ones with their place
@@ -173,7 +176,7 @@ fn unsupported(message: impl Into<String>) -> Error {
 }
 
 /// The text that reads the same as `statement`, with a condition and an order around it. The
-/// columns are those of its result. Without both it is the statement alone.
+/// columns are those of its result.
 pub fn around(
     statement: &str,
     columns: &[Column],
@@ -184,13 +187,8 @@ pub fn around(
         check(condition, dialect)?;
     }
     let (query, tokens) = query(statement, dialect)?;
-    if wanted.condition.is_none() && wanted.order.is_none() {
-        return Ok(Around {
-            text: query.to_owned(),
-            condition: 0..0,
-        });
-    }
-    let list = written_names(columns, dialect).join(", ");
+    let written = written_names(columns, dialect);
+    let list = written.join(", ");
     let name = match dialect {
         // Nothing in the statement can see it there.
         Dialect::Postgres => NAME.to_owned(),
@@ -240,7 +238,13 @@ pub fn around(
             _ => format!(" limit {rows}"),
         });
     }
-    Ok(Around { text, condition })
+    let own = columns.iter().map(|column| column.name.clone());
+    Ok(Around {
+        text,
+        condition,
+        names: own.zip(written).collect(),
+        dialect,
+    })
 }
 
 /// A name that none of the texts has. Otherwise the statement would read its own rows, or a condition
@@ -314,7 +318,7 @@ pub fn forgets_order(statement: &str) -> bool {
     };
     let mut depth = 0_usize;
     let mut words = Vec::new();
-    for token in tokens {
+    for token in inside(&tokens) {
         match token.kind {
             Kind::Symbol(b'(') => depth += 1,
             Kind::Symbol(b')') => depth = depth.saturating_sub(1),
@@ -339,6 +343,26 @@ pub fn forgets_order(statement: &str) -> bool {
             .iter()
             .any(|word| limits.contains(&word.as_str()))
     })
+}
+
+/// The tokens of a query without the parentheses around all of it.
+fn inside(mut tokens: &[Token]) -> &[Token] {
+    while let [first, inner @ .., last] = tokens
+        && first.is(b'(')
+        && last.is(b')')
+    {
+        let mut depth = 1_usize;
+        let ends_early = inner.iter().any(|token| {
+            depth += usize::from(token.is(b'('));
+            depth -= usize::from(token.is(b')'));
+            depth == 0
+        });
+        if ends_early {
+            break;
+        }
+        tokens = inner;
+    }
+    tokens
 }
 
 /// Refuses what would change the query around the condition, or what no server understands there.
@@ -430,6 +454,16 @@ fn check(condition: &str, dialect: Dialect) -> Result<(), Error> {
 }
 
 impl Around {
+    /// For a statement that runs once more as it is.
+    pub fn alone(statement: &str, dialect: Dialect) -> Self {
+        Self {
+            text: statement.to_owned(),
+            condition: 0..0,
+            names: Vec::new(),
+            dialect,
+        }
+    }
+
     /// Makes an error of the database one about the condition: its place counts there, and it
     /// doesn't talk about what stands behind it.
     pub fn explain(&self, mut error: Error) -> Error {
@@ -461,6 +495,16 @@ impl Around {
             Some(_) if is_at_end => Some(length),
             _ => unknown_name(&error, typed),
         };
+        let is_about_a_name = matches!(
+            error.code.as_deref(),
+            Some("42P01" | "42703" | "1054" | "ORA-00904")
+        ) || error.message.starts_with("no such column");
+        if is_about_a_name
+            && let Some((message, place)) =
+                self.without_table(typed, &error.message, error.position)
+        {
+            return Error::new(ErrorKind::Statement, message).position(place);
+        }
         // `near ")": syntax error` in SQLite, and in the others with a code of its own.
         let is_about_syntax = matches!(error.code.as_deref(), Some("1064" | "42601"))
             || error.message.ends_with("syntax error");
@@ -480,6 +524,101 @@ impl Around {
         }
         error
     }
+
+    /// What to write instead of a column with the name or the alias of its table, such as
+    /// `o.status`: the condition is outside of the statement, where nobody knows that name. With the
+    /// place of it. `position` is that of the error, and `words` are its message or the name that it
+    /// is about.
+    fn without_table(
+        &self,
+        typed: &str,
+        words: &str,
+        position: Option<usize>,
+    ) -> Option<(String, usize)> {
+        let tokens = tokens(typed, self.dialect);
+        let text = |token: &Token| &typed[token.start..token.end];
+        let is_select =
+            |token: &Token| token.kind == Kind::Word && text(token).eq_ignore_ascii_case("select");
+        if tokens.iter().any(is_select) {
+            // A query in the condition has tables of its own.
+            return None;
+        }
+        let bare = |text: &str| text.replace(['"', '`', '\''], "").to_lowercase();
+        let words = bare(words);
+        let is_name = |token: &Token| matches!(token.kind, Kind::Word | Kind::Quoted);
+        let dot = |at: Option<usize>| {
+            at.and_then(|at| tokens.get(at))
+                .is_some_and(|it| it.is(b'.'))
+        };
+        let place = |at: usize| typed[..at].chars().count();
+        let (table, column) = (0..tokens.len().saturating_sub(2)).find_map(|at| {
+            let (table, column) = (&tokens[at], &tokens[at + 2]);
+            let is_pair = is_name(table)
+                && dot(Some(at + 1))
+                && is_name(column)
+                && !dot(at.checked_sub(1))
+                && !dot(Some(at + 3));
+            let is_meant = || {
+                let places = place(table.start)..place(column.end);
+                words.contains(&bare(&format!("{}.{}", text(table), text(column))))
+                    || position.is_some_and(|at| places.contains(&at))
+            };
+            (is_pair && is_meant()).then_some((table, column))
+        })?;
+        let named = |wanted: &Token| -> Vec<String> {
+            let wanted = bare(text(wanted));
+            let names = self.names.iter();
+            let same = names.filter(|(own, _)| own.to_lowercase() == wanted);
+            same.map(|(_, written)| format!("`{written}`")).collect()
+        };
+        if !named(table).is_empty() {
+            // A part of a value, which each database writes in its own way.
+            return None;
+        }
+        let same = named(column);
+        let (table_name, column_name) = (text(table), text(column));
+        let about = "A condition is about the columns of the result";
+        let message = match &same[..] {
+            [] => {
+                format!("this result has no column `{column_name}`. {about}, without their tables")
+            }
+            [one] => format!("write {one} without `{table_name}.`. {about}"),
+            several => format!(
+                "write {} in place of `{table_name}.{column_name}`. {about}",
+                several.join(" or ")
+            ),
+        };
+        Some((message, place(table.start)))
+    }
+}
+
+/// The tokens of a condition without comments.
+fn tokens(condition: &str, dialect: Dialect) -> Vec<Token> {
+    let mut lexer = Lexer::new(condition, 0, dialect);
+    std::iter::from_fn(|| lexer.next())
+        .filter(|token| !token.is_comment())
+        .collect()
+}
+
+/// An `and` or `or` with nothing in front of it, as in `a = 1 and and b = 2`. No function can be
+/// called like that, so somebody has made a mistake.
+fn without_condition(condition: &str, tokens: &[Token]) -> Option<(String, usize)> {
+    let is = |token: &Token, words: &[&str]| {
+        let text = &condition[token.start..token.end];
+        token.kind == Kind::Word && words.iter().any(|word| text.eq_ignore_ascii_case(word))
+    };
+    let wrong = (0..tokens.len()).find(|&at| {
+        let before = at.checked_sub(1).map(|before| &tokens[before]);
+        is(&tokens[at], &["and", "or"])
+            && before.is_none_or(|before| {
+                is(before, &["and", "or", "not", "in", "like", "between"])
+                    || b"(=<>".iter().any(|symbol| before.is(*symbol))
+            })
+    })?;
+    let token = &tokens[wrong];
+    let word = &condition[token.start..token.end];
+    let message = format!("something is missing in front of this `{word}`");
+    Some((message, condition[..token.start].chars().count()))
 }
 
 /// Where the name is that MySQL doesn't know, which doesn't tell the place.
@@ -507,10 +646,7 @@ fn place_of(condition: &str, name: &str, dialect: Dialect) -> Option<usize> {
 /// Says why a condition isn't certain to only read, and shows the place.
 pub fn doubt(condition: &str, around: &Around, kind: DatabaseKind) -> Error {
     let dialect = Dialect::of(kind).unwrap_or(Dialect::Postgres);
-    let mut lexer = Lexer::new(condition, 0, dialect);
-    let tokens: Vec<Token> = std::iter::from_fn(|| lexer.next())
-        .filter(|token| !token.is_comment())
-        .collect();
+    let tokens = tokens(condition, dialect);
     let calls = tokens
         .windows(2)
         .filter(|pair| matches!(pair[0].kind, Kind::Word | Kind::Quoted) && pair[1].is(b'('));
@@ -532,8 +668,14 @@ pub fn doubt(condition: &str, around: &Around, kind: DatabaseKind) -> Error {
         (Some(name), message)
     } else if let Some(name) = possible_call(&around.text, kind) {
         // Oracle calls functions without parentheses too.
+        if let Some((message, place)) = around.without_table(condition, &name, None) {
+            return Error::new(ErrorKind::Statement, message).position(place);
+        }
         let message = format!("`{name}` is no column of this result");
         (Some(name), message)
+    } else if let Some((message, place)) = without_condition(condition, &tokens) {
+        // It doesn't run either, but for another reason.
+        return Error::new(ErrorKind::Statement, message).position(place);
     } else {
         let message = "Querent can't tell whether this only reads, so it can only run in a file";
         (None, message.to_owned())
@@ -654,7 +796,7 @@ fn beginning(value: &str) -> &str {
 }
 
 /// What can be typed at a position in a condition: the columns of the result first. `replace` counts
-/// in the condition.
+/// in the condition, and is the whole word there, also what stands behind the cursor.
 pub fn complete_condition(
     statement: &str,
     columns: &[Column],
@@ -672,6 +814,12 @@ pub fn complete_condition(
     text.push_str(condition);
     let mut found = complete(&text, start + cursor, dialect, index);
     found.replace = found.replace.start.max(start) - start..found.replace.end.max(start) - start;
+    let is_around = |token: &&Token| token.start < cursor && cursor < token.end && token.closed;
+    let word = tokens(condition, dialect);
+    let word = word.iter().find(is_around);
+    if let Some(word) = word.filter(|word| matches!(word.kind, Kind::Word | Kind::Quoted)) {
+        found.replace.end = word.end;
+    }
     let mut lexer = Lexer::new(&condition[..cursor], 0, dialect);
     let depth = std::iter::from_fn(|| lexer.next()).fold(0_usize, |depth, token| {
         (depth + usize::from(token.is(b'('))).saturating_sub(usize::from(token.is(b')')))
@@ -826,14 +974,12 @@ mod tests {
     }
 
     #[test]
-    fn without_a_condition_and_an_order_nothing_is_around() {
-        let wanted = Arrangement {
-            rows: Some(10),
-            ..Arrangement::default()
-        };
+    fn a_statement_alone_has_nothing_around_it() {
         let statement = "select * from t order by id -- all\n;";
-        let found = around(statement, &columns(&["id"]), wanted, Dialect::Mysql);
-        assert_eq!(found.unwrap().text, "select * from t order by id -- all\n");
+        let found = Around::alone(statement, Dialect::Mysql);
+        assert_eq!(found.text, statement);
+        let explained = found.explain(error(Some("1146"), "no such table", Some(14)));
+        assert_eq!(explained.message, "no such table");
     }
 
     #[test]
@@ -908,12 +1054,15 @@ mod tests {
             (DatabaseKind::Sqlite, "load_extension('x') is null"),
         ] {
             let dialect = Dialect::of(kind).unwrap();
-            let found = filtered("select id, name from orders", condition, dialect).unwrap();
-            assert_eq!(
-                classify(&found.text, kind),
-                StatementClass::Unknown,
-                "{condition}"
-            );
+            // Also where the statement doesn't name the columns.
+            for statement in ["select id, name from orders", "select * from orders"] {
+                let found = filtered(statement, condition, dialect).unwrap();
+                assert_eq!(
+                    classify(&found.text, kind),
+                    StatementClass::Unknown,
+                    "{statement}: {condition}"
+                );
+            }
         }
     }
 
@@ -936,6 +1085,18 @@ mod tests {
                 DatabaseKind::Oracle,
                 "id = 1 and wipe = 1",
                 "`wipe` is no column",
+                Some(11),
+            ),
+            (
+                DatabaseKind::Oracle,
+                "ä = 1 and and id = 2",
+                "something is missing in front of this `and`",
+                Some(10),
+            ),
+            (
+                DatabaseKind::Oracle,
+                "id = 1 and o.name = 'x'",
+                "write `name` without `o.`",
                 Some(11),
             ),
         ] {
@@ -1022,6 +1183,11 @@ mod tests {
             ("select * from t order by id", true),
             ("select * from t order by id, rand(); -- x", true),
             ("with a as (select 1) select * from a order by 1", true),
+            ("(select * from t order by id desc)", true),
+            ("((select * from t order by id)) -- x", true),
+            ("(select 1 order by 1) union (select 2)", false),
+            ("(select * from t order by id limit 5)", false),
+            ("(select * from t) order by id", true),
             ("select * from t", false),
             ("select * from t order by id limit 5", false),
             ("select * from (select * from t order by id) x", false),
@@ -1083,6 +1249,78 @@ mod tests {
             let explained = found.explain(error(Some(code), message, Some(end)));
             assert_eq!(explained.position, Some(9));
             assert_eq!(explained.message, INCOMPLETE);
+        }
+    }
+
+    #[test]
+    fn a_column_with_the_alias_of_its_table_is_told_without() {
+        let statement = "select o.id, o.status, c.id from orders o join customers c using (x)";
+        let explained = |condition: &str, code: &str, message: &str, at: Option<usize>, dialect| {
+            let given = columns(&match dialect {
+                Dialect::Oracle => ["ID", "STATUS", "ID"],
+                _ => ["id", "status", "id"],
+            });
+            let wanted = Arrangement {
+                condition: Some(condition),
+                ..Arrangement::default()
+            };
+            let found = around(statement, &given, wanted, dialect).unwrap();
+            let before = found.text[..found.condition.start].chars().count();
+            let at = at.map(|at| before + at);
+            let explained = found.explain(error(Some(code), message, at));
+            (explained.message, explained.position)
+        };
+        let unknown = "missing FROM-clause entry for table \"o\"";
+        let condition = "ä = 1 and o.status = 'open'";
+        let (message, position) =
+            explained(condition, "42P01", unknown, Some(10), Dialect::Postgres);
+        assert!(
+            message.starts_with("write `status` without `o.`"),
+            "{message}"
+        );
+        assert_eq!(position, Some(10));
+        for (code, unknown, dialect) in [
+            (
+                "1054",
+                "Unknown column 'o.status' in 'where clause'",
+                Dialect::Mysql,
+            ),
+            (
+                "ORA-00904",
+                "\"O\".\"STATUS\": invalid identifier",
+                Dialect::Oracle,
+            ),
+            ("SQLITE_ERROR", "no such column: o.status", Dialect::Sqlite),
+        ] {
+            let condition = "status <> '' and O.Status = 'open'";
+            let (message, position) = explained(condition, code, unknown, None, dialect);
+            assert!(
+                message.starts_with("write `status` without `O.`"),
+                "{message}"
+            );
+            assert_eq!(position, Some(17), "{dialect:?}");
+        }
+        let (message, _) = explained("c.id = 1", "42P01", unknown, Some(0), Dialect::Postgres);
+        assert!(
+            message.starts_with("write `id` or `id_2` in place of `c.id`"),
+            "{message}"
+        );
+        let (message, _) = explained("o.total = 1", "42P01", unknown, Some(0), Dialect::Postgres);
+        assert!(
+            message.starts_with("this result has no column `total`"),
+            "{message}"
+        );
+        // A query in there has tables of its own, a value can have parts, and another mistake can
+        // be next to such a name.
+        for (condition, code, at) in [
+            ("id in (select o.status from x)", "42P01", 14),
+            ("status.id = 1", "42P01", 0),
+            ("o.status = 1", "42883", 9),
+            ("nme = 1 or o.status = 1", "42703", 0),
+            ("s.o.status = 1", "42P01", 0),
+        ] {
+            let (message, _) = explained(condition, code, "as it was", Some(at), Dialect::Postgres);
+            assert_eq!(message, "as it was", "{condition}");
         }
     }
 
@@ -1231,6 +1469,11 @@ mod tests {
             let found = complete("id = 1 and sta");
             assert_eq!(found.items[0].label.to_lowercase(), "status");
             assert_eq!(found.replace, 11..14);
+            // The word goes on behind the cursor.
+            let found = complete_condition(statement, &given, "stxus = 1", 2, dialect, None);
+            assert_eq!(found.replace, 0..5);
+            let found = complete_condition(statement, &given, "st = 1", 2, dialect, None);
+            assert_eq!(found.replace, 0..2);
             let names = complete("res").items;
             assert!(names.iter().all(|item| item.label != "result"));
             let offers = |typed: &str, wanted: &str| {

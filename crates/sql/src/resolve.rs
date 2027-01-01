@@ -176,7 +176,7 @@ impl<'a> Resolver<'a> {
                 },
             },
         };
-        rename(&mut columns, &source.columns);
+        rename(&mut columns, &source.columns, self.dialect);
         self.count(&mut columns);
         let columns = Rc::new(columns);
         self.sources
@@ -191,7 +191,7 @@ impl<'a> Resolver<'a> {
             Some(query) => self.outputs(query),
             None => Columns::default(),
         };
-        rename(&mut columns, &cte.columns);
+        rename(&mut columns, &cte.columns, self.dialect);
         columns
     }
 
@@ -507,10 +507,12 @@ impl<'a> Resolver<'a> {
 }
 
 /// Gives the first columns other names, as in `as t (a, b)`.
-fn rename(columns: &mut Columns, names: &[Name]) {
+fn rename(columns: &mut Columns, names: &[Name], dialect: Dialect) {
     if !columns.complete && !names.is_empty() {
         // Nobody knows which columns get the names.
         columns.list.clear();
+        // Only PostgreSQL takes fewer names than there are columns.
+        columns.complete = dialect != Dialect::Postgres;
     }
     for (at, name) in names.iter().enumerate() {
         let column = Column {

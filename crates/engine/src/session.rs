@@ -36,7 +36,7 @@ use crate::{
     catalogs::{Change, Version},
     language::Unseen,
     policy,
-    results::{Collector, FIRST_ROWS, Results},
+    results::{Collector, FIRST_ROWS, Names, Results},
     room::{Room, Taken},
     save::{Order, save},
 };
@@ -264,6 +264,12 @@ impl Worker {
         let mut may_hide = false;
         // How often a statement can have changed the settings of the session.
         let mut settings = 0;
+        // What names mean here, and how that was before the open transaction.
+        let mut names = Names {
+            session: self.session,
+            changes: 0,
+        };
+        let mut before_transaction = 0;
         while let Some(job) = jobs.recv().await {
             let (params, arranged, limits, cancel, room, check, answer) = match job {
                 Job::Close(answer) => {
@@ -358,10 +364,20 @@ impl Worker {
                     continue;
                 }
             }
+            if let Some(arranged) = &arranged
+                && let Err(error) = arranged.check_names(names)
+            {
+                let error = failure(error, database.transaction(), &[]);
+                let _ = answer.send((Err(error), None));
+                continue;
+            }
+            let has_open_changes = names.changes > before_transaction;
+            let renames = can_change_names(&params.sql, self.rules.kind, has_open_changes);
+            names.changes += u64::from(renames);
             may_hide |= can_hide_tables(&params.sql, self.rules.kind);
             let sets = can_change_settings(&params.sql, self.rules.kind, settings > 0);
             settings += u64::from(sets);
-            let seen = (may_hide, settings);
+            let seen = (may_hide, settings, names);
             let what = (&*params, arranged);
             let executed = self.execute(&mut *database, what, limits, &cancel, &room, seen);
             let result;
@@ -388,6 +404,7 @@ impl Worker {
             // Nobody else sees the change before the transaction ends.
             let idle = database.transaction() == TransactionState::Idle;
             if idle {
+                before_transaction = names.changes;
                 unseen.transaction_ended();
             }
             if schema_changed && idle {
@@ -488,7 +505,7 @@ impl Worker {
         limits: Limits,
         cancel: &CancellationToken,
         room: &Room,
-        (may_hide, settings): (bool, u64),
+        (may_hide, settings, names): (bool, u64, Names),
     ) -> (RunAnswer, bool) {
         let started = Instant::now();
         let mut collector = Collector::default();
@@ -528,6 +545,7 @@ impl Worker {
                     collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
                 stored.may_hide = may_hide;
                 stored.settings = settings;
+                stored.names = names;
                 stored.needs_escapes = params.needs_escapes;
                 stored.truncated = truncated;
                 if let Some(arranged) = arranged {
@@ -650,6 +668,63 @@ fn can_change_settings(sql: &str, kind: DatabaseKind, has_before: bool) -> bool 
             sql.contains("set_config") || words.windows(2).any(|pair| pair == ["alter", "session"])
         }
     }
+}
+
+/// Whether a statement can give the names of tables another meaning in its session: another current
+/// schema, a temporary table, or one that comes first in the `search_path`. In doubt it can, as
+/// with any function or procedure that isn't known. `has_open_changes`: one before it in the same
+/// transaction did, and the end of that can undo it.
+///
+/// What a trigger does isn't seen here, nor in a write of Oracle a function without parentheses.
+fn can_change_names(sql: &str, kind: DatabaseKind, has_open_changes: bool) -> bool {
+    match querent_sql::classify(sql, kind) {
+        StatementClass::Read => false,
+        StatementClass::Write => querent_sql::write_calls_unknown(sql, kind),
+        StatementClass::Transaction => {
+            has_open_changes && matches!(kind, DatabaseKind::Postgres | DatabaseKind::Sqlite)
+        }
+        // `alter session` is among those that change the schema.
+        StatementClass::Schema | StatementClass::Unknown => !only_sets_something_else(sql),
+    }
+}
+
+/// `set time_zone = '+00:00'`, `set @id = 5` and others that have nothing to do with names.
+fn only_sets_something_else(sql: &str) -> bool {
+    // A function could do anything, and behind a comma comes another setting.
+    if sql
+        .trim_end()
+        .trim_end_matches(';')
+        .contains(['(', ',', ';'])
+    {
+        return false;
+    }
+    let sql = sql.to_ascii_lowercase();
+    let words = sql.split(|c: char| c.is_whitespace() || matches!(c, '=' | ';'));
+    let mut words = words.filter(|word| !word.is_empty());
+    let name = match words.next() {
+        Some("set") => words.find(|word| !matches!(*word, "session" | "local")),
+        Some("alter") => (words.next() == Some("session") && words.next() == Some("set"))
+            .then(|| words.next())
+            .flatten()
+            .filter(|name| name.starts_with("nls_")),
+        _ => None,
+    };
+    let name = name.unwrap_or_default().trim_end_matches(':');
+    let is_variable = name.starts_with('@') && !name.starts_with("@@");
+    let harmless = [
+        "timezone",
+        "time_zone",
+        "time",
+        "datestyle",
+        "intervalstyle",
+        "statement_timeout",
+        "lock_timeout",
+        "client_min_messages",
+        "names",
+        "foreign_key_checks",
+        "unique_checks",
+    ];
+    is_variable || name.starts_with("nls_") || harmless.contains(&name)
 }
 
 /// Nobody knows how far it had come.
@@ -779,6 +854,67 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+
+    #[test]
+    fn what_can_give_a_name_another_meaning_is_noticed() {
+        use DatabaseKind::{Mysql, Oracle, Postgres, Sqlite};
+        for (kind, sql) in [
+            (Mysql, "use other"),
+            (Mysql, "USE `other`;"),
+            (Mysql, "create temporary table t (id int)"),
+            (Mysql, "drop temporary table t"),
+            (Mysql, "call anything()"),
+            (Mysql, "select my_function(1)"),
+            (Mysql, "insert into t (id) values (my_function(1))"),
+            (Mysql, "set @x = my_function()"),
+            (Mysql, "set @x = 1, sql_mode = 'ANSI_QUOTES'"),
+            (Mysql, "set @@sql_mode = 'ANSI_QUOTES'"),
+            (Postgres, "set search_path = other"),
+            (Postgres, "SET LOCAL \"search_path\" TO other"),
+            (Postgres, "set schema 'other'"),
+            (Postgres, "set role other"),
+            (Postgres, "set session authorization other"),
+            (Postgres, "reset all"),
+            (Postgres, "discard all"),
+            (Postgres, "select set_config('search_path', 'other', false)"),
+            (Postgres, "select * into temp t from other.t"),
+            (Postgres, "create temp table t as select 1"),
+            (Postgres, "do $$ begin end $$"),
+            (Postgres, "alter table t rename to u"),
+            (Oracle, "alter session set current_schema = other"),
+            (Oracle, "begin anything; end;"),
+            (Oracle, "create private temporary table ora$ptt_t (id int)"),
+            (Sqlite, "attach 'x.db' as x"),
+            (Sqlite, "create temp table t (id int)"),
+        ] {
+            assert!(can_change_names(sql, kind, false), "{kind:?}: {sql}");
+        }
+        for (kind, sql) in [
+            (Mysql, "select * from t"),
+            (Mysql, "insert into t values (1)"),
+            (
+                Mysql,
+                "insert into t (id, name) values (1, concat('a', 'b'))",
+            ),
+            (Mysql, "set @x = 5;"),
+            (Mysql, "set @x := 'a'"),
+            (Mysql, "set time_zone = '+00:00'"),
+            (Mysql, "start transaction"),
+            (Postgres, "update t set a = lower(b)"),
+            (Postgres, "set timezone to 'UTC'"),
+            (Postgres, "set time zone 'UTC'"),
+            (Postgres, "set local statement_timeout = 5"),
+            (Postgres, "commit"),
+            (Oracle, "alter session set nls_date_format = 'YYYY'"),
+            (Sqlite, "delete from t"),
+        ] {
+            assert!(!can_change_names(sql, kind, false), "{kind:?}: {sql}");
+        }
+        // The end of a transaction takes back what was set in it, but not in all databases.
+        for (kind, expected) in [(Postgres, true), (Sqlite, true), (Mysql, false)] {
+            assert_eq!(can_change_names("rollback", kind, true), expected);
+        }
+    }
 
     /// Reacts only to the request to cancel with this number, with an error of this kind.
     struct Stubborn {

@@ -50,6 +50,7 @@ M.options = {
       previous_cell = '<S-Tab>',
       sort = 'S',
       filter = 'f',
+      all_rows = 'F',
       edit = { 'i', 'e' },
       append = 'a',
       append_end = 'A',

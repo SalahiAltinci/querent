@@ -17,7 +17,7 @@ use std::{
 use futures_util::FutureExt;
 use querent_core::{
     Access, AgentAccess, Cell, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Origin,
-    OriginColumn, Profile, Purpose, RowChange,
+    OriginColumn, Profile, Purpose, RowChange, RowOrder,
     catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
 };
 use querent_protocol::{
@@ -34,7 +34,9 @@ use querent_protocol::{
         StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
-use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, rounded, select_all};
+use querent_sql::{
+    Dialect, Index, OwnOrder, Plan, ending, origin, redis::read_key, rounded, select_all,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value, json,
@@ -63,7 +65,7 @@ use crate::{
     internal,
     language::{Answer, Language, filled, statements},
     policy::{self, Need, Role},
-    results::{FIRST_ROWS, StoredResult},
+    results::{FIRST_ROWS, Results, StoredResult},
     room::{Room, Taken},
     save::Order,
     session::{MAY_HIDE, Session, limits},
@@ -86,6 +88,8 @@ const DEFINITION: usize = 1024 * 1024;
 const MAX_ANSWER: usize = MAX_MESSAGE - 4096;
 /// Each takes a few round trips to the database, and nobody reads a longer list of statements.
 const MOST_CHANGES: usize = 1_000;
+/// How long somebody who sorts waits for the catalog, which is nearly always there already.
+const CATALOG: Duration = Duration::from_secs(2);
 /// How long a client gets to read the last messages.
 const FLUSH: Duration = Duration::from_secs(1);
 
@@ -704,8 +708,10 @@ impl Client {
                 let params = read::<Sort>(params)?;
                 let (_, session, result) = self.result(params.result)?;
                 let kind = session.rules.kind;
+                let host = self.host()?;
                 Box::pin(async move {
-                    let sort = move || arrange::sort(&result, params.order, kind);
+                    let own = order_of_values(&host, &session, &result, params.order).await;
+                    let sort = move || arrange::sort(&result, params.order, &own, kind);
                     let sorted = tokio::task::spawn_blocking(sort).await;
                     let sorted = match sorted.unwrap_or_else(|_| Err(crashed())) {
                         Ok(sorted) => Arc::new(sorted),
@@ -734,14 +740,14 @@ impl Client {
             Arrange::NAME => client.arrange(role, read::<Arrange>(params)?, cancel)?,
             GetCondition::NAME => {
                 let params = read::<GetCondition>(params)?;
-                let (_, session, result) = self.result(params.result)?;
+                let (_, session, result) = self.bare_result(params.result)?;
                 let kind = session.rules.kind;
                 let text = arrange::condition(&result, params.row, params.column, kind)?;
                 ready(&ConditionResult { text })
             }
             CompleteCondition::NAME => {
                 let params = read::<CompleteCondition>(params)?;
-                let (_, session, result) = self.result(params.result)?;
+                let (_, session, result) = self.bare_result(params.result)?;
                 let kind = session.rules.kind;
                 ready(&arrange::complete(
                     &result,
@@ -899,10 +905,11 @@ impl Client {
             .cloned()
             .ok_or_else(|| no_session(params.session))?;
         // Not `NOT_FOUND`, which would mean that the session has lost its connection.
-        let (_, owner, result) = self.result(params.result).map_err(|_| {
+        let (_, owner, result) = self.bare_result(params.result).map_err(|_| {
             RpcError::new(
                 code::OUTDATED,
-                "the engine doesn't have these rows any more, so nothing was run",
+                "the engine doesn't have these rows any more, so nothing was run. Run the statement \
+                 again first",
             )
         })?;
         for session in [&session, &owner] {
@@ -911,13 +918,17 @@ impl Client {
         let kind = session.rules.kind;
         let (filter, order) = (params.filter, params.order);
         let depends = arrange::depends_on_server(&result, filter.as_deref(), order, kind);
+        let own = arrange::order_of_values(&result, order, None, kind);
+        let needs_catalog = own == OwnOrder::Unknown;
+        let host = self.host()?;
+        let original = Arc::clone(&result);
         let cancel = cancel.clone();
         let stop = cancel.clone();
-        let start = move |is_mariadb: bool| {
+        let start = move |is_mariadb: bool, own: OwnOrder| {
             let rows = params.max_rows.unwrap_or(Limits::default().rows);
             let needs_escapes = result.needs_escapes;
             let filter = filter.as_deref();
-            let arranged = Arranged::new(result, filter, order, rows, kind, is_mariadb)?;
+            let arranged = Arranged::new(result, filter, (order, own), rows, kind, is_mariadb)?;
             let run = RunParams {
                 max_rows: Some(rows),
                 max_cell: params.max_cell,
@@ -929,14 +940,24 @@ impl Client {
             };
             client.run(role, run, Some(arranged), &cancel)
         };
-        if !depends {
-            return start(false);
+        if !depends && !needs_catalog {
+            return start(false, own);
         }
+        // Once it is cancelled, `start` says so.
         Ok(Box::pin(async move {
-            let version = session.ask("select version()".to_owned());
-            let version = stop.run_until_cancelled(version).await.flatten();
-            let version = version.as_ref().and_then(|row| row.first()?.as_str());
-            match start(version.is_some_and(|version| version.contains("MariaDB"))) {
+            let mut own = own;
+            if needs_catalog {
+                let order = order_of_values(&host, &session, &original, order);
+                own = stop.run_until_cancelled(order).await.unwrap_or(own);
+            }
+            let mut is_mariadb = false;
+            if depends {
+                let version = session.ask("select version()".to_owned());
+                let version = stop.run_until_cancelled(version).await.flatten();
+                let version = version.as_ref().and_then(|row| row.first()?.as_str());
+                is_mariadb = version.is_some_and(|version| version.contains("MariaDB"));
+            }
+            match start(is_mariadb, own) {
                 Ok(work) => work.await,
                 Err(error) => Err(error).into(),
             }
@@ -1016,9 +1037,22 @@ impl Client {
 
     /// A result that the engine still has, with its session.
     fn result(&self, wanted: u64) -> Result<(u64, Arc<Session>, Arc<StoredResult>), RpcError> {
+        self.find_result(wanted, Results::get)
+    }
+
+    /// As `result`, but maybe without its rows.
+    fn bare_result(&self, wanted: u64) -> Result<(u64, Arc<Session>, Arc<StoredResult>), RpcError> {
+        self.find_result(wanted, Results::get_bare)
+    }
+
+    fn find_result(
+        &self,
+        wanted: u64,
+        get: fn(&Results, u64) -> Option<Arc<StoredResult>>,
+    ) -> Result<(u64, Arc<Session>, Arc<StoredResult>), RpcError> {
         let sessions = lock(&self.sessions);
         let mut found = sessions.iter().filter_map(|(id, session)| {
-            let result = session.results().get(wanted)?;
+            let result = get(&session.results(), wanted)?;
             Some((*id, Arc::clone(session), result))
         });
         found.next().ok_or_else(|| no_result(wanted))
@@ -1389,6 +1423,27 @@ fn check_session(
     match version {
         Some(version) if version != session.version => Err(outdated(&session.connection)),
         _ => Ok(()),
+    }
+}
+
+/// How the database puts the values in order that `order` is about. For some types only the catalog
+/// knows that.
+async fn order_of_values(
+    host: &Host,
+    session: &Session,
+    result: &StoredResult,
+    order: Option<RowOrder>,
+) -> OwnOrder {
+    let kind = session.rules.kind;
+    let known = arrange::order_of_values(result, order, None, kind);
+    if known != OwnOrder::Unknown {
+        return known;
+    }
+    // The database can sort as well, so this is nothing to wait for.
+    let catalog = host.catalog_for(&session.connection, session.version);
+    match timeout(CATALOG, catalog).await {
+        Ok(Some(catalog)) => arrange::order_of_values(result, order, Some(&catalog), kind),
+        _ => OwnOrder::Unknown,
     }
 }
 

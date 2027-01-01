@@ -210,7 +210,10 @@ local function info(tab, is_short)
       local key = tab.class == 'read' and not tab.many and keys.first('results', 'more')
       table.insert(
         parts,
-        ('first %s%s'):format(util.many(tab.count, 'row'), key and (' (%s gets more)'):format(key) or ' of more')
+        ('first %s%s'):format(
+          util.many(tab.count, 'row'),
+          key and (' (%s gets more)'):format(key) or tab.many and ', no room for more' or ', not all'
+        )
       )
     elseif tab.truncated then
       local key = tab.class == 'read' and not tab.many and keys.first('results', 'more')
@@ -271,7 +274,9 @@ local function info(tab, is_short)
   local name = (tab.production and ' PRODUCTION %s ' or ' %s '):format(tab.connection)
   -- What the engine does by itself is over soon, and nothing can cancel it.
   local cancel = (tab.is_saving or tab.is_awaited) and keys.first('results', 'cancel')
-  local busy = (tab.is_saving or tab.is_arranging)
+  local order = (tab.is_saving or tab.is_awaited) and tab.session.order
+  local busy = order and order.cancelled and '    cancelling…'
+    or (tab.is_saving or tab.is_arranging)
       and ('    %s%s'):format(tab.is_arranging or 'saving…', cancel and ('  %s cancels it'):format(cancel) or '')
     or ''
   local way, help, save = way_here(tab), keys.first('results', 'help'), keys.first('results', 'save') or ':w'
@@ -293,7 +298,14 @@ local function info(tab, is_short)
     table.remove(parts)
     text = name .. ' ' .. table.concat(parts, ' · ')
   end
-  if not is_short and util.width(text .. least) > all_room then
+  -- So is how to get fewer rows, or all of them again, compared to the long words.
+  local wanted = ''
+  if least ~= '' and busy == '' and not way and tab.unsaved == 0 and tab.kind == 'rows' and arranging.can_filter(tab) then
+    local is_filtered = arranging.is_filtered(tab)
+    local key = keys.first('results', is_filtered and 'all_rows' or 'filter')
+    wanted = key and ('  %s %s'):format(key, is_filtered and 'all rows' or 'filter') or ''
+  end
+  if not is_short and util.width(text .. least .. wanted) > all_room then
     return info(tab, true)
   end
   tab.info = {
@@ -323,6 +335,7 @@ local function info(tab, is_short)
             { 'new_row', 'add a row' },
             { 'sort', 'sort' },
             { 'filter', 'filter' },
+            { 'all_rows', 'all rows' },
             { 'next_cell', 'next column' },
             { 'copy', 'copy' },
             { 'help', 'keys' },
@@ -336,6 +349,7 @@ local function info(tab, is_short)
           new_row = edit.only_adds,
           sort = arranging.can_sort,
           filter = arranging.can_filter,
+          all_rows = arranging.is_filtered,
         })[hint[1]]
         if key and (not works or works(tab)) then
           table.insert(shown, { key .. ' ' .. hint[2], hint[1] })
@@ -353,7 +367,7 @@ local function info(tab, is_short)
         end
         return sum - 2
       end
-      for _, name in ipairs({ 'next_cell', 'copy', 'open', 'sort', 'filter', 'edit', 'undo', 'help', 'save' }) do
+      for _, name in ipairs({ 'next_cell', 'copy', 'open', 'sort', 'edit', 'filter', 'all_rows', 'undo', 'help', 'save' }) do
         if needed() > room then
           shown = vim.tbl_filter(function(hint)
             return hint[2] ~= name
@@ -1200,6 +1214,7 @@ local function add(tab, buffer, instead)
       elseif may_go then
         place = place or index
         tab.kept = tab.kept or other.kept
+        arranging.hand_over(other, tab, not instead)
         other.successor = tab
         table.insert(gone, other)
       end
@@ -1280,6 +1295,7 @@ local function add(tab, buffer, instead)
     previous_cell = pick_cell(-1),
     sort = arranging.sort_here,
     filter = arranging.filter_here,
+    all_rows = arranging.all_rows,
     next = function()
       M.step(vim.v.count1)
     end,
@@ -1333,7 +1349,7 @@ local function add(tab, buffer, instead)
     messages = M.messages,
     history = show_history,
     cancel = function()
-      require('querent.session').cancel(session)
+      arranging.cancel(tab)
     end,
     hide = M.hide,
     help = function()
@@ -1521,6 +1537,8 @@ end
 --- - `may_go`: the user has given up the changes for the rows that are on their way
 --- - `arranged`: the `filter` and the `order` of its rows, if somebody wants them, see `arrange.lua`
 --- - `is_awaited`: the database is just being asked for rows with these, which take its place
+--- - `asked`: what somebody has typed for its rows, also see there
+--- - `is_recounted`: rows were added or deleted since these were read, so `count` may not be all
 local function new_tab(order, statement, options)
   local session = sessions.home(order.session)
   return {
@@ -1575,7 +1593,8 @@ function M.add(order, statement, answer, options)
     elapsed = totals and totals.elapsed or answer.elapsedMs,
     affected = totals and totals.affected or answer.affected,
     renewed = answer.renewed,
-    many = options.many,
+    -- Somebody who has cancelled can still get the others.
+    many = options.many and not options.cancelled,
     table = answer.table,
     was_cancelled = options.cancelled,
     kind = answer.columns and 'rows' or 'text',
@@ -1755,16 +1774,7 @@ end
 --- Runs the statement of a tab once more, in its place. Nobody has asked for that, so it asks nothing
 --- either: where somebody has changed something meanwhile, the rows stay as they are.
 function M.run_again(tab)
-  if tab.arranged then
-    arranging.again(tab, { is_automatic = true })
-    return
-  end
-  require('querent.run').run(tab.session, { text = tab.sql }, {
-    max_rows = tab.many and MANY or nil,
-    version = tab.version,
-    instead = tab,
-    is_automatic = true,
-  })
+  arranging.again(tab, { is_automatic = true })
 end
 
 --- Adds and shows an error, in words and with its place in the statement. `advice` is Querent's own.
@@ -2039,6 +2049,7 @@ function M.pick(place)
         { ('%2d '):format(index), 'QuerentDim' },
         { other.kept and '• ' or '  ' },
         { util.shorten(util.one_line(other.sql), 60) },
+        { arranging.mark(other), 'QuerentKey' },
         { '  ' .. (other.kind == 'rows' and util.many(other.count, 'row') or other.is_unknown and 'unknown' or other.cancelled and 'cancelled' or other.kind == 'error' and 'failed' or 'done'), 'QuerentDim' },
       },
     })
@@ -2578,7 +2589,7 @@ end
 --- Whether a key means a column or all rows, and not the row under the cursor. Whoever has waited for
 --- sorted rows presses these the moment that they come.
 function needs_no_row(tab, typed)
-  local names = { 'sort', 'filter' }
+  local names = { 'sort', 'filter', 'all_rows' }
   for _, name in ipairs(names) do
     for _, key in ipairs(keys.of('results', name)) do
       if vim.keycode(key) == typed then
@@ -2632,6 +2643,7 @@ function M.click(tab)
     new_row = edit.add,
     sort = arranging.sort_here,
     filter = arranging.filter_here,
+    all_rows = arranging.all_rows,
     undo = edit.undo,
     [':w'] = function()
       async.go(edit.save, tab)
@@ -2694,25 +2706,7 @@ function M.more()
       )
     )
   else
-    async.go(function()
-      local choice = edit.decide(tab, 'Get more rows')
-      if not choice or choice == 'save' and not edit.save(tab) or tab.closed then
-        return
-      end
-      -- The changes go when the rows come that take their place, but only those that were there when
-      -- the user gave them up.
-      tab.may_go = choice == 'discard' and tab.decided or nil
-      if tab.arranged then
-        arranging.again(tab, { many = true })
-      else
-        require('querent.run').run(tab.session, { text = tab.sql }, {
-          max_rows = MANY,
-          version = tab.version,
-          instead = tab,
-        })
-      end
-      tab.may_go = nil
-    end)
+    arranging.more(tab)
   end
 end
 

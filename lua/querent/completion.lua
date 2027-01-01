@@ -292,19 +292,31 @@ function M.disable(buffer)
   vim.api.nvim_clear_autocmds({ group = group, buffer = buffer })
 end
 
+--- Whether the mouse is over the list. `mouse` is from `getmousepos()`.
+function M.is_under(mouse)
+  local list = vim.fn.pum_getpos()
+  return list.row ~= nil
+    and mouse.screenrow > list.row
+    and mouse.screenrow <= list.row + list.height
+    and mouse.screencol >= list.col
+    and mouse.screencol <= list.col + list.width + 1
+end
+
 --- The same for a line of Querent's own, which has no language server. `read` returns its text, and
 --- `send` gets that, the place of the cursor in characters, and a function for what the engine says:
---- the `items`, where the word begins as `start`, and whether the first one is `chosen`.
+--- the `items`, and where the word is that one of them replaces, as `start` and `end`.
 ---
---- Returns functions for its keys: `ask`, which shows a list also where none comes by itself, and
---- `takes`, which takes the chosen one for Enter and returns whether there was one.
+--- Nothing is chosen in the list until somebody does that: Enter has another meaning in such a line.
+---
+--- Returns functions: `ask` shows a list also where none comes by itself, and `expect` says which text
+--- comes next that nobody has typed.
 function M.for_line(buffer, read, send)
-  --- The text and the place for which somebody has asked last, and what came back.
-  local wanted, found
+  --- The text and the place for which somebody has asked last.
+  local wanted
   --- Where no list comes by itself: somebody has taken from it there, or closed it.
   local done
-  --- Whether the list on the screen has nothing chosen.
-  local is_free_choice = false
+  --- How many letters of the word stand behind the cursor. They go with it.
+  local rest = 0
   --- What the line begins with. Only what somebody types brings a list.
   local given = read()
 
@@ -314,13 +326,9 @@ function M.for_line(buffer, read, send)
   local function before_cursor()
     return vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2]):gsub('%z', '\n')
   end
-  local function start_of(answer)
-    return vim.fn.byteidx((read()), answer.start)
-  end
-
-  local function show(answer)
-    is_free_choice = not answer.chosen
-    vim.bo[buffer].completeopt = 'menuone,popup,' .. (is_free_choice and 'noselect' or 'noinsert')
+  local function show(answer, position)
+    rest = math.max(0, answer['end'] - position)
+    vim.bo[buffer].completeopt = 'menuone,popup,noselect'
     local items = {}
     for _, item in ipairs(answer.items) do
       local detail = util.one_line(item.detail or '')
@@ -336,7 +344,7 @@ function M.for_line(buffer, read, send)
         dup = 1,
       })
     end
-    vim.fn.complete(start_of(answer) + 1, items)
+    vim.fn.complete(vim.fn.byteidx((read()), answer.start) + 1, items)
   end
 
   local function ask(is_asked_for)
@@ -348,8 +356,9 @@ function M.for_line(buffer, read, send)
     if not is_asked_for and (place == wanted or place == done or not is_worth_it) then
       return
     end
-    wanted, found = place, nil
-    send((read()), vim.fn.strchars((before)), function(answer)
+    wanted = place
+    local position = vim.fn.strchars((before))
+    send((read()), position, function(answer)
       if wanted ~= place then
         return
       end
@@ -357,55 +366,22 @@ function M.for_line(buffer, read, send)
       for _, item in ipairs(answer and answer.items or {}) do
         util.without_null(item)
       end
-      found = answer or { items = {} }
-      if #found.items > 0 and is_here() and here() == place then
-        show(found)
+      if answer and #answer.items > 0 and is_here() and here() == place then
+        show(answer, position)
       end
     end)
   end
 
-  --- Puts an argument where the cursor is.
-  local function open_arguments()
-    local cursor = vim.api.nvim_win_get_cursor(0)
-    vim.api.nvim_buf_set_text(buffer, cursor[1] - 1, cursor[2], cursor[1] - 1, cursor[2], { '()' })
-    vim.api.nvim_win_set_cursor(0, { cursor[1], cursor[2] + 1 })
-  end
-
-  local function takes()
-    if not config.options.completion or not is_here() or done == here() then
-      return false
+  --- After a name was put in: what was left of the old one goes, and a function gets its parentheses.
+  local function complete(item)
+    local line, column = unpack(vim.api.nvim_win_get_cursor(0))
+    local behind = vim.api.nvim_get_current_line():sub(column + 1)
+    local length = math.max(0, vim.fn.byteidx(behind, rest))
+    local opens = vim.tbl_get(item, 'user_data', 'wants_arguments') and not behind:find('^%s*%(', length + 1)
+    vim.api.nvim_buf_set_text(buffer, line - 1, column, line - 1, column + length, { opens and '()' or '' })
+    if opens then
+      vim.api.nvim_win_set_cursor(0, { line, column + 1 })
     end
-    local is_any, is_new = M.chosen()
-    if is_any and is_new then
-      vim.api.nvim_feedkeys(press('<C-y>'), 'ni', false)
-      return true
-    elseif is_any or not before_cursor():find('[%w_"`\128-\255]$') then
-      return false
-    end
-    -- Somebody types faster than the list comes, and means what it would choose.
-    if wanted ~= here() then
-      ask()
-    end
-    util.hold(function()
-      return found ~= nil
-    end, 200)
-    local first = found and wanted == here() and found.chosen and found.items[1]
-    local start = first and start_of(found)
-    local cursor = vim.api.nvim_win_get_cursor(0)
-    if not first or before_cursor():sub(start + 1):lower() == first.insert:lower() then
-      return false
-    end
-    if vim.fn.pumvisible() == 1 then
-      vim.api.nvim_feedkeys(press('<C-y>'), 'ni', false)
-      return true
-    end
-    vim.api.nvim_buf_set_text(buffer, cursor[1] - 1, start, cursor[1] - 1, cursor[2], { first.insert })
-    vim.api.nvim_win_set_cursor(0, { cursor[1], start + #first.insert })
-    if first.wantsArguments then
-      open_arguments()
-    end
-    done = here()
-    return true
   end
 
   vim.api.nvim_create_autocmd('TextChangedI', {
@@ -421,7 +397,7 @@ function M.for_line(buffer, read, send)
     buffer = buffer,
     callback = function()
       -- As in `M.enable`. Whoever goes through the list changes the text too.
-      if is_free_choice and vim.fn.complete_info({ 'selected' }).selected < 0 then
+      if vim.fn.complete_info({ 'selected' }).selected < 0 then
         ask()
       end
     end,
@@ -431,15 +407,20 @@ function M.for_line(buffer, read, send)
     callback = function()
       local item = vim.v.completed_item
       local reason = vim.v.event.reason
-      if reason == 'accept' and vim.tbl_get(item, 'user_data', 'wants_arguments') then
-        open_arguments()
+      if reason == 'accept' and item.word then
+        complete(item)
       end
       if reason == 'accept' or reason == 'cancel' then
         done = here()
       end
     end,
   })
-  return { ask = ask, takes = takes }
+  return {
+    ask = ask,
+    expect = function(text)
+      given = text
+    end,
+  }
 end
 
 return M

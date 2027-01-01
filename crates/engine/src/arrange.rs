@@ -6,25 +6,35 @@
 
 use std::sync::Arc;
 
-use querent_core::{Cell, DatabaseKind, Error, ErrorKind, RowOrder, StatementClass};
+use querent_core::{
+    Cell, DatabaseKind, Error, ErrorKind, RowOrder, StatementClass, catalog::Catalog,
+};
 use querent_protocol::{
     RpcError, code,
     methods::{CompleteConditionResult, ConditionItem},
 };
 use querent_sql::{
-    Around, Arrangement, Dialect, ItemKind, OTHER_COLUMNS, around, classify, complete_condition,
-    doubt, forgets_order, written_names,
+    Around, Arrangement, Dialect, ItemKind, OTHER_COLUMNS, OwnOrder, around, classify,
+    complete_condition, doubt, forgets_order, own_order, shows_its_tables, written_names,
 };
 
-use crate::{order::sorted, results::StoredResult};
+use crate::{
+    order::sorted,
+    results::{Names, StoredResult},
+};
 
 /// A result that runs again with something around its statement.
 pub struct Arranged {
     original: Arc<StoredResult>,
     around: Around,
     order: Option<RowOrder>,
+    own: OwnOrder,
     kind: DatabaseKind,
+    /// The columns tell which table they are from, and there is no other one.
+    shows_tables: bool,
 }
+
+const MAY_CHANGE: &str = "the statement would have to run once more, and it may change something";
 
 fn refused(message: impl Into<String>) -> RpcError {
     RpcError::new(code::REFUSED, message)
@@ -34,11 +44,25 @@ fn unsupported(message: impl Into<String>) -> RpcError {
     Error::new(ErrorKind::Unsupported, message).into()
 }
 
-/// The same rows in the order of a column, or as the database has sent them. `code::REFUSED` means
-/// that only the database can do it.
+/// How the database puts the values in order that `order` is about. Without a catalog,
+/// [`OwnOrder::Unknown`] means that one is necessary.
+pub fn order_of_values(
+    result: &StoredResult,
+    order: Option<RowOrder>,
+    catalog: Option<&Catalog>,
+    kind: DatabaseKind,
+) -> OwnOrder {
+    order
+        .and_then(|order| result.columns.get(order.column))
+        .map_or(OwnOrder::Usual, |column| own_order(column, catalog, kind))
+}
+
+/// The same rows in the order of a column, or as the database has sent them. `own` is the answer to
+/// [`order_of_values`]. `code::REFUSED` means that only the database can do it.
 pub fn sort(
     result: &StoredResult,
     order: Option<RowOrder>,
+    own: &OwnOrder,
     kind: DatabaseKind,
 ) -> Result<StoredResult, RpcError> {
     if result.truncated {
@@ -61,12 +85,24 @@ pub fn sort(
         return Err(RpcError::new(code::INVALID_PARAMS, message));
     };
     let rows = result.rows(0, result.len());
-    let places = sorted(rows, column, order, kind, |row| result.place(row)).ok_or_else(|| {
-        refused(format!(
-            "the times in `{}` are written in a way that can mean several, so the engine can't \
-             sort them",
-            column.name
-        ))
+    let sorted = |own| sorted(rows, column, own, order, kind, |row| result.place(row));
+    let mut places = sorted(own);
+    if places.is_none() && *own != OwnOrder::Usual && check(result, false, kind).is_err() {
+        // The database can't sort them either, so an order by the letters is better than none.
+        places = sorted(&OwnOrder::Usual);
+    }
+    let places = places.ok_or_else(|| {
+        let name = &column.name;
+        refused(match own {
+            OwnOrder::Usual => format!(
+                "the times in `{name}` are written in a way that can mean several, so the engine \
+                 can't sort them"
+            ),
+            _ => format!(
+                "the engine doesn't know the order of the values in `{name}`, so only the database \
+                 can sort them"
+            ),
+        })
     })?;
     Ok(result.in_order(&places, true))
 }
@@ -98,9 +134,7 @@ fn check(
     };
     around(&result.statement, &result.columns, any, dialect)?;
     if classify(&result.statement, kind) != StatementClass::Read {
-        return Err(unsupported(
-            "the statement would have to run once more, and it may change something",
-        ));
+        return Err(unsupported(MAY_CHANGE));
     }
     Ok(dialect)
 }
@@ -120,15 +154,24 @@ pub fn depends_on_server(
 
 impl Arranged {
     /// `rows` is how many of them somebody wants to have, and `is_mariadb` the answer to
-    /// [`depends_on_server`].
+    /// [`depends_on_server`]. For the order, `own` is the one to [`order_of_values`].
     pub fn new(
         original: Arc<StoredResult>,
         filter: Option<&str>,
-        order: Option<RowOrder>,
+        (order, own): (Option<RowOrder>, OwnOrder),
         rows: usize,
         kind: DatabaseKind,
         is_mariadb: bool,
     ) -> Result<Self, RpcError> {
+        if filter.is_none() && order.is_none() {
+            // Any statement that only reads can run as it is, also `show tables`.
+            if classify(&original.statement, kind) != StatementClass::Read {
+                return Err(unsupported(MAY_CHANGE));
+            }
+            let dialect = Dialect::of(kind).unwrap_or(Dialect::Postgres);
+            let around = Around::alone(&original.statement, dialect);
+            return Ok(Self::with(original, around, (order, own), kind));
+        }
         let dialect = check(&original, filter.is_some(), kind)?;
         if order.is_some_and(|order| order.column >= original.columns.len()) {
             let message = "this result has no such column";
@@ -145,12 +188,53 @@ impl Arranged {
         if classify(&around.text, kind) != StatementClass::Read {
             return Err(doubt(filter.unwrap_or_default(), &around, kind).into());
         }
-        Ok(Self {
+        Ok(Self::with(original, around, (order, own), kind))
+    }
+
+    fn with(
+        original: Arc<StoredResult>,
+        around: Around,
+        (order, own): (Option<RowOrder>, OwnOrder),
+        kind: DatabaseKind,
+    ) -> Self {
+        // MySQL calls a temporary table as the one that it hides, and Oracle says nothing at all.
+        let shows_tables = matches!(kind, DatabaseKind::Postgres | DatabaseKind::Sqlite)
+            && Dialect::of(kind).is_some_and(|dialect| {
+                shows_its_tables(&original.columns, &original.statement, dialect)
+            })
+            // Another file can be attached under the same name.
+            && (kind != DatabaseKind::Sqlite
+                || original.columns.iter().all(|column| {
+                    let source = column.source.as_ref();
+                    source.is_none_or(|source| matches!(source.schema.as_str(), "main" | "temp"))
+                }));
+        Self {
             original,
             around,
             order,
+            own,
             kind,
-        })
+            shows_tables,
+        }
+    }
+
+    /// Refuses to run where the statement can mean other tables than when its rows were read, and
+    /// nobody would see it. `now` is how it is in the session that is about to run it.
+    pub fn check_names(&self, now: Names) -> Result<(), Error> {
+        let before = self.original.names;
+        if self.shows_tables || now.are_same(before) {
+            return Ok(());
+        }
+        let message = if now.session == before.session {
+            "something has run in this session since these rows were read that can change which \
+             table a name means, such as `use`, `set` or a temporary table. Run the statement again \
+             first"
+        } else {
+            "these rows are from an earlier session, and something in one of the two can have changed \
+             which table a name means, such as `use`, `set` or a temporary table. Run the statement \
+             again first"
+        };
+        Err(Error::new(ErrorKind::Statement, message))
     }
 
     pub fn text(&self) -> &str {
@@ -165,38 +249,30 @@ impl Arranged {
     /// where the rows are from goes by that.
     pub async fn finish(self, mut ran: StoredResult) -> Result<StoredResult, Error> {
         let original = &self.original;
-        // A server that only repeats the name of the table in the statement says nothing here.
-        let knows_tables = self.kind != DatabaseKind::Mysql;
         let mut pairs = original.columns.iter().zip(&ran.columns);
-        let is_moved = knows_tables
+        // For a `union`, SQLite names another one of its tables each time.
+        let is_moved = (self.shows_tables || self.kind == DatabaseKind::Postgres)
             && pairs.any(|(before, now)| {
-                before.source.is_some() && now.source.is_some() && before.source != now.source
+                let knows_both = before.source.is_some() && now.source.is_some();
+                (self.shows_tables || knows_both) && before.source != now.source
             });
-        let is_elsewhere =
-            original.schema.is_some() && ran.schema.is_some() && original.schema != ran.schema;
         if ran.columns.len() != original.columns.len() {
             return Err(Error::new(ErrorKind::Statement, OTHER_COLUMNS));
-        } else if is_moved || is_elsewhere {
-            let what = if is_moved {
-                "the statement reads from other tables"
-            } else {
-                "the session has another current schema"
-            };
-            let message =
-                format!("{what} by now than when these rows were read. Run it again first");
+        } else if is_moved {
+            let message = "the statement reads from other tables by now than when these rows were \
+                           read. Run it again first";
             return Err(Error::new(ErrorKind::Statement, message));
         }
         ran.statement.clone_from(&original.statement);
         ran.columns.clone_from(&original.columns);
-        ran.may_hide |= original.may_hide;
         ran.is_sorted = self.order.is_some();
         let Some(order) = self.order.filter(|_| !ran.truncated) else {
             return Ok(ran);
         };
         // As the engine does it without a condition. Otherwise capitals, for example, would have
-        // another place as soon as there is one.
-        let kind = self.kind;
-        tokio::task::spawn_blocking(move || sort(&ran, Some(order), kind).unwrap_or(ran))
+        // another place as soon as there is one. What the engine can't sort stays as it is.
+        let (kind, own) = (self.kind, self.own);
+        tokio::task::spawn_blocking(move || sort(&ran, Some(order), &own, kind).unwrap_or(ran))
             .await
             .map_err(|_| {
                 let message = "a part of the engine crashed while it sorted the rows";
@@ -227,7 +303,7 @@ pub fn condition(
     Ok(text.unwrap_or_else(|| format!("{name} = ")))
 }
 
-/// What can be typed in a condition. `position` counts characters.
+/// What can be typed in a condition. `position` counts characters, and so does the answer.
 pub fn complete(
     result: &StoredResult,
     text: &str,
@@ -267,7 +343,7 @@ pub fn complete(
     };
     Ok(CompleteConditionResult {
         start: text[..found.replace.start].chars().count(),
-        chosen: found.chosen,
+        end: text[..found.replace.end].chars().count(),
         items: found.items.into_iter().map(item).collect(),
     })
 }

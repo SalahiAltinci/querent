@@ -472,8 +472,8 @@ pub struct CompleteConditionParams {
 pub struct CompleteConditionResult {
     /// Where the word begins that an item replaces, in characters.
     pub start: usize,
-    /// Whoever presses Enter means the first one.
-    pub chosen: bool,
+    /// Where it ends, which can be behind the cursor.
+    pub end: usize,
     pub items: Vec<ConditionItem>,
 }
 
@@ -899,7 +899,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (7, "2a7bfa80dd78e175"),
+            (7, "18cad41d995c49ec"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

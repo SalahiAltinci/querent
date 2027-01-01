@@ -50,6 +50,14 @@ impl World {
                 good(&home.add(&name, &format!("kind = \"{kind}\"\n{lines}{more}")));
             }
         }
+        // Only an administrator can create databases there.
+        for (name, port) in [("mysql", 33069), ("mariadb", 33079)] {
+            let lines = format!(
+                "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"querent\"\n\
+                 user = \"root\"\npassword = \"querent\"\n"
+            );
+            good(&home.add(&format!("{name}-root"), &lines));
+        }
         // Any command starts the engine.
         good(&home.run(&["connection", "list"]));
         let stream = UnixStream::connect(home.path("state/engine.sock"));
@@ -193,6 +201,16 @@ impl Shop<'_> {
         };
         let found = self.world.client.request::<GetCondition>(params);
         found.unwrap().await.map(|found| found.text)
+    }
+
+    /// The engine sorts some values only with it, and otherwise soon leaves that to the database.
+    async fn load_catalog(&self) {
+        let params = CatalogParams {
+            connection: self.connection.clone(),
+            refresh: false,
+        };
+        let loaded = self.world.client.request::<GetCatalog>(params);
+        loaded.unwrap().await.unwrap();
     }
 
     async fn drop(&self, table: &str) {
@@ -459,8 +477,14 @@ fn samples(kind: &str) -> Vec<(&'static str, Vec<&'static str>)> {
             ),
             ("!char(5)", vec!["'ab'", "'abcde'"]),
             ("!text", vec!["'it''s \\\\'", "'b'"]),
-            ("!enum('z','it''s','a')", vec!["'it''s'", "'a'", "'z'"]),
-            ("!set('a','b')", vec!["'a,b'", "''"]),
+            (
+                "enum('z','it''s','a\\\\b,c','a')",
+                vec!["'it''s'", "'a'", "'z'", "'a\\\\b,c'"],
+            ),
+            (
+                "set('x','b','a')",
+                vec!["'x,b,a'", "''", "'a'", "'x'", "'b'", "'x,b'"],
+            ),
             ("date", vec!["'2024-02-29'", "'1000-01-01'"]),
             (
                 "datetime(6)",
@@ -571,6 +595,9 @@ async fn the_engine_sorts_as_the_database_does() {
             for (id, value) in all.iter().enumerate() {
                 shop.run(&format!("insert into {table} values ({id}, {value})"))
                     .await;
+            }
+            if name.starts_with("enum") || name.starts_with("set") {
+                shop.load_catalog().await;
             }
             let sql = format!("select * from {table} order by id");
             let result = shop.run(&sql).await.result.unwrap();
@@ -790,7 +817,7 @@ async fn a_condition_keeps_the_order_of_the_statement() {
     for kind in KINDS {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
-        for (sql, expected) in [
+        let mut statements = vec![
             (
                 format!("select * from {table} order by points, id desc"),
                 ["4", "2", "1", "3"],
@@ -810,7 +837,13 @@ async fn a_condition_keeps_the_order_of_the_statement() {
                 format!("select * from {table} order by id desc -- x"),
                 ["4", "3", "2", "1"],
             ),
-        ] {
+        ];
+        // The others don't know that.
+        if matches!(kind, "postgres" | "mysql" | "mariadb") {
+            let sql = format!("(select * from {table} order by id desc)");
+            statements.push((sql, ["4", "3", "2", "1"]));
+        }
+        for (sql, expected) in statements {
             let run = shop.run(&sql).await;
             let result = run.result.unwrap();
             let filtered = shop.arrange(result, "id < 5", None).await.unwrap();
@@ -863,6 +896,116 @@ async fn the_database_sorts_what_was_cut() {
         assert_eq!(firsts(&again.rows), ["3", "1"], "{kind}");
         let error = rpc(shop.sort(again.result, None).await);
         assert_eq!(error.code, code::REFUSED);
+        shop.drop(&table).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn an_enum_has_the_order_of_the_server_everywhere() {
+    let world = World::new().await;
+    for kind in ["postgres", "mysql", "mariadb"] {
+        let shop = world.open(kind).await;
+        let table = shop.table("enum");
+        let values = "('low', 'normal', 'high', 'urgent')";
+        let mut its = format!("enum {values}");
+        if kind == "postgres" {
+            let name = format!("{table}_p");
+            shop.run(&format!("create type {name} as {its}")).await;
+            its = name;
+        }
+        shop.run(&format!(
+            "create table {table} (id int primary key, p {its})"
+        ))
+        .await;
+        shop.run(&format!(
+            "insert into {table} values (1, 'urgent'), (2, 'low'), (3, null), (4, 'high'), \
+             (5, 'normal')"
+        ))
+        .await;
+        let (up, down) = if shop.null_is_largest() {
+            (["2", "5", "4", "1", "3"], ["3", "1", "4", "5", "2"])
+        } else {
+            (["3", "2", "5", "4", "1"], ["1", "4", "5", "2", "3"])
+        };
+        shop.load_catalog().await;
+        let sql = format!("select id, p from {table} order by id");
+        let all = shop.run(&sql).await.result.unwrap();
+        let cut = shop.run_as(&sql, |params| params.max_rows = Some(2)).await;
+        let cut = cut.unwrap().result.unwrap();
+        for (descending, expected) in [(false, up), (true, down)] {
+            let order = by(1, descending);
+            let about = format!("{kind} {descending}");
+            let sorted = shop.sort(all, order).await.unwrap();
+            assert_eq!(firsts(&sorted.rows), expected, "{about}");
+            // Filtered, and with the rows that weren't there before.
+            for result in [all, cut] {
+                let found = shop.firsts(result, "id > 0", order).await;
+                assert_eq!(found, expected, "{about}");
+            }
+            let found = shop.firsts(cut, "", order).await;
+            assert_eq!(found, expected, "{about}");
+            // Cut once more, so that only the database has sorted them.
+            let params = ArrangeParams {
+                max_rows: Some(3),
+                ..shop.wanted(all, "", order)
+            };
+            let sorted = world.client.request::<Arrange>(params).unwrap();
+            assert_eq!(
+                firsts(&sorted.await.unwrap().rows),
+                expected[..3],
+                "{about}"
+            );
+        }
+
+        // A column of no table. PostgreSQL still has the enum there, and the others a text.
+        let select = format!("select id, p from {table}");
+        let union = format!("{select} union all {select}");
+        let result = shop.run(&union).await.result.unwrap();
+        let found = match shop.sort(result, by(1, false)).await {
+            Ok(sorted) => firsts(&sorted.rows),
+            Err(error) => {
+                assert_eq!(rpc::<()>(Err(error)).code, code::REFUSED, "{kind}");
+                shop.firsts(result, "", by(1, false)).await
+            }
+        };
+        let up = if kind == "postgres" {
+            up
+        } else {
+            ["3", "4", "2", "5", "1"]
+        };
+        let twice: Vec<&str> = up.iter().flat_map(|id| [*id, *id]).collect();
+        assert_eq!(found, twice, "{kind}");
+        shop.drop(&table).await;
+        if kind == "postgres" {
+            shop.run(&format!("drop type {its}")).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_column_with_its_table_is_told_without() {
+    let world = World::new().await;
+    for kind in KINDS {
+        let shop = world.open(kind).await;
+        let table = shop.fill().await;
+        let sql = format!("select o.id, o.name from {table} o order by o.id");
+        let result = shop.run(&sql).await.result.unwrap();
+        for (condition, words) in [
+            ("id > 0 and o.name = 'Ada'", "write `name` without `o.`"),
+            (
+                "id > 0 and o.points = 9",
+                "this result has no column `points`",
+            ),
+        ] {
+            let error = rpc(shop.arrange(result, condition, None).await);
+            assert!(error.message.starts_with(words), "{kind}: {error}");
+            assert_eq!(place(&error), Some(11), "{kind}: {condition}");
+        }
+        let error = rpc(shop.arrange(result, "id = 1 and and id = 2", None).await);
+        assert_eq!(error.code, code::DATABASE, "{kind}: {error:?}");
+        assert!(!error.message.contains("only reads"), "{kind}: {error}");
         shop.drop(&table).await;
     }
 }
@@ -990,6 +1133,12 @@ async fn a_mistake_in_a_condition_shows_its_place_and_changes_nothing() {
         }
         let run = shop.run(&format!("select * from {table}")).await;
         assert_eq!(run.transaction, TransactionState::Open, "{kind}");
+        if kind == "postgres" {
+            // What has kept the transaction alive is gone again.
+            let release = shop.run_as("release savepoint querent_rows", |_| {}).await;
+            let error = rpc(release);
+            assert!(error.message.contains("does not exist"), "{error}");
+        }
         shop.run("rollback").await;
         shop.drop(&table).await;
     }
@@ -1067,8 +1216,11 @@ async fn a_statement_with_another_meaning_by_now_is_refused() {
         let table = shop.fill().await;
         let sql = format!("select * from {table} order by id");
         let result = shop.run(&sql).await.result.unwrap();
-        // `add column` isn't for Oracle.
-        shop.run(&format!("alter table {table} add more int")).await;
+        // Somebody else changes the table. `add column` isn't for Oracle.
+        let other = world.open(kind).await;
+        other
+            .run(&format!("alter table {table} add more int"))
+            .await;
         let error = rpc(shop.arrange(result, "id = 1", None).await);
         assert!(
             error.message.contains("other columns by now"),
@@ -1099,6 +1251,233 @@ async fn a_statement_with_another_meaning_by_now_is_refused() {
     shop.drop(&table).await;
 }
 
+const AGAIN: &str = "Run the statement again first";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_filter_never_reads_another_table_of_the_same_name() {
+    let world = World::new().await;
+    for kind in ["mysql", "mariadb"] {
+        let shop = world.open(&format!("{kind}-root")).await;
+        let (a, b) = (shop.table("a"), shop.table("b"));
+        for (database, rows) in [(&a, "(1, 'a'), (2, 'a')"), (&b, "(1, 'b')")] {
+            for sql in [
+                "create database DB",
+                "create table DB.customers (id int primary key, name varchar(20))",
+                &format!("insert into DB.customers values {rows}"),
+            ] {
+                shop.run(&sql.replace("DB", database)).await;
+            }
+        }
+        shop.run(&format!("use {a}")).await;
+        let read = async |sql: &str| shop.run(sql).await.result.unwrap();
+        let all = read("select * from customers").await;
+        let count = read("select count(*) as n from customers").await;
+        // Nothing of this changes what the name means.
+        for sql in [
+            "set @id = 5",
+            "set time_zone = '+00:00'",
+            "update customers set name = 'x' where id = 9",
+        ] {
+            shop.run(sql).await;
+        }
+        assert_eq!(shop.firsts(all, "id < 9", None).await, ["1", "2"]);
+        assert_eq!(shop.firsts(count, "n > 0", None).await, ["2"]);
+        // A session that has always been there, but without this `use`.
+        let second = world.open(&format!("{kind}-root")).await;
+        let error = rpc(second.arrange(all, "id < 9", None).await);
+        assert!(error.message.contains("an earlier session"), "{error}");
+
+        shop.run(&format!("use {b}")).await;
+        for result in [all, count] {
+            // The last is how somebody gets more rows.
+            for (filter, order) in [("1 = 1", None), ("", by(0, true)), ("", None)] {
+                let error = rpc(shop.arrange(result, filter, order).await);
+                assert!(error.message.contains(AGAIN), "{kind}: {error}");
+                assert_eq!(place(&error), None);
+            }
+        }
+        let all = read("select * from customers").await;
+        assert_eq!(shop.firsts(all, "name = 'b'", None).await, ["1"]);
+        shop.run("create temporary table customers (id int primary key)")
+            .await;
+        let error = rpc(shop.arrange(all, "id < 9", None).await);
+        assert!(error.message.contains(AGAIN), "{kind}: {error}");
+        for database in [a, b] {
+            shop.run(&format!("drop database {database}")).await;
+        }
+    }
+
+    let shop = world.open("postgres").await;
+    let (table, schema) = (shop.fill().await, shop.table("names"));
+    shop.run(&format!("create schema {schema}")).await;
+    shop.run(&format!("create table {schema}.{table} (id int)"))
+        .await;
+    let count = format!("select count(*) as n from {table}");
+    let read = async |sql: &str| shop.run(sql).await.result.unwrap();
+    let all = read(&format!("select * from {table} order by id")).await;
+    let before = read(&count).await;
+    shop.run("set timezone = 'UTC'").await;
+    assert_eq!(shop.firsts(before, "n > 0", None).await, ["5"]);
+    shop.run("begin").await;
+    shop.run(&format!("set search_path = {schema}")).await;
+    let inside = read(&count).await;
+    let error = rpc(shop.arrange(before, "true", None).await);
+    assert!(error.message.contains(AGAIN), "{error}");
+    shop.run("rollback").await;
+    let error = rpc(shop.arrange(inside, "true", None).await);
+    assert!(error.message.contains(AGAIN), "{error}");
+    // Its columns say where they are from.
+    assert_eq!(shop.firsts(all, "id < 3", None).await, ["1", "2"]);
+    shop.run(&format!(
+        "create temp table {table} (id int, name text, points int)"
+    ))
+    .await;
+    let error = rpc(shop.arrange(all, "id < 3", None).await);
+    assert!(error.message.contains("other tables by now"), "{error}");
+    shop.run(&format!("drop table pg_temp.{table}")).await;
+    shop.run(&format!("drop schema {schema} cascade")).await;
+    shop.drop(&table).await;
+
+    let shop = world.open("sqlite").await;
+    let table = shop.fill().await;
+    let read = async |sql: &str| shop.run(sql).await.result.unwrap();
+    let all = read(&format!("select * from {table} order by id")).await;
+    let count = read(&format!("select count(*) as n from {table}")).await;
+    shop.run("create table unrelated (id int)").await;
+    assert_eq!(shop.firsts(all, "id < 3", None).await, ["1", "2"]);
+    shop.run(&format!(
+        "create temp table {table} (id int, name text, points int)"
+    ))
+    .await;
+    let error = rpc(shop.arrange(all, "id < 3", None).await);
+    assert!(error.message.contains("other tables by now"), "{error}");
+    let error = rpc(shop.arrange(count, "n > 0", None).await);
+    assert!(error.message.contains(AGAIN), "{error}");
+
+    let shop = world.open("oracle").await;
+    let table = shop.fill().await;
+    let sql = format!("select * from {table} order by id");
+    let all = shop.run(&sql).await.result.unwrap();
+    shop.run("alter session set nls_date_format = 'YYYY'").await;
+    assert_eq!(shop.firsts(all, "id < 3", None).await, ["1", "2"]);
+    shop.run("alter session set current_schema = SYSTEM").await;
+    let error = rpc(shop.arrange(all, "id < 3", None).await);
+    assert!(error.message.contains(AGAIN), "{error}");
+    shop.run("alter session set current_schema = QUERENT").await;
+    shop.drop(&table).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn several_tables_behind_each_other_can_be_filtered_and_sorted() {
+    let world = World::new().await;
+    for kind in KINDS {
+        let shop = world.open(kind).await;
+        let (one, two) = (shop.fill().await, shop.table("d"));
+        shop.run(&format!("create table {two} as select * from {one}"))
+            .await;
+        shop.run(&format!("update {two} set id = id + 5")).await;
+        let mut ways = vec!["union", "union all"];
+        if matches!(kind, "postgres" | "sqlite") {
+            ways.extend(["except", "intersect"]);
+        }
+        for way in ways {
+            let sql = format!("select id, name from {one} {way} select id, name from {two}");
+            let result = shop.run_as(&sql, |params| params.max_rows = Some(2)).await;
+            let result = result.unwrap().result.unwrap();
+            let expected: &[&str] = match way {
+                "except" => &["4", "3"],
+                "intersect" => &[],
+                _ => &["6", "4", "3"],
+            };
+            let found = shop.firsts(result, "id in (3, 4, 6)", by(0, true)).await;
+            assert_eq!(found, expected, "{kind} {way}");
+            let sorted = shop.firsts(result, "", by(0, true)).await;
+            let most = match way {
+                "except" => Some("5"),
+                "intersect" => None,
+                _ => Some("10"),
+            };
+            let first = sorted.first().map(String::as_str);
+            assert_eq!(first, most, "{kind} {way}");
+        }
+        for table in [one, two] {
+            shop.drop(&table).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_function_without_parentheses_never_runs_from_a_condition() {
+    let world = World::new().await;
+    let shop = world.open("oracle").await;
+    let (table, log, wipe) = (shop.fill().await, shop.table("log"), shop.table("w"));
+    shop.run(&format!("create table {log} (id int)")).await;
+    shop.run(&format!(
+        "create function {wipe} return number is pragma autonomous_transaction; begin insert into \
+         {log} values (1); commit; return 0; end;"
+    ))
+    .await;
+    for statement in [
+        format!("select * from {table}"),
+        format!("select id, name from {table}"),
+        format!("with x as (select * from {table}) select * from x"),
+    ] {
+        let result = shop.run(&statement).await.result.unwrap();
+        for condition in [format!("{wipe} = 0"), format!("id = 1 or {wipe} = 0")] {
+            let error = rpc(shop.arrange(result, &condition, None).await);
+            let words = "is no column of this result";
+            assert!(error.message.contains(words), "{statement}: {error}");
+        }
+    }
+    let count = shop.run(&format!("select count(*) from {log}")).await;
+    assert_eq!(firsts(&count.rows), ["0"]);
+    shop.run(&format!("drop function {wipe}")).await;
+    for table in [table, log] {
+        shop.drop(&table).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn arranged_rows_keep_what_is_known_about_their_session() {
+    let world = World::new().await;
+    for kind in ["mysql", "mariadb"] {
+        let shop = world.open(kind).await;
+        let table = shop.fill().await;
+        let sql = format!("select id, name from {table} where name <> '\\\\'");
+        let result = shop
+            .run_as(&sql, |params| params.needs_escapes = true)
+            .await;
+        let result = result.unwrap().result.unwrap();
+        let filtered = shop.arrange(result, "id < 3", None).await.unwrap().result;
+        shop.run("set session sql_mode = 'NO_BACKSLASH_ESCAPES'")
+            .await;
+        for result in [result, filtered.unwrap()] {
+            let error = rpc(shop.arrange(result, "id < 2", None).await);
+            assert!(error.message.contains("NO_BACKSLASH_ESCAPES"), "{error}");
+        }
+
+        // A temporary table can be the one that these rows are from.
+        let shop = world.open(kind).await;
+        shop.run(&format!("create temporary table {table}_2 (id int)"))
+            .await;
+        let result = shop.run(&format!("select * from {table}")).await.result;
+        let filtered = shop.arrange(result.unwrap(), "id < 3", None).await.unwrap();
+        let params = OriginParams {
+            result: filtered.result.unwrap(),
+            hold: false,
+        };
+        let origin = world.client.request::<GetOrigin>(params).unwrap();
+        let origin = origin.await.unwrap();
+        let problem = origin.problem.unwrap_or_default();
+        assert!(problem.contains("a temporary table"), "{kind}: {problem}");
+        shop.drop(&table).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn other_connections_and_lost_results_are_told_apart() {
@@ -1114,6 +1493,18 @@ async fn other_connections_and_lost_results_are_told_apart() {
             let found = second.firsts(result, "a > 1", None).await;
             assert_eq!(found, ["2"], "{connection}");
             let error = rpc(second.arrange(result + 1000, "a > 1", None).await);
+            assert_eq!(error.code, code::OUTDATED, "{connection}");
+            // Newer results have pushed its rows out, but the statement is still known.
+            for _ in 0..25 {
+                shop.run(&format!("select 7{}", shop.dual())).await;
+            }
+            let error = rpc(shop.sort(result, by(0, true)).await);
+            assert_eq!(error.code, code::NOT_FOUND, "{connection}");
+            let found = shop.firsts(result, "a < 9", by(0, true)).await;
+            assert_eq!(found, ["2", "1"], "{connection}");
+            let released = world.client.request::<Release>(ReleaseParams { result });
+            let _ = released.unwrap().await;
+            let error = rpc(shop.arrange(result, "a > 1", None).await);
             assert_eq!(error.code, code::OUTDATED, "{connection}");
             let other = world.open(kind).await;
             let error = rpc(other.arrange(result, "a > 1", None).await);
@@ -1167,7 +1558,7 @@ async fn a_condition_completes_the_columns_of_the_result() {
             found.unwrap().await.unwrap()
         };
         let found = complete("name = 'ü' and ni").await;
-        assert_eq!(found.start, 15, "{kind}");
+        assert_eq!((found.start, found.end), (15, 17), "{kind}");
         assert_eq!(found.items[0].insert, "nick", "{kind}: {found:?}");
         assert_eq!(found.items[0].kind, "column");
         assert!(found.items[0].detail.is_some(), "{kind}: {found:?}");

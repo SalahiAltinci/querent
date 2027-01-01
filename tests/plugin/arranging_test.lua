@@ -67,6 +67,11 @@ local function first_line(editor)
   ]])
 end
 
+--- Waits for the list of names.
+local function sees_list(editor)
+  editor:until_true('return vim.fn.pumvisible() == 1')
+end
+
 --- The column of the letter under the cursor, from 0.
 local function letter(editor)
   return editor:lua('return vim.api.nvim_win_get_cursor(0)[2]')
@@ -74,6 +79,18 @@ end
 
 local function sql(statement)
   return (world.querent('run', 'shop', statement):gsub('^[^\n]*\n', ''):gsub('\n+$', ''))
+end
+
+--- A statement whose rows take as many seconds each as the table `p` says.
+local function slow_table()
+  for _, statement in ipairs({
+    'drop table if exists p',
+    'create table p (seconds float8)',
+    'insert into p values (0)',
+  }) do
+    world.querent('run', 'shop', statement)
+  end
+  return 'select orders.*, pg_sleep((select seconds from p)) from orders order by id;'
 end
 
 local NUMBERS = "select * from (values (10, 'b'), (9, 'A'), (100, 'c'), (null, 'a')) as t (n, name);"
@@ -135,7 +152,8 @@ local tests = {
       local editor = rows_of('select * from orders order by id;', { setup = { max_rows = 5 }, width = 120 })
       editor:sees('first 5 rows')
       editor:keys('SS')
-      editor:sees('sorted by id ↓')
+      -- And not only these five.
+      editor:sees('of all sorted by id ↓')
       shows(editor, 1, { '120', '119', '118' })
       editor:sees('first 5 rows')
       editor:keys('M')
@@ -269,7 +287,7 @@ local tests = {
       world.querent('run', 'shop', 'drop table if exists p')
       world.querent('run', 'shop', 'create table p (id int primary key, name text)')
       world.querent('run', 'shop', "insert into p select g, 'name ' || g from generate_series(1, 9) g")
-      local editor = rows_of('select * from p;')
+      local editor = rows_of('select * from p;', { width = 130 })
       editor:keys('SS')
       editor:sees('sorted by id ↓')
       editor:sees('i change')
@@ -287,7 +305,8 @@ local tests = {
       editor:sees("set name = 'eight' where id = 8")
       editor:answers('y')
       editor:sees('2 rows saved')
-      editor:sees(' 2 of 8 rows · where id > 6')
+      -- How many there are now is up to the database.
+      editor:sees(' 2 rows · where id > 6')
       shows(editor, 1, { '9', '8' })
       equal(sql('select count(*), max(name) from p where id > 6'), '2\tname 9')
       equal(sql('select name from p where id = 8'), 'eight')
@@ -297,7 +316,25 @@ local tests = {
       editor:sees(' where id > 6 ')
       editor:keys('<CR>')
       shows(editor, 1, { '10', '9', '8' })
-      editor:sees(' 3 of 8 rows · where id > 6')
+      editor:sees(' 3 rows · where id > 6')
+      editor:keys('F')
+      editor:sees(' 9 rows · sorted by id ↓')
+      editor:sees('i change')
+      filters(editor, 'id > 6')
+      editor:sees(' 3 of 9 rows · where id > 6')
+      -- What is saved on the way to a filter counts too.
+      editor:keys('F')
+      editor:sees(' 9 rows · sorted by id ↓')
+      editor:sees('i change')
+      editor:keys('ggdd')
+      editor:sees('1 deleted, not saved')
+      filters(editor, 'id > 6')
+      editor:sees('Filter the rows')
+      editor:answers('s')
+      editor:sees('delete from')
+      editor:answers('y')
+      editor:sees(' 2 rows · where id > 6')
+      shows(editor, 1, { '9', '8' })
     end,
   },
   {
@@ -335,7 +372,7 @@ local tests = {
       editor:keys('jj')
       editor:sees('row 3 ')
       editor:keys('S')
-      editor:sees('these rows are just being filtered')
+      editor:sees('these rows are just being filtered. Ctrl-C cancels that')
       editor:keys('<C-c>')
       editor:sees('cancelled. These are the rows of before')
       editor:sees(' 120 rows')
@@ -458,15 +495,37 @@ local tests = {
     'rows that the engine has no room for are read again and after its end they are not',
     function()
       local editor = rows_of('select * from orders;')
-      editor:lua([[
-        local tab = require('querent.buffers').current_session().current
-        require('querent.client').send('querent/release', { result = tab.id }, {}, function()
-          _G.is_released = true
-        end)
-      ]])
-      editor:until_true('return _G.is_released == true')
+      --- Newer results push out the one on the screen.
+      local function pushes_out()
+        editor:lua([[
+          local tab, left = require('querent.buffers').current_session().current, 25
+          _G.is_pushed_out = false
+          for _ = 1, left do
+            require('querent.client').send('querent/sort', { result = tab.id }, {}, function()
+              left = left - 1
+              _G.is_pushed_out = left == 0
+            end)
+          end
+        ]])
+        editor:until_true('return _G.is_pushed_out')
+      end
+      pushes_out()
       editor:keys('SS')
       editor:sees('sorted by id ↓')
+      shows(editor, 1, { '120', '119' })
+      editor:is_done()
+      filters(editor, 'id < 4')
+      editor:sees(' 3 of 120 rows · where id < 4')
+      pushes_out()
+      -- The filter is still there to go on from.
+      opens_line(editor)
+      editor:sees(' where id < 4 ')
+      editor:keys('<BS>6<CR>')
+      editor:sees(' 5 of 120 rows · where id < 6')
+      shows(editor, 1, { '5', '4', '3', '2', '1' })
+      pushes_out()
+      editor:keys('F')
+      editor:sees(' 120 rows · sorted by id ↓')
       shows(editor, 1, { '120', '119' })
       editor:is_done()
       world.kill_engine()
@@ -514,7 +573,7 @@ local tests = {
   {
     'the hints and the condition in the first line do what their keys do',
     function()
-      local editor = rows_of('select * from orders;')
+      local editor = rows_of('select * from orders;', { width = 130 })
       editor:keys('3j')
       editor:sees('row 4 ')
       editor:click('f filter')
@@ -531,15 +590,273 @@ local tests = {
       editor:click('S sort')
       editor:sees('sorted by customer_id ↑')
       shows(editor, 1, { '4', '5' })
+      editor:click('F all rows')
+      editor:sees(' 120 rows · sorted by customer_id ↑')
+      editor:sees_no('F all rows')
+    end,
+  },
+  {
+    'enter applies a condition unless somebody has chosen from the list',
+    function()
+      local editor = rows_of('select * from orders;')
+      opens_line(editor)
+      -- A letter is missing, and with it the list has the whole word.
+      editor:keys('<C-u>prie > 0 and id < 4')
+      editor:sees('prie > 0 and id < 4')
+      editor:sends('\27[H')
+      editor:keys('<Right><Right><Right>')
+      editor:keys('c')
+      sees_list(editor)
+      editor:keys('<CR>')
+      editor:sees(' 3 of 120 rows · where price > 0 and id < 4')
+      -- A chosen one takes the place of the word, also of its end behind the cursor.
+      opens_line(editor)
+      editor:keys('<C-u>cuer > 0 and id < 3')
+      editor:sees('cuer > 0 and id < 3')
+      editor:sends('\27[H')
+      editor:keys('<Right><Right>')
+      editor:keys('s')
+      sees_list(editor)
+      editor:keys('<Down>')
+      editor:until_true('return vim.fn.complete_info({ "selected" }).selected == 0')
+      editor:keys('<CR>')
+      editor:sees(' where customer_id > 0 and id < 3 ')
+      editor:sees('Esc leaves')
+      editor:keys('<CR>')
+      editor:sees(' 2 of 120 rows · where customer_id > 0 and id < 3')
+    end,
+  },
+  {
+    'a typed condition is there again and up and down have the earlier ones',
+    function()
+      local editor = rows_of('select * from orders;')
+      opens_line(editor)
+      editor:keys('<C-u>id < 4')
+      editor:sees(' where id < 4 ')
+      editor:keys('<Esc>')
+      editor:sees_no('where')
+      opens_line(editor)
+      editor:sees(' where id < 4 ')
+      editor:keys('<CR>')
+      editor:sees(' 3 of 120 rows · where id < 4')
+      filters(editor, 'id < 3 and nme = 1')
+      editor:sees('column "nme" does not exist')
+      vim.wait(400)
+      editor:keys('<Esc>')
+      editor:sees(' 3 of 120 rows · where id < 4')
+      opens_line(editor)
+      editor:sees(' where id < 3 and nme = 1 ')
+      editor:sees('column "nme" does not exist')
+      editor:sees('Up has earlier ones')
+      editor:keys('<Up>')
+      editor:sees(' where id < 4 ')
+      editor:sees_no('does not exist')
+      editor:keys('<Down>')
+      editor:sees(' where id < 3 and nme = 1 ')
+      editor:keys('<Up>')
+      editor:sees(' where id < 4 ')
+      editor:keys('<BS>6<CR>')
+      editor:sees(' 5 of 120 rows · where id < 6')
+      -- The statement of the file begins with all rows and the value under the cursor.
+      editor:keys('<C-w>k')
+      editor:keys('<CR>')
+      editor:sees_no('where')
+      editor:is_done()
+      editor:goes_to_results()
+      editor:sees('i change')
+      opens_line(editor)
+      editor:sees(' where id = ')
+      editor:keys('<Up>')
+      editor:sees(' where id < 6 ')
+      editor:keys('<CR>')
+      editor:sees(' 5 of 120 rows · where id < 6')
+    end,
+  },
+  {
+    'a click while somebody writes a condition goes where it was and keeps the text',
+    function()
+      local editor = rows_of('select * from orders;')
+      local function writes(condition)
+        opens_line(editor)
+        editor:keys('<C-u>' .. condition)
+        editor:sees(condition)
+      end
+      writes('id < 4')
+      editor:click('9.00', 1)
+      editor:sees_no('Esc leaves')
+      editor:sees('row 6 ')
+      editor:sees('· price')
+      opens_line(editor)
+      editor:sees(' where id < 4 ')
+      editor:click('customer_id │', 2)
+      editor:sees('sorted by customer_id ↑')
+      editor:sees_no('Esc leaves')
+      writes('id < 5')
+      editor:click('select * from orders', 3)
+      editor:until_true([[
+        local results = require('querent.results')
+        return vim.api.nvim_get_current_win() ~= results.window() and vim.bo.filetype == 'sql'
+      ]])
+      editor:sees_no('Esc leaves')
+      equal(editor:lua('return vim.api.nvim_get_mode().mode'), 'n')
+      equal(editor:lua('return vim.api.nvim_get_current_line()'), 'select * from orders;')
+      editor:goes_to_results()
+      opens_line(editor)
+      editor:sees(' where id < 5 ')
+      editor:keys('<CR>')
+      editor:sees(' 4 of 120 rows · where id < 5')
+    end,
+  },
+  {
+    'getting more of sorted rows says so and can be cancelled',
+    function()
+      local editor = rows_of(slow_table(), {
+        setup = { max_rows = 5 },
+        width = 120,
+        waits_for = 'S sort',
+        looks_around = true,
+      })
+      editor:keys('S')
+      editor:sees('first 5 rows')
+      editor:sees('of all sorted by id ↑')
+      editor:is_done()
+      sql('update p set seconds = 1')
+      editor:keys('M')
+      editor:sees('getting more…  Ctrl-C cancels it')
+      world.until_it_runs('select * from (')
+      editor:keys('<C-c>')
+      editor:sees('cancelled. These are the rows of before')
+      editor:sees_no('canceling statement')
+      editor:sees('first 5 rows')
+      editor:is_done()
+      shows(editor, 1, { '1', '2', '3', '4', '5' })
+      -- Whoever wants the other direction doesn't have to wait for the first one.
+      editor:keys('<Tab>S')
+      editor:sees('sorting…  Ctrl-C cancels it')
+      world.until_it_runs('select * from (')
+      sql('update p set seconds = 0')
+      editor:keys('S')
+      editor:sees('of all sorted by customer_id ↓')
+      editor:sees_no('cancelled')
+      editor:is_done()
+      editor:keys('M')
+      editor:sees(' 120 rows · sorted by customer_id ↓')
+    end,
+  },
+  {
+    'while a filter runs the next condition can be written and no letter means a row',
+    function()
+      local editor = rows_of('select * from orders;', { looks_around = true })
+      filters(editor, 'pg_sleep(1) is not null')
+      editor:sees('filtering…  Ctrl-C cancels it')
+      world.until_it_runs('select * from (')
+      editor:keys('fdd')
+      editor:sees(' where pg_sleep(1) is not nulldd ')
+      editor:sees_no('deleted')
+      editor:keys('<C-u>id < 4<CR>')
+      editor:sees(' 3 of 120 rows · where id < 4')
+      editor:sees_no('cancelled')
+      editor:is_done()
+      -- The end of what runs doesn't take the line away from somebody who is still writing.
+      filters(editor, 'id < 9 and pg_sleep(0.1) is not null')
+      editor:sees('filtering…')
+      opens_line(editor)
+      editor:keys('<C-u>id < 7')
+      editor:sees(' where id < 7 ')
+      editor:is_done()
+      editor:sees(' where id < 7 ')
+      editor:keys('<CR>')
+      editor:sees(' 6 of 120 rows · where id < 7')
+      editor:is_done()
+      -- It takes a moment until the database stops.
+      local line = editor:lua([[
+        local tab = require('querent.buffers').current_session().current
+        local session = tab.session
+        tab.is_arranging, tab.is_awaited, session.order = 'filtering…', true, { cancelled = true }
+        require('querent.results').show_info(tab)
+        local line = vim.api.nvim_buf_get_lines(tab.buffer, 0, 1, false)[1]
+        tab.is_arranging, tab.is_awaited, session.order = nil, nil, nil
+        require('querent.results').show_info(tab)
+        return line
+      ]])
+      assert(line:find('cancelling…', 1, true) and not line:find('filtering…', 1, true), line)
+    end,
+  },
+  {
+    'a key takes the filter away and its tab has a mark until then',
+    function()
+      local editor = rows_of('select * from orders;')
+      editor:keys('F')
+      editor:sees('these rows have no filter')
+      editor:sees_no('F all rows')
+      filters(editor, 'id > 7')
+      editor:sees(' 113 of 120 rows · where id > 7')
+      editor:sees('orders ▽')
+      editor:sees('F all rows')
+      editor:keys('jj')
+      editor:sees('row 3 ')
+      editor:keys('F')
+      editor:sees_no('▽')
+      editor:sees_no('where')
+      editor:sees(' 120 rows')
+      editor:sees('row 10 ')
+      world.close_all()
+      -- Where there is little room, other hints go first.
+      local narrow = rows_of('select * from orders;', { width = 80, waits_for = 'f filter' })
+      filters(narrow, 'id > 7')
+      narrow:sees('F all rows')
+      narrow:sees_no('S sort')
+    end,
+  },
+  {
+    'the name of a table in front of a column is explained',
+    function()
+      local editor = rows_of(
+        'select o.id, c.name from orders o join customers c on c.id = o.customer_id order by 1;',
+        { waits_for = 'S sort' }
+      )
+      filters(editor, 'o.id = 3')
+      editor:sees('write `id` without `o.`')
+      vim.wait(400)
+      editor:keys('<C-u>id = 3<CR>')
+      editor:sees(' rows · where id = 3')
+      shows(editor, 1, { '3' })
+    end,
+  },
+  {
+    'what may write is not asked about on production only to be refused then',
+    function()
+      world.querent('run', 'shop', 'drop table if exists p')
+      world.querent('run', 'shop', 'create table p (id int)')
+      local statement = 'insert into p select g from generate_series(1, 9) g returning *;'
+      local editor = world.with('live', statement .. '\n', { setup = { max_rows = 5 } })
+      editor:keys('<CR>')
+      editor:sees('Yes, run it on live')
+      editor:answers('y')
+      editor:sees('first 5 rows')
+      editor:is_done()
+      editor:goes_to_results()
+      editor:keys('S')
+      editor:sees('the rows can\'t be sorted: the statement would have to run once more')
+      editor:sees_no('Yes, run it on live')
+      editor:keys('M')
+      editor:sees('so it doesn\'t run again by itself')
+      editor:sees_no('Yes, run it on live')
+      equal(sql('select count(*) from p'), '9')
     end,
   },
   {
     'a narrow window shows less of a condition but always how to cancel and how to save',
     function()
       local editor = rows_of('select * from orders;', { width = 80, looks_around = true })
-      local condition = 'id < 50 and price > 0 and customer_id in (1, 2, 3) and detail is not null'
+      local condition = 'id < 50 and price > 0 and customer_id in (1, 2, 3, 4) and detail is not null'
       filters(editor, condition)
       editor:sees('49 of 120 rows · where id < 50 and price > 0')
+      -- In the line, a sign says that it has begun already.
+      opens_line(editor)
+      editor:sees(' where …')
+      editor:keys('<Esc>')
+      editor:sees('49 of 120 rows')
       assert(not first_line(editor):find('is not null', 1, true), first_line(editor))
       assert(vim.fn.strdisplaywidth(first_line(editor)) <= 80, first_line(editor))
       editor:keys('<Tab><Tab>s')
@@ -574,7 +891,7 @@ local KINDS = {
     name = 'ora',
     title = 'oracle',
     lines = { 'kind = "oracle"', 'host = "127.0.0.1"', 'port = 15219', 'database = "querent"', 'user = "querent"', 'password = "querent"' },
-    error = '"NME": invalid identifier',
+    error = '`nme` is no column of this result',
     null_is_last = true,
   },
   { name = 'lite', title = 'sqlite', lines = { 'kind = "sqlite"' }, is_file = true, error = 'no such column: nme' },
@@ -628,6 +945,82 @@ for _, kind in ipairs(KINDS) do
     end,
   })
 end
+
+table.insert(tests, {
+  'after another database is used in mysql the rows of before are not filtered with its tables',
+  function()
+    world.add_lines('root', {
+      'kind = "mysql"',
+      'host = "127.0.0.1"',
+      'port = 33069',
+      'database = "querent"',
+      'user = "root"',
+      'password = "querent"',
+    })
+    local a, b = 'arranged_a' .. world.database:sub(-8), 'arranged_b' .. world.database:sub(-8)
+    local function run(statement)
+      return world.querent('run', 'root', statement)
+    end
+    local ok, problem = xpcall(function()
+      for _, name in ipairs({ a, b }) do
+        run('create database ' .. name)
+        run(('create table %s.customers (id int primary key, name varchar(30))'):format(name))
+        run(("insert into %s.customers values (1, '%s'), (2, '%s')"):format(name, name, name))
+      end
+      local file = ('use %s;\nselect * from customers;\nuse %s;\n'):format(b, a)
+      local editor = world.with('root', file)
+      editor:keys('<CR>')
+      editor:sees('done')
+      editor:is_done()
+      editor:keys('j')
+      editor:keys('<CR>')
+      editor:sees('row 1 ')
+      editor:is_done()
+      editor:keys('j')
+      editor:keys('<CR>')
+      editor:until_true([[return require('querent.buffers').current_session().current.kind == 'text']])
+      editor:is_done()
+      editor:goes_to_results()
+      editor:lua([[
+        for index, tab in ipairs(require('querent.buffers').current_session().tabs) do
+          if tab.kind == 'rows' then
+            require('querent.results').pick(index)
+          end
+        end
+      ]])
+      editor:sees('i change')
+      shows(editor, 2, { b, b })
+      -- The same statement would read the other table by now.
+      filters(editor, 'id = 1')
+      editor:sees('Run the statement again first')
+      vim.wait(400)
+      editor:keys('<Esc>')
+      editor:sees_no('Esc leaves')
+      shows(editor, 2, { b, b })
+      -- And what is saved goes into the table on the screen.
+      editor:keys('<Tab>s')
+      editor:sees('takes it')
+      editor:keys('Ida<CR>')
+      editor:sees('1 changed, not saved')
+      editor:keys('<C-s>')
+      editor:sees('update')
+      editor:answers('y')
+      editor:sees('1 row saved')
+      local function name(database)
+        return run(('select name from %s.customers where id = 1'):format(database))
+      end
+      assert(name(b):find('Ida', 1, true), name(b))
+      assert(name(a):find(a, 1, true), name(a))
+    end, debug.traceback)
+    for _, name in ipairs({ a, b }) do
+      run('drop database if exists ' .. name)
+    end
+    world.querent('connection', 'remove', 'root', '--yes')
+    if not ok then
+      error(problem, 0)
+    end
+  end,
+})
 
 table.insert(tests, {
   'the fields of a hash are sorted in redis and there is no filter',

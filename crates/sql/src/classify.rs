@@ -35,6 +35,17 @@ pub fn possible_call(statement: &str, kind: DatabaseKind) -> Option<String> {
     look(statement, kind).1
 }
 
+/// Whether an `insert`, `update`, `delete` or `merge` calls something with parentheses that isn't
+/// known, and so could do more than to write. [`classify`] doesn't look for that in a `Write`.
+pub fn write_calls_unknown(statement: &str, kind: DatabaseKind) -> bool {
+    let Some(dialect) = Dialect::of(kind) else {
+        return false;
+    };
+    let usual = readings(dialect).into_iter().next();
+    let words = usual.and_then(|usual| Words::new(statement, dialect, false, usual).ok());
+    words.is_none_or(|words| words.write_calls_unknown())
+}
+
 fn look(statement: &str, kind: DatabaseKind) -> (StatementClass, Option<String>) {
     if kind == DatabaseKind::Redis {
         return (redis::classify(statement), None);
@@ -631,6 +642,28 @@ impl<'a> Words<'a> {
                 || (name && self.is(index + 1, b'(') && !self.is_harmless_parenthesis(index))
                 || self.sequence_or_call_without_parentheses(index)
         })
+    }
+
+    fn write_calls_unknown(&self) -> bool {
+        const VERBS: [&str; 6] = ["insert", "update", "delete", "merge", "replace", "with"];
+        // `into t (id, name)`, and in MySQL also without `into`.
+        let is_target = |index: usize| {
+            let mut first = index;
+            while first > 1 && self.is(first - 1, b'.') {
+                first -= 2;
+            }
+            let before = first.checked_sub(1).map_or("", |at| self.word(at));
+            matches!(before, "into" | "insert" | "replace" | "ignore")
+        };
+        let call = |index: usize| {
+            !matches!(self.tokens[index].kind, Kind::Symbol(_))
+                && self.is(index + 1, b'(')
+                && !is_target(index)
+                // `when not matched then insert (id)`, `on conflict (id)`, `set (a, b) = (1, 2)`
+                && !matches!(self.word(index), "insert" | "conflict" | "set" | "returning")
+                && !self.is_harmless_parenthesis(index)
+        };
+        VERBS.contains(&self.word(0)) && (0..self.tokens.len()).any(call)
     }
 
     fn sequence_or_call_without_parentheses(&self, index: usize) -> bool {
@@ -1503,6 +1536,64 @@ mod tests {
             Unknown,
             &["select 1;get a\nx", "\"get\" a"],
         );
+    }
+
+    #[test]
+    fn a_call_in_what_writes_is_noticed() {
+        use DatabaseKind::{Mysql, Oracle, Postgres, Sqlite};
+        for (kind, sql) in [
+            (Postgres, "insert into t values (f())"),
+            (Postgres, "insert into t (id) select shop.f(1)"),
+            (Postgres, "update t set a = f(b) where id in (1, 2)"),
+            (
+                Postgres,
+                "with x as (delete from t returning f(id)) select * from x",
+            ),
+            (
+                Mysql,
+                "insert into t (id) values (1) on duplicate key update a = f(1)",
+            ),
+            (Mysql, "delete from t where f (id) = 1"),
+            (
+                Oracle,
+                "merge into t using u on (t.id = u.id) when matched then update set a = p.f(1)",
+            ),
+        ] {
+            assert_eq!(classify(sql, kind), Write, "{kind:?}: {sql}");
+            assert!(write_calls_unknown(sql, kind), "{kind:?}: {sql}");
+        }
+        for (kind, sql) in [
+            (
+                Postgres,
+                "insert into shop.orders (id, name) values (1, lower('A')), (2, 'b')",
+            ),
+            (
+                Postgres,
+                "insert into t (id) values (1) on conflict (id) do update set (a, b) = (1, 2)",
+            ),
+            (
+                Postgres,
+                "insert into t (id) select count(*) from u where id in (1, 2) returning (id)",
+            ),
+            (
+                Postgres,
+                "update t set a = coalesce(b, 1) where (id = 1) and not exists (select 1)",
+            ),
+            (Postgres, "copy t (a, b) from stdin"),
+            (
+                Mysql,
+                "insert ignore into `t` (id) values (1) on duplicate key update a = values(a)",
+            ),
+            (Mysql, "replace t (id) values (1)"),
+            (Sqlite, "insert or replace into t (id) values (1)"),
+            (
+                Oracle,
+                "merge into t using (select 1 id from dual) u on (t.id = u.id) \
+                      when not matched then insert (id) values (u.id)",
+            ),
+        ] {
+            assert!(!write_calls_unknown(sql, kind), "{kind:?}: {sql}");
+        }
     }
 
     #[test]

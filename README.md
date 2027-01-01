@@ -80,7 +80,7 @@ querent run shop "select 1"        # `shop` is the name that you gave your conne
 3. PostgreSQL. Done.
 4. SQL language server. Done.
 5. Read-only tools for agents. Done.
-6. Neovim plugin. Connections, running, results, editing rows, values for parameters and the history are done. Sorting and filtering a result, and approving the writes of agents, are not.
+6. Neovim plugin. Connections, running, results, editing rows, values for parameters, the history, and sorting and filtering a result are done. Approving the writes of agents is not.
 7. Oracle. Done.
 8. MySQL, SQLite and Redis. Done.
 9. SSH tunnels, and use from servers. Done.

@@ -15,6 +15,9 @@ const MAX_RESULT: usize = 64 * 1024 * 1024;
 /// Of all results of one session. The oldest go first.
 const MAX_SESSION: usize = 256 * 1024 * 1024;
 const MAX_RESULTS: usize = 20;
+/// Of those without rows, and of the statements of them together in bytes.
+const MAX_BARE: usize = 100;
+const MAX_BARE_SIZE: usize = 16 * 1024 * 1024;
 const MAX_NOTICES: usize = 1000;
 /// Of all notices of one statement. They come with its answer, which has to fit into a message.
 const MAX_NOTICES_SIZE: usize = 1024 * 1024;
@@ -105,9 +108,27 @@ impl Collector {
     }
 }
 
+/// What names of tables mean at a moment. Nobody can ask for that, but one can see when it may have
+/// changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Names {
+    pub session: u64,
+    /// How often something in that session can have given a name another meaning.
+    pub changes: u64,
+}
+
+impl Names {
+    /// Whether all names certainly mean the same. In a new session they have their first meaning.
+    pub fn are_same(self, other: Self) -> bool {
+        self == other || self.changes == 0 && other.changes == 0
+    }
+}
+
 #[derive(Default)]
 pub struct StoredResult {
     pub statement: String,
+    /// What the names in the statement meant.
+    pub names: Names,
     /// Where the statement has looked for tables without a schema, if only the session knows it.
     pub schema: Option<String>,
     /// The rows can be those of a temporary table with the name of another one.
@@ -209,9 +230,15 @@ impl StoredResult {
         self.with_rows(kept.chain(new).collect(), places)
     }
 
+    /// All but the rows.
+    fn bare(&self) -> Self {
+        self.with_rows(Vec::new(), None)
+    }
+
     fn with_rows(&self, rows: Vec<Row>, places: Option<Vec<usize>>) -> Self {
         Self {
             statement: self.statement.clone(),
+            names: self.names,
             schema: self.schema.clone(),
             may_hide: self.may_hide,
             settings: self.settings,
@@ -280,6 +307,9 @@ pub struct Results {
     /// Those with changes that somebody hasn't saved yet. They stay as long as there are others
     /// to throw away.
     held: HashSet<u64>,
+    /// Those that were thrown away, without their rows. Their statements can still run again with
+    /// something around them.
+    bare: VecDeque<(u64, Arc<StoredResult>)>,
 }
 
 impl Results {
@@ -295,12 +325,27 @@ impl Results {
             };
             self.held.remove(&id);
             size -= gone.size;
+            self.bare.push_back((id, Arc::new(gone.bare())));
+        }
+        let statements = self.bare.iter().map(|(_, result)| result.statement.len());
+        let mut size: usize = statements.sum();
+        while (self.bare.len() > MAX_BARE || size > MAX_BARE_SIZE)
+            && let Some((_, gone)) = self.bare.pop_front()
+        {
+            size -= gone.statement.len();
         }
     }
 
     pub fn get(&self, id: u64) -> Option<Arc<StoredResult>> {
         let (_, result) = self.list.iter().find(|(found, _)| *found == id)?;
         Some(Arc::clone(result))
+    }
+
+    /// As `get`, but also when the rows are gone, and then without them.
+    pub fn get_bare(&self, id: u64) -> Option<Arc<StoredResult>> {
+        let bare = || self.bare.iter().find(|(found, _)| *found == id);
+        let bare = || bare().map(|(_, result)| Arc::clone(result));
+        self.get(id).or_else(bare)
     }
 
     pub fn hold(&mut self, id: u64) {
@@ -313,6 +358,7 @@ impl Results {
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.list.len();
         self.list.retain(|(found, _)| *found != id);
+        self.bare.retain(|(found, _)| *found != id);
         self.held.remove(&id);
         self.list.len() < before
     }
@@ -333,6 +379,47 @@ mod tests {
 
     fn rows(count: usize, length: usize) -> Vec<Row> {
         vec![vec![Cell::Text("x".repeat(length))]; count]
+    }
+
+    #[test]
+    fn rows_that_are_thrown_away_leave_their_statement_behind() {
+        let mut results = Results::default();
+        let add = |results: &mut Results, id: u64| {
+            let result = StoredResult {
+                statement: format!("select {id}"),
+                names: Names {
+                    session: 7,
+                    changes: id,
+                },
+                rows: rows(2, 10),
+                ..StoredResult::default()
+            };
+            results.add(id, Arc::new(result));
+        };
+        for id in 1..=25 {
+            add(&mut results, id);
+        }
+        assert!(results.get(5).is_none() && results.get(6).is_some());
+        let bare = results.get_bare(5).unwrap();
+        assert_eq!((bare.statement.as_str(), bare.len()), ("select 5", 0));
+        assert_eq!(bare.names.changes, 5);
+        assert_eq!(results.get_bare(6).unwrap().len(), 2);
+        results.remove(5);
+        assert!(results.get_bare(5).is_none());
+        for id in 26..=200 {
+            add(&mut results, id);
+        }
+        assert!(results.get_bare(80).is_none() && results.get_bare(81).is_some());
+    }
+
+    #[test]
+    fn names_mean_the_same_as_long_as_nothing_has_happened() {
+        let names = |session, changes| Names { session, changes };
+        assert!(names(1, 3).are_same(names(1, 3)));
+        assert!(names(1, 0).are_same(names(2, 0)));
+        for other in [names(1, 4), names(2, 3), names(2, 0)] {
+            assert!(!names(1, 3).are_same(other) && !other.are_same(names(1, 3)));
+        }
     }
 
     #[test]
