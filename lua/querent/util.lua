@@ -16,8 +16,8 @@ local function close_message()
   end
 end
 
---- Shows a message that doesn't fit into the line at the bottom. Neovim would stop there and wait
---- for Enter. It goes away with a key, once there was time to read it.
+--- Shows a message that doesn't fit into the line at the bottom, or wouldn't stay there. Neovim would
+--- stop at a long one and wait for Enter. It goes away with a key, once there was time to read it.
 local function show_message(text, group)
   local width = math.min(76, vim.o.columns - 4)
   local lines = M.wrap(text, width - 2)
@@ -65,8 +65,10 @@ local function tell(text, level)
   close_message()
   message.number = message.number + 1
   local full = 'Querent: ' .. text
+  -- While somebody types, `-- INSERT --` takes the place of the message at once.
+  local is_covered = vim.o.showmode and vim.startswith(vim.api.nvim_get_mode().mode, 'i')
   -- The last columns of the line are for the keys of an unfinished command and for the ruler.
-  if is_plain() and (full:find('\n', 1, true) or M.width(full) > vim.o.columns - 30) then
+  if is_plain() and (is_covered or full:find('\n', 1, true) or M.width(full) > vim.o.columns - 30) then
     show_message(text, level == vim.log.levels.WARN and 'QuerentWarning' or 'QuerentDim')
   else
     vim.notify(full, level)
@@ -404,6 +406,49 @@ function M.swallows_paste()
     stop_ignoring(ignored)
   end
   return ignored ~= nil
+end
+
+local MONTHS = { 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec' }
+local DAYS = { 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday' }
+
+--- How many midnights lie between a time and now.
+local function days_ago(time, now)
+  local function noon(of)
+    local date = os.date('*t', of)
+    return os.time({ year = date.year, month = date.month, day = date.day, hour = 12 })
+  end
+  return math.floor((noon(now) - noon(time)) / 86400 + 0.5)
+end
+
+--- A time in few letters: `14:05`, `yesterday 14:05`, `28 Dec 14:05`, `28 Dec 2025`. If it has to be
+--- `short`: `14:05`, `Thu 14:05`, `28 Dec`.
+function M.when(time, now, short)
+  now = now or os.time()
+  local ago, date = days_ago(time, now), os.date('*t', time)
+  local clock = ('%02d:%02d'):format(date.hour, date.min)
+  local day = ('%d %s'):format(date.day, MONTHS[date.month])
+  if ago == 0 then
+    return clock
+  elseif short then
+    return ago > 0 and ago < 7 and DAYS[date.wday]:sub(1, 3) .. ' ' .. clock
+      or ago > 180 and ('%s %d'):format(MONTHS[date.month], date.year)
+      or day
+  elseif ago == 1 then
+    return 'yesterday ' .. clock
+  elseif ago > 180 or ago < 0 then
+    return ('%s %d'):format(day, date.year)
+  end
+  return day .. ' ' .. clock
+end
+
+--- The day of a time, for a sentence: `today`, `yesterday`, `Monday`, `28 Dec`.
+function M.day(time, now)
+  now = now or os.time()
+  local ago, date = days_ago(time, now), os.date('*t', time)
+  return ago == 0 and 'today'
+    or ago == 1 and 'yesterday'
+    or ago > 1 and ago < 7 and DAYS[date.wday]
+    or ('%d %s'):format(date.day, MONTHS[date.month])
 end
 
 --- For a window that closes with `q`: another `q` right after it would begin to record a macro in

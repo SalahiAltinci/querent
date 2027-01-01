@@ -240,6 +240,16 @@ function M.tear_down()
   M.folder = nil
 end
 
+local homes = 0
+
+--- An environment in which Neovim remembers nothing of the other tests.
+function M.fresh_home()
+  homes = homes + 1
+  local home = ('%s/h%d'):format(M.folder, homes)
+  vim.fn.mkdir(home, 'p')
+  return { XDG_STATE_HOME = home, XDG_DATA_HOME = home }, home .. '/nvim/querent'
+end
+
 --- Writes a file and returns its path.
 function M.file(name, text)
   local path = M.folder .. '/files/' .. name
@@ -346,6 +356,17 @@ function Editor:keys(keys)
     :gsub('<S%-Down>', '\27[1;2B')
     :gsub('<S%-Up>', '\27[1;2A')
   vim.fn.chansend(self.job, vim.api.nvim_replace_termcodes(keys, true, true, true))
+end
+
+--- Types as a person does, one key after the other.
+function Editor:type(keys)
+  local marked = keys:gsub('<[%w%-]+>', '\1%0\1')
+  for part in marked:gmatch('[^\1]+') do
+    for _, key in ipairs(part:match('^<.+>$') and { part } or vim.fn.split(part, '\\zs')) do
+      self:keys(key)
+      vim.wait(40)
+    end
+  end
 end
 
 --- Presses keys one after the other, as somebody types. Each has had its effect, or waits for the

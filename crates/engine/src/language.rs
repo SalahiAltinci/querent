@@ -16,13 +16,15 @@ use querent_core::{DatabaseKind, catalog::ObjectKind};
 use querent_protocol::{
     Method, RpcError, code,
     methods::{
-        Attach, AttachParams, Empty, Position, Range, StatementAt, StatementAtParams,
-        StatementAtResult, StatementsParams,
+        Attach, AttachParams, Empty, FillProblem, FillStatement, FilledPlace, FilledStatement,
+        ParameterInfo, Position, Range, StatementAt, StatementAtParams, StatementAtResult,
+        StatementsParams, TableAt,
     },
 };
 use querent_sql::{
     Completions, Dialect, Document, Encoding, Index, Item, ItemKind, Mark, MarkKind,
-    changes_every_row, check, classify, complete, hover, may_commit, touched, transaction_step,
+    changes_every_row, check, classify, complete, fill, holds_password, hover, may_commit,
+    parameters, table_at, touched, transaction_step,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{
@@ -285,6 +287,19 @@ impl Language {
                 });
                 let inner = Arc::clone(inner);
                 Box::pin(async move { inner.statement_at(snapshot?).await })
+            }
+            TableAt::NAME => {
+                let snapshot = read(params).and_then(|params: StatementAtParams| {
+                    inner.snapshot(&PositionParams {
+                        text_document: DocumentId {
+                            uri: params.uri,
+                            version: None,
+                        },
+                        position: params.position,
+                    })
+                });
+                let inner = Arc::clone(inner);
+                Box::pin(async move { inner.table_at(snapshot?).await })
             }
             "textDocument/completion" => {
                 let snapshot = read(params).and_then(|params| inner.snapshot(&params));
@@ -798,6 +813,18 @@ impl Inner {
         }))
     }
 
+    async fn table_at(self: Arc<Self>, snapshot: Snapshot) -> Answer {
+        let known = self.known(snapshot.connection.as_deref()).await;
+        let dialect = known.kind.and_then(Dialect::of);
+        let found = match (dialect, known.index) {
+            (Some(dialect), Some(index)) => {
+                table_at(&snapshot.text, snapshot.offset, dialect, &index)
+            }
+            _ => None,
+        };
+        raw(&found)
+    }
+
     // Marks
 
     /// Looks for mistakes when the buffer hasn't changed for a moment.
@@ -1128,17 +1155,71 @@ fn statement_at(
 ) -> StatementAtAnswer {
     let piece = document.statement_at(offset(document, at, encoding))?;
     let text = &document.text()[piece.body.clone()];
-    Some(StatementAtResult {
-        range: Range {
-            start: position(document.position(piece.body.start, encoding)),
-            end: position(document.position(piece.body.end, encoding)),
-        },
+    let range = Range {
+        start: position(document.position(piece.body.start, encoding)),
+        end: position(document.position(piece.body.end, encoding)),
+    };
+    Some(described(text, range, kind))
+}
+
+fn described(text: &str, range: Range, kind: DatabaseKind) -> StatementAtResult {
+    let parameters = parameters(text, kind).into_iter();
+    StatementAtResult {
+        range,
         text: text.to_owned(),
         class: classify(text, kind),
         every_row: changes_every_row(text, kind),
         may_commit: may_commit(text, kind),
         step: transaction_step(text, kind),
-    })
+        parameters: parameters
+            .map(|found| ParameterInfo {
+                name: found.name,
+                shared: found.shared,
+                list: found.list,
+            })
+            .collect(),
+        secret: holds_password(text, kind),
+    }
+}
+
+/// Puts the values of a client into its statements.
+pub fn filled(
+    statements: Vec<FillStatement>,
+    encoding: Encoding,
+    kind: DatabaseKind,
+) -> Vec<FilledStatement> {
+    let one = |FillStatement { text, values }| {
+        let values: Vec<Option<&str>> = values.iter().map(Option::as_deref).collect();
+        let found = fill(&text, kind, &values);
+        let characters = |text: &str, at: usize| text[..at].chars().count();
+        let places = found.places.iter().map(|place| FilledPlace {
+            parameter: place.parameter,
+            start: characters(&found.text, place.at.start),
+            end: characters(&found.text, place.at.end),
+            source_start: characters(&text, place.source.start),
+            source_end: characters(&text, place.source.end),
+        });
+        let places = places.collect();
+        let problems = found.problems.into_iter();
+        let end = found.text.len();
+        let whole = Document::new(found.text, Dialect::of(kind));
+        let range = Range {
+            start: Position::default(),
+            end: position(whole.position(end, encoding)),
+        };
+        let mut statement = described(whole.text(), range, kind);
+        // The name of a parameter can be all that says so, as in `values (:password)`, and it is gone.
+        statement.secret |= !values.is_empty() && holds_password(&format!("{text}\n'x'"), kind);
+        FilledStatement {
+            statement,
+            places,
+            needs_escapes: found.needs_escapes,
+            problems: problems
+                .map(|(parameter, message)| FillProblem { parameter, message })
+                .collect(),
+        }
+    };
+    statements.into_iter().map(one).collect()
 }
 
 /// The statements of a text that a client has sent, or a part of it.
@@ -1178,17 +1259,11 @@ pub fn statements(
     let pieces = document.pieces().iter().map(|numbered| &numbered.piece);
     let statements = pieces.filter(|piece| !piece.is_empty()).map(|piece| {
         let text = &document.text()[piece.body.clone()];
-        StatementAtResult {
-            range: Range {
-                start: place(piece.body.start),
-                end: place(piece.body.end),
-            },
-            text: text.to_owned(),
-            class: classify(text, kind),
-            every_row: changes_every_row(text, kind),
-            may_commit: may_commit(text, kind),
-            step: transaction_step(text, kind),
-        }
+        let range = Range {
+            start: place(piece.body.start),
+            end: place(piece.body.end),
+        };
+        described(text, range, kind)
     });
     statements.collect()
 }

@@ -119,6 +119,7 @@ return {
       -- With an open transaction the user has to decide.
       editor:keys('2G<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       world.edit_connection('moved')
       editor:keys('1G<CR>')
       editor:sees('Somebody has changed the connection moved')

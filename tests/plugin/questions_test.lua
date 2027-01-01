@@ -37,6 +37,7 @@ return {
       equal(world.count(), 10)
       editor:keys('2G<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       for _, key in ipairs({ 'n', 'q' }) do
         editor:command('qa')
         editor:sees('Leave Neovim')
@@ -150,6 +151,7 @@ return {
       local editor = world.with('shop', 'begin;\n', { before = 'vim.o.confirm = true' })
       editor:keys('<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       editor:command('qa')
       editor:sees('Leave Neovim')
       editor:answers('n')

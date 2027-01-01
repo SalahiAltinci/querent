@@ -24,6 +24,10 @@ local FILES = {
   'windows',
   'writing',
   'databases',
+  'history',
+  'reopening',
+  'parameters',
+  'typing',
   'install',
   'release',
 }

@@ -74,6 +74,7 @@ return {
       editor:keys('ibegin;<CR><Esc>')
       editor:keys('gg<CR>')
       editor:sees('transaction open')
+      editor:is_done()
       editor:keys('gX')
       editor:sees('has an open transaction on shop')
       editor:answers('<CR>')
