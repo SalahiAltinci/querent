@@ -218,7 +218,7 @@ fn report(places: &Document, done: &Formatted) -> Value {
     let left = done.left.iter().map(|left| {
         let kind = match left.why {
             Why::Mistake(_) => "mistake",
-            Why::Unsure | Why::Setting => "unsure",
+            Why::Unsure | Why::Setting | Why::Continued => "unsure",
             Why::TooLong => "long",
             Why::NoLayout(_) => "layout",
         };

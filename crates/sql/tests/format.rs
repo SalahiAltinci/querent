@@ -733,6 +733,27 @@ fn what_another_server_setting_reads_as_a_string_stays() {
 }
 
 #[test]
+fn a_first_line_ending_in_a_hyphen_is_not_made_for_oracle() {
+    let style = Style::default();
+    let text = "delete\nfrom t -- old rows ---\nwhere id = 1;";
+    assert_eq!(check(text, Dialect::Oracle, &style, true), text);
+    let done = format(text, Dialect::Oracle, true, None, &style);
+    let why: Vec<String> = done.left.iter().map(|left| left.why.to_string()).collect();
+    assert_eq!(
+        why,
+        ["its first line would end in `-`, which joins the next one in SQL*Plus"]
+    );
+    // Behind the `;` is on the same line.
+    let behind = "select   1 from dual; -- ---";
+    assert_eq!(check(behind, Dialect::Oracle, &style, true), behind);
+    // Elsewhere nothing reads it so.
+    assert_eq!(
+        check(text, Dialect::Postgres, &style, true),
+        "delete from t -- old rows ---\nwhere id = 1;"
+    );
+}
+
+#[test]
 fn mysql_strings_with_escaped_quotes_are_formatted() {
     let text =
         "select  * from t where a='it\\'s' and b='that\\'s';\nvalues ('O\\'Neil','O\\'Hara');";

@@ -92,6 +92,8 @@ pub enum Why {
     Unsure,
     /// With a setting that changes how a server reads quotes, it might.
     Setting,
+    /// In Oracle, where SQL*Plus would read the next line as part of the first one.
+    Continued,
     TooLong,
     /// What there is no layout for.
     NoLayout(String),
@@ -103,6 +105,10 @@ impl std::fmt::Display for Why {
             Self::Mistake(what) => write!(out, "{what}"),
             Self::Unsure => write!(out, "its meaning might change"),
             Self::Setting => write!(out, "another server setting would read it differently"),
+            Self::Continued => write!(
+                out,
+                "its first line would end in `-`, which joins the next one in SQL*Plus"
+            ),
             Self::TooLong => write!(out, "longer than 1 MB"),
             Self::NoLayout(what) => write!(out, "no layout for {what}"),
         }
@@ -176,6 +182,17 @@ pub fn format(
     let mut result = Formatted::default();
     let mut changes = Vec::new();
     let mut before: Option<Before> = None;
+    // Where the line that was last asked about ends. Places are asked about from front to back,
+    // and looking for the end from each of many statements of one line would take for ever.
+    let mut found = 0;
+    let mut end_of_line = |at: usize| {
+        if found < at || found == 0 {
+            found = text[at..]
+                .find('\n')
+                .map_or(text.len(), |length| at + length);
+        }
+        found
+    };
     for (number, piece) in statements.iter().enumerate() {
         let body = piece.body.clone();
         if data.holds(body.start) {
@@ -262,6 +279,17 @@ pub fn format(
                 _ if !cut_alike => Outcome::stays(0, Why::Unsure),
                 _ => outcome,
             }
+        };
+        let oracle = !known || dialect == Dialect::Oracle;
+        let outcome = match &outcome.new {
+            Some(new)
+                if oracle
+                    && new != part
+                    && continued(new, &text[body.end..end_of_line(body.end)]) =>
+            {
+                Outcome::stays(0, Why::Continued)
+            }
+            _ => outcome,
         };
         let stays = outcome.left.is_some();
         if let Some((at, why)) = outcome.left {
@@ -771,6 +799,20 @@ fn tree(atoms: &[Atom]) -> Option<Vec<Node>> {
         });
     }
     open.is_empty().then_some(nodes)
+}
+
+/// Whether the first line of the statement `new` ends in `-`, also in a comment: SQL*Plus then
+/// reads the next line with it, and a `--` comment takes that line away. `rest` is what follows
+/// the statement on its line, which is on the first line when the statement has only one.
+fn continued(new: &str, rest: &str) -> bool {
+    let (first, more) = match new.split_once('\n') {
+        Some((first, _)) => (first, ""),
+        None => (new, rest),
+    };
+    match more.trim_end() {
+        "" => first.trim_end().ends_with('-'),
+        more => more.ends_with('-'),
+    }
 }
 
 /// What becomes of one statement.
