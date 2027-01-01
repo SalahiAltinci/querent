@@ -283,6 +283,11 @@ the list at the left it shows only what ran there.
 Rows that you have changed and saved are in it too, one entry for each save,
 with `rows:` in front of the statements that ran for it. After a save in a
 transaction, the list says `3 open`, and `3 undone` once that was rolled back.
+It says `unknown` when nobody can tell whether they are kept: the connection
+was lost during the `commit`, or something ran in the transaction that can
+commit or undo a part of it, such as `rollback to` a savepoint or, in MySQL,
+`create table`. `3 open` stays for ever when Neovim was killed, or the history
+turned off, before the transaction ended.
 For passwords, see below, all values and columns of the row count too: where
 the name of a setting is `smtp_password`, its value isn't kept.
 

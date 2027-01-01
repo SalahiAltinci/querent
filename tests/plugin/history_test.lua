@@ -208,6 +208,92 @@ return {
     end,
   },
   {
+    'a refused commit leaves a save undone, and only going back to a savepoint makes its end unknown',
+    function()
+      local function sql(statement)
+        world.querent('run', 'shop', statement)
+      end
+      sql('drop table if exists part, whole')
+      sql('create table whole (id int primary key)')
+      sql('create table part (id int primary key, name text, whole int references whole deferrable initially deferred)')
+      sql("insert into part values (1, 'Ada')")
+      local env, home = world.fresh_home()
+      local path = home .. '/history/shop.jsonl'
+      local text = 'begin;\nselect id, name from part;\nselect 1 / 0;\ninsert into part values (2, null, 99);\n'
+        .. 'savepoint a;\nrollback to a;\ncommit;\n'
+      local editor = world.with('shop', text, { env = env, width = 120, height = 40 })
+      --- Each statement leaves a line in the history when it is over.
+      local function runs(line, outcome)
+        local before = vim.uv.fs_stat(path) and #lines_of(path) or 0
+        editor:type(line .. 'G<CR>')
+        assert(vim.wait(10000, function()
+          return vim.uv.fs_stat(path) ~= nil and #lines_of(path) > before
+        end, 20), 'line ' .. line .. ' did not run')
+        editor:is_done()
+        if outcome then
+          editor:sees(outcome)
+        end
+      end
+      local function saves(value)
+        runs(1, 'transaction open')
+        runs(2, 'row 1 ')
+        editor:type('<C-w>j')
+        editor:sees('i change')
+        editor:type('gg0<Tab>s' .. value .. '<CR>')
+        editor:sees('1 changed')
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers('y')
+        editor:sees('1 row changed in the open')
+        editor:is_done()
+        editor:type('<C-w>k')
+      end
+      --- What the file says about the save with this value, and the list too.
+      local function became(value, what, shown)
+        editor:until_true('return require("querent.buffers").current_session().transaction == "idle"')
+        editor:is_done()
+        local at, found
+        for _, record in ipairs(lines_of(path)) do
+          if record.saved and record.sql:find("'" .. value .. "'", 1, true) then
+            at = record.at
+          elseif at and record.of == at then
+            found = record.became
+          end
+        end
+        equal({ value, found }, { value, what })
+        editor:type('gh')
+        editor:sees('Type to search')
+        editor:type(value)
+        editor:sees('-- From changed rows of a result')
+        editor:sees(shown .. '  rows: update')
+        editor:type('<Esc>')
+        editor:sees_no('-- From changed rows')
+      end
+      saves('Eva')
+      runs(3, 'transaction failed')
+      runs(7, 'nothing was saved')
+      became('Eva', 'undone', '1 undone')
+      saves('Bo')
+      runs(3, 'transaction failed')
+      editor:command('Querent commit')
+      editor:sees('nothing was saved')
+      became('Bo', 'undone', '1 undone')
+      saves('Mia')
+      runs(4)
+      runs(7, 'violates foreign key')
+      became('Mia', 'undone', '1 undone')
+      saves('Kim')
+      runs(5)
+      runs(7)
+      became('Kim', 'kept', '1 changed')
+      saves('Lea')
+      runs(5)
+      runs(6)
+      runs(7)
+      became('Lea', 'unknown', 'unknown')
+    end,
+  },
+  {
     'a password in a saved row is not in the history when the word for it is only beside it',
     function()
       local function sql(statement)
