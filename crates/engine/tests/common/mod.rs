@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -87,7 +87,12 @@ impl ProfileStore for TestStore {
             Some(_) if self.is_locked() => Err(StoreError::Locked),
             Some(profile) => {
                 if let Some(slow) = &self.slow {
-                    std::thread::sleep(*slow.lock().unwrap());
+                    // Decrypting needs a processor. A sleep can also take far longer than it should.
+                    let slow = slow.lock().unwrap();
+                    let started = Instant::now();
+                    while started.elapsed() < *slow {
+                        std::hint::spin_loop();
+                    }
                 }
                 Ok(profile.clone())
             }

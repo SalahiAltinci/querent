@@ -397,6 +397,20 @@ return {
     end,
   },
   {
+    'a build says how to end the engine from before, which has the same version',
+    function()
+      local its = plugin()
+      local same = release('0.3.0', { status = 'echo "version   0.3.0"; exit 0' })
+      says_not(its.run({ release = same }), ':Querent stop')
+      write(its.folder .. '/target/release/querent', stand_in('0.3.0', 'echo "version   0.3.0"; exit 0'), '755')
+      local path = only({ 'sh' })
+      write(path .. '/cargo', '#!/bin/sh\nexit 0\n', '755')
+      local output = its.run({ action = 'build', path = path .. ':/usr/bin:/bin' })
+      says(output, 'built querent 0.3.0')
+      says(output, 'The engine from before still runs. `:Querent stop` ends it')
+    end,
+  },
+  {
     'install does not wait for ever for an engine that says nothing',
     function()
       local its = plugin()

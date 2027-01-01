@@ -48,6 +48,8 @@ jobs:
       - name: Tests without a database
         run: cargo test --workspace --locked --quiet
       - name: Tests with a database, but not Oracle
+        env:
+          QUERENT_TEST_SKIP: oracle
         run: cargo test --workspace --exclude querent-oracle --locked --quiet -- --ignored --skip oracle
       - name: Tests of the plugin, but not with Oracle
         env:

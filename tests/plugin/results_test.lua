@@ -143,6 +143,32 @@ return {
     end,
   },
   {
+    'an answer that arrives while a result is being deleted does not bring it back',
+    function()
+      local editor = world.with('shop', 'select 5 as five;\n')
+      for _, how in ipairs({ 'bwipeout', 'bdelete' }) do
+        editor:keys('<CR>')
+        editor:sees('row 1 · five')
+        editor:is_done()
+        editor:keys('<C-w>j')
+        editor:lua(
+          [[
+            local results = require('querent.results')
+            local tab = require('querent.session').all[1].current
+            -- Neovim does this after the buffer has gone and before the plugin looks for it.
+            vim.schedule(function()
+              results.show_info(tab)
+            end)
+            vim.cmd(...)
+          ]],
+          how
+        )
+        editor:until_true([[return #require('querent.session').all[1].tabs == 0]])
+        equal(editor:lua([[return vim.fn.execute('messages'):find('stack traceback') == nil]]), true)
+      end
+    end,
+  },
+  {
     'a deleted result leaves the file working',
     function()
       for _, how in ipairs({ 'bwipeout', 'bdelete' }) do

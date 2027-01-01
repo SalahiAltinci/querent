@@ -2,6 +2,45 @@
 local world = require('world')
 local equal = world.equal
 
+--- A Neovim without any connection, for a key with a passphrase.
+local function new_user(name, passphrase)
+  local folder = world.folder .. '/' .. name
+  vim.fn.mkdir(folder .. '/s', 'p', tonumber('700', 8))
+  vim.fn.mkdir(folder .. '/c', 'p', tonumber('700', 8))
+  vim.system({ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', passphrase, '-C', 'test', '-f', folder .. '/key' }):wait()
+  local env = {
+    QUERENT_STATE_DIR = folder .. '/s',
+    QUERENT_CONFIG_DIR = folder .. '/c',
+    QUERENT_SSH_KEY = folder .. '/key',
+    QUERENT_DEMO = '',
+  }
+  world.stop_later(env)
+  return world.editor({ env = env }), env
+end
+
+--- Answers the questions about a new connection to the database of these tests.
+local function describe_it(editor)
+  for _, step in ipairs({
+    { 'Database (', 'postgres' },
+    { 'SSH server', '' },
+    { 'Host', '127.0.0.1' },
+    { 'Port', '54329' },
+    { 'Name of the database', world.database },
+    { 'User', 'querent' },
+    { 'Password', 'querent' },
+    { 'TLS', '' },
+    { 'Your own access', '' },
+    { 'AI agents see', '' },
+    { 'Another user', '' },
+    { 'Agents may ask', '' },
+    { 'Production', '' },
+    { 'Test it now?', 'n' },
+  }) do
+    editor:sees(step[1])
+    editor:keys(step[2] .. '<CR>')
+  end
+end
+
 return {
   {
     'the list shows what each connection is and what is wrong with it',
@@ -150,42 +189,13 @@ return {
   {
     'a new user adds a connection and opens a key with a passphrase',
     function()
-      local folder = world.folder .. '/new'
-      vim.fn.mkdir(folder .. '/s', 'p', tonumber('700', 8))
-      vim.fn.mkdir(folder .. '/c', 'p', tonumber('700', 8))
-      vim.system({ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', 'some words', '-C', 'test', '-f', folder .. '/key' }):wait()
-      local env = {
-        QUERENT_STATE_DIR = folder .. '/s',
-        QUERENT_CONFIG_DIR = folder .. '/c',
-        QUERENT_SSH_KEY = folder .. '/key',
-        QUERENT_DEMO = '',
-      }
-      world.stop_later(env)
-      local editor = world.editor({ env = env })
+      local editor = new_user('new', 'some words')
       editor:command('Querent')
       editor:sees('No connections yet')
       editor:keys('<CR>')
       editor:sees('Name of the new connection')
       editor:keys('first<CR>')
-      for _, step in ipairs({
-        { 'Database (', 'postgres' },
-        { 'SSH server', '' },
-        { 'Host', '127.0.0.1' },
-        { 'Port', '54329' },
-        { 'Name of the database', world.database },
-        { 'User', 'querent' },
-        { 'Password', 'querent' },
-        { 'TLS', '' },
-        { 'Your own access', '' },
-        { 'AI agents see', '' },
-        { 'Another user', '' },
-        { 'Agents may ask', '' },
-        { 'Production', '' },
-        { 'Test it now?', 'n' },
-      }) do
-        editor:sees(step[1])
-        editor:keys(step[2] .. '<CR>')
-      end
+      describe_it(editor)
       editor:sees('Added `first`')
       editor:sees('Enter closes this')
       editor:keys('<CR>')
@@ -195,6 +205,86 @@ return {
       editor:keys('some words<CR>')
       editor:sees('tables 2')
       equal(editor:screen():find('some words', 1, true), nil)
+    end,
+  },
+  {
+    'no letter of a passphrase becomes a command',
+    function()
+      local editor, env = new_user('lock', 'my:dummy words')
+      editor:command('Querent add first')
+      describe_it(editor)
+      editor:sees('Enter closes this')
+      editor:keys('<CR>')
+      editor:command('edit ' .. world.file('lock.sql', ''))
+      editor:command('Querent connect first')
+      editor:sees('Passphrase')
+      editor:keys('my:dummy words<CR>')
+      editor:sees_no('Passphrase')
+      editor:sees_no('first  locked')
+      editor:lua([[
+        table.insert(require('querent.client').when_gone, function()
+          _G.is_gone = true
+        end)
+      ]])
+      --- Until this Neovim knows it. A statement that is on its way at that moment ends with an error.
+      local function stop_the_engine()
+        editor:lua('_G.is_gone = false')
+        world.stop(env)
+        editor:until_true('return _G.is_gone')
+      end
+      local function nothing_is_known()
+        editor:lua([[
+          for number = 1, vim.fn.histnr('cmd') do
+            assert(not vim.fn.histget('cmd', number):find('dummy'), 'it is in the history of commands')
+          end
+        ]])
+      end
+      -- While typing, where the window used to open without the terminal mode.
+      stop_the_engine()
+      editor:keys('iselect 41 + 1 as answer;')
+      editor:sees('first  locked')
+      editor:sees_no('Passphrase')
+      -- A key that comes at once after others is part of a pasted text.
+      vim.wait(200)
+      editor:keys('<C-j>')
+      editor:sees('Passphrase')
+      editor:sees('-- TERMINAL --')
+      editor:keys('my:dummy words<CR>')
+      editor:sees('row 1 · answer')
+      editor:sees('-- INSERT --')
+      nothing_is_known()
+      editor:keys('<Esc>')
+      for _, leaves in ipairs({
+        function()
+          editor:click('Passphrase')
+        end,
+        function()
+          vim.rpcrequest(editor.channel, 'nvim_input_mouse', 'wheel', 'up', '', 0, 14, 50)
+          editor:sees_no('-- TERMINAL --')
+        end,
+        function()
+          editor:keys('<C-\\><C-n>')
+          editor:sees_no('-- TERMINAL --')
+        end,
+        function()
+          editor:keys('<C-\\><C-n><C-w>p')
+          editor:sees_no('-- TERMINAL --')
+          editor:keys('<C-w>p')
+          editor:sees('-- TERMINAL --')
+        end,
+      }) do
+        editor:is_done()
+        stop_the_engine()
+        editor:keys('<CR>')
+        editor:sees('Passphrase')
+        editor:sees('-- TERMINAL --')
+        leaves()
+        vim.wait(200)
+        editor:keys('my:dummy words<CR>')
+        editor:sees_no('Passphrase')
+        editor:sees('row 1 · answer')
+        nothing_is_known()
+      end
     end,
   },
   {

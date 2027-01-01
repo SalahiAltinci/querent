@@ -244,7 +244,7 @@ local function program_folder()
 end
 
 --- What still is in the way of the new program.
-local function and_then(version)
+local function and_then(verb, version)
   local lines = {}
   local found = program.find()
   if found and vim.uv.fs_realpath(found) ~= vim.uv.fs_realpath(program.installed) then
@@ -258,11 +258,14 @@ local function and_then(version)
       ('The engine that runs did not answer within %d seconds. `:Querent stop` ends it.'):format(ANSWER / 1000)
     )
   elseif
-    (status.code == 0 and its ~= version) or (status.code ~= 0 and not status.stderr:find('no engine is running'))
+    -- All builds between two releases have the same version, but what runs now is older than this one.
+    (status.code == 0 and (verb == 'built' or its ~= version))
+    or (status.code ~= 0 and not status.stderr:find('no engine is running'))
   then
     table.insert(
       lines,
-      'An engine from before may still run. `:Querent stop` ends it, and with it its sessions, so open '
+      (status.code == 0 and 'The engine from before still runs.' or 'An engine from before may still run.')
+        .. ' `:Querent stop` ends it, and with it its sessions, so open '
         .. 'transactions are rolled back. The next command starts the new one.'
     )
   end
@@ -281,7 +284,7 @@ end
 --- Says that the new program is in place, and what is left to do.
 local function done(verb, version)
   help_index()
-  local more = and_then(version)
+  local more = and_then(verb, version)
   -- The list of connections may still say that the program is missing.
   if package.loaded['querent.sidebar'] then
     require('querent.sidebar').refresh()

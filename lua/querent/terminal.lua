@@ -36,10 +36,64 @@ local function swallow_last_q()
   vim.defer_fn(restore, 60000)
 end
 
+--- Begins the terminal mode, once an insert mode from before has ended. Until then the window is
+--- there already, so that no key goes to the text behind it.
+local function begin_typing(window, runs)
+  async.go(function()
+    typing.leave()
+    if runs() and vim.api.nvim_get_current_win() == window then
+      vim.cmd.startinsert()
+    end
+  end)
+end
+
+--- What somebody may type into a question, in most languages with Latin letters.
+local LETTERS = {}
+for _, range in ipairs({ { 0x20, 0x7e }, { 0xa1, 0x24f } }) do
+  for code = range[1], range[2] do
+    table.insert(LETTERS, ({ [' '] = '<Space>', ['<'] = '<lt>', ['|'] = '<Bar>' })[vim.fn.nr2char(code)] or vim.fn.nr2char(code))
+  end
+end
+
+--- Lets everything that is typed reach the program, as long as it `runs`. What it asks for can be a
+--- passphrase, and outside of the terminal mode its letters would be commands: those behind a `:`
+--- would be kept in the history of commands, and that in a file.
+local function keep_typing(buffer, window, runs)
+  -- A click into the window would end the terminal mode.
+  for _, key in ipairs({ '<LeftMouse>', '<LeftDrag>', '<2-LeftMouse>', '<3-LeftMouse>', '<4-LeftMouse>' }) do
+    vim.keymap.set('t', key, function()
+      return runs() and vim.fn.getmousepos().winid == window and '' or key
+    end, { buffer = buffer, expr = true })
+  end
+  -- The wheel ends it too, and so does `Ctrl-\ Ctrl-N`. The next letter begins it again.
+  local function back_with(key, letter)
+    for mode, before in pairs({ n = 'i', x = '<Esc>i' }) do
+      vim.keymap.set(mode, key, function()
+        return runs() and before .. letter or key
+      end, { buffer = buffer, expr = true, nowait = true })
+    end
+  end
+  for _, letter in ipairs(LETTERS) do
+    -- With these, people go back to it in every other terminal.
+    back_with(letter, letter:find('^[iIaA]$') and '' or letter)
+  end
+  for _, key in ipairs({ '<CR>', '<BS>', '<Tab>', '<C-c>', '<Up>', '<Down>', '<Left>', '<Right>' }) do
+    back_with(key, key)
+  end
+  back_with('<Esc>', '')
+  vim.api.nvim_create_autocmd('WinEnter', {
+    buffer = buffer,
+    callback = function()
+      begin_typing(window, runs)
+    end,
+  })
+end
+
 --- Runs a command and waits until the user has closed the window. Returns whether it worked. Has
 --- to be called with `async.go`.
 ---
 --- - `title`, and `footer` while it runs
+--- - `asks`: it asks questions, so all that is typed is for the program
 --- - `width`, `height`
 --- - `close`: close the window by itself when it worked
 --- - `cwd`: the folder to run in
@@ -68,7 +122,7 @@ function M.run(command, options)
     local window = vim.api.nvim_open_win(buffer, true, place)
     vim.wo[window].winhighlight = util.FLOAT:gsub('QuerentFloat,', 'Normal,', 1)
     local worked, job = false, nil
-    local ended = false
+    local ended, is_over = false, false
     local function finish()
       if ended then
         return
@@ -83,7 +137,7 @@ function M.run(command, options)
       term = true,
       cwd = options.cwd,
       on_exit = function(_, code)
-        worked = code == 0
+        worked, is_over = code == 0, true
         if ended then
           return
         end
@@ -123,6 +177,12 @@ function M.run(command, options)
     end
     -- None can begin while this is open. The key does nothing here outside of the terminal mode.
     vim.keymap.set('n', 'q', '<Nop>', { buffer = buffer, nowait = true })
+    local function runs()
+      return not is_over and not ended
+    end
+    if options.asks then
+      keep_typing(buffer, window, runs)
+    end
     local watch = vim.api.nvim_create_autocmd('RecordingEnter', {
       callback = function()
         if vim.api.nvim_get_current_buf() == buffer then
@@ -139,7 +199,7 @@ function M.run(command, options)
         vim.api.nvim_del_autocmd(watch)
       end,
     })
-    vim.cmd.startinsert()
+    begin_typing(window, runs)
   end)
 end
 
@@ -150,7 +210,7 @@ function M.querent(arguments, options)
     util.warn(problem)
     return false
   end
-  return M.run(vim.list_extend({ path }, arguments), options)
+  return M.run(vim.list_extend({ path }, arguments), vim.tbl_extend('keep', { asks = true }, options))
 end
 
 return M
