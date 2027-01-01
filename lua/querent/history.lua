@@ -353,7 +353,7 @@ function M.show(connection)
     footer = 'Type to search, Enter puts it into the file and runs nothing',
     preview = function(item)
       local entry = item.entry
-      local from = entry.saved and '-- Saved from changed rows of a result, all at once.\n\n' or ''
+      local from = entry.saved and '-- From changed rows of a result\n\n' or ''
       if not entry.sql then
         return from .. '-- ' .. withheld(entry)
       end

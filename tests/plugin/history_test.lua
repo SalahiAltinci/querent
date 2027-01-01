@@ -136,7 +136,7 @@ return {
       editor:sees('2 changed  rows: update')
       editor:sees('1 changed  rows: update ... not kept')
       editor:type('AdaX')
-      editor:sees('Saved from changed rows of a result')
+      editor:sees('-- From changed rows of a result')
       editor:sees_no('not kept')
       editor:type('<CR>')
       editor:until_true([[return table.concat(vim.fn.getline(1, '$'), ' '):find("'EvaY'", 1, true) ~= nil]])
@@ -149,6 +149,92 @@ return {
       save('y', '1 row saved')
       editor:is_done()
       equal(#lines_of(path), count)
+    end,
+  },
+  {
+    'a password in a saved row is not in the history when the word for it is only beside it',
+    function()
+      local function sql(statement)
+        world.querent('run', 'shop', statement)
+      end
+      sql('drop table if exists settings')
+      sql('create table settings (id int primary key, name text, value text, note text)')
+      sql([[insert into settings values (1, 'smtp_password', 'geheim1', null), (2, 'color', 'geheim2', null),
+        (3, 'it''s */ -- \\ "a" $$ '' api' || chr(10) || 'key', 'geheim3', null), (4, 'size', 'geheim4', 'token'),
+        (5, 'long', 'geheim5', repeat('x ', 400)), (6, 'plain', 'old6', null), (7, 'plain', 'old7', 'it''s; select ''a \\')]])
+      sql('drop table if exists hints')
+      sql('create table hints (id int primary key, value text, password_hint text)')
+      sql("insert into hints values (1, 'geheim8', null)")
+      local env, home = world.fresh_home()
+      local path = home .. '/history/shop.jsonl'
+      local all = 'select * from settings order by id'
+      local text = {
+        "select id, value from settings where name = 'smtp_password'",
+        "select id, value from settings where id = 2 and name <> 'password'",
+        all,
+        'select id, value, password_hint as h from hints',
+      }
+      local editor = world.with('shop', table.concat(text, ';\n') .. ';\n', { env = env, width = 120 })
+      local function opens(line)
+        editor:type('<C-w>k' .. line .. 'G<CR>')
+        editor:sees('row 1 ')
+        editor:is_done()
+        editor:type('<C-w>j')
+        editor:sees('i change')
+      end
+      --- Saves what the keys do, and returns the newest entry.
+      local function saves(keys)
+        local count = #lines_of(path)
+        editor:type(keys)
+        editor:sees('not saved')
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers('y')
+        editor:sees('saved')
+        editor:is_done()
+        editor:sees_no('not saved')
+        editor:sees('i change')
+        -- A key that comes with the new rows does nothing.
+        vim.wait(300)
+        local entries = lines_of(path)
+        equal(#entries, count + 1, keys)
+        equal(entries[#entries].saved, true)
+        return entries[#entries]
+      end
+      local function is_withheld(entry, what)
+        equal({ entry.sql, entry.withheld ~= nil }, { nil, true }, what)
+      end
+      -- The word is only in the statement of the result.
+      for line = 1, 2 do
+        opens(line)
+        is_withheld(saves('gg<Tab>sgeheimA<CR>'), 'statement ' .. line)
+      end
+      -- It is in another column of the row, whatever else is there.
+      opens(3)
+      for _, row in ipairs({ 1, 3, 4, 5 }) do
+        is_withheld(saves(row .. 'G0<Tab><Tab>sgeheimB<CR>'), 'row ' .. row)
+      end
+      -- It was there, and it will be.
+      is_withheld(saves('7G0<Tab>stoken<CR>'), 'the new value')
+      is_withheld(saves('7G0<Tab>splain<CR>'), 'the old value')
+      is_withheld(saves('1Gdd'), 'a deleted row')
+      is_withheld(saves('o8<Tab>api_key<Tab>geheimC<CR>'), 'a new row')
+      -- One row with it is enough for all of them.
+      is_withheld(saves('3G0<Tab><Tab>sgeheimD<CR>5G0<Tab><Tab>snewer<CR>'), 'two rows')
+      -- Only the name of a column says it, and only in the table.
+      opens(4)
+      is_withheld(saves('gg<Tab>sgeheimE<CR>'), 'a column')
+      -- Others are kept, whatever signs are in them.
+      opens(3)
+      editor:sees('old7')
+      local row = editor:lua([[return vim.fn.search('old7', 'nw') - 2]])
+      local entry = saves(row .. 'G0<Tab><Tab>snewest<CR>')
+      assert(entry.sql and entry.sql:find("'newest'", 1, true), vim.inspect(entry))
+      for _, name in ipairs(vim.fn.glob(home .. '/**/*', false, true)) do
+        if vim.fn.isdirectory(name) == 0 then
+          equal(table.concat(vim.fn.readfile(name), '\n'):find('geheim'), nil, name)
+        end
+      end
     end,
   },
   {

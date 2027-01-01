@@ -1497,23 +1497,87 @@ local function agree(order, tab, found, rows, renewed)
   end
 end
 
---- The statements of a save as one entry for the history. The engine says whether a password could be
---- in it. When it doesn't answer, it counts as one.
-local function for_history(order, found)
+--- A value with more letters, or all of them together, would make a large request. Nobody judges it.
+local LONGEST_TO_JUDGE, MOST_TO_JUDGE = 10000, 200000
+
+--- The words in the names of the columns and in the values of some rows, as they were and as they will
+--- be. Only letters, digits and `_`, so nothing in them can end a text in quotes. Returns nothing when
+--- a part is missing or too long.
+local function words_of(tab, rows)
+  local found, seen, size = {}, {}, 0
+  local function add(value)
+    if value == nil or value == vim.NIL then
+      return true
+    elseif type(value) == 'table' or #tostring(value) > LONGEST_TO_JUDGE then
+      -- A table is the beginning of a long value.
+      return false
+    end
+    local words = tostring(value)
+      :gsub('\\x(%x%x)', function(code)
+        local byte = tonumber(code, 16)
+        return byte > 32 and byte < 127 and string.char(byte) or ' '
+      end)
+      :gsub('[^%w_\128-\255]+', ' ')
+    if not seen[words] then
+      seen[words] = true
+      size = size + #words + 1
+      table.insert(found, words)
+    end
+    return size <= MOST_TO_JUDGE
+  end
+  for column, its in ipairs(tab.grid.columns) do
+    -- The statement can give it another name than the table does.
+    local origin = tab.origin and tab.origin.columns[column]
+    local source = origin and origin.source
+    if not add(its.name) or not add(source and source.column) then
+      return nil
+    end
+  end
+  for _, row in ipairs(rows) do
+    local is_new = row > tab.count
+    local before = is_new and {} or results().cells(tab, row)
+    local after = is_new and tab.edits.new[row - tab.count] or tab.edits.cells[row] or {}
+    if not before then
+      return nil
+    end
+    for column in ipairs(tab.grid.columns) do
+      if not add(before[column]) or not add(after[column]) then
+        return nil
+      end
+    end
+  end
+  return table.concat(found, ' ')
+end
+
+--- Whether a password could be in the changes of some rows. In a table of settings, the word for it is
+--- in another column of the row, or in the statement that has read it. Whatever can't be judged counts
+--- as one: that costs only the text of an entry.
+local function is_secret(order, tab, rows, text)
+  local words = not tab.secret and words_of(tab, rows)
+  if not words then
+    return true
+  end
+  local function asks(what, count)
+    local answer = client.request('querent/statements', { connection = order.connection, text = what }, { quiet = true })
+    return not answer
+      or #answer.statements == 0
+      or count and #answer.statements ~= count
+      or vim.iter(answer.statements):any(function(statement)
+        return statement.secret
+      end)
+  end
+  return asks(text) or asks(("select '%s'"):format(words), 1)
+end
+
+--- The statements of a save as one entry for the history.
+local function for_history(order, tab, rows, found)
   local text = table.concat(
     vim.tbl_map(function(statement)
       return statement.text
     end, found.statements),
     ';\n'
   )
-  local answer = client.request('querent/statements', { connection = order.connection, text = text }, { quiet = true })
-  return {
-    text = text,
-    secret = not answer or #answer.statements == 0 or vim.iter(answer.statements):any(function(statement)
-      return statement.secret
-    end),
-    is_from_rows = true,
-  }
+  return { text = text, secret = is_secret(order, tab, rows, text), is_from_rows = true }
 end
 
 local STILL_HERE = 'Your changes are still here'
@@ -1572,7 +1636,7 @@ local function carry_out(order, tab)
   order.may_write = true
   local answer, renewed
   history.prepare(order.connection)
-  local noted = history.is_on(order.connection) and for_history(order, found)
+  local noted = history.is_on(order.connection) and for_history(order, tab, rows, found)
   -- Once more only when the connection has ended before anything was saved, and something had been set
   -- in it that could give the same statements another meaning.
   repeat

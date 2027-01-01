@@ -1475,6 +1475,8 @@ local function new_tab(order, statement, options)
     -- As it was written, with parameters. The rows for other values take its place.
     written = statement.source or options.instead and options.instead.written,
     class = statement.class,
+    -- It could hold a password, so nothing about its rows is written down either.
+    secret = statement.secret or options.instead and options.instead.secret,
     of = options.of,
     lines = 0,
   }
