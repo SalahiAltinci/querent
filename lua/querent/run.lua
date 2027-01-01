@@ -35,19 +35,24 @@ function M.clear(buffer)
   problems.set(buffer, nil)
 end
 
---- Asks something for an order, and goes back to insert mode if it was given there.
-local function put_question(order, options)
+--- Calls a function that asks the user something for an order, and goes back to insert mode if the
+--- order was given there. Returns what the function returns.
+local function while_typing(order, work, ...)
   local window = vim.api.nvim_get_current_win()
   local cursor = vim.api.nvim_win_get_cursor(window)
-  local answer = wait(function(done)
-    ask(options, done)
-  end)
+  local answer = work(...)
   if order.is_typing and vim.api.nvim_get_current_win() == window then
     -- Whoever ran this while typing goes on with that.
     pcall(vim.api.nvim_win_set_cursor, window, cursor)
     vim.cmd.startinsert({ bang = cursor[2] >= #vim.api.nvim_get_current_line() })
   end
   return answer
+end
+
+local function put_question(order, options)
+  return while_typing(order, wait, function(done)
+    ask(options, done)
+  end)
 end
 
 --- Asks before something may change a production database, or every row of a table. Shows all of
@@ -494,7 +499,7 @@ local function carry_out(order, what, options)
     local tab = results.last_of(order.session, statement.text)
     local has_answer = tab and tab.may_go and tab.may_go == tab.turn
     if tab and not has_answer and not options.is_automatic and not choices[tab] then
-      choices[tab] = edit.decide(tab, 'Run it again')
+      choices[tab] = while_typing(order, edit.decide, tab, 'Run it again')
       if not choices[tab] then
         util.say('nothing was run')
         return false
@@ -508,7 +513,7 @@ local function carry_out(order, what, options)
   end
   -- After the last question. What is thrown away goes when the new rows are there.
   for tab, choice in pairs(choices) do
-    if choice == 'save' and not edit.save(tab, order) then
+    if choice == 'save' and not while_typing(order, edit.save, tab, order) then
       return false
     end
     tab.may_go = choice == 'discard' and tab.decided or tab.may_go
