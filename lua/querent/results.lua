@@ -1116,6 +1116,30 @@ function M.last_of(session, sql)
 end
 
 --- `instead` is the tab whose place this one takes, whatever its statement is.
+--- What changes rows, and what is about rows at all, by the names in `keys.lua`.
+local CHANGES = { 'edit', 'save', 'replace', 'append', 'append_end', 'replace_rows', 'paste', 'null', 'new_row', 'copy_to_new', 'delete_row', 'delete_rows', 'undo', 'redo', 'revert', 'again', ':e!' }
+local ROWS = { 'record', 'next_cell', 'previous_cell', 'select_down', 'select_up', 'copy_cell', 'copy_row', '/' }
+
+--- Shows the keys that are of use in a tab. A plan can't be changed, and not everything has rows.
+local function show_keys(tab)
+  if tab.kind == 'rows' and not tab.plan then
+    keys.help('results')
+    return
+  end
+  local without, texts = vim.list_extend({ 'follow', 'more' }, CHANGES), nil
+  if tab.kind ~= 'rows' then
+    vim.list_extend(without, ROWS)
+    table.insert(without, tab.kind ~= 'plan' and 'copy' or nil)
+    table.insert(without, tab.kind ~= 'error' and 'open' or nil)
+    texts = {
+      open = 'Go to the place of the error in the SQL',
+      copy = 'Copy the plan, or the lines that are selected',
+      copy_selection = 'In a selection: copy the marked text',
+    }
+  end
+  keys.help('results', without, texts)
+end
+
 local function add(tab, buffer, instead)
   local session = tab.session
   numbers = numbers + 1
@@ -1337,7 +1361,7 @@ local function add(tab, buffer, instead)
     end,
     hide = M.hide,
     help = function()
-      keys.help('results')
+      show_keys(tab)
     end,
   }
   tab.explains = {
@@ -2584,7 +2608,7 @@ local function action_at_mouse(tab)
       async.go(edit.save, tab)
     end,
     help = function()
-      keys.help('results')
+      show_keys(tab)
     end,
   }
   local column = mouse.wincol - (tab.kind == 'rows' and 1 or 0)

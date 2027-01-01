@@ -346,14 +346,20 @@ function M.unmap(buffer)
   end
 end
 
---- Opens the window with all keys of a place.
-function M.help(place)
+--- Opens the window with all keys of a place. `without` are names that are of no use there now, and
+--- `texts` say of others what they do there.
+function M.help(place, without, texts)
+  local function of_use(list)
+    return vim.iter(ipairs(list)):map(function(_, entry)
+      return not vim.list_contains(without or {}, entry[1]) and entry or nil
+    end):totable()
+  end
   local buffer = vim.api.nvim_get_current_buf()
   local entries = M.places[place]
   -- A file without a connection has none of these keys yet.
   local has_keys = place ~= 'sql' or vim.b[buffer].querent ~= nil
   local rows = {}
-  for _, entry in ipairs(entries) do
+  for _, entry in ipairs(of_use(entries)) do
     local keys = {}
     for index, key in ipairs(M.of(place, entry[1])) do
       if index > (entry.most or 99) then
@@ -371,9 +377,9 @@ function M.help(place)
       end
     end
     local command = entry[3] and ':Querent ' .. entry[3] or ''
-    table.insert(rows, { table.concat(keys, ', '), entry[2], command })
+    table.insert(rows, { table.concat(keys, ', '), (texts or {})[entry[1]] or entry[2], command })
   end
-  for _, entry in ipairs(entries.extra or {}) do
+  for _, entry in ipairs(of_use(entries.extra or {})) do
     table.insert(rows, { entry[1], entry[2], '' })
   end
   local util = require('querent.util')

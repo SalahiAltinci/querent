@@ -168,7 +168,9 @@ end
 
 --- What `querent/origin` says about a result. Has to be called with `async.go`.
 local function learn(tab)
-  if tab.origin then
+  if tab.plan then
+    return nil, 'it is a plan, which the database has written'
+  elseif tab.origin then
     return tab.origin
   elseif tab.gone then
     return nil, 'the engine has ended since, and with it what it knew about these rows. Run the statement again'
@@ -575,7 +577,7 @@ function M.change(options)
     end
     place.window, place.line, place.byte, place.width = now.window, now.line, now.byte, now.width
   end
-  local why = origin and cell_problem(tab, origin, row, column) or tab.gone and problem
+  local why = origin and cell_problem(tab, origin, row, column) or (tab.gone or tab.plan) and problem
   if why then
     refuse(why, true)
     return false

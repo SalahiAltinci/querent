@@ -392,6 +392,27 @@ Sort  (cost=1..2 rows=3 width=4) (actual time=9.500..10.000 rows=3.00 loops=1)
     end,
   },
   {
+    'the keys of a plan are those that do something there',
+    function()
+      local editor = world.with('shop', ORDERS .. ';\nselect nothing;\n', { width = 110, height = 50 })
+      explain(editor)
+      editor:sees('planned, not run')
+      editor:is_done()
+      editor:type('<C-w>jg?')
+      editor:sees('Copy the plan, or the lines that are selected')
+      editor:sees('Show these keys')
+      for _, text in ipairs({ 'Show all changes as SQL', 'Add a row', 'Undo a change', 'Set it to null', 'Show the whole row', 'foreign key', 'Get more rows' }) do
+        editor:sees_no(text)
+      end
+      editor:type('q<C-w>k2G<CR>')
+      editor:sees('column "nothing" does not exist')
+      editor:is_done()
+      editor:type('<C-w>jg?')
+      editor:sees('Go to the place of the error in the SQL')
+      editor:sees_no('Copy the plan')
+    end,
+  },
+  {
     'what has no plan is not marked as a mistake in the file',
     function()
       local editor = world.with('shop', 'create table never (id int);\nselect 1;\n', { width = 120 })
@@ -507,6 +528,16 @@ for _, name in ipairs({ 'mysql', 'mariadb', 'oracle' }) do
           -- A table, as the database gives it.
           editor:sees('select_type │ table')
           editor:sees(' ALL ')
+          -- It looks like rows, but there is nothing to change.
+          editor:is_done()
+          editor:type('<C-w>ji')
+          editor:sees("this can't be changed: it is a plan, which the database has written")
+          -- What comes right behind such a key is ignored, until Esc.
+          editor:type('<Esc>g?')
+          editor:sees('Show the whole value under the cursor')
+          editor:sees_no('Show all changes as SQL')
+          editor:type('q<C-w>k')
+          editor:sees_no('Show the whole value under the cursor')
           explain(editor, 'analyze')
           editor:sees('measured · ')
           if name == 'mysql' then
