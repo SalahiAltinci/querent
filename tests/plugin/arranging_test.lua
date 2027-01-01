@@ -470,6 +470,19 @@ local tests = {
     end,
   },
   {
+    'rows without any column are only counted',
+    function()
+      local editor = world.with('shop', 'select from orders;\n')
+      editor:keys('<CR>')
+      editor:sees('120 rows')
+      editor:sees('done')
+      editor:is_done()
+      editor:keys('<C-w>jS')
+      editor:sees('there are no rows here')
+      equal(editor:lua('return vim.v.errmsg'), '')
+    end,
+  },
+  {
     'rows of the connection from before are neither sorted nor filtered with the new one',
     function()
       local editor = rows_of('select * from orders;')

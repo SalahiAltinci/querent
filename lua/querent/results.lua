@@ -1552,6 +1552,11 @@ local OPEN_MIXED = ' The transaction is open. `:Querent commit` or `:Querent rol
 --- - `arranged`: the filter and the order of these rows
 --- - `totals`: of all statements of a file, instead of this one
 function M.add(order, statement, answer, options)
+  if answer.columns and #answer.columns == 0 then
+    -- PostgreSQL has rows without any column: `select from orders`. There is nothing to see of them.
+    client.send('querent/release', { result = answer.result }, {}, function() end)
+    answer.columns = nil
+  end
   local totals = options.totals
   local session = sessions.home(order.session)
   local tab = vim.tbl_extend('error', new_tab(order, statement, options), {
