@@ -143,7 +143,8 @@ return {
         ]])
         assert(type(seen) == 'table', options .. ': ' .. tostring(seen))
         for rest, count in pairs(seen) do
-          rest = rest:gsub('%d+ms$', 'ms')
+          -- On a busy computer one of them can take a second or two.
+          rest = rest:gsub('[%d.]+m?s$', 'ms')
           assert(vim.list_contains({ '', '1row,ms', '1row', '✓', 'failed', '✗' }, rest), options .. ': ' .. rest)
           found[rest] = (found[rest] or 0) + count
         end

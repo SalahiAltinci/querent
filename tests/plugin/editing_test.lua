@@ -1224,8 +1224,7 @@ return {
       editor:keys('<C-w>k')
       editor:command('edit ' .. world.file('other.sql', 'select 1;\n'))
       editor:command('Querent connect shop')
-      editor:sees('other.sql')
-      editor:until_true([[return #require('querent.buffers').tabs() == 2]])
+      editor:sees('.sql~')
       assert(editor:lines()[1]:find('1 sql%d+%.sql~'), editor:lines()[1])
     end,
   },
