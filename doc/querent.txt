@@ -438,6 +438,7 @@ leads, and a changed value has a `*`.
 
     J, K        go to the next row and to the previous one
     /           finds a column by a part of its name
+    n, N        go to the next column with that part, or back
     Enter       shows a long value in full, and formats JSON
     yc          copies the value, and `y` in a selection the marked text
     q, Esc      closes the window

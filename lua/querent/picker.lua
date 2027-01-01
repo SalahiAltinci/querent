@@ -63,9 +63,10 @@ end
 --- - `footer`: what the keys do, instead of the usual text
 --- - `preview`: gets an item and returns the text to show in full below the list, SQL
 ---
---- Calls `done` with the item, or with nothing. Returns a function that exchanges the items, for
---- when more is known. The chosen one stays chosen. Without items, `loading` says that they are still
---- on their way: an Enter then waits for them. The function closes the list if it gets nothing.
+--- Calls `done` with the item and all that were found with it, or with nothing. Returns a function that
+--- exchanges the items, for when more is known. The chosen one stays chosen. Without items, `loading`
+--- says that they are still on their way: an Enter then waits for them. The function closes the list if
+--- it gets nothing.
 function M.pick(options, done)
   local items = options.items
   local width = 56
@@ -238,7 +239,7 @@ function M.pick(options, done)
       pcall(vim.api.nvim_win_close, windows[index], true)
     end
     typing.back(before, function()
-      done(item)
+      done(item, item and shown)
     end)
   end
   local function map(keys, work)

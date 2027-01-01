@@ -159,6 +159,28 @@ return {
     end,
   },
   {
+    'n and N go on to the other columns that were found',
+    function()
+      people()
+      local editor = row_of(PEOPLE)
+      editor:type('n')
+      editor:sees('/ finds a column first')
+      -- `amount`, which begins with it, and `name`.
+      editor:type('/am<CR>')
+      editor:sees_no('╭ Columns')
+      equal(places(editor)[2], 4)
+      editor:type('n')
+      editor:until_true([[return require('querent.results').place().column == 2]])
+      editor:type('n')
+      editor:until_true([[return require('querent.results').place().column == 4]])
+      editor:type('N')
+      editor:until_true([[return require('querent.results').place().column == 2]])
+      editor:type('/note<CR>n')
+      editor:sees('this is the only column that was found')
+      equal(places(editor)[2], 3)
+    end,
+  },
+  {
     'Enter shows a long value whole and yc copies it',
     function()
       local editor = row_of("select 1 as id, repeat('long ', 300) || 'end' as text", { is_fixed = true, width = 80, height = 24 })

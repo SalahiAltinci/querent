@@ -27,6 +27,7 @@ local LONG, SHORT, LEAST = 100, 40, 30
 --- - `window`, `buffer`
 --- - `from`: the window with the table, and `tab`: the result in it
 --- - `row`, `column`: what was shown last, and `text`: all of it
+--- - `found`: the columns that the last search has found
 --- - `names`, `room`: how wide the names and the values are, and `starts`: how many bytes are before
 ---   the value of a column
 local open
@@ -405,11 +406,42 @@ local function search()
       parts = { { name .. (' '):rep(widest - util.width(name)) }, { '  ' .. require('querent.sidebar').short_type(about.type), 'QuerentDim' } },
     }
   end
-  picker.pick({ title = 'Columns', items = items, selected = its.column, nothing = 'No column has this name.' }, function(item)
+  picker.pick({ title = 'Columns', items = items, selected = its.column, nothing = 'No column has this name.' }, function(item, found)
     if item and open == its then
+      its.found = vim.tbl_map(function(other)
+        return other.column
+      end, found)
+      table.sort(its.found)
       results().go_to_cell(its.tab, its.row, item.column, its.from)
     end
   end)
+end
+
+--- Goes to the next column that the last search has found, or to the one before, and around the end.
+local function search_on(by)
+  local its = open
+  util.clear_message()
+  if not its.found then
+    local key = keys.first('record', 'search')
+    util.say(key and ('%s finds a column first'):format(key) or 'nothing was searched here')
+    return
+  end
+  local at = its.column
+  for _ = 1, vim.v.count1 do
+    local next_one
+    for index = 1, #its.found do
+      local column = its.found[by > 0 and index or #its.found + 1 - index]
+      if (column - at) * by > 0 then
+        next_one = column
+        break
+      end
+    end
+    at = next_one or its.found[by > 0 and 1 or #its.found]
+  end
+  if at == its.column then
+    util.say('this is the only column that was found')
+  end
+  results().go_to_cell(its.tab, its.row, at, its.from)
 end
 
 --- Makes the table the window where somebody was before. That is where Neovim goes when this one
@@ -460,6 +492,11 @@ function M.open()
   end
   actions.copy_selection = tab.actions.copy_selection
   actions.copy.x = tab.actions.copy_selection.x
+  for key, by in pairs({ n = 1, N = -1 }) do
+    vim.keymap.set('n', key, function()
+      search_on(by)
+    end, { buffer = buffer, nowait = true, desc = 'Querent: Go to another column that was found' })
+  end
   keys.map(
     buffer,
     'record',

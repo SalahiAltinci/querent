@@ -116,6 +116,7 @@ M.places = {
     { 'help', 'Show these keys' },
     extra = {
       { 'j, k, gg, G', 'Go down, up, to the first column, to the last' },
+      { 'n, N', 'Go to the next column with what you have typed in its name, or back' },
     },
   },
   sidebar = {
