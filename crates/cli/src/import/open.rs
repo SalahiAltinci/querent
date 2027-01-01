@@ -215,6 +215,12 @@ impl<'a> Open<'a> {
                 return;
             }
             Kept::Unclear => &mut self.unclear,
+            Kept::Misread => {
+                let (given, stored) = (shortened(given), shortened(stored));
+                let text = format!("the database reads `{given}` as `{stored}`");
+                look.problem(target.from, Kind::Refused, row.line, text);
+                return;
+            }
             Kept::Lost if self.may_change => &mut self.changed,
             Kept::Lost => {
                 let text = format!(

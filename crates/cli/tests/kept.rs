@@ -238,6 +238,13 @@ fn postgresql_changes_no_value_without_a_word() {
         );
         assert_eq!(rows, stored);
     }
+    for options in [&[][..], &["--round"]] {
+        let (is_taken, said, _) = into(&home, "pg", "money", "\"1,50\"", options);
+        assert!(
+            !is_taken && said.contains("reads `1,50` as `150.00`"),
+            "{said}"
+        );
+    }
     // `--round` doesn't help here, so nobody says so.
     for (type_name, value) in [
         ("bit varying(3)", "1011"),

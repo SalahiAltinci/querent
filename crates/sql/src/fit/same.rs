@@ -20,6 +20,8 @@ pub enum Kept {
     /// Only digits are gone that no floating point number holds.
     Digits,
     Lost,
+    /// Another value, and not only a rounded one.
+    Misread,
     /// A cast cuts it, but the database doesn't take it for the table.
     Refused,
     /// It looks different, and nobody can say here whether that means something.
@@ -56,11 +58,7 @@ impl Field {
             };
         }
         if self.shape == Shape::Money || self.type_name == "money[]" {
-            return if amounts(given) == amounts(stored) {
-                Kept::Respelled
-            } else {
-                Kept::Lost
-            };
+            return compare_amounts(&amounts(given), &amounts(stored));
         }
         if matches!(self.shape, Shape::Words { .. }) {
             let sorted = |text: &str| {
@@ -236,6 +234,21 @@ fn amounts(text: &str) -> Vec<Option<Number>> {
         c == ',' && !is_quoted
     });
     items.map(amount).collect()
+}
+
+/// The server can take a point for a comma, which makes 150 of 1.50.
+fn compare_amounts(given: &[Option<Number>], stored: &[Option<Number>]) -> Kept {
+    let is_rounded = |(given, stored): (&Option<Number>, &Option<Number>)| match (given, stored) {
+        (Some(given), Some(stored)) => given.rounded(stored.fraction()) == *stored,
+        (given, stored) => given == stored,
+    };
+    if given == stored {
+        Kept::Respelled
+    } else if given.len() == stored.len() && given.iter().zip(stored).all(is_rounded) {
+        Kept::Lost
+    } else {
+        Kept::Misread
+    }
 }
 
 fn amount(text: &str) -> Option<Number> {
@@ -439,7 +452,7 @@ mod tests {
     #[test]
     fn a_change_is_told_from_another_spelling() {
         use Dialect::{Mysql, Oracle, Postgres, Sqlite};
-        use Kept::{Digits, Lost, Refused, Respelled, Same, Unclear};
+        use Kept::{Digits, Lost, Misread, Refused, Respelled, Same, Unclear};
         for (dialect, type_name, given, stored, unlimited, kept) in [
             (
                 Postgres,
@@ -496,8 +509,9 @@ mod tests {
             (Postgres, "money", "($1,234)", "-1234.00", None, Respelled),
             // A server in Germany, and one in the United States.
             (Postgres, "money", "1.234,50 €", "1234.50", None, Respelled),
-            (Postgres, "money", "1234.50", "123450.00", None, Lost),
-            (Postgres, "money", "1,50", "150.00", None, Lost),
+            (Postgres, "money", "1234.50", "123450.00", None, Misread),
+            (Postgres, "money", "1,50", "150.00", None, Misread),
+            (Postgres, "money", "1.999", "2.00", None, Lost),
             (
                 Postgres,
                 "money[]",
