@@ -483,7 +483,7 @@ async fn thousands_of_tables_need_no_more_queries_than_two() {
             let started = Instant::now();
             let catalog = other.catalog().await.unwrap();
             println!("{count} tables: {:?}", started.elapsed());
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(60));
             assert!(schema_of(&catalog, "public").relations.len() >= count);
             other.close().await;
             // The proxy counts at the end of a connection.

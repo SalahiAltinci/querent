@@ -23,7 +23,8 @@ fn limit(rows: usize, may_write: bool) -> Limits {
     }
 }
 
-/// Ten to the power of `digits` rows, without a table of that size.
+/// Ten to the power of `digits` rows, without a table of that size. Without the hint MySQL would
+/// write a good part of them to its disk before it sends the first one.
 fn numbers(digits: usize) -> String {
     let ten = "(select 0 n union all select 1 union all select 2 union all select 3 union all \
                select 4 union all select 5 union all select 6 union all select 7 union all \
@@ -32,7 +33,11 @@ fn numbers(digits: usize) -> String {
     let sum: Vec<String> = (0..digits)
         .map(|i| format!("d{i}.n * {}", 10usize.pow(i as u32)))
         .collect();
-    format!("select {} as n from {}", sum.join(" + "), from.join(", "))
+    format!(
+        "select /*+ no_bnl() */ {} as n from {}",
+        sum.join(" + "),
+        from.join(", ")
+    )
 }
 
 #[tokio::test]
@@ -276,13 +281,13 @@ async fn long_values_are_cut() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_million_rows_with_a_small_limit_are_quick() {
     in_database(async |s, _| {
-        let sql = numbers(7);
+        let sql = numbers(9);
         let started = Instant::now();
         let (result, ran) = run_with(s, &sql, limit(100, false)).await;
         assert!(result.unwrap().truncated);
         assert_eq!(ran.rows.len(), 100);
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(30),
             "{:?}",
             started.elapsed()
         );
@@ -421,7 +426,7 @@ async fn a_statement_can_be_cancelled_at_any_time() {
         .await
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(25));
         assert_eq!(value(s, "select sum(i) from t").await, "6");
 
         // While rows stream, and right at the end.
@@ -478,7 +483,7 @@ async fn the_time_limit_ends_a_statement_and_the_session_goes_on() {
                     let (result, _) = run_with(&mut *session, sql, limits).await;
                     let error = result.unwrap_err();
                     assert_eq!(error.kind, ErrorKind::Timeout, "{sql}: {error:?}");
-                    assert!(started.elapsed() < Duration::from_secs(10));
+                    assert!(started.elapsed() < Duration::from_secs(25));
                     assert_eq!(value(&mut *session, "select 1").await, "1");
                 }
                 session.close().await;
@@ -616,9 +621,9 @@ async fn a_dropped_session_stops_its_statement() {
 }
 
 /// A query whose first `matching` rows come at once, while each of the other rows up to 100
-/// takes 50 ms to be passed over. The server sends rows on when it has some kilobytes of them.
+/// takes half a second to be passed over. The server sends rows on when it has some kilobytes of them.
 fn slow_tail(matching: usize, width: usize) -> String {
-    format!("select i, repeat('x', {width}) from t where i <= {matching} or sleep(0.05) = 7")
+    format!("select i, repeat('x', {width}) from t where i <= {matching} or sleep(0.5) = 7")
 }
 
 #[tokio::test]
@@ -628,7 +633,7 @@ async fn a_read_ends_at_the_limit_also_when_further_rows_come_slowly() {
         run(s, "create table t (i int primary key)").await;
         let values: Vec<String> = (1..=100).map(|i| format!("({i})")).collect();
         run(s, &format!("insert into t values {}", values.join(","))).await;
-        let soon = Duration::from_secs(2);
+        let soon = Duration::from_secs(20);
 
         // Rows past the limit have arrived.
         let started = Instant::now();

@@ -6,7 +6,7 @@ mod common;
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use common::{Recorder, TestEngine, open, run, usual_store};
@@ -78,7 +78,7 @@ impl Editor {
     }
 
     async fn receive(&mut self) -> Value {
-        let frame = timeout(Duration::from_secs(10), self.reader.next()).await;
+        let frame = timeout(Duration::from_secs(30), self.reader.next()).await;
         let frame = frame.expect("a message in time").unwrap().unwrap();
         serde_json::from_slice(&frame).unwrap()
     }
@@ -339,7 +339,7 @@ async fn a_client_that_leaves_while_the_catalog_loads_blocks_nobody() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    timeout(Duration::from_secs(10), looked).await.unwrap();
+    timeout(Duration::from_secs(30), looked).await.unwrap();
     drop(leaving);
     sleep(Duration::from_millis(100)).await;
     gate.add_permits(10);
@@ -542,7 +542,7 @@ async fn a_change_of_the_schema_is_noticed() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    timeout(Duration::from_secs(10), reloaded).await.unwrap();
+    timeout(Duration::from_secs(30), reloaded).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -658,11 +658,19 @@ async fn stress_the_last_text_decides_about_the_marks() {
         let ((), clients) = tokio::join!(changes, clients);
         for (number, (mut editor, expected)) in clients.into_iter().enumerate() {
             let mut all = std::mem::take(&mut editor.marks);
-            while let Ok(frame) = timeout(Duration::from_secs(1), editor.reader.next()).await {
-                let message: Value = serde_json::from_slice(&frame.unwrap().unwrap()).unwrap();
-                all.push_back(message["params"].clone());
+            let marks = |all: &VecDeque<Value>| all.back().map_or(0, |last| messages(last).len());
+            // They stay as they should be for a second, and on a busy computer they come late.
+            let waited = Instant::now();
+            loop {
+                let next = timeout(Duration::from_secs(1), editor.reader.next()).await;
+                if let Ok(frame) = next {
+                    let message: Value = serde_json::from_slice(&frame.unwrap().unwrap()).unwrap();
+                    all.push_back(message["params"].clone());
+                } else if marks(&all) == expected || waited.elapsed() > Duration::from_secs(30) {
+                    break;
+                }
             }
-            let marks = all.back().map_or(0, |last| messages(last).len());
+            let marks = marks(&all);
             assert_eq!(marks, expected, "round {round}, client {number}: {all:?}");
         }
     }

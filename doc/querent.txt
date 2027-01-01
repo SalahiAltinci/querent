@@ -482,6 +482,12 @@ doesn't ask, and the database then undoes the changes. `:bdelete` can't be
 stopped: it keeps the transaction and the rows, and opening the file again
 brings them back. For a buffer without a name there is a question.
 
+If the window of the terminal closes, or the terminal crashes, Neovim ends
+without a question. The database undoes an open transaction, and rows with
+changes and a value that you were typing are lost. The text of a file is in
+Neovim's swap file: open the file again and choose `R`. `nvim -r` doesn't work
+with a name that ends with `.sql`, because Neovim takes it for a swap file.
+
 ==============================================================================
 9. PRODUCTION DATABASES                                 *querent-production*
 

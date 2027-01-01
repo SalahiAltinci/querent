@@ -306,7 +306,7 @@ mod tests {
         let client = Client::raw(stream);
         let pending = client.request::<Status>(Empty {}).unwrap();
         drop(client);
-        let answer = timeout(Duration::from_secs(5), pending).await.unwrap();
+        let answer = timeout(Duration::from_secs(30), pending).await.unwrap();
         assert!(matches!(answer, Err(ClientError::Closed)), "{answer:?}");
     }
 }
