@@ -323,10 +323,13 @@ local function info(tab, is_short)
       ) do
         local key = hint[1] == ':w' and ':w' or keys.first('results', hint[1])
         -- Only where it is certain that it works.
-        local is_certain = hint[1] ~= 'edit' and hint[1] ~= 'new_row'
-          or hint[1] == 'edit' and edit.is_editable(tab)
-          or hint[1] == 'new_row' and edit.only_adds(tab)
-        if key and is_certain then
+        local works = ({
+          edit = edit.is_editable,
+          new_row = edit.only_adds,
+          sort = arranging.can_sort,
+          filter = arranging.can_filter,
+        })[hint[1]]
+        if key and (not works or works(tab)) then
           table.insert(shown, { key .. ' ' .. hint[2], hint[1] })
         end
       end

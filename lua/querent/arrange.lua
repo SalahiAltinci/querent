@@ -112,6 +112,17 @@ function M.hint(tab, before, parts)
   end
 end
 
+--- Whether to offer a filter. The engine knows better, and says why it doesn't work for a statement such
+--- as `explain`.
+function M.can_filter(tab)
+  return tab.class == 'read' and tab.database ~= 'redis'
+end
+
+--- Whether to offer another order, which the engine makes by itself when it has all rows.
+function M.can_sort(tab)
+  return not tab.truncated or M.can_filter(tab)
+end
+
 --- Rows were added or deleted, and saved.
 function M.adjust(tab, by)
   if tab.arranged and tab.arranged.total then

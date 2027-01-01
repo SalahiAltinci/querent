@@ -619,6 +619,7 @@ table.insert(tests, {
     local key = 'arranged_' .. world.database:sub(-8)
     world.querent('run', 'keys', ('hset %s b 10 a 9 c 100'):format(key))
     local editor = rows_of('hgetall ' .. key, { connection = 'keys', waits_for = 'S sort' })
+    editor:sees_no('f filter')
     editor:keys('<Tab>S')
     shows(editor, 2, { '9', '10', '100' })
     editor:keys('fdd')
