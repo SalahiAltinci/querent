@@ -218,6 +218,10 @@ const BY_NAME: &str = "\
 select   `id+1` from (select id+1 from orders) x order by 1;
 with x as (select count(*)   from orders) select `count(*)` from x;
 select   `id*2`, `price +  1` from (select id*2, price +  1 from products) x order by 1;
+select   `(id+1)` from (select (id+1) from orders) x order by 1;
+select   `((id))` from (select ((id)) from orders) x order by 1;
+select   `case when id=1 then 2 end` from (select case when id=1 then 2 end from orders) x order by 1;
+select   `(select max(id+1) from orders)` from (select (select max(id+1) from orders)) x;
 ";
 
 /// Queries with everything that the formatter lays out, for all databases.

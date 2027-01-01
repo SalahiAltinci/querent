@@ -563,6 +563,132 @@ fn in_mysql_and_sqlite_the_names_of_columns_stay() {
     assert_eq!(new, "select a from (select a + b from t) x;");
 }
 
+/// Expressions of every shape, with and without blanks where SQLite would show them.
+#[rustfmt::skip]
+const EXPRESSIONS: [&str; 71] = [
+    "a+b", "(a+b)", "((a+b))", "( a +b )", "(a + b)", "-a", "- a", "+a", "~a", "not a", "(not a)",
+    "a*2+b", "a||'x'", "a ||c", "max(a+1)", "count( * )", "count(distinct a)", "coalesce(a,b,0)",
+    "cast(a as text)", "case when a=1 then 2 end", "case a when 1 then 'x'  else 'y' end",
+    "(case when a then b end)", "(select max(a+b) from t)", "(select a+b)", "(select  1)",
+    "exists(select 1)", "not exists (select 1 where 0)", "a in(1,2)", "a not in (1,2)",
+    "a between 1 and 2", "a is null", "(a) is not null", "(a) isnull", "(a)notnull",
+    "a like 'x%'", "(a) collate nocase", "(a)+(b)", "((a)+(b))*2", "sum(a) over (order by b)",
+    "row_number() over()", "1", "'x  y'", "null", "true", "x'AB'", "1.5e3", "a<b", "a<=b", "a<>b",
+    "a!=-1", "a = -1", "a&b", "a|b", "a<<1", "a%-2", "abs(-a)", "iif(a>1,a,b)", "(a,b)=(1,2)",
+    "t.a", "t . b", "ifnull(a,0)+1", "group_concat(a,',')", "max(a,b)", "\"a\"", "[a]+1",
+    "a+b+a+b+a+b+a+b+a+b+a+b+a+b", "coalesce(a,b,111111111,222222222,333333333)",
+    "case\n when a=1 then 2 end", "a /*c*/+b", "(a+b) collate binary", "json_object('k',a)",
+];
+
+/// The kinds of queries where a column of an inner one can be asked for by name: what to run
+/// first, the query, and what to run afterwards.
+fn queries(expression: &str) -> [(String, String, &'static str); 11] {
+    let e = expression;
+    let query = |sql: String| (String::new(), sql, "");
+    let view = |sql: String| {
+        let create = format!("create view v as {sql}");
+        (create, "select * from v".to_owned(), "drop view v")
+    };
+    [
+        query(format!("select * from (select {e} from t)")),
+        query(format!(
+            "select * from (select {e},  b from t) x order by 2"
+        )),
+        query(format!("with w as (select {e} from t) select * from w")),
+        view(format!("select {e} from t")),
+        (
+            format!("create table n as select {e} from t"),
+            "select * from n".to_owned(),
+            "drop table n",
+        ),
+        query(format!(
+            "select * from (select {e} from t union all select {e} from t)"
+        )),
+        query(format!(
+            "select * from t join (select {e} from t limit 1) y"
+        )),
+        query(format!(
+            "select * from (select * from (select {e} from t where b>0))"
+        )),
+        query(format!(
+            "with w as (select {e}  from t order by b) select * from w, w x"
+        )),
+        view(format!("with w as (select {e} from t) select * from w")),
+        query(format!(
+            "select y.* from (select {e} as z, {e} from t where a>0 or b>0) y"
+        )),
+    ]
+}
+
+type Answer = Result<(Vec<String>, Vec<Vec<rusqlite::types::Value>>), String>;
+
+fn answer(database: &rusqlite::Connection, before: &str, query: &str, after: &str) -> Answer {
+    let run = || {
+        database.execute_batch(before)?;
+        let mut statement = database.prepare(query)?;
+        let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
+        let mut rows = statement.query([])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            let cells: Result<Vec<_>, _> = (0..names.len()).map(|at| row.get(at)).collect();
+            found.push(cells?);
+        }
+        Ok::<_, rusqlite::Error>((names, found))
+    };
+    let result = run().map_err(|error| error.to_string());
+    // It may not be there.
+    let _ = database.execute_batch(after);
+    result
+}
+
+#[test]
+fn sqlite_names_its_columns_the_same_after_formatting() {
+    let database = rusqlite::Connection::open_in_memory().unwrap();
+    database
+        .execute_batch(
+            "create table t (a integer, b integer, c text); \
+             insert into t values (1, 2, 'x'), (3, 4, 'y'), (null, 5, 'z');",
+        )
+        .unwrap();
+    let (mut asked, mut answered, mut changed) = (0, 0, 0);
+    let mut wrong = Vec::new();
+    for expression in EXPRESSIONS {
+        for (before, query, after) in queries(expression) {
+            let old = answer(&database, &before, &query, after);
+            asked += 1;
+            answered += usize::from(old.is_ok());
+            for style in styles() {
+                let write = |text: &str| check(text, Dialect::Sqlite, &style, true);
+                let (new_before, new_query) = (write(&before), write(&query));
+                changed += usize::from(new_before != before || new_query != query);
+                let new = answer(&database, &new_before, &new_query, after);
+                if new != old {
+                    let text = if before.is_empty() {
+                        &new_query
+                    } else {
+                        &new_before
+                    };
+                    wrong.push(format!("{expression}:\n{text}\n{old:?}\n{new:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} differ, such as\n{}",
+        wrong.len(),
+        wrong[0]
+    );
+    assert!(
+        answered * 10 > asked * 9,
+        "only {answered} of {asked} queries run"
+    );
+    assert!(
+        changed > asked,
+        "formatting has changed only {changed} of them"
+    );
+}
+
 #[test]
 fn mysql_strings_with_escaped_quotes_are_formatted() {
     let text =

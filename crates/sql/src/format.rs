@@ -1676,21 +1676,14 @@ impl<'a> Layout<'a> {
     }
 
     /// Whether the database names the column of this item after its text: then not even a blank
-    /// may change, because a query or a view outside can ask for the column.
+    /// may change, nor the case of `null`, because a query or a view outside can ask for the
+    /// column. That is so for whatever has no alias, also `(a+b)`, `case` and a query as a value.
     fn needs_blanks(&self, nodes: &[Node]) -> bool {
         let named = !self.known || matches!(self.dialect, Dialect::Mysql | Dialect::Sqlite);
         let word = |node: &Node| {
             matches!(node, &Node::Atom(at)
                 if matches!(self.atoms[at].token.kind, Kind::Word | Kind::Quoted | Kind::String))
         };
-        // `t.a` and `t.*` are named after the column.
-        let path = nodes
-            .iter()
-            .enumerate()
-            .all(|(index, node)| match index % 2 {
-                0 => word(node) || self.symbol(Some(node), b'*'),
-                _ => self.symbol(Some(node), b'.'),
-            });
         let alias = match nodes {
             [.., before, last] if word(last) => {
                 self.word(Some(before)) == "as"
@@ -1699,7 +1692,7 @@ impl<'a> Layout<'a> {
             }
             _ => false,
         };
-        named && nodes.len() > 1 && !path && !alias
+        named && !alias
     }
 
     /// An expression with its blanks as they are.

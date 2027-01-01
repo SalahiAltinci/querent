@@ -514,7 +514,8 @@ The engine is a language server for editors: buffers with incremental changes, c
 - Always on lines of their own: the items of `create table`, the rows of an `insert` with several, several common table expressions, the clauses of a query with two joins or a `union`, the branches of `merge`, and a `case` with three `when` or more.
 - Parentheses that open take a query with more than `select`, `from` and `where`, and a window with three parts, along.
 - Keys and values of `json_object`, `jsonb_build_object`, `decode` and the like stay on a line together. A long constraint breaks before `references`, and then before `on delete`.
-- Operators have a blank on both sides, a sign sticks to its value. `%s` and `%(name)s` stay as written, and so does, in MySQL and SQLite, the text of an expression without an alias in a subquery, a common table expression or a view, because it is the name of the column there.
+- Operators have a blank on both sides, a sign sticks to its value. `%s` and `%(name)s` stay as written.
+- In MySQL and SQLite, and without a known database, an item without an alias in the list of an inner `select` (a subquery, a common table expression, a view) stays as written, whatever it is, also `(a+b)`, `case` or a query as a value: its text is the name of the column there.
 - Commas stand at the end of a line. Comments keep their place among the tokens, so a comma that follows a `--` comment begins the next line.
 - Columns aren't aligned: one long name would move every line.
 - Between statements at most two empty lines stay, and each statement begins a line.

@@ -1827,6 +1827,7 @@ dependencies = [
  "querent-core",
  "querent-postgres",
  "querent-sqlite",
+ "rusqlite",
  "serde",
  "tokio",
 ]
