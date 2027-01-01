@@ -15,6 +15,7 @@ use std::{
 use common::{
     CTRL_C, Terminal,
     home::{Home, bad, good, text},
+    person,
 };
 
 const POSTGRES: &str = "kind = \"postgres\"\nhost = \"127.0.0.1\"\nport = 54329\n\
@@ -175,6 +176,23 @@ fn ctrl_c_and_other_signals_leave_no_file_and_no_statement() {
             .any(|line| line.starts_with("sessions") && line.trim().ends_with(" 0"))
     };
     wait_until("the sessions end", sessions);
+}
+
+#[test]
+fn a_file_of_the_shell_that_isnt_complete_is_called_so() {
+    let home = demo();
+    let line = format!(
+        "{} export demo 'select rows(100000, 600)' > x.csv",
+        person()
+    );
+    let mut shell = home.command_of("/bin/sh", &["-c", &line]);
+    shell.env("QUERENT_DEMO", "1");
+    let mut terminal = Terminal::sized(shell, 80);
+    terminal.wait_for(" rows, ");
+    terminal.press(CTRL_C);
+    let (status, seen) = terminal.end();
+    assert!(!status.success());
+    assert!(seen.contains("The file isn't complete."), "{seen}");
 }
 
 #[test]

@@ -315,6 +315,9 @@ async fn export(
             // read, and then the writer never ends.
             if has_file {
                 let _ = writing.await;
+            } else if is_file {
+                progress.clear();
+                note!("The file isn't complete.");
             }
             return Err(error);
         }
