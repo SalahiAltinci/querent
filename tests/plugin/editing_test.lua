@@ -1395,6 +1395,8 @@ return {
       people()
       local editor = rows_of(PEOPLE)
       editor:keys('sNew<Tab>')
+      -- Neovim drops what is typed but not read yet when Ctrl-C comes.
+      editor:sees('typing replaces it')
       editor:keys('<C-c>u')
       editor:sees_no('not saved')
       editor:keys('gg0i7<Tab>')
