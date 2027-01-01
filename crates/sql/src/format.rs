@@ -18,7 +18,7 @@ use crate::{
     token::{Kind, Lexer, Token},
 };
 pub use safety::verbatim;
-use safety::{DIALECTS, LONGEST_OPERATOR, copy_data, differences, is_operator, same_by_usual};
+use safety::{DIALECTS, LONGEST_OPERATOR, copy_data, differences, is_operator};
 
 /// What the user can choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +90,8 @@ pub enum Why {
     Mistake(String),
     /// Nothing says that a new layout would keep its meaning.
     Unsure,
+    /// With a setting that changes how a server reads quotes, it might.
+    Setting,
     TooLong,
     /// What there is no layout for.
     NoLayout(String),
@@ -100,6 +102,7 @@ impl std::fmt::Display for Why {
         match self {
             Self::Mistake(what) => write!(out, "{what}"),
             Self::Unsure => write!(out, "its meaning might change"),
+            Self::Setting => write!(out, "another server setting would read it differently"),
             Self::TooLong => write!(out, "longer than 1 MB"),
             Self::NoLayout(what) => write!(out, "no layout for {what}"),
         }
@@ -175,10 +178,6 @@ pub fn format(
     let mut before: Option<Before> = None;
     for (number, piece) in statements.iter().enumerate() {
         let body = piece.body.clone();
-        // Nothing behind a `copy` whose data has no end.
-        if data.endless.is_some_and(|start| body.start > start) {
-            break;
-        }
         if data.holds(body.start) {
             continue;
         }
@@ -321,7 +320,7 @@ pub fn format(
         if edits.is_empty() {
             break;
         }
-        let places = differences(text, &edits, &bodies, &data, dialect, known, case);
+        let (places, unusual) = differences(text, &edits, &bodies, &data, dialect, known, case);
         if places.is_empty() {
             result.edits = edits;
             break;
@@ -359,7 +358,10 @@ pub fn format(
             result.left.push(Left {
                 at: statements[number].body.start,
                 long: true,
-                why: Why::Unsure,
+                why: match unusual {
+                    true => Why::Setting,
+                    false => Why::Unsure,
+                },
             });
         }
         changes.retain(|change| !taken(change));
@@ -847,26 +849,19 @@ fn statement(body: &str, dialect: Dialect, known: bool, style: &Style, place: &P
         known,
         case: style.keywords,
     };
-    let case = style.keywords != KeywordCase::Keep;
-    let means_the_same = |new: &str| same_by_usual(body, new, dialect, case);
     let Some(doc) = layout.statement(&nodes) else {
         let what = Why::NoLayout(kind_of(&atoms));
         // The words that are keywords where they stand still get their case.
-        let new = case
-            .then(|| layout.recased())
-            .filter(|new| means_the_same(new));
+        let new = (style.keywords != KeywordCase::Keep).then(|| layout.recased());
         return Outcome {
             new,
             left: Some((0, what)),
         };
     };
-    let new = print(&doc, style, place);
-    match means_the_same(&new) {
-        true => Outcome {
-            new: Some(new),
-            left: None,
-        },
-        false => unsure(),
+    // Whether it still means the same is checked at the end, on the whole text.
+    Outcome {
+        new: Some(print(&doc, style, place)),
+        left: None,
     }
 }
 

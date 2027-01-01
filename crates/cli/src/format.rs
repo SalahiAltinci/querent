@@ -168,7 +168,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
         let line = places.position(left.at, Encoding::Utf8).0 + 1;
         let why = match &left.why {
             Why::Mistake(what) => format!("has a mistake: {what}{hint}"),
-            Why::Unsure => format!("{}{hint}", left.why),
+            Why::Unsure | Why::Setting => format!("{}{hint}", left.why),
             _ => left.why.to_string(),
         };
         note!("{name}, line {line}: {why}");
@@ -217,7 +217,7 @@ fn report(places: &Document, done: &Formatted) -> Value {
     let left = done.left.iter().map(|left| {
         let kind = match left.why {
             Why::Mistake(_) => "mistake",
-            Why::Unsure => "unsure",
+            Why::Unsure | Why::Setting => "unsure",
             Why::TooLong => "long",
             Why::NoLayout(_) => "layout",
         };

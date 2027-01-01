@@ -4,14 +4,14 @@
 //! setting of a server cuts elsewhere. Old and new text are cut into tokens by every setting
 //! that can apply, and these have to be the same, strings and comments byte for byte.
 //!
-//! A way of reading breaks down where a quote stays open or a `\` stands outside of quotes. When
-//! an unusual setting does that to a statement, and the usual way of the dialect that the layout
-//! is made by reads the whole text well, it can't read the text as a whole, as `'\'` shows of
-//! backslash escapes. A server with that setting only gets
-//! such a text statement by statement, so each is compared by itself: as cut by the usual way,
-//! and where that one is broken for it, as far as it reads on itself, unless that is certainly no
-//! SQL: a mistake, or a string that holds the beginnings of the next lines' statements. When the
-//! usual way breaks down too, the comparison begins again with the next statement.
+//! The usual setting of each database reads the whole text. Where a quote stays open or a `\`
+//! stands outside of quotes, it can't read on, and the comparison begins again with the next
+//! statement.
+//!
+//! A server with another setting, such as one with backslash escapes, gets the statements one
+//! by one. So each is compared by itself, all of it, as far as that setting takes it: a quote
+//! without end is a token to the end of the text. Only a difference in what such a server
+//! refuses anyway, before and after, doesn't count.
 
 use std::{collections::HashSet, ops::Range};
 
@@ -131,8 +131,8 @@ const LARGE: usize = 1 << 18;
 const SIDE_BY_SIDE: usize = 4;
 
 /// What the first of the jobs finds that finds something, in their order.
-fn first<T: Sync>(jobs: &[T], large: bool, find: impl Fn(&T) -> Vec<usize> + Sync) -> Vec<usize> {
-    let found = |places: &Vec<usize>| !places.is_empty();
+fn first<T: Sync, R: Send>(jobs: &[T], large: bool, find: impl Fn(&T) -> Vec<R> + Sync) -> Vec<R> {
+    let found = |places: &Vec<R>| !places.is_empty();
     if !large {
         return jobs.iter().map(&find).find(found).unwrap_or_default();
     }
@@ -158,133 +158,159 @@ fn first<T: Sync>(jobs: &[T], large: bool, find: impl Fn(&T) -> Vec<usize> + Syn
 pub(super) type Pair = (Range<usize>, Range<usize>);
 
 /// Where, in the old text, the new one means something else by one of the readings: every place
-/// that can be told apart, or nothing.
+/// that can be told apart, or nothing. And whether it takes a setting that isn't the usual one.
 pub(super) fn difference(
     old: &str,
     new: &str,
     statements: &[Pair],
+    edits: &[Edit],
     dialect: Dialect,
     known: bool,
     case: bool,
-) -> Vec<usize> {
+) -> (Vec<usize>, bool) {
     let readings = readings(dialect, known, old, new);
-    // Whether the way that the layout goes by reads all of the text.
-    let own = settings(dialect)[0];
-    let reads_all = readings.iter().any(|&reading| reading != own)
-        && run(old, 0, own, &backslashes(old, dialect)).1.is_none();
-    first(&readings, old.len() > LARGE, |&reading| {
+    let unusual = |reading: Reading| reading != settings(reading.0)[0];
+    let found = first(&readings, old.len() > LARGE, |&reading| {
         let before = backslashes(old, reading.0);
         let after = backslashes(new, reading.0);
-        let usual = (&before, &after);
-        let breaks = || {
-            let broken = |start: usize, text: &str| run(text, start, reading, &before).1.is_some();
-            broken(0, old)
-                || statements
-                    .iter()
-                    .any(|statement| broken(statement.0.start, &old[..statement.0.end]))
+        // A server with a setting of its own gets the statements one by one, from the editor or
+        // from a client that cuts them by that setting. How it would read a whole file that was
+        // written without it says little.
+        let places = match unusual(reading) {
+            true => by_statement(
+                old,
+                new,
+                statements,
+                edits,
+                reading,
+                (&before, &after),
+                case,
+            ),
+            false => whole(
+                old,
+                new,
+                statements,
+                edits,
+                reading,
+                (&before, &after),
+                case,
+            ),
         };
-        // How a database reads with its usual settings is always compared as a whole.
-        if reading != own && reading != settings(reading.0)[0] && reads_all && breaks() {
-            by_statement(old, new, statements, reading, usual, case)
-        } else {
-            whole(old, new, statements, reading, usual, case)
+        match places.is_empty() {
+            true => Vec::new(),
+            false => vec![(places, unusual(reading))],
         }
-    })
+    });
+    found.into_iter().next().unwrap_or_default()
 }
 
-/// Whether two texts have the same tokens by the usual setting of a dialect. This is only a first
-/// look at one statement, before [`differences`] looks at everything.
-pub(super) fn same_by_usual(old: &str, new: &str, dialect: Dialect, case: bool) -> bool {
-    let tokens = |text| run(text, 0, settings(dialect)[0], &backslashes(text, dialect));
-    let (before, one) = tokens(old);
-    let (after, two) = tokens(new);
-    one.is_none() && two.is_none() && compare(old, &before, new, &after, dialect, case).is_empty()
+/// All tokens of the statement that begins at `start`, as this way of reading takes it: to `end`
+/// when that leaves nothing open, else on to the first `;` at or behind `end`. A quote or comment
+/// without end is a token that reaches to the end of the text. Also says how far it has read.
+fn own_tokens(text: &str, start: usize, end: usize, reading: Reading) -> (Vec<Token>, usize) {
+    let mut lexer_to_end = lexer(&text[..end], start, reading);
+    let tokens: Vec<Token> = std::iter::from_fn(|| lexer_to_end.next()).collect();
+    if tokens.iter().all(|token| token.closed) {
+        return (tokens, 0);
+    }
+    let mut lexer = lexer(text, start, reading);
+    let tokens: Vec<Token> = std::iter::from_fn(|| lexer.next())
+        .take_while(|token| !(token.is(b';') && token.start >= end))
+        .collect();
+    let read = tokens.last().map_or(0, |token| token.end - start);
+    (tokens, read)
 }
 
-/// Each statement by itself.
+/// Each statement by itself, all of it. A difference counts unless the server refuses what it is
+/// in, before and after: `'it\'s'` of MySQL is a mistake without backslash escapes, and would
+/// else keep all that follows up to the next quote as it is.
 fn by_statement(
     old: &str,
     new: &str,
     statements: &[Pair],
+    edits: &[Edit],
     reading: Reading,
     usual: (&HashSet<usize>, &HashSet<usize>),
     case: bool,
 ) -> Vec<usize> {
     let mut places = Vec::new();
+    // A quote out of step makes a statement as long as the text, and many of them would take
+    // for ever. When this much has been read that way, the rest stays.
+    let mut budget = 8 * old.len() + (1 << 22);
     for (one, two) in statements {
-        let (mut before, broke) = run(&old[..one.end], one.start, reading, usual.0);
-        let (after, broke_after) = if broke.is_none() {
-            run(&new[..two.end], two.start, reading, usual.1)
-        } else {
-            // As far as this way of reading goes on by itself, in both texts.
-            let Some(end) = own_statement(old, one.start, reading, usual.0) else {
-                continue;
-            };
-            before = run(&old[..end], one.start, reading, usual.0).0;
-            // A line of it that begins a statement of the usual reading, inside of a string:
-            // that is what a quote does that is out of step, not what anybody writes.
-            let swallows = |token: &Token| {
-                let first = statements.partition_point(|next| next.0.start <= token.start);
-                statements[first..]
-                    .iter()
-                    .take_while(|next| next.0.start < token.end)
-                    .any(|next| {
-                        old[..next.0.start]
-                            .trim_end_matches([' ', '\t'])
-                            .ends_with('\n')
-                    })
-            };
-            if before
-                .iter()
-                .any(|token| token.kind == Kind::String && swallows(token))
+        if budget == 0 {
+            if old[one.clone()] != new[two.clone()] {
+                places.push(one.start);
+            }
+            continue;
+        }
+        let (before, read) = own_tokens(old, one.start, one.end, reading);
+        let (after, _) = own_tokens(new, two.start, two.end, reading);
+        budget = budget.saturating_sub(read);
+        let mut olds = (0..0, false);
+        let mut news = (0..0, false);
+        for at in compare(old, &before, new, &after, reading.0, case) {
+            if before.len() == after.len()
+                && !runs(old, &before, at, reading.0, usual.0, &mut olds)
+                && !runs(new, &after, at, reading.0, usual.1, &mut news)
             {
                 continue;
             }
-            let Some(end) = own_statement(new, two.start, reading, usual.1) else {
-                places.push(one.start);
-                continue;
-            };
-            run(&new[..end], two.start, reading, usual.1)
-        };
-        let found = compare(old, &before, new, &after, reading.0, case);
-        let place = |at: usize| before.get(at).map_or(one.start, |token| token.start);
-        places.extend(found.into_iter().map(place));
-        if broke_after.is_some() {
-            places.push(one.start);
+            match before.get(at) {
+                Some(token) => seen_by_token(token, edits, &mut places),
+                None => places.push(one.start),
+            }
         }
     }
     places
 }
 
-/// Longer than this, what such a reading takes for one statement is a quote out of step. It also
-/// bounds how far each statement is read.
-const LONGEST_OWN: usize = 1 << 16;
-
-/// Where the statement ends that begins at `start` by this way of reading, unless it breaks down
-/// or is certainly no SQL.
-fn own_statement(
+/// Whether the token at `at` is in a statement that a server could run, one that ends at a `;` as
+/// this reading has it. `last` keeps the answer for the other tokens of that statement.
+fn runs(
     text: &str,
-    start: usize,
-    reading: Reading,
+    tokens: &[Token],
+    at: usize,
+    dialect: Dialect,
     usual: &HashSet<usize>,
-) -> Option<usize> {
-    let mut lexer = lexer(text, start, reading);
-    let mut tokens = Vec::new();
-    let mut end = start;
-    while let Some(token) = lexer.next() {
-        let too_long = token.end - start > LONGEST_OWN;
-        if !token.closed || too_long || token.is(b'\\') && !usual.contains(&token.start) {
-            return None;
-        }
-        if token.is(b';') {
-            break;
-        }
-        end = token.end;
-        if !token.is_comment() {
-            tokens.push(token);
-        }
+    last: &mut (Range<usize>, bool),
+) -> bool {
+    if !last.0.contains(&at) {
+        let semicolon = |token: &Token| token.is(b';');
+        let start = tokens[..at]
+            .iter()
+            .rposition(semicolon)
+            .map_or(0, |at| at + 1);
+        let end = tokens[at..]
+            .iter()
+            .position(semicolon)
+            .map_or(tokens.len(), |length| at + length);
+        let part = &tokens[start..end];
+        let broken = part
+            .iter()
+            .any(|token| !token.closed || token.is(b'\\') && !usual.contains(&token.start));
+        let code = part.iter().filter(|token| !token.is_comment()).copied();
+        *last = (
+            start..end + 1,
+            !broken && !has_mistake(text, code.collect(), dialect),
+        );
     }
-    (!has_mistake(text, tokens, reading.0)).then_some(end)
+    last.1
+}
+
+/// Where the edits are that change the token: all of those inside of it, as in a string that
+/// stands over many lines, so that they are taken back at once. Else the token itself.
+fn seen_by_token(token: &Token, edits: &[Edit], places: &mut Vec<usize>) {
+    let first = edits.partition_point(|edit| edit.range.end <= token.start);
+    let inside = edits[first..]
+        .iter()
+        .take_while(|edit| edit.range.start < token.end)
+        .map(|edit| edit.range.end);
+    let before = places.len();
+    places.extend(inside);
+    if places.len() == before {
+        places.push(token.start);
+    }
 }
 
 /// The whole text, from the start of the next statement again where it breaks down.
@@ -292,6 +318,7 @@ fn whole(
     old: &str,
     new: &str,
     statements: &[Pair],
+    edits: &[Edit],
     reading: Reading,
     usual: (&HashSet<usize>, &HashSet<usize>),
     case: bool,
@@ -305,8 +332,14 @@ fn whole(
         let found = compare(old, &before, new, &after, reading.0, case);
         if !found.is_empty() {
             let end = broke.map_or(old.len(), |token| token.start);
-            let place = |at: usize| before.get(at).map_or(end, |token| token.start);
-            return found.into_iter().map(place).collect();
+            let mut places = Vec::new();
+            for at in found {
+                match before.get(at) {
+                    Some(token) => seen_by_token(token, edits, &mut places),
+                    None => places.push(end),
+                }
+            }
+            return places;
         }
         match (broke, broke_after) {
             (None, None) => return Vec::new(),
@@ -473,9 +506,8 @@ fn splits(text: &str, tokens: &[Token], at: usize) -> bool {
 /// data and not SQL, so nothing in them is read or changed.
 #[derive(Debug, Default)]
 pub(super) struct Data {
+    /// Data without an end reaches to the end of the text.
     pub blocks: Vec<Range<usize>>,
-    /// Where the `copy` begins whose data has no end. Nothing behind it is touched.
-    pub endless: Option<usize>,
 }
 
 impl Data {
@@ -534,7 +566,6 @@ pub(super) fn copy_data(text: &str, statements: &[&Piece], dialect: Dialect) -> 
         data.blocks
             .push(start..if found { end } else { text.len() });
         if !found {
-            data.endless = Some(piece.body.start);
             break;
         }
     }
@@ -563,13 +594,14 @@ pub(super) fn differences(
     dialect: Dialect,
     known: bool,
     case: bool,
-) -> Vec<usize> {
+) -> (Vec<usize>, bool) {
+    // The data is cut out of what gets compared below, so nothing else would see an edit in it.
     let touched = edits.iter().find(|edit| {
         let mut blocks = data.blocks.iter();
         blocks.any(|block| edit.range.start < block.end && edit.range.end > block.start)
     });
     if let Some(edit) = touched {
-        return vec![edit.range.start];
+        return (vec![edit.range.start], false);
     }
     // The text without its data, so that an apostrophe there can't open a string.
     let mut old = String::with_capacity(text.len());
@@ -628,12 +660,12 @@ pub(super) fn differences(
         .filter(|statement| !data.holds(statement.start))
         .map(|statement| pair(moved(statement.start)..moved(statement.end)))
         .collect();
-    let places = difference(&old, &new, &statements, dialect, known, case);
+    let (places, unusual) = difference(&old, &new, &statements, &edits, dialect, known, case);
     if !places.is_empty() {
-        return places.into_iter().map(back).collect();
+        return (places.into_iter().map(back).collect(), unusual);
     }
     let dialects: &[Dialect] = if known { &[dialect] } else { &DIALECTS };
-    first(dialects, old.len() > LARGE, |&dialect| {
+    let moved = first(dialects, old.len() > LARGE, |&dialect| {
         // Each statement has to be where it was, as far as blanks have moved it.
         let mut two = cut(&new, dialect);
         for one in cut(&old, dialect) {
@@ -646,7 +678,8 @@ pub(super) fn differences(
             Some(_) => vec![back(old.len())],
             None => Vec::new(),
         }
-    })
+    });
+    (moved, false)
 }
 
 #[cfg(test)]
@@ -670,7 +703,9 @@ mod tests {
 
     fn differs(old: &str, new: &str, dialect: Dialect) -> bool {
         let all = [(0..old.len(), 0..new.len())];
-        !difference(old, new, &all, dialect, true, false).is_empty()
+        !difference(old, new, &all, &[], dialect, true, false)
+            .0
+            .is_empty()
     }
 
     #[test]
@@ -735,7 +770,11 @@ mod tests {
             ] {
                 assert!(differs(old, new, dialect), "{dialect:?}: {old} and {new}");
                 let all = [(0..old.len(), 0..new.len())];
-                assert!(!difference(old, new, &all, dialect, false, false).is_empty());
+                assert!(
+                    !difference(old, new, &all, &[], dialect, false, false)
+                        .0
+                        .is_empty()
+                );
             }
         }
     }
@@ -754,7 +793,11 @@ mod tests {
             (second..third - 3, second..third - 3),
             (third..old.len(), third..new.len()),
         ];
-        assert!(!difference(old, new, &statements, Dialect::Mysql, true, false).is_empty());
+        assert!(
+            !difference(old, new, &statements, &[], Dialect::Mysql, true, false)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -769,7 +812,11 @@ mod tests {
             (second..third - 2, second..third - 3),
             (third..old.len(), third - 1..new.len()),
         ];
-        assert!(difference(old, new, &statements, Dialect::Postgres, true, false).is_empty());
+        assert!(
+            difference(old, new, &statements, &[], Dialect::Postgres, true, false)
+                .0
+                .is_empty()
+        );
         // What a statement means by itself still counts.
         let new = r"select 1 escape '\'; select  'a '; select 'b'";
         let statements = [
@@ -777,7 +824,11 @@ mod tests {
             (second..third - 2, second..third - 1),
             (third..old.len(), third + 1..new.len()),
         ];
-        assert!(!difference(old, new, &statements, Dialect::Postgres, true, false).is_empty());
+        assert!(
+            !difference(old, new, &statements, &[], Dialect::Postgres, true, false)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -797,7 +848,38 @@ mod tests {
         assert!(!differs(&old, &old, Dialect::Postgres));
         for dialect in DIALECTS {
             let all = [(0..old.len(), 0..new.len())];
-            assert!(!difference(&old, &new, &all, dialect, false, false).is_empty());
+            assert!(
+                !difference(&old, &new, &all, &[], dialect, false, false)
+                    .0
+                    .is_empty()
+            );
         }
+    }
+
+    #[test]
+    fn nothing_may_change_in_the_data_of_copy() {
+        use crate::split::split;
+        // With the data cut out, the place of the edit would be among the blanks of the `select`,
+        // where one more of them is no difference.
+        let text = "copy t from stdin;\naaaaaaaaaaaaaaaaaa b\n\\.\nselect                    1;\n";
+        let pieces = split(text, Some(Dialect::Postgres));
+        let statements: Vec<_> = pieces.iter().filter(|piece| !piece.is_empty()).collect();
+        let data = copy_data(text, &statements, Dialect::Postgres);
+        let bodies: Vec<_> = statements.iter().map(|piece| piece.body.clone()).collect();
+        let at = text.find("a b").unwrap() + 1;
+        let edit = Edit {
+            range: at..at + 1,
+            text: "  ".to_owned(),
+        };
+        let (places, _) = differences(
+            text,
+            &[edit],
+            &bodies,
+            &data,
+            Dialect::Postgres,
+            true,
+            false,
+        );
+        assert_eq!(places, [at]);
     }
 }

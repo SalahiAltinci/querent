@@ -689,6 +689,49 @@ fn sqlite_names_its_columns_the_same_after_formatting() {
     );
 }
 
+/// Texts in which only a server with another setting sees a string where the usual one sees
+/// statements. The string must not change.
+#[test]
+fn what_another_server_setting_reads_as_a_string_stays() {
+    let long = format!(
+        "select array[{}0], 'it\\'s;  select   1;  x' as d; -- don't",
+        "1234567, ".repeat(9_000)
+    );
+    for (dialect, text, string) in [
+        // Without backslash escapes.
+        (
+            Dialect::Mysql,
+            "select 'C:\\' as a, ';  select   2;  x' as b; -- don't\nselect 'it\\'s';\nselect   1;",
+            "';  select   2;  x'",
+        ),
+        (
+            Dialect::Mysql,
+            "insert into q values ('C:\\', ';\nselect   1;\n'); -- don't",
+            "';\nselect   1;\n'",
+        ),
+        // With them, as `standard_conforming_strings = off` has it.
+        (
+            Dialect::Postgres,
+            "select 'it\\'s;  x   y' as d; -- don't\nselect 'C:\\';\nselect   1;",
+            "'it\\'s;  x   y'",
+        ),
+        (
+            Dialect::Postgres,
+            "values ('it\\'s;\nselect   1;\nselect   2; x\\'')",
+            "'it\\'s;\nselect   1;\nselect   2; x\\''",
+        ),
+        // A statement longer than a quote out of step makes one.
+        (Dialect::Postgres, &long, "'it\\'s;  select   1;  x'"),
+    ] {
+        let new = check(text, dialect, &Style::default(), true);
+        assert!(new.contains(string), "{dialect:?}: {new}");
+        let done = format(text, dialect, true, None, &Style::default());
+        let why: Vec<String> = done.left.iter().map(|left| left.why.to_string()).collect();
+        let setting = "another server setting would read it differently";
+        assert!(why.iter().any(|why| why == setting), "{dialect:?}: {why:?}");
+    }
+}
+
 #[test]
 fn mysql_strings_with_escaped_quotes_are_formatted() {
     let text =
