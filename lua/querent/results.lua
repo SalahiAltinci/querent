@@ -1014,8 +1014,11 @@ end
 --- Shows a tab in the window, if there is one.
 local function put(window, tab)
   local old = by_buffer[vim.api.nvim_win_get_buf(window)]
-  if old and old ~= tab and window == vim.api.nvim_get_current_win() then
-    M.end_selection(old)
+  if old and old ~= tab then
+    old.top = vim.fn.line('w0', window)
+    if window == vim.api.nvim_get_current_win() then
+      M.end_selection(old)
+    end
   end
   tab.session.current = tab
   shown_last[window] = tab.buffer
@@ -1047,6 +1050,12 @@ local function put(window, tab)
     -- The columns can have got wider while the tab wasn't on the screen.
     set_cursor(window, tab, row, kept.column, kept.letters)
     arrange(window, tab)
+  end
+  if old ~= tab and tab.top then
+    -- Neovim keeps only the cursor, and would put its line into the middle.
+    vim.api.nvim_win_call(window, function()
+      vim.fn.winrestview({ topline = tab.top })
+    end)
   end
 end
 

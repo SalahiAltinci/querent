@@ -180,6 +180,24 @@ local tests = {
     end,
   },
   {
+    'the way back leads to the same place on the screen',
+    function()
+      local editor = result_of(ORDERS)
+      local is_same = [[return vim.fn.line('w0', require('querent.results').window()) == 50]]
+      editor:type('<Tab>50Gzt')
+      editor:sees('row 50 ')
+      editor:until_true(is_same)
+      editor:type('gd')
+      gets(editor, '1 row ')
+      editor:type('<BS>')
+      editor:sees('row 50 ')
+      editor:until_true(is_same)
+      editor:type('LH')
+      editor:sees('row 50 ')
+      editor:until_true(is_same)
+    end,
+  },
+  {
     'the way back leads out of a circle',
     function()
       world.querent('run', 'shop', 'create table staff (id int primary key, boss int references staff)')
