@@ -299,15 +299,19 @@ A plan that wasn't measured has no times, only the costs that the database
 estimates. `Y` copies the plan, without what Querent wrote in front.
 
 To measure a statement is to run it, with everything that it changes. So
-Querent asks first, unless the statement certainly only reads. With `begin`
-before it, `:Querent rollback` undoes the changes.
+Querent asks first, unless it is a query in which it sees nothing that writes.
+It sees only the statement: not what a view does, or a function that somebody
+has made under the name of a known one. With `begin` before it, `:Querent
+rollback` undoes what it changes in tables with transactions.
 
 Without `analyze` the statement doesn't run. But a database can call functions
-while it plans, and what these write is undone. Two things stay: what a SQL
-macro of Oracle writes in a transaction of its own, and what a function of
-MariaDB writes into a table without transactions, such as one of MyISAM. On
-production, Querent asks before each plan of Oracle, and elsewhere before that
-of a statement with a function that it doesn't know.
+while it plans. What these write into tables is undone, and what they do
+outside of the transaction stays: for example the next number of a sequence, a
+lock of the session, what is sent to another server, what a SQL macro of
+Oracle writes in a transaction of its own, or what a function of MariaDB
+writes into a table without transactions, such as one of MyISAM. On production,
+Querent asks before each plan of Oracle, and elsewhere before that of a
+statement with a function that it doesn't know.
 
     PostgreSQL    a tree, and with `analyze` the same with times
     MySQL         a table, and with `analyze` a tree with times. It changes no
