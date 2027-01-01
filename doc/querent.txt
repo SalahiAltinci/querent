@@ -384,7 +384,8 @@ A small window opens for the value. The first line says what the keys do: >
     Ctrl-J      a new line in any value
     Ctrl-C      leave the value as it was
     Ctrl-W      after `Esc`: take it and go to another window, as in
-                `Ctrl-W k`. `gh` and `gb` take it too
+                `Ctrl-W k`. `gh` and `gb` take it too. `Ctrl-W c`
+                only takes it, and the rows stay open
 <
 The word null is a text here, and so is a value with nothing in it. Only `gn`
 sets no value at all. In a new row, `<default>` is what the database fills in,

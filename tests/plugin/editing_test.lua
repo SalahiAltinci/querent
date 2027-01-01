@@ -957,6 +957,51 @@ return {
     end,
   },
   {
+    'keys that close a window close only that of the value, and a number stays with its key',
+    function()
+      people()
+      local editor = world.with('shop', 'select 1 as first;\nselect 2 as second;\n' .. PEOPLE .. ';\n')
+      for _, name in ipairs({ 'first', 'second', 'name' }) do
+        editor:keys('<CR>')
+        editor:sees(' ' .. name .. ' ')
+        editor:is_done()
+        editor:keys('j')
+      end
+      editor:keys('<C-w>j')
+      editor:sees('i change')
+      local count = editor:lua('return #vim.api.nvim_list_wins()')
+      for index, keys in ipairs({ '<C-w>c', '<C-w>q', '<C-w><C-q>' }) do
+        editor:keys('gg0<Tab>A' .. index)
+        editor:sees('Esc Esc takes it')
+        editor:keys('<Esc>' .. keys)
+        editor:sees('*Ada' .. ('123'):sub(1, index))
+        editor:until_true('return vim.w.querent == "results"')
+        equal(editor:lua('return #vim.api.nvim_list_wins()'), count, keys)
+      end
+      -- Ctrl-W and then nothing leaves the window open.
+      editor:keys('A4')
+      editor:sees('Esc Esc takes it')
+      editor:keys('<Esc><C-w><Esc>')
+      vim.wait(200)
+      editor:sees('i goes on typing')
+      editor:keys('1gb')
+      editor:sees(' first ')
+      editor:keys('3gb')
+      editor:sees('*Ada1234')
+      editor:keys('A5')
+      editor:sees('Esc Esc takes it')
+      local height = editor:lua('return vim.api.nvim_win_get_height(require("querent.results").window())')
+      editor:keys('<Esc><C-w>3-')
+      editor:sees('*Ada12345')
+      editor:until_true('return vim.api.nvim_win_get_height(require("querent.results").window()) == ...', height - 3)
+      editor:keys('A6')
+      editor:sees('Esc Esc takes it')
+      editor:keys('<Esc>3<C-w>+')
+      editor:until_true('return vim.api.nvim_win_get_height(require("querent.results").window()) == ...', height)
+      equal(value_of(editor, 1, 2), 'Ada123456')
+    end,
+  },
+  {
     'rows with changes go only when new ones come',
     function()
       people()
