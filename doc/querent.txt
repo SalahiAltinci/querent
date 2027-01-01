@@ -17,6 +17,7 @@ CONTENTS                                                  *querent-contents*
          the history ......................... |querent-history|
     6. Results ............................... |querent-results|
          one whole row ....................... |querent-record|
+         going to the rows of a key .......... |querent-follow|
     7. Changing rows ......................... |querent-editing|
     8. Transactions .......................... |querent-transactions|
     9. Production databases .................. |querent-production|
@@ -365,7 +366,25 @@ leads, and a changed value has a `*`.
     q, Esc      closes the window
 
 Everything else works as in the table: |querent-editing| with the same keys,
-and `Ctrl-S` to save. The table goes along behind the window.
+`gd`, and `Ctrl-S` to save. The table goes along behind the window.
+
+                                                              *querent-follow*
+`gd` on a value with a foreign key opens the row that it points to, as a new
+result next to this one. On a value of a primary key it opens the rows that
+point to it, for example all orders of a customer. When several tables do, or
+one table twice, it lists them, and `Enter` takes one.
+
+`Backspace` or `Ctrl-O` goes back to the result from which you came. Its tab is
+the one before this.
+
+Querent shows the statement that it runs for this, and it is in the history.
+The rows belong to that table, so you can change them like others. `gd` also
+follows a value that you have typed and not saved yet.
+
+When it can't go anywhere, it says why: a null, a calculated value, a view, or
+a key of several columns of which one isn't in the result. Redis has no such
+keys: there `Enter` on the name of a key shows its value, and `Backspace` goes
+back.
 
 ==============================================================================
 7. CHANGING ROWS                                           *querent-editing*
@@ -654,6 +673,8 @@ your files a mapping of yours always wins, also a global one;
   In the results: `keys.results` ~
     open             `<CR>`      show the whole value, or go to the error
     record           `K`         show the whole row, see |querent-record|
+    follow           `gd`        go to the rows of a key, see |querent-follow|
+    back             `<BS>` `<C-o>`   go back from there
     next_cell        `<Tab>`     next column
     previous_cell    `<S-Tab>`   previous column
     edit             `i` `e`     change the value, see |querent-editing|
@@ -781,6 +802,7 @@ darker. To change one, set the group after the color scheme.
     Type a new value in the rows  just type     `s`, and `Ctrl-S` saves
     Change the value there        double click  `i`, and `Ctrl-S` saves
     One row from top to bottom    record view   `K`, and `J` for the next one
+    The row that a key points to  related rows  `gd`, and `Backspace` back
     Keep a result                 pin the tab   `Ctrl-W b`, `gp`, `Ctrl-W k`
 
 `Cmd-Enter`, `Cmd-E` and `Cmd-B` work here too, also while typing, if the

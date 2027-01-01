@@ -457,7 +457,7 @@ local function run_all(order, statements, agreed, options)
       mark(buffer, statement)
     end
     local before = order.session.transaction
-    local entry = options.is_from_file and history.begin(order, statement)
+    local entry = options.is_noted and history.begin(order, statement)
     local answer, err = execute(order, statement, {
       confirmed = agreed[statement],
       max_rows = options.max_rows,
@@ -472,6 +472,7 @@ local function run_all(order, statements, agreed, options)
       row = options.row,
       column = options.column,
       instead = options.instead,
+      from = options.from,
       -- Some databases end a statement normally that somebody has cancelled.
       cancelled = order.cancelled,
     }
@@ -524,6 +525,7 @@ end
 local function carry_out(order, what, options)
   -- What the plugin runs by itself, such as the first rows of a table, isn't for the history.
   options.is_from_file = options.buffer ~= nil
+  options.is_noted = options.is_from_file or options.is_noted
   local found, err = client.request('querent/statements', {
     connection = order.connection,
     text = what.text,
@@ -565,7 +567,11 @@ local function carry_out(order, what, options)
     end
   end
   what.on_ready()
-  if options.is_from_file then
+  if what.needs_escapes then
+    statements[1].needsEscapes = true
+  end
+  statements[1].title = what.title
+  if options.is_noted then
     history.prepare(order.connection)
   end
   local buffer = options.buffer
@@ -621,7 +627,7 @@ end
 ---
 --- `what` has the `text` as it was when the user asked for it, and maybe a `position` for the
 --- statement there, or a `range`. The engine finds the statements in it, not in a copy of the
---- buffer that it has from before.
+--- buffer that it has from before. `needs_escapes`: see `querent/follow`. `title` is for the tab.
 ---
 --- `what.on_ready` is called when the user can go on: a window waits for them, or nothing more does.
 ---
@@ -630,6 +636,8 @@ end
 --- - `max_rows`: instead of the usual limit
 --- - `row` and `column`: where the cursor goes in the results
 --- - `instead`: the result whose place the rows take
+--- - `from`: the result from which the user has come, see `follow.lua`
+--- - `is_noted`: for the history, also without a `buffer`
 --- - `version`: of the connection that the user means, if it isn't the present one
 ---
 --- Returns whether all of them worked.

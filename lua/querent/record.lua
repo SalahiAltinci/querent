@@ -143,8 +143,9 @@ local function problem_lines(problem, width)
   return lines
 end
 
---- What the keys do. Those with a high number go first where there is no room.
-local function hints(tab)
+--- What the keys do. Those with a high number go first where there is no room. `leads`: the value under
+--- the cursor has a foreign key.
+local function hints(tab, leads)
   local list = {}
   local function add(name, text, rank)
     local key = keys.first('record', name)
@@ -154,6 +155,9 @@ local function hints(tab)
   end
   add('next_row', 'next row', 2)
   add('previous_row', 'previous', 3)
+  if leads then
+    add('follow', 'goes there', 5)
+  end
   if tab.unsaved > 0 then
     add('save', 'saves', 4)
     add('undo', 'undoes', 6)
@@ -259,7 +263,7 @@ local function draw(its)
   -- Below all others, and above the names at the top of the table.
   place.zindex = 40
   place.title, place.title_pos = title_of(tab, row, place.width), 'left'
-  local ways = tab.editing and tab.editing.ways or hints(tab)
+  local ways = tab.editing and tab.editing.ways or hints(tab, known[its.column] and known[its.column].target)
   place.footer, place.footer_pos = (' %s '):format(cell.ways_in(ways or { { '', 1 } }, place.width - 4)), 'left'
   return place
 end
@@ -446,7 +450,7 @@ function M.open()
     vim.tbl_extend('force', tab.explains, {
       g = function()
         local parts = {}
-        for _, its in ipairs({ { 'null', 'sets null' }, { 'help', 'shows all keys' } }) do
+        for _, its in ipairs({ { 'follow', 'follows a foreign key' }, { 'null', 'sets null' }, { 'help', 'shows all keys' } }) do
           local key = keys.first('record', its[1])
           table.insert(parts, key and key .. ' ' .. its[2])
         end

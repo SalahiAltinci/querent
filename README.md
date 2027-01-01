@@ -188,7 +188,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 - `:id`, `?` and `$1` in a statement ask for their values before it runs.
 - `Ctrl-J` runs the statement while you type.
 - `gd` on a table shows it in the list of connections.
-- In the rows, `K` shows one row from top to bottom.
+- In the rows, `K` shows one row from top to bottom, and `gd` goes to the row that a foreign key points to. `Backspace` comes back.
 - The next day, `:Querent` and `Enter` bring your files back.
 
 A key for the list is a line in your `init.lua`: `vim.keymap.set('n', '<Space>q', '<Cmd>Querent<CR>')`.

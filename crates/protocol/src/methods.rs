@@ -3,8 +3,9 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, ChangeProblem, Column, DatabaseKind, Error, Notice, Origin, Row,
-    RowChange, Secret, Span, StatementClass, TransactionEnd, TransactionState, TransactionStep,
+    Access, AgentAccess, Cell, ChangeProblem, Column, ColumnSource, DatabaseKind, Error, NewValue,
+    Notice, Origin, Row, RowChange, Secret, Span, StatementClass, TransactionEnd, TransactionState,
+    TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -51,6 +52,8 @@ methods! {
     GetOrigin = "querent/origin", OriginParams => Origin;
     /// The values of a row that the result shows only rounded, for a copy of the row.
     GetExact = "querent/exact", ExactParams => ExactResult;
+    /// The statements that read the rows that belong to a value by a foreign key. Nothing runs.
+    Follow = "querent/follow", FollowParams => FollowResult;
     /// The statements that changes of rows mean, for the user to read. Nothing runs.
     Changes = "querent/changes", ChangesParams => ChangesResult;
     /// Runs these statements, all of them or none.
@@ -473,6 +476,50 @@ pub struct ExactValue {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FollowParams {
+    pub result: u64,
+    /// From 0. `None` for a new row, which has only `values`.
+    #[serde(default)]
+    pub row: Option<usize>,
+    /// From 0.
+    pub column: usize,
+    /// What the user has changed in this row and not saved yet.
+    #[serde(default)]
+    pub values: Vec<NewValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowResult {
+    /// The column of a table that the value is from, if it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ColumnSource>,
+    /// One for each foreign key, first those of the value itself.
+    pub related: Vec<RelatedRows>,
+    /// Without any: why there are none, for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedRows {
+    pub table: TableName,
+    /// Those of its columns that are compared.
+    pub columns: Vec<String>,
+    /// These rows point to the one with the value. Otherwise it points to them.
+    pub points_here: bool,
+    /// What tells these rows from the others of the table, such as `id = 3`.
+    pub condition: String,
+    /// Goes into `querent/run`, like a statement of the user.
+    pub text: String,
+    /// For [`RunParams::needs_escapes`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_escapes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChangesParams {
     pub result: u64,
     pub changes: Vec<RowChange>,
@@ -803,7 +850,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (4, "67dfdf586b14267b"),
+            (8, "10248a1b0bbb24df"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

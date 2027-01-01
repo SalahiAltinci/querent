@@ -10,6 +10,7 @@ local config = require('querent.config')
 local edit = require('querent.edit')
 local events = require('querent.events')
 local float = require('querent.float')
+local follow = require('querent.follow')
 local grid = require('querent.grid')
 local keys = require('querent.keys')
 local parameters = require('querent.parameters')
@@ -133,6 +134,8 @@ end
 local function title_with(statement, instead)
   if instead and instead.sql == statement.text then
     return instead.title
+  elseif statement.title then
+    return statement.title
   elseif not statement.values then
     return title(statement.text)
   end
@@ -285,6 +288,7 @@ local function info(tab)
               { 'help', 'keys' },
             }
           or tab.kind == 'rows' and {
+            { 'back', 'back' },
             { 'open', 'whole value' },
             { 'record', 'whole row' },
             { 'edit', 'change' },
@@ -293,11 +297,12 @@ local function info(tab)
             { 'copy', 'copy' },
             { 'help', 'keys' },
           }
-          or { { 'help', 'keys' } }
+          or { { 'back', 'back' }, { 'help', 'keys' } }
       ) do
         local key = hint[1] == ':w' and ':w' or keys.first('results', hint[1])
         -- Only where it is certain that it works.
-        local is_certain = hint[1] ~= 'edit' and hint[1] ~= 'new_row'
+        local is_certain = hint[1] ~= 'edit' and hint[1] ~= 'new_row' and hint[1] ~= 'back'
+          or hint[1] == 'back' and tab.from ~= nil
           or hint[1] == 'edit' and edit.is_editable(tab)
           or hint[1] == 'new_row' and edit.only_adds(tab)
         if key and is_certain then
@@ -316,7 +321,7 @@ local function info(tab)
         end
         return sum - 2
       end
-      for _, name in ipairs({ 'next_cell', 'record', 'copy', 'open', 'edit', 'undo' }) do
+      for _, name in ipairs({ 'next_cell', 'record', 'copy', 'open', 'edit', 'undo', 'back' }) do
         if needed() > room then
           shown = vim.tbl_filter(function(hint)
             return hint[2] ~= name
@@ -1053,13 +1058,13 @@ local function show(tab, buffer)
 end
 
 --- Makes room for a new tab: a tab without rows goes with the next run, and of the others the
---- oldest ones that nobody has kept.
-local function make_room(session)
+--- oldest ones that nobody has kept. The one from which somebody comes stays.
+local function make_room(session, from)
   local gone = {}
   local others = 0
   for index = #session.tabs, 1, -1 do
     local tab = session.tabs[index]
-    if not tab.kept and tab.unsaved == 0 and not tab.editing then
+    if not tab.kept and tab.unsaved == 0 and not tab.editing and not (from and tab.number == from.number) then
       if tab.kind == 'rows' then
         others = others + 1
       end
@@ -1149,13 +1154,23 @@ local function add(tab, buffer, instead)
     end
   end
   if place then
+    tab.from = follow.way_back(session.tabs, tab, gone)
     session.tabs[place] = tab
     session.tabs = vim.tbl_filter(function(other)
       return not vim.list_contains(gone, other)
     end, session.tabs)
   else
-    gone = make_room(session)
+    gone = make_room(session, tab.from)
     table.insert(session.tabs, busy and math.min(busy, #session.tabs) + 1 or #session.tabs + 1, tab)
+  end
+  local origin = tab.from and vim.iter(ipairs(session.tabs)):find(function(_, other)
+    return other.number == tab.from.number
+  end)
+  if origin then
+    -- Next to where it comes from, which moves when this one was before it.
+    local own = index_of(tab)
+    table.remove(session.tabs, own)
+    table.insert(session.tabs, own < origin and origin or origin + 1, tab)
   end
   local editing = M.editing_in(session)
   local changing = busy and session.tabs[busy] or nil
@@ -1269,6 +1284,8 @@ local function add(tab, buffer, instead)
     revert = both(edit.revert),
     new_row = edit.add,
     copy_to_new = edit.copy,
+    follow = single(follow.follow),
+    back = follow.back,
     delete_row = function()
       edit.delete(nil, nil, vim.v.count1)
     end,
@@ -1300,7 +1317,7 @@ local function add(tab, buffer, instead)
       return says({ { 'delete_row', 'deletes the row' } })
     end,
     g = function()
-      return says({ { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'history', 'shows what has run' }, { 'help', 'shows all keys' } })
+      return says({ { 'follow', 'follows a foreign key' }, { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'history', 'shows what has run' }, { 'help', 'shows all keys' } })
     end,
   }
   keys.map(tab.buffer, 'results', tab.actions, false, tab.explains, {
@@ -1498,6 +1515,7 @@ local function new_tab(order, statement, options)
     sql = statement.text,
     -- As it was written, with parameters. The rows for other values take its place.
     written = statement.source or options.instead and options.instead.written,
+    from = options.from or options.instead and options.instead.from,
     class = statement.class,
     -- It could hold a password, so nothing about its rows is written down either.
     secret = statement.secret or options.instead and options.instead.secret,
@@ -1517,6 +1535,7 @@ local OPEN_MIXED = ' The transaction is open. `:Querent commit` or `:Querent rol
 --- - `many`: it has as many rows as there is room for
 --- - `row`, and maybe `column`: where the cursor goes
 --- - `instead`: a tab whose place this one takes
+--- - `from`: the tab from which the user has come, see `follow.lua`
 --- - `totals`: of all statements of a file, instead of this one
 function M.add(order, statement, answer, options)
   local totals = options.totals
@@ -2211,7 +2230,7 @@ function M.open_key(tab, row)
     util.warn(err.message)
     return
   end
-  require('querent.run').run(tab.session, { text = answer.text }, { version = tab.version })
+  require('querent.run').run(tab.session, { text = answer.text }, { version = tab.version, from = follow.from(tab) })
 end
 
 function M.go_to_error(tab)
@@ -2491,6 +2510,7 @@ local function action_at_mouse(tab)
   local actions = {
     open = M.open_value,
     record = record.open,
+    back = follow.back,
     next_cell = function()
       M.move_cell(1)
     end,

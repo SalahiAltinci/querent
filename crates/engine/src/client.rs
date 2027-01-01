@@ -25,14 +25,17 @@ use querent_protocol::{
     methods::{
         CellResult, ChangeStatement, Changes, ChangesResult, Close, ConnectionInfo, Connections,
         ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction, ExactResult,
-        ExactValue, Export, Fill, FillResult, GetCatalog, GetCell, GetExact, GetOrigin,
-        GetRelation, InitializationOptions, Open, OpenResult, Outline, ProfileVersion, ReadKey,
-        ReadKeyResult, RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown,
-        SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status,
-        StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        ExactValue, Export, Fill, FillResult, Follow, FollowParams, FollowResult, GetCatalog,
+        GetCell, GetExact, GetOrigin, GetRelation, InitializationOptions, Open, OpenResult,
+        Outline, ProfileVersion, ReadKey, ReadKeyResult, RelatedRows, RelationResult, Release,
+        Rows, Run, RunParams, Save, SaveParams, Shutdown, SshCommand, SshLogin, SshLoginDone,
+        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TableName,
+        TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
-use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, rounded, select_all};
+use querent_sql::{
+    Dialect, Index, Plan, ending, follow, origin, redis::read_key, rounded, select_all,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value, json,
@@ -632,6 +635,12 @@ impl Client {
                     let values = exact(&host, &session, &result, params.row).await?;
                     Ok(ExactResult { values })
                 })
+            }
+            Follow::NAME => {
+                let params = read::<Follow>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let host = self.host()?;
+                work(async move { related(&host, &session, &result, params).await })
             }
             Changes::NAME => {
                 let params = read::<Changes>(params)?;
@@ -1303,6 +1312,32 @@ async fn changeable(
     session: &Session,
     result: &Arc<StoredResult>,
 ) -> Result<(Option<Arc<Index>>, Origin), RpcError> {
+    let (index, mut origin) = origin_of(host, session, result).await?;
+    let name = &session.connection;
+    let problem = if index.is_none() {
+        None
+    } else if session.rules.access == Access::ReadOnly {
+        Some(format!(
+            "`{name}` is set to read-only. `:Querent edit {name}` changes that"
+        ))
+    } else {
+        result.may_hide.then(|| MAY_HIDE.to_owned())
+    };
+    if problem.is_some() {
+        origin.table = None;
+        origin.adds_to = None;
+        origin.key.clear();
+        origin.problem = problem;
+    }
+    Ok((index, origin))
+}
+
+/// Which table a result is from, whoever may change it. Without a catalog there are no tables.
+async fn origin_of(
+    host: &Host,
+    session: &Session,
+    result: &Arc<StoredResult>,
+) -> Result<(Option<Arc<Index>>, Origin), RpcError> {
     let nothing = |problem: &str| Origin {
         problem: Some(problem.to_owned()),
         columns: vec![OriginColumn::default(); result.columns.len()],
@@ -1325,7 +1360,6 @@ async fn changeable(
     }
     let catalog = host.catalog(name, false).await?;
     let result = Arc::clone(result);
-    let may_hide = result.may_hide;
     let found = tokio::task::spawn_blocking(move || {
         let mut index = Index::new(catalog, kind)?;
         if let Some(schema) = &result.schema {
@@ -1343,21 +1377,72 @@ async fn changeable(
         Some((Arc::new(index), origin))
     });
     let found = found.await.map_err(|_| crashed())?;
-    let (index, mut origin) = found.ok_or_else(crashed)?;
-    let problem = if session.rules.access == Access::ReadOnly {
-        Some(format!(
-            "`{name}` is set to read-only. `:Querent edit {name}` changes that"
-        ))
-    } else {
-        may_hide.then(|| MAY_HIDE.to_owned())
-    };
-    if problem.is_some() {
-        origin.table = None;
-        origin.adds_to = None;
-        origin.key.clear();
-        origin.problem = problem;
-    }
+    let (index, origin) = found.ok_or_else(crashed)?;
     Ok((Some(index), origin))
+}
+
+/// The statements that read the rows that belong to a value by a foreign key.
+async fn related(
+    host: &Host,
+    session: &Session,
+    result: &Arc<StoredResult>,
+    params: FollowParams,
+) -> Result<FollowResult, RpcError> {
+    let nothing = |problem: String| FollowResult {
+        source: None,
+        related: Vec::new(),
+        problem: Some(problem),
+    };
+    match session.rules.kind {
+        DatabaseKind::Redis => {
+            let problem = "Redis has no foreign keys. Enter on the name of a key shows its value";
+            return Ok(nothing(problem.to_owned()));
+        }
+        DatabaseKind::Demo => {
+            return Ok(nothing("the demo database has no foreign keys".to_owned()));
+        }
+        _ => {}
+    }
+    let (Some(index), origin) = origin_of(host, session, result).await? else {
+        return Ok(nothing("nobody knows where this value is from".to_owned()));
+    };
+    let column = origin.columns.get(params.column);
+    let source = column.and_then(|column| column.source.clone());
+    let result = Arc::clone(result);
+    let found = tokio::task::spawn_blocking(move || {
+        let stored = params.row.and_then(|row| result.rows(row, 1).first());
+        let changed: Vec<(usize, Cell)> = params
+            .values
+            .into_iter()
+            .map(|new| (new.column, new.value.map_or(Cell::Null, Cell::Text)))
+            .collect();
+        follow(&index, &origin, &result.statement, params.column, |at| {
+            let new = changed.iter().find(|(column, _)| *column == at);
+            new.map(|(_, cell)| cell)
+                .or_else(|| stored.and_then(|row| row.get(at)))
+        })
+    });
+    Ok(match found.await.map_err(|_| crashed())? {
+        Err(problem) => nothing(problem),
+        Ok(found) => FollowResult {
+            source,
+            related: found
+                .into_iter()
+                .map(|it| RelatedRows {
+                    table: TableName {
+                        schema: it.schema,
+                        name: it.relation,
+                    },
+                    columns: it.columns,
+                    points_here: it.points_here,
+                    condition: it.condition,
+                    text: it.sql,
+                    needs_escapes: it.needs_escapes,
+                })
+                .collect(),
+            problem: None,
+        },
+    })
 }
 
 /// The values of a row that its result shows only rounded, in full.

@@ -21,6 +21,7 @@ local FILES = {
   'editing',
   'saving',
   'record',
+  'follow',
   'tabs',
   'windows',
   'writing',

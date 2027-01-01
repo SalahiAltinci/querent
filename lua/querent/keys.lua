@@ -37,6 +37,8 @@ M.places = {
     title = 'Results',
     { 'open', 'Show the whole value under the cursor' },
     { 'record', 'Show the whole row, with a line for each column' },
+    { 'follow', 'Go to the row that a foreign key points to. On a primary key, to those that point here' },
+    { 'back', 'Go back to the result from which you came' },
     { 'next_cell', 'Go to the next column' },
     { 'previous_cell', 'Go to the previous column' },
     { 'edit', 'Change the value, at the letter under the cursor' },
@@ -102,6 +104,7 @@ M.places = {
     { 'copy_row', 'Copy the row as CSV' },
     { 'copy', 'Copy the row, or all of them, as CSV, JSON or insert' },
     { 'copy_selection', 'In a selection: copy the marked text' },
+    { 'follow', 'Go to the row that a foreign key points to, or to those that point here' },
     { 'next_cell', 'Go to the next column, and behind the last one to the next row' },
     { 'previous_cell', 'Go to the previous one' },
     { 'leave', 'Close this window' },
@@ -157,6 +160,7 @@ local NAMES = {
   ['<2-LeftRelease>'] = 'double click',
   ['<S-Down>'] = 'Shift-Down',
   ['<S-Up>'] = 'Shift-Up',
+  ['<BS>'] = 'Backspace',
   ['<Esc>'] = 'Esc',
 }
 

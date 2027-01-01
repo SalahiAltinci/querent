@@ -1119,18 +1119,26 @@ local function clear(tab)
   tab.problems, tab.overwrites, tab.vanished = {}, {}, {}
 end
 
+--- New values of a row as the engine wants them.
+local function values_to_send(tab, its)
+  local found = {}
+  for column in ipairs(tab.grid.columns) do
+    if its[column] ~= nil then
+      table.insert(found, { column = column - 1, value = its[column] })
+    end
+  end
+  return found
+end
+
+--- What the user has made of a row and not saved yet.
+function M.unsaved_of(tab, row)
+  local edits = tab.edits
+  return values_to_send(tab, edits and (row > tab.count and edits.new[row - tab.count] or edits.cells[row]) or {})
+end
+
 --- The changes as the engine wants them, and the row on the screen of each.
 local function changes_of(tab)
   local list, rows = {}, {}
-  local function values(its)
-    local found = {}
-    for column in ipairs(tab.grid.columns) do
-      if its[column] ~= nil then
-        table.insert(found, { column = column - 1, value = its[column] })
-      end
-    end
-    return found
-  end
   local numbers = vim.tbl_keys(tab.edits.deleted)
   for row in pairs(tab.edits.cells) do
     if not tab.edits.deleted[row] then
@@ -1143,12 +1151,12 @@ local function changes_of(tab)
     table.insert(
       list,
       tab.edits.deleted[row] and { kind = 'delete', row = row - 1 }
-        or { kind = 'update', row = row - 1, values = values(tab.edits.cells[row]) }
+        or { kind = 'update', row = row - 1, values = values_to_send(tab, tab.edits.cells[row]) }
     )
   end
   for index, its in ipairs(tab.edits.new) do
     table.insert(rows, tab.count + index)
-    table.insert(list, { kind = 'insert', values = values(its) })
+    table.insert(list, { kind = 'insert', values = values_to_send(tab, its) })
   end
   return list, rows
 end
