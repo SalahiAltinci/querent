@@ -612,13 +612,7 @@ return {
     function()
       local text = 'select o.id\nfrom orders o\njoin cheap c on true;\nselect relname from pg_class;\n'
       local editor = world.with('shop', text, { env = world.fresh_home(), height = 40 })
-      -- Completion knows the tables once the catalog is there.
-      editor:until_true([[
-        local client = vim.lsp.get_clients({ name = 'querent' })[1]
-        local at = { uri = vim.uri_from_bufnr(0), position = { line = 1, character = 6 } }
-        local found = client and client:request_sync('querent/tableAt', at, 2000, 0)
-        return found ~= nil and type(found.result) == 'table'
-      ]])
+      editor:knows_the_table_at(1, 6)
       -- On the other name of the table: to where it stands first, as in every file.
       editor:type('2G$gd')
       editor:until_true('return vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 7 })')

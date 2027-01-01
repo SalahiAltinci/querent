@@ -933,6 +933,7 @@ return {
         return editor:lua('return { vim.w.querent or "file", vim.api.nvim_win_get_cursor(0) }')
       end
       editor:keys('<C-w>k')
+      editor:until_true('return vim.w.querent == nil')
       local file = place()
       editor:keys('<C-w>j<Tab>AX')
       editor:sees('Esc Esc takes it')

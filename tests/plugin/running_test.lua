@@ -195,16 +195,16 @@ return {
         { '<CR>', 'Oselect 1;<Esc>' },
         { '<CR>', 'menu' },
         -- The second one begins after the change.
-        { 'Vj<CR>', 'dd', 'select pg_sleep(2);\nselect pg_sleep(1);\n' },
-        { 'Vj<CR>', 'dd', 'select pg_sleep(2);\nselect nope;\n' },
+        { 'Vj<CR>', 'dd', 'select pg_sleep(4);\nselect pg_sleep(1);\n' },
+        { 'Vj<CR>', 'dd', 'select pg_sleep(4);\nselect nope;\n' },
         -- Another program changes the text, so Neovim tells nobody.
         { '<CR>', 'lua' },
-        { 'Vj<CR>', 'lua', 'select pg_sleep(2);\nselect pg_sleep(1);\n' },
+        { 'Vj<CR>', 'lua', 'select pg_sleep(4);\nselect pg_sleep(1);\n' },
       }) do
-        local editor = with('shop', (its[3] or 'select pg_sleep(2);\n') .. other .. '\nselect 3;\n', { width = 100 })
+        local editor = with('shop', (its[3] or 'select pg_sleep(4);\n') .. other .. '\nselect 3;\n', { width = 100 })
         editor:lua('_G.file = vim.api.nvim_get_current_buf()')
         editor:type(its[1])
-        world.until_it_runs('select pg_sleep(2)')
+        world.until_it_runs('select pg_sleep(4)')
         if its[2] == 'lua' then
           editor:command('Querent')
           editor:sees('shop PostgreSQL')

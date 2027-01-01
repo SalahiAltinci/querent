@@ -316,11 +316,17 @@ function M.editor(options)
         vim.uv.sleep(5000)
         vim.uv.kill(own, 'sigkill')
       end, %d, vim.fn.getpid())
+      -- For `Editor:command`.
+      vim.api.nvim_create_autocmd('CmdlineLeave', {
+        callback = function()
+          vim.fn.writefile({ vim.fn.getcmdline() }, %q, 'a')
+        end,
+      })
       vim.opt.rtp:prepend(%q)
       vim.o.swapfile = false
       %s
       require('querent').setup(%s)
-    ]]):format(socket .. '.pid', vim.fn.getpid(), M.root, options.before or '', vim.inspect(setup))
+    ]]):format(socket .. '.pid', vim.fn.getpid(), socket .. '.commands', M.root, options.before or '', vim.inspect(setup))
   )
   local command = { vim.v.progpath, '--listen', socket, '-u', init }
   if not options.keeps then
@@ -447,9 +453,20 @@ function Editor:until_true(code, ...)
   end
 end
 
---- Runs an Ex command. Waits until the screen is ready for it.
+--- Types an Ex command. Waits until Neovim has begun it, so what a test asks next comes after it.
 function Editor:command(command)
+  local function count()
+    local ok, lines = pcall(vim.fn.readfile, self.socket .. '.commands')
+    return ok and #lines or 0
+  end
+  local before = count()
   self:keys('<Esc>:' .. command .. '<CR>')
+  local ok = vim.wait(PATIENCE, function()
+    return count() > before
+  end, 5)
+  if not ok then
+    error(('Neovim does not run `:%s`'):format(command), 2)
+  end
 end
 
 --- What the current result says, and where it is from.
@@ -468,6 +485,21 @@ end
 --- Waits until the session has nothing to do.
 function Editor:is_done()
   self:until_true([[return require('querent.buffers').current_session().order == nil]])
+end
+
+--- Waits until the engine has read the tables of the connection, which begins when a file gets one.
+--- `line` and `column` count from zero and lie in the name of a table.
+function Editor:knows_the_table_at(line, column)
+  self:until_true(
+    [[
+      local client = vim.lsp.get_clients({ name = 'querent' })[1]
+      local at = { uri = vim.uri_from_bufnr(0), position = { line = select(1, ...), character = select(2, ...) } }
+      local found = client and client:request_sync('querent/tableAt', at, 2000, 0)
+      return found ~= nil and type(found.result) == 'table'
+    ]],
+    line,
+    column
+  )
 end
 
 --- Goes to the rows, and waits until the cursor is there.
