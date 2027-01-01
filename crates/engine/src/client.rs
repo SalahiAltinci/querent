@@ -1074,7 +1074,9 @@ impl Client {
             let rows = params.max_rows.unwrap_or(Limits::default().rows);
             let needs_escapes = result.needs_escapes;
             let filter = filter.as_deref();
-            let arranged = Arranged::new(result, filter, (order, own), rows, kind, is_mariadb)?;
+            let there = owner.names();
+            let arranged =
+                Arranged::new(result, filter, (order, own), rows, kind, is_mariadb, there)?;
             let run = RunParams {
                 max_rows: Some(rows),
                 max_cell: params.max_cell,

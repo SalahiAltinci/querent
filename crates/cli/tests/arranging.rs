@@ -17,7 +17,7 @@ const KINDS: [&str; 5] = ["postgres", "mysql", "mariadb", "sqlite", "oracle"];
 struct World {
     client: Client,
     tail: String,
-    _home: Home,
+    home: Home,
 }
 
 impl World {
@@ -66,7 +66,7 @@ impl World {
         Self {
             client: client.await.unwrap(),
             tail: tail.trim_start_matches(".tmp").to_lowercase(),
-            _home: home,
+            home,
         }
     }
 
@@ -1289,11 +1289,13 @@ async fn a_filter_never_reads_another_table_of_the_same_name() {
         assert!(error.message.contains("an earlier session"), "{error}");
 
         shop.run(&format!("use {b}")).await;
+        let culprit = format!("`use {b}` has run in this session");
         for result in [all, count] {
             // The last is how somebody gets more rows.
             for (filter, order) in [("1 = 1", None), ("", by(0, true)), ("", None)] {
                 let error = rpc(shop.arrange(result, filter, order).await);
                 assert!(error.message.contains(AGAIN), "{kind}: {error}");
+                assert!(error.message.contains(&culprit), "{kind}: {error}");
                 assert_eq!(place(&error), None);
             }
         }
@@ -1355,16 +1357,196 @@ async fn a_filter_never_reads_another_table_of_the_same_name() {
     let error = rpc(shop.arrange(count, "n > 0", None).await);
     assert!(error.message.contains(AGAIN), "{error}");
 
+    // A column that is from no table any more is a sign too.
+    shop.run(&format!("drop table temp.{table}")).await;
+    let all = read(&format!("select * from {table} order by id")).await;
+    shop.run(&format!(
+        "create temp view {table} as select 1 as id, 'x' as name, 7 as points"
+    ))
+    .await;
+    let error = rpc(shop.arrange(all, "id < 3", None).await);
+    assert!(error.message.contains("other tables by now"), "{error}");
+    shop.run(&format!("drop view temp.{table}")).await;
+
+    // Two files can have the same name one after the other.
+    let attach = async |file: &str| {
+        let path = world.home.path(file);
+        shop.run(&format!("attach '{}' as x", path.display())).await;
+    };
+    for (file, rows) in [("one.db", "(1), (2)"), ("two.db", "(7), (8)")] {
+        fs::write(world.home.path(file), "").unwrap();
+        attach(file).await;
+        shop.run("create table x.t (id integer primary key)").await;
+        shop.run(&format!("insert into x.t values {rows}")).await;
+        shop.run("detach x").await;
+    }
+    attach("one.db").await;
+    let all = read("select * from x.t").await;
+    assert_eq!(shop.firsts(all, "id > 1", None).await, ["2"]);
+    shop.run("detach x").await;
+    attach("two.db").await;
+    let error = rpc(shop.arrange(all, "id > 1", None).await);
+    assert!(error.message.contains(AGAIN), "{error}");
+
     let shop = world.open("oracle").await;
     let table = shop.fill().await;
     let sql = format!("select * from {table} order by id");
     let all = shop.run(&sql).await.result.unwrap();
     shop.run("alter session set nls_date_format = 'YYYY'").await;
     assert_eq!(shop.firsts(all, "id < 3", None).await, ["1", "2"]);
-    shop.run("alter session set current_schema = SYSTEM").await;
-    let error = rpc(shop.arrange(all, "id < 3", None).await);
-    assert!(error.message.contains(AGAIN), "{error}");
-    shop.run("alter session set current_schema = QUERENT").await;
+    for more in ["", "nls_date_format = 'YYYY' "] {
+        let all = shop.run(&sql).await.result.unwrap();
+        shop.run(&format!("alter session set {more}current_schema = SYSTEM"))
+            .await;
+        let error = rpc(shop.arrange(all, "id < 3", None).await);
+        assert!(error.message.contains(AGAIN), "{more}: {error}");
+        shop.run("alter session set current_schema = QUERENT").await;
+    }
+
+    // What has changed for good is the same in the next session.
+    let (synonym, other) = (shop.table("s"), shop.table("o"));
+    let shop = world.open("oracle").await;
+    shop.run(&format!("create table {other} (id int)")).await;
+    shop.run(&format!("create synonym {synonym} for {table}"))
+        .await;
+    let shop = world.open("oracle").await;
+    let all = shop.run(&format!("select id from {synonym}")).await;
+    shop.run(&format!("create or replace synonym {synonym} for {other}"))
+        .await;
+    let next = world.open("oracle").await;
+    let error = rpc(next.arrange(all.result.unwrap(), "id < 3", None).await);
+    assert!(error.message.contains("an earlier session"), "{error}");
+    assert!(
+        error.message.contains("create or replace synonym"),
+        "{error}"
+    );
+    shop.run(&format!("drop synonym {synonym}")).await;
+    shop.drop(&other).await;
+    shop.drop(&table).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_function_can_rename_tables_wherever_it_runs() {
+    let world = World::new().await;
+    for kind in ["postgres", "mysql-root", "mariadb-root", "oracle"] {
+        let shop = world.open(kind).await;
+        let (table, name) = (shop.fill().await, shop.table("f"));
+        // What it does makes no difference, as long as nobody knows it.
+        let create = match shop.kind.as_str() {
+            "postgres" => "create function F() returns int language sql as 'select 1'",
+            "oracle" => "create function F return number is begin return 1; end;",
+            _ => "create function F() returns int deterministic return 1",
+        };
+        shop.run(&create.replace('F', &name)).await;
+        let locks = format!("select id from {table} where {name}() = 1 for update");
+        let statements = match shop.kind.as_str() {
+            "postgres" => vec![
+                locks,
+                format!("explain analyze update {table} set points = {name}() where id = 9"),
+            ],
+            "oracle" => vec![locks],
+            _ => vec![
+                locks,
+                format!("select id from {table} where {name}() = 1 lock in share mode"),
+                format!("(select {name}()) for update"),
+                format!("select {name}() into @x"),
+            ],
+        };
+        for sql in statements {
+            // No column says which table it is from.
+            let count = shop
+                .run(&format!("select count(*) as n from {table}"))
+                .await;
+            let count = count.result.unwrap();
+            assert_eq!(shop.firsts(count, "n > 0", None).await, ["5"]);
+            shop.run(&sql).await;
+            let error = rpc(shop.arrange(count, "n > 0", None).await);
+            assert!(error.message.contains(AGAIN), "{kind}: {sql}: {error}");
+            assert!(error.message.contains(&sql[..15]), "{kind}: {sql}: {error}");
+        }
+        shop.run("rollback").await;
+        shop.run(&format!("drop function {name}")).await;
+        shop.drop(&table).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn whoever_makes_a_query_faster_can_filter_after_each_step() {
+    let world = World::new().await;
+    for kind in KINDS {
+        let shop = world.open(kind).await;
+        let table = shop.fill().await;
+        let index = shop.table("i");
+        let sql = format!("select a.id, b.name from {table} a join {table} b on a.id = b.id");
+        let join = shop.run(&sql).await.result.unwrap();
+        let mut steps = vec![format!("create index {index} on {table} (points, name)")];
+        let more: &[&str] = match kind {
+            "postgres" => &[
+                "analyze T",
+                "set work_mem = '8MB'",
+                "set enable_seqscan = off",
+                "reset enable_seqscan",
+            ],
+            "mysql" | "mariadb" => &[
+                "analyze table T",
+                "set sql_safe_updates = 0",
+                "set autocommit = 1",
+                "set optimizer_switch = 'mrr=on'",
+            ],
+            "oracle" => &[
+                "analyze table T compute statistics",
+                "alter session set optimizer_mode = first_rows_10",
+            ],
+            _ => &["analyze T"],
+        };
+        steps.extend(more.iter().map(|sql| sql.replace('T', &table)));
+        steps.push(match kind {
+            "mysql" | "mariadb" => format!("drop index {index} on {table}"),
+            _ => format!("drop index {index}"),
+        });
+        for step in steps {
+            shop.run(&step).await;
+            let found = shop.firsts(join, "id < 3", by(0, false)).await;
+            assert_eq!(found, ["1", "2"], "{kind}: {step}");
+        }
+        shop.drop(&table).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn an_import_can_give_a_name_another_meaning() {
+    let world = World::new().await;
+    let shop = world.open("mysql").await;
+    let table = shop.fill().await;
+    let all = shop.run(&format!("select id from {table}")).await;
+    let params = ImportParams {
+        session: shop.session,
+        connection: shop.connection.clone(),
+        version: shop.version,
+        table: TableName {
+            schema: String::new(),
+            name: table.clone(),
+        },
+        columns: vec![ImportColumn {
+            name: "id".to_owned(),
+            type_name: "int".to_owned(),
+        }],
+        structure: None,
+        create: None,
+        confirmed: true,
+    };
+    let begun = world.client.request::<Import>(params).unwrap().await;
+    let end = ImportEndParams {
+        import: begun.unwrap().import,
+        rows: 0,
+    };
+    let ended = world.client.request::<ImportEnd>(end).unwrap().await;
+    assert_eq!(ended.unwrap().failure, None);
+    let error = rpc(shop.arrange(all.result.unwrap(), "id < 3", None).await);
+    assert!(error.message.contains("an import has run"), "{error}");
     shop.drop(&table).await;
 }
 

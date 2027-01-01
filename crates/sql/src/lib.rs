@@ -40,7 +40,7 @@ pub use around::{
     forgets_order, written_names,
 };
 pub use change::{After, Given, GivenKind, Plan, Rounded, Step, plan, rounded};
-pub use classify::{classify, possible_call, write_calls_unknown};
+pub use classify::{classify, keeps_names, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};

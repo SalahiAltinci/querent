@@ -39,7 +39,7 @@ use crate::{
     explain::{self, show},
     language::Unseen,
     policy,
-    results::{Collector, FIRST_ROWS, Names, Results},
+    results::{Collector, FIRST_ROWS, Names, NamesNow, Results},
     room::{Room, Taken},
     save::{Order, save},
 };
@@ -63,6 +63,7 @@ pub struct Session {
     pub version: Version,
     jobs: mpsc::UnboundedSender<Job>,
     results: Arc<Mutex<Results>>,
+    names: Arc<Mutex<NamesNow>>,
 }
 
 /// With the memory that it takes until the client has read it.
@@ -126,6 +127,7 @@ struct Worker {
     connection: String,
     rules: ConnectionRules,
     results: Arc<Mutex<Results>>,
+    names: Arc<Mutex<NamesNow>>,
     /// The place among the sessions of agents, until the connection to the database is closed.
     /// Only agents need one.
     place: Option<OwnedSemaphorePermit>,
@@ -143,6 +145,11 @@ impl Session {
     ) -> Self {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let results = Arc::<Mutex<Results>>::default();
+        let names = Names {
+            session,
+            changes: 0,
+        };
+        let names = Arc::new(Mutex::new(NamesNow { names, last: None }));
         info!(session, connection, kind = %rules.kind, "session opened");
         let worker = Worker {
             engine: Arc::clone(engine),
@@ -150,6 +157,7 @@ impl Session {
             connection: connection.clone(),
             rules,
             results: Arc::clone(&results),
+            names: Arc::clone(&names),
             place,
         };
         engine.workers.spawn(worker.work(database, receiver));
@@ -159,6 +167,7 @@ impl Session {
             version,
             jobs,
             results,
+            names,
         }
     }
 
@@ -245,10 +254,19 @@ impl Session {
     pub fn results(&self) -> MutexGuard<'_, Results> {
         lock(&self.results)
     }
+
+    /// What names mean in this session, or meant at its end.
+    pub fn names(&self) -> NamesNow {
+        lock_names(&self.names).clone()
+    }
 }
 
 fn lock(results: &Mutex<Results>) -> MutexGuard<'_, Results> {
     results.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_names(names: &Mutex<NamesNow>) -> MutexGuard<'_, NamesNow> {
+    names.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn lost(connection: &str) -> RpcError {
@@ -296,11 +314,7 @@ impl Worker {
         let mut may_hide = false;
         // How often a statement can have changed the settings of the session.
         let mut settings = 0;
-        // What names mean here, and how that was before the open transaction.
-        let mut names = Names {
-            session: self.session,
-            changes: 0,
-        };
+        // How often names had got another meaning before the open transaction.
         let mut before_transaction = 0;
         while let Some(job) = jobs.recv().await {
             let (params, arranged, limits, cancel, room, check, answer) = match job {
@@ -312,8 +326,8 @@ impl Worker {
                     let done = AssertUnwindSafe(work(&mut *database)).catch_unwind().await;
                     // It has set how values are written, for files.
                     settings += 1;
-                    // An import can also create a table.
-                    names.changes += 1;
+                    // It can also create a table.
+                    self.may_rename("an import".to_owned());
                     match done.unwrap_or(After::Lost) {
                         After::GoesOn => continue,
                         After::Ends => break,
@@ -412,16 +426,19 @@ impl Worker {
                     continue;
                 }
             }
+            let now = lock_names(&self.names).clone();
             if let Some(arranged) = &arranged
-                && let Err(error) = arranged.check_names(names)
+                && let Err(error) = arranged.check_names(&now)
             {
                 let error = failure(error, database.transaction(), &[]);
                 let _ = answer.send((Err(error), None));
                 continue;
             }
-            let has_open_changes = names.changes > before_transaction;
-            let renames = can_change_names(&params.sql, self.rules.kind, has_open_changes);
-            names.changes += u64::from(renames);
+            let has_open_changes = now.names.changes > before_transaction;
+            if can_change_names(&params.sql, self.rules.kind, has_open_changes) {
+                self.may_rename(shown(&params.sql, self.rules.kind));
+            }
+            let names = lock_names(&self.names).names;
             may_hide |= can_hide_tables(&params.sql, self.rules.kind);
             let sets = can_change_settings(&params.sql, self.rules.kind, settings > 0);
             settings += u64::from(sets);
@@ -477,6 +494,13 @@ impl Worker {
         if let Some(answer) = closing {
             let _ = answer.send(());
         }
+    }
+
+    /// Counts something that can have given a name another meaning.
+    fn may_rename(&self, what: String) {
+        let mut now = lock_names(&self.names);
+        now.names.changes += 1;
+        now.last = Some(what);
     }
 
     /// Tells the language servers what no catalog can have, so that they don't call it missing.
@@ -747,60 +771,38 @@ fn can_change_settings(sql: &str, kind: DatabaseKind, has_before: bool) -> bool 
 }
 
 /// Whether a statement can give the names of tables another meaning in its session: another current
-/// schema, a temporary table, or one that comes first in the `search_path`. In doubt it can, as
-/// with any function or procedure that isn't known. `has_open_changes`: one before it in the same
-/// transaction did, and the end of that can undo it.
-///
-/// What a trigger does isn't seen here, nor in a write of Oracle a function without parentheses.
+/// schema, a temporary table, or one that comes first in the `search_path`. In doubt it can.
+/// `has_open_changes`: one before it in the same transaction did, and the end of that can undo it.
 fn can_change_names(sql: &str, kind: DatabaseKind, has_open_changes: bool) -> bool {
     match querent_sql::classify(sql, kind) {
-        StatementClass::Read => false,
-        StatementClass::Write => querent_sql::write_calls_unknown(sql, kind),
         StatementClass::Transaction => {
             has_open_changes && matches!(kind, DatabaseKind::Postgres | DatabaseKind::Sqlite)
         }
-        // `alter session` is among those that change the schema.
-        StatementClass::Schema | StatementClass::Unknown => !only_sets_something_else(sql),
+        _ => !querent_sql::keeps_names(sql, kind),
     }
 }
 
-/// `set time_zone = '+00:00'`, `set @id = 5` and others that have nothing to do with names.
-fn only_sets_something_else(sql: &str) -> bool {
-    // A function could do anything, and behind a comma comes another setting.
-    if sql
-        .trim_end()
-        .trim_end_matches(';')
-        .contains(['(', ',', ';'])
-    {
-        return false;
+/// The beginning of a statement, for a sentence about it.
+fn shown(sql: &str, kind: DatabaseKind) -> String {
+    const ROOM: usize = 50;
+    if querent_sql::holds_password(sql, kind) {
+        return "a statement with a password".to_owned();
     }
-    let sql = sql.to_ascii_lowercase();
-    let words = sql.split(|c: char| c.is_whitespace() || matches!(c, '=' | ';'));
-    let mut words = words.filter(|word| !word.is_empty());
-    let name = match words.next() {
-        Some("set") => words.find(|word| !matches!(*word, "session" | "local")),
-        Some("alter") => (words.next() == Some("session") && words.next() == Some("set"))
-            .then(|| words.next())
-            .flatten()
-            .filter(|name| name.starts_with("nls_")),
-        _ => None,
-    };
-    let name = name.unwrap_or_default().trim_end_matches(':');
-    let is_variable = name.starts_with('@') && !name.starts_with("@@");
-    let harmless = [
-        "timezone",
-        "time_zone",
-        "time",
-        "datestyle",
-        "intervalstyle",
-        "statement_timeout",
-        "lock_timeout",
-        "client_min_messages",
-        "names",
-        "foreign_key_checks",
-        "unique_checks",
-    ];
-    is_variable || name.starts_with("nls_") || harmless.contains(&name)
+    let sql = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let mut text = String::new();
+    for word in sql.split_whitespace() {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(word);
+        if let Some((end, _)) = text.char_indices().nth(ROOM) {
+            text.truncate(end);
+            text.push('…');
+            break;
+        }
+    }
+    // A name in MySQL has such quotes too.
+    format!("`{}`", text.replace('`', ""))
 }
 
 /// Nobody knows how far it had come.
@@ -932,64 +934,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_can_give_a_name_another_meaning_is_noticed() {
-        use DatabaseKind::{Mysql, Oracle, Postgres, Sqlite};
-        for (kind, sql) in [
-            (Mysql, "use other"),
-            (Mysql, "USE `other`;"),
-            (Mysql, "create temporary table t (id int)"),
-            (Mysql, "drop temporary table t"),
-            (Mysql, "call anything()"),
-            (Mysql, "select my_function(1)"),
-            (Mysql, "insert into t (id) values (my_function(1))"),
-            (Mysql, "set @x = my_function()"),
-            (Mysql, "set @x = 1, sql_mode = 'ANSI_QUOTES'"),
-            (Mysql, "set @@sql_mode = 'ANSI_QUOTES'"),
-            (Postgres, "set search_path = other"),
-            (Postgres, "SET LOCAL \"search_path\" TO other"),
-            (Postgres, "set schema 'other'"),
-            (Postgres, "set role other"),
-            (Postgres, "set session authorization other"),
-            (Postgres, "reset all"),
-            (Postgres, "discard all"),
-            (Postgres, "select set_config('search_path', 'other', false)"),
-            (Postgres, "select * into temp t from other.t"),
-            (Postgres, "create temp table t as select 1"),
-            (Postgres, "do $$ begin end $$"),
-            (Postgres, "alter table t rename to u"),
-            (Oracle, "alter session set current_schema = other"),
-            (Oracle, "begin anything; end;"),
-            (Oracle, "create private temporary table ora$ptt_t (id int)"),
-            (Sqlite, "attach 'x.db' as x"),
-            (Sqlite, "create temp table t (id int)"),
-        ] {
-            assert!(can_change_names(sql, kind, false), "{kind:?}: {sql}");
-        }
-        for (kind, sql) in [
-            (Mysql, "select * from t"),
-            (Mysql, "insert into t values (1)"),
-            (
-                Mysql,
-                "insert into t (id, name) values (1, concat('a', 'b'))",
-            ),
-            (Mysql, "set @x = 5;"),
-            (Mysql, "set @x := 'a'"),
-            (Mysql, "set time_zone = '+00:00'"),
-            (Mysql, "start transaction"),
-            (Postgres, "update t set a = lower(b)"),
-            (Postgres, "set timezone to 'UTC'"),
-            (Postgres, "set time zone 'UTC'"),
-            (Postgres, "set local statement_timeout = 5"),
-            (Postgres, "commit"),
-            (Oracle, "alter session set nls_date_format = 'YYYY'"),
-            (Sqlite, "delete from t"),
-        ] {
-            assert!(!can_change_names(sql, kind, false), "{kind:?}: {sql}");
-        }
-        // The end of a transaction takes back what was set in it, but not in all databases.
+    fn the_end_of_a_transaction_can_give_a_name_another_meaning() {
+        use DatabaseKind::{Mysql, Postgres, Sqlite};
+        // It takes back what was set in it, but not in all databases.
         for (kind, expected) in [(Postgres, true), (Sqlite, true), (Mysql, false)] {
             assert_eq!(can_change_names("rollback", kind, true), expected);
+            assert!(!can_change_names("rollback", kind, false));
+            assert!(can_change_names("create table t (id int)", kind, false));
+            assert!(!can_change_names("create index i on t (id)", kind, true));
         }
+    }
+
+    #[test]
+    fn a_statement_in_a_sentence_is_short_and_without_a_password() {
+        let shown = |sql| shown(sql, DatabaseKind::Mysql);
+        assert_eq!(shown("use `other` ;\n"), "`use other`");
+        assert_eq!(
+            shown("create table\n  orders_of_last_year as\n  select * from orders"),
+            "`create table orders_of_last_year as select * from …`"
+        );
+        assert_eq!(
+            shown("create user a identified by 'hunter2'"),
+            "a statement with a password"
+        );
     }
 
     /// Reacts only to the request to cancel with this number, with an error of this kind.

@@ -20,7 +20,7 @@ use querent_sql::{
 
 use crate::{
     order::sorted,
-    results::{Names, StoredResult},
+    results::{NamesNow, StoredResult},
 };
 
 /// A result that runs again with something around its statement.
@@ -32,6 +32,8 @@ pub struct Arranged {
     kind: DatabaseKind,
     /// The columns tell which table they are from, and there is no other one.
     shows_tables: bool,
+    /// What names mean by now where the result is from, or meant when that session has ended.
+    there: NamesNow,
 }
 
 const MAY_CHANGE: &str = "the statement would have to run once more, and it may change something";
@@ -154,7 +156,8 @@ pub fn depends_on_server(
 
 impl Arranged {
     /// `rows` is how many of them somebody wants to have, and `is_mariadb` the answer to
-    /// [`depends_on_server`]. For the order, `own` is the one to [`order_of_values`].
+    /// [`depends_on_server`]. For the order, `own` is the one to [`order_of_values`]. `there` is how
+    /// names are by now in the session of the result.
     pub fn new(
         original: Arc<StoredResult>,
         filter: Option<&str>,
@@ -162,6 +165,7 @@ impl Arranged {
         rows: usize,
         kind: DatabaseKind,
         is_mariadb: bool,
+        there: NamesNow,
     ) -> Result<Self, RpcError> {
         if filter.is_none() && order.is_none() {
             // Any statement that only reads can run as it is, also `show tables`.
@@ -170,7 +174,7 @@ impl Arranged {
             }
             let dialect = Dialect::of(kind).unwrap_or(Dialect::Postgres);
             let around = Around::alone(&original.statement, dialect);
-            return Ok(Self::with(original, around, (order, own), kind));
+            return Ok(Self::with(original, around, (order, own), kind, there));
         }
         let dialect = check(&original, filter.is_some(), kind)?;
         if order.is_some_and(|order| order.column >= original.columns.len()) {
@@ -188,7 +192,7 @@ impl Arranged {
         if classify(&around.text, kind) != StatementClass::Read {
             return Err(doubt(filter.unwrap_or_default(), &around, kind).into());
         }
-        Ok(Self::with(original, around, (order, own), kind))
+        Ok(Self::with(original, around, (order, own), kind, there))
     }
 
     fn with(
@@ -196,6 +200,7 @@ impl Arranged {
         around: Around,
         (order, own): (Option<RowOrder>, OwnOrder),
         kind: DatabaseKind,
+        there: NamesNow,
     ) -> Self {
         // MySQL calls a temporary table as the one that it hides, and Oracle says nothing at all.
         let shows_tables = matches!(kind, DatabaseKind::Postgres | DatabaseKind::Sqlite)
@@ -215,24 +220,34 @@ impl Arranged {
             own,
             kind,
             shows_tables,
+            there,
         }
     }
 
     /// Refuses to run where the statement can mean other tables than when its rows were read, and
-    /// nobody would see it. `now` is how it is in the session that is about to run it.
-    pub fn check_names(&self, now: Names) -> Result<(), Error> {
+    /// nobody would see it. `here` is how it is in the session that is about to run it.
+    pub fn check_names(&self, here: &NamesNow) -> Result<(), Error> {
         let before = self.original.names;
-        if self.shows_tables || now.are_same(before) {
+        let is_same = here.names == before
+            // A new session begins with the first meaning of each name. That is still the one of
+            // the rows if nothing has happened to it in theirs, also not after they were read: a
+            // `create synonym` stays.
+            || before.changes == 0 && here.names.changes == 0 && self.there.names.changes == 0;
+        if self.shows_tables || is_same {
             return Ok(());
         }
-        let message = if now.session == before.session {
-            "something has run in this session since these rows were read that can change which \
-             table a name means, such as `use`, `set` or a temporary table. Run the statement again \
-             first"
+        let last = here.last.as_ref().or(self.there.last.as_ref());
+        let last = last.map_or("something", String::as_str);
+        let message = if here.names.session == before.session {
+            format!(
+                "{last} has run in this session since these rows were read, and can have changed \
+                 which table a name means. Run the statement again first"
+            )
         } else {
-            "these rows are from an earlier session, and something in one of the two can have changed \
-             which table a name means, such as `use`, `set` or a temporary table. Run the statement \
-             again first"
+            format!(
+                "these rows are from an earlier session, and {last} has run in one of the two, which \
+                 can have changed which table a name means. Run the statement again first"
+            )
         };
         Err(Error::new(ErrorKind::Statement, message))
     }
@@ -346,4 +361,60 @@ pub fn complete(
         end: text[..found.replace.end].chars().count(),
         items: found.items.into_iter().map(item).collect(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::results::{Collector, Names};
+
+    /// How names are in a session after so many changes.
+    fn after(session: u64, changes: u64) -> NamesNow {
+        NamesNow {
+            names: Names { session, changes },
+            last: (changes > 0).then(|| format!("`use x{changes}`")),
+        }
+    }
+
+    /// For rows from the session 1, which were read after `read` changes of it.
+    fn check(read: u64, there: u64, here: NamesNow) -> Result<(), String> {
+        let mut original = Collector::default().into_result("select 1", None, 10, None);
+        original.names = after(1, read).names;
+        let own = (None, OwnOrder::Usual);
+        let kind = DatabaseKind::Mysql;
+        let there = after(1, there);
+        let arranged = Arranged::new(Arc::new(original), None, own, 10, kind, false, there);
+        let checked = arranged
+            .unwrap_or_else(|_| panic!("refused"))
+            .check_names(&here);
+        checked.map_err(|error| error.message)
+    }
+
+    #[test]
+    fn a_statement_runs_again_only_while_its_names_mean_the_same() {
+        assert_eq!(check(0, 0, after(1, 0)), Ok(()));
+        assert_eq!(check(3, 3, after(1, 3)), Ok(()));
+        let message = check(3, 4, after(1, 4)).unwrap_err();
+        assert!(
+            message.starts_with("`use x4` has run in this session"),
+            "{message}"
+        );
+
+        // In a new session.
+        assert_eq!(check(0, 0, after(2, 0)), Ok(()));
+        for (read, there, here, culprit) in [
+            (0, 0, 1, "`use x1`"),
+            // What has changed for good is the same in the new one.
+            (0, 2, 0, "`use x2`"),
+            (2, 2, 0, "`use x2`"),
+            (2, 2, 2, "`use x2`"),
+        ] {
+            let message = check(read, there, after(2, here)).unwrap_err();
+            assert!(
+                message.contains(&format!("earlier session, and {culprit}")),
+                "{message}"
+            );
+        }
+    }
 }

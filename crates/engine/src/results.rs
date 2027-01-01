@@ -117,11 +117,12 @@ pub struct Names {
     pub changes: u64,
 }
 
-impl Names {
-    /// Whether all names certainly mean the same. In a new session they have their first meaning.
-    pub fn are_same(self, other: Self) -> bool {
-        self == other || self.changes == 0 && other.changes == 0
-    }
+/// What they mean in a session by now.
+#[derive(Debug, Clone, Default)]
+pub struct NamesNow {
+    pub names: Names,
+    /// What has run there last that can have changed it, for an error.
+    pub last: Option<String>,
 }
 
 #[derive(Default)]
@@ -410,16 +411,6 @@ mod tests {
             add(&mut results, id);
         }
         assert!(results.get_bare(80).is_none() && results.get_bare(81).is_some());
-    }
-
-    #[test]
-    fn names_mean_the_same_as_long_as_nothing_has_happened() {
-        let names = |session, changes| Names { session, changes };
-        assert!(names(1, 3).are_same(names(1, 3)));
-        assert!(names(1, 0).are_same(names(2, 0)));
-        for other in [names(1, 4), names(2, 3), names(2, 0)] {
-            assert!(!names(1, 3).are_same(other) && !other.are_same(names(1, 3)));
-        }
     }
 
     #[test]
