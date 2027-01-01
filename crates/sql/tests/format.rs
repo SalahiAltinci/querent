@@ -426,6 +426,45 @@ fn a_lone_at_sign_keeps_the_blank_before_a_dot() {
     }
 }
 
+/// `: :text` has a parameter in it.
+#[test]
+fn a_cast_without_a_value_stays_in_one_piece() {
+    for text in [
+        "alter table ::select 'e'",
+        "alter table ::text",
+        "alter table only ::text add b int",
+        "alter table a.::text",
+    ] {
+        for style in styles() {
+            check(text, Dialect::Postgres, &style, true);
+            check(text, Dialect::Postgres, &style, false);
+        }
+    }
+}
+
+/// Random tests have found these. A blank more or less would make other tokens of them.
+#[test]
+fn nonsense_that_a_blank_would_change_stays() {
+    for (dialect, text) in [
+        (
+            Dialect::Postgres,
+            "select:coalesce(note, ''),   id from orders",
+        ),
+        (
+            Dialect::Postgres,
+            "select a   from t where b:: :c = 1 and d = 2",
+        ),
+        (Dialect::Mysql, "select---- a\n* from   orders"),
+    ] {
+        for style in styles() {
+            let done = format(text, dialect, true, None, &style);
+            assert_eq!(apply(text, &done.edits), text);
+            assert_eq!(done.unclear(), 1, "{text}");
+            check(text, dialect, &style, false);
+        }
+    }
+}
+
 #[test]
 fn a_statement_of_more_than_a_megabyte_is_data_and_stays() {
     let text = format!(

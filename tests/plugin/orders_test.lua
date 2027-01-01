@@ -8,6 +8,8 @@ return {
     function()
       world.fill()
       local editor = world.with('shop', 'delete from t;\n')
+      -- On its way there it would start the engine again.
+      editor:until_true('return #vim.lsp.get_clients({ bufnr = 0 }) > 0')
       editor:command('Querent disconnect')
       editor:sees('no connection')
       world.querent('stop')

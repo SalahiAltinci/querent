@@ -186,6 +186,10 @@ local PROBLEMS = { [client.LOCKED] = 'locked', [client.NOT_FOUND] = 'missing', [
 --- Tells the engine about the connection of a buffer, for completion and marks. Has to be called
 --- with `async.go`.
 local function attach(buffer, quiet)
+  if not M.state[buffer] then
+    -- Disconnected meanwhile. An engine that has just been stopped isn't started again for it.
+    return false
+  end
   local running, problem = client.get()
   local err = problem
   if running and vim.api.nvim_buf_is_valid(buffer) and M.state[buffer] then

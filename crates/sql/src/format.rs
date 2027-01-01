@@ -325,6 +325,7 @@ pub fn format(
             {
                 Outcome::stays(0, Why::Continued)
             }
+            Some(new) if !same_tokens(part, new, dialect) => Outcome::stays(0, Why::Unsure),
             _ => outcome,
         };
         let stays = outcome.left.is_some();
@@ -685,7 +686,6 @@ fn token_edits(text: &str, body: Range<usize>, new: &str, dialect: Dialect) -> V
     let old = &text[body.clone()];
     let before = tokens(old, dialect);
     let after = tokens(new, dialect);
-    debug_assert_eq!(before.len(), after.len());
     let (mut old_at, mut new_at) = (0, 0);
     for (one, two) in before.iter().zip(&after) {
         let space = &old[old_at..one.start];
@@ -705,6 +705,22 @@ fn token_edits(text: &str, body: Range<usize>, new: &str, dialect: Dialect) -> V
         (old_at, new_at) = (one.end, two.end);
     }
     edits
+}
+
+/// Whether only blanks differ, also within comments, and the case of letters. The layouts see to that
+/// for what is SQL. In nonsense, a blank can make a parameter of a loose `:` or a comment of dashes:
+/// `select:a`, `select----`.
+fn same_tokens(old: &str, new: &str, dialect: Dialect) -> bool {
+    let (before, after) = (tokens(old, dialect), tokens(new, dialect));
+    before.len() == after.len()
+        && before.iter().zip(&after).all(|(one, two)| {
+            let (one_text, two_text) = (&old[one.start..one.end], &new[two.start..two.end]);
+            one.kind == two.kind
+                && match one.is_comment() {
+                    true => one_text.split_whitespace().eq(two_text.split_whitespace()),
+                    false => one_text.eq_ignore_ascii_case(two_text),
+                }
+        })
 }
 
 fn tokens(text: &str, dialect: Dialect) -> Vec<Token> {
@@ -2222,6 +2238,12 @@ impl<'a> Layout<'a> {
         }
         while self.symbol(nodes.get(name + 1), b'.') {
             name += 2;
+        }
+        // Without a name this is no statement, and a line could take two colons apart: `: :int`.
+        if let Some(&Node::Atom(at)) = nodes.get(name)
+            && matches!(self.atoms[at].token.kind, Kind::Symbol(_))
+        {
+            return None;
         }
         let actions = nodes.get(name + 1..).filter(|rest| !rest.is_empty())?;
         let head = self.sequence(&nodes[..=name]);
