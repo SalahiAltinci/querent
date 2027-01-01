@@ -33,6 +33,26 @@ end
 
 return {
   {
+    'a value that is there already is no change, and leaves nothing to undo',
+    function()
+      people()
+      local editor = rows_of(PEOPLE)
+      editor:type('<Tab>sZoe<CR>')
+      editor:sees('1 changed')
+      editor:type('.')
+      editor:sees('this is the value already')
+      editor:type('u')
+      editor:sees_no('1 changed')
+      editor:sees('   1 │ Ada')
+      -- It doesn't take away what can be done again either.
+      editor:type('sAda<CR>')
+      editor:sees('this is the value already')
+      editor:type('<C-r>')
+      editor:sees('1 changed')
+      editor:sees('│*Zoe')
+    end,
+  },
+  {
     'a dot repeats a value, a null and a deleted row where the cursor is',
     function()
       people()

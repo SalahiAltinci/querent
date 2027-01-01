@@ -376,11 +376,20 @@ local function forgive_changed(tab, before)
   end
 end
 
+--- A message about something that was typed. It waits until Neovim has left the insert mode, which
+--- empties the line for messages.
+local function tell(show, text)
+  vim.defer_fn(function()
+    show(text)
+  end, 50)
+end
+
 --- Sets a column in some rows, as one step. Rows that are marked as deleted stay as they are.
 --- `new` is the value, or a function that gives it for a row. `original`: what the database has,
 --- where the table knows only the beginning.
 local function set(tab, rows, column, new, original)
-  remember(tab)
+  local redo = tab.redo
+  local before = remember(tab)
   local edits = tab.edits
   for _, row in ipairs(rows) do
     forgive(tab, row)
@@ -399,19 +408,17 @@ local function set(tab, rows, column, new, original)
       edits.cells[row] = next(its) and its or nil
     end
   end
+  if vim.deep_equal(before, edits) then
+    -- Otherwise the next `u` would do nothing that somebody can see.
+    table.remove(tab.undo)
+    tab.redo = redo
+    tell(util.say, #rows == 1 and 'this is the value already' or 'all of them have this value already')
+  end
   refresh(tab)
 end
 
 --- Values that need more than letters. An empty text is none of them.
 local NEEDS = { number = 'number', time = 'date or time', boolean = 'boolean', json = 'JSON', binary = 'bytes' }
-
---- A message about something that was typed. It waits until Neovim has left the insert mode, which
---- empties the line for messages.
-local function tell(show, text)
-  vim.defer_fn(function()
-    show(text)
-  end, 50)
-end
 
 --- Nothing happens to a row of which nobody can tell where it is now.
 function M.say_changed()
