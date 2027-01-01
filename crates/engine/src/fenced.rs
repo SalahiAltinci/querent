@@ -88,6 +88,47 @@ mod tests {
         }
     }
 
+    /// Its file becomes a link while it is being read.
+    struct Swapped(PathBuf);
+
+    impl ProfileStore for Swapped {
+        fn names(&self) -> Result<Vec<String>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        fn load(&self, _: &str) -> Result<Profile, StoreError> {
+            let outside = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+            symlink(outside, &self.0).unwrap();
+            Ok(demo::profile())
+        }
+
+        fn is_locked(&self) -> bool {
+            false
+        }
+
+        fn unlock(&self, _: &Secret) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_file_that_turns_into_a_link_while_it_is_read_is_not_given_out() {
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        let files = Files {
+            config_dir: folder.path().join("config"),
+            ssh_key: folder.path().join("key"),
+        };
+        let connections = files.config_dir.join("connections");
+        fs::create_dir_all(&connections).unwrap();
+        fs::write(&files.ssh_key, "").unwrap();
+        let store = Swapped(connections.join("shop.age"));
+        assert!(
+            Fenced::around(Arc::new(store), &files)
+                .load("shop")
+                .is_err()
+        );
+    }
+
     #[test]
     fn an_engine_for_tests_follows_no_link_to_other_files() {
         let folder = tempfile::tempdir_in("/tmp").unwrap();
