@@ -28,4 +28,4 @@ pub use profile::{
 pub use secret::{Secret, serialize_exposed};
 pub use statement::{StatementClass, TransactionEnd, TransactionStep};
 pub use temporary::is_temporary;
-pub use value::{Cell, Column, ColumnSource, Row, ValueKind};
+pub use value::{Cell, Column, ColumnSource, Row, RowOrder, ValueKind};

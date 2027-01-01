@@ -2,6 +2,7 @@
 //! can be typed next, and what is wrong.
 
 mod allowed;
+mod around;
 mod change;
 mod classify;
 mod complete;
@@ -29,6 +30,9 @@ mod unlimited;
 mod words;
 mod write;
 
+pub use around::{
+    Around, Arrangement, around, complete_condition, condition, doubt, forgets_order, written_names,
+};
 pub use change::{After, Given, GivenKind, Plan, Rounded, Step, plan, rounded};
 pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
@@ -37,7 +41,7 @@ pub use document::{Document, Encoding, Numbered};
 pub use hover::{Hover, hover, table_at};
 pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
-pub use number::canonical_number;
+pub use number::{canonical_number, compare_numbers};
 pub use origin::origin;
 pub use parameters::{Filled, Parameter, Place, fill, parameters};
 pub use querent_core::StatementClass;
