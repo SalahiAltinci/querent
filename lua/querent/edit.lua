@@ -559,7 +559,7 @@ function M.change(options)
       util.swallow()
       return false
     end
-    place.window, place.byte, place.width = now.window, now.byte, now.width
+    place.window, place.line, place.byte, place.width = now.window, now.line, now.byte, now.width
   end
   local why = origin and cell_problem(tab, origin, row, column) or tab.gone and problem
   if why then
@@ -612,7 +612,7 @@ function M.change(options)
   end
   window = cell.edit({
     window = place.window,
-    line = results().line_of(row),
+    line = place.line or results().line_of(row),
     byte = place.byte,
     width = place.width,
     value = (not is_cut or options.is_empty) and (is_cut and '' or value) or nil,
@@ -657,6 +657,9 @@ function M.change(options)
         return
       elseif next_step and next_step.columns then
         M.go_on(tab, row, column, next_step.columns)
+      elseif next_step and place.line then
+        -- In the window with one row, the next column is below.
+        results().go_to_cell(tab, row, column + next_step.rows)
       elseif next_step then
         results().go_to_cell(tab, row + next_step.rows, column)
       end
@@ -1212,7 +1215,7 @@ local function note_problems(tab, list, rows)
       tab.overwrites[row] = tab.overwrites[row] or {}
       tab.overwrites[row][its.column + 1] = its.value == nil and vim.NIL or its.value
     end
-    tab.problems[row] = { lines = lines }
+    tab.problems[row] = { lines = lines, column = tab.problems[row] and tab.problems[row].column or problem.column and problem.column + 1 }
     if not first or row < first.row then
       first = { row = row, column = problem.column and problem.column + 1, message = reason }
     end

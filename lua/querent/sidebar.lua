@@ -51,6 +51,8 @@ local function short_type(name)
   )
 end
 
+M.short_type = short_type
+
 --- Adds a line. `node.path` identifies it, and `node.opens` says that there is more inside.
 local function add(depth, node, parts)
   local arrow = node.opens and (open[node.path] and '▾ ' or '▸ ') or '  '

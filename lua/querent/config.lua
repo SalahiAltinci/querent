@@ -42,6 +42,7 @@ M.options = {
     },
     results = {
       open = { '<CR>', '<2-LeftRelease>' },
+      record = 'K',
       copy = 'Y',
       copy_cell = 'yc',
       copy_row = 'yy',
@@ -76,6 +77,13 @@ M.options = {
       cancel = '<C-c>',
       hide = 'q',
       help = 'g?',
+    },
+    --- In the window with one row. All others are those of the results.
+    record = {
+      next_row = 'J',
+      previous_row = 'K',
+      search = '/',
+      leave = { 'q', '<Esc>' },
     },
     sidebar = {
       open = '<CR>',

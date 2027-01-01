@@ -15,6 +15,7 @@ local keys = require('querent.keys')
 local parameters = require('querent.parameters')
 local picker = require('querent.picker')
 local problems = require('querent.problems')
+local record = require('querent.record')
 local bound_rows = require('querent.rows')
 local sessions = require('querent.session')
 local util = require('querent.util')
@@ -285,6 +286,7 @@ local function info(tab)
             }
           or tab.kind == 'rows' and {
             { 'open', 'whole value' },
+            { 'record', 'whole row' },
             { 'edit', 'change' },
             { 'new_row', 'add a row' },
             { 'next_cell', 'next column' },
@@ -314,7 +316,7 @@ local function info(tab)
         end
         return sum - 2
       end
-      for _, name in ipairs({ 'next_cell', 'copy', 'open', 'edit', 'undo' }) do
+      for _, name in ipairs({ 'next_cell', 'record', 'copy', 'open', 'edit', 'undo' }) do
         if needed() > room then
           shown = vim.tbl_filter(function(hint)
             return hint[2] ~= name
@@ -343,6 +345,7 @@ local function show_info(tab)
     for _, window in ipairs(vim.fn.win_findbuf(tab.buffer)) do
       stick(window)
     end
+    record.update(tab)
   end
 end
 
@@ -652,6 +655,7 @@ function set_cursor(window, tab, row, column, letters)
   if before[1] ~= number or before[2] ~= at then
     vim.api.nvim_win_set_cursor(window, { number, at })
   end
+  record.update(tab)
 end
 
 local SELECT_AGAIN = 'the rows have changed, please select again'
@@ -715,6 +719,7 @@ function keep_columns(tab, first, last, write)
       arrange(window, tab)
     end
   end
+  record.update(tab)
 end
 
 --- What a window has under its cursor, for when its rows are replaced: the row, bound, and the column.
@@ -1172,6 +1177,16 @@ local function add(tab, buffer, instead)
       end,
     }
   end
+  --- For keys that are about the value under the cursor, also when rows are selected.
+  local function single(work)
+    return {
+      n = work,
+      x = function()
+        util.leave_selection()
+        work()
+      end,
+    }
+  end
   --- Selects rows as other programs do, beginning with the one under the cursor.
   local function select_row(key)
     return {
@@ -1199,8 +1214,9 @@ local function add(tab, buffer, instead)
       M.move_cell(by)
     end
   end
-  keys.map(tab.buffer, 'results', {
+  tab.actions = {
     open = M.open_value,
+    record = single(record.open),
     copy = {
       n = function()
         M.copy()
@@ -1275,7 +1291,8 @@ local function add(tab, buffer, instead)
     help = function()
       keys.help('results')
     end,
-  }, false, {
+  }
+  tab.explains = {
     y = function()
       return says({ { 'copy_cell', 'copies the value' }, { 'copy_row', 'the row' }, { 'copy_to_new', 'adds a row like this one' } })
     end,
@@ -1285,7 +1302,8 @@ local function add(tab, buffer, instead)
     g = function()
       return says({ { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'history', 'shows what has run' }, { 'help', 'shows all keys' } })
     end,
-  }, {
+  }
+  keys.map(tab.buffer, 'results', tab.actions, false, tab.explains, {
     -- The row may still be on its way.
     gg = function()
       M.go_to_row(tab, math.max(1, vim.v.count))
@@ -1314,6 +1332,9 @@ local function add(tab, buffer, instead)
   -- The window of a value opens when the button is up. Otherwise Neovim would take the way from here
   -- to there for a selection.
   vim.keymap.set('n', '<2-LeftMouse>', '<LeftMouse>', { buffer = tab.buffer, desc = 'Go there' })
+  vim.keymap.set('n', '<LeftMouse>', function()
+    return M.is_on_hint(tab) and '' or '<LeftMouse>'
+  end, { buffer = tab.buffer, expr = true, desc = 'Go there' })
   vim.keymap.set('n', '<LeftRelease>', function()
     M.click(tab)
   end, { buffer = tab.buffer, desc = 'Do what the hint says' })
@@ -1997,7 +2018,7 @@ function M.place(anywhere)
     end
     return anywhere and { tab = tab, window = window } or nil
   end
-  return {
+  return record.place({
     tab = tab,
     window = window,
     row = row,
@@ -2007,7 +2028,7 @@ function M.place(anywhere)
     width = tab.grid.widths[column],
     -- How many letters of the value are before the cursor.
     letters = its.letters,
-  }
+  })
 end
 
 --- The first and the last row of a selection, which ends with this. Nothing without one.
@@ -2433,16 +2454,18 @@ function M.make_room(tab, lines)
   end)
 end
 
---- Copies the selected rows as CSV, or a part of a value that is selected within one column.
+--- Copies the selected rows as CSV, or a part of a value that is selected within one column. In the
+--- window of a row, it copies the text there.
 function M.copy_selection()
-  local tab = by_buffer[vim.api.nvim_get_current_buf()]
+  local buffer = vim.api.nvim_get_current_buf()
+  local tab = by_buffer[buffer]
   local mode = vim.fn.mode()
   local from, to = vim.fn.getpos('v'), vim.fn.getpos('.')
   local text = vim.fn.getregion(from, to, { type = mode })
   util.leave_selection()
-  if not tab then
+  if not tab and not record.tab_in(buffer) then
     return
-  elseif tab.kind ~= 'rows' or (mode == 'v' and #text == 1 and not text[1]:find('│', 1, true)) then
+  elseif not tab or tab.kind ~= 'rows' or (mode == 'v' and #text == 1 and not text[1]:find('│', 1, true)) then
     take(table.concat(text, '\n'), 'the selected text', 'value')
     return
   end
@@ -2453,8 +2476,8 @@ function M.copy_selection()
   end
 end
 
---- Does what the hint under the mouse says.
-function M.click(tab)
+--- What the hint under the mouse does, if there is one.
+local function action_at_mouse(tab)
   local mouse = vim.fn.getmousepos()
   -- The first line below the bar, also when the small window with a copy of it is over the rows.
   if not vim.api.nvim_win_is_valid(mouse.winid) or mouse.winrow ~= 2 then
@@ -2467,6 +2490,7 @@ function M.click(tab)
   end
   local actions = {
     open = M.open_value,
+    record = record.open,
     next_cell = function()
       M.move_cell(1)
     end,
@@ -2489,10 +2513,22 @@ function M.click(tab)
   local column = mouse.wincol - (tab.kind == 'rows' and 1 or 0)
   for _, hint in ipairs(tab.hints or {}) do
     if column > hint[1] and column <= hint[2] and actions[hint[3]] then
-      actions[hint[3]]()
-      return
+      return actions[hint[3]]
     end
   end
+end
+
+--- Does what the hint under the mouse says.
+function M.click(tab)
+  local action = action_at_mouse(tab)
+  if action then
+    action()
+  end
+end
+
+--- Whether a click is for a hint, which is about the value that the cursor is on. So the cursor stays there.
+function M.is_on_hint(tab)
+  return vim.fn.getmousepos().winid == vim.api.nvim_get_current_win() and action_at_mouse(tab) ~= nil
 end
 
 -- More

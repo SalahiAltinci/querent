@@ -16,6 +16,7 @@ CONTENTS                                                  *querent-contents*
          parameters such as `:id` .............. |querent-parameters|
          the history ......................... |querent-history|
     6. Results ............................... |querent-results|
+         one whole row ....................... |querent-record|
     7. Changing rows ......................... |querent-editing|
     8. Transactions .......................... |querent-transactions|
     9. Production databases .................. |querent-production|
@@ -344,6 +345,28 @@ register that you name before, as in `"ayy`.
 Searching with `/` finds everything in results of up to 5,000 rows. In larger
 ones it finds only rows that have been on the screen.
 
+                                                              *querent-record*
+`K` shows the whole row under the cursor, with a line for each column: >
+
+    ╭ Row 3 of 120 · orders ──────────────────────────────────────╮
+    │ id          │ 3                      integer key            │
+    │ customer_id │ 1                      integer → customers.id │
+    │ price       │*7.50                   numeric(10,2)          │
+    │ detail      │ {"a": [1, 2.50]}       jsonb                  │
+    ╰ J next row · K previous · i changes · g? keys · q closes ───╯
+<
+`key` stands at the columns of the primary key, `→` says where a foreign key
+leads, and a changed value has a `*`.
+
+    J, K        go to the next row and to the previous one
+    /           finds a column by a part of its name
+    Enter       shows a long value in full, and formats JSON
+    yc          copies the value, and `y` in a selection the marked text
+    q, Esc      closes the window
+
+Everything else works as in the table: |querent-editing| with the same keys,
+and `Ctrl-S` to save. The table goes along behind the window.
+
 ==============================================================================
 7. CHANGING ROWS                                           *querent-editing*
 
@@ -630,6 +653,7 @@ your files a mapping of yours always wins, also a global one;
 
   In the results: `keys.results` ~
     open             `<CR>`      show the whole value, or go to the error
+    record           `K`         show the whole row, see |querent-record|
     next_cell        `<Tab>`     next column
     previous_cell    `<S-Tab>`   previous column
     edit             `i` `e`     change the value, see |querent-editing|
@@ -664,6 +688,12 @@ your files a mapping of yours always wins, also a global one;
     cancel           `<C-c>`     cancel what runs
     hide             `q`         hide the window
     help             `g?`        show the keys
+
+  In the window with one row: `keys.record`, and those of the results ~
+    next_row         `J`         next row
+    previous_row     `K`         previous row
+    search           `/`         find a column by its name
+    leave            `q` `<Esc>`      close the window
 
   In the list of connections: `keys.sidebar` ~
     open             `<CR>`      open or close, or show the SQL of a function
@@ -750,6 +780,7 @@ darker. To change one, set the group after the color scheme.
     Values for `:id`              a window      a window, |querent-parameters|
     Type a new value in the rows  just type     `s`, and `Ctrl-S` saves
     Change the value there        double click  `i`, and `Ctrl-S` saves
+    One row from top to bottom    record view   `K`, and `J` for the next one
     Keep a result                 pin the tab   `Ctrl-W b`, `gp`, `Ctrl-W k`
 
 `Cmd-Enter`, `Cmd-E` and `Cmd-B` work here too, also while typing, if the

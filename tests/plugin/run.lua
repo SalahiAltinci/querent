@@ -20,6 +20,7 @@ local FILES = {
   'results',
   'editing',
   'saving',
+  'record',
   'tabs',
   'windows',
   'writing',

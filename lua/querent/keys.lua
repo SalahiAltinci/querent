@@ -36,6 +36,7 @@ M.places = {
   results = {
     title = 'Results',
     { 'open', 'Show the whole value under the cursor' },
+    { 'record', 'Show the whole row, with a line for each column' },
     { 'next_cell', 'Go to the next column' },
     { 'previous_cell', 'Go to the previous column' },
     { 'edit', 'Change the value, at the letter under the cursor' },
@@ -77,6 +78,38 @@ M.places = {
       { 'Ctrl-W k', 'Go up to the SQL. Ctrl-W h goes to the connections' },
     },
   },
+  --- The window with one row. Keys that do the same in the table are those of the table.
+  record = {
+    title = 'One row',
+    { 'next_row', 'Go to the next row' },
+    { 'previous_row', 'Go to the previous row' },
+    { 'search', 'Find a column by a part of its name' },
+    { 'open', 'Show the whole value' },
+    { 'edit', 'Change the value, at the letter under the cursor' },
+    { 'save', 'Show all changes as SQL, and save them after a yes. So does `:w`' },
+    { 'replace', 'Write a new value', most = 2 },
+    { 'append', 'Change it, behind that letter' },
+    { 'append_end', 'Change it, at its end' },
+    { 'paste', 'Put in what was copied' },
+    { 'null', 'Set it to null' },
+    { 'new_row', 'Add a row, and write its first value' },
+    { 'copy_to_new', 'Add a row like this one' },
+    { 'delete_row', 'Delete the row, or don\'t any more' },
+    { 'undo', 'Undo a change that isn\'t saved' },
+    { 'redo', 'Do it again' },
+    { 'revert', 'Take back all changes of the row' },
+    { 'copy_cell', 'Copy the value' },
+    { 'copy_row', 'Copy the row as CSV' },
+    { 'copy', 'Copy the row, or all of them, as CSV, JSON or insert' },
+    { 'copy_selection', 'In a selection: copy the marked text' },
+    { 'next_cell', 'Go to the next column, and behind the last one to the next row' },
+    { 'previous_cell', 'Go to the previous one' },
+    { 'leave', 'Close this window' },
+    { 'help', 'Show these keys' },
+    extra = {
+      { 'j, k, gg, G', 'Go down, up, to the first column, to the last' },
+    },
+  },
   sidebar = {
     title = 'Connections',
     { 'open', 'Open or close what is under the cursor, or show the SQL of a function' },
@@ -107,6 +140,9 @@ M.places = {
 --- The keys for something, as a list.
 function M.of(place, name)
   local key = config.options.keys[place][name]
+  if key == nil and place == 'record' then
+    key = config.options.keys.results[name]
+  end
   if not key then
     return {}
   end
@@ -121,6 +157,7 @@ local NAMES = {
   ['<2-LeftRelease>'] = 'double click',
   ['<S-Down>'] = 'Shift-Down',
   ['<S-Up>'] = 'Shift-Up',
+  ['<Esc>'] = 'Esc',
 }
 
 function M.readable(key)
