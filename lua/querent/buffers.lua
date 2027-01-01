@@ -612,8 +612,9 @@ local function order_now(buffer, part)
     local state = M.state[buffer]
     local running = client.is_running() and client.get()
     if state and running and (state.problem or not vim.lsp.buf_is_attached(buffer, running.id)) then
-      -- The key was locked, or the engine gone.
-      attach(buffer)
+      -- The key was locked, or the engine gone. Whoever has just closed the question for the
+      -- passphrase isn't asked again: this one would run nothing.
+      attach(buffer, true)
     end
     is_ready = true
   end)
