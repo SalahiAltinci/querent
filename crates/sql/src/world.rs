@@ -165,17 +165,15 @@ impl<'a> World<'a> {
             return false;
         };
         let new = self.new_key(name);
-        let is_gone = |facts: &TableFacts| {
-            let key = (facts.schema.clone(), facts.name.clone());
-            self.is_at(&key, &new) && matches!(self.tables.get(&key), Some(None))
-        };
         let mut made = self.tables.iter().filter(|(_, known)| {
             let known = known.as_ref();
             known.is_some_and(|known| known.facts.is_none())
         });
         !made.any(|(key, _)| key.1 == new.1)
             && !self.named.iter().any(|key| key.1 == new.1)
-            && lookup.tables_called(&new.1).all(is_gone)
+            // Also one that a statement before has dropped: keys still lead to its name, and what
+            // the database has said about it isn't true for the new one.
+            && lookup.tables_called(&new.1).next().is_none()
             && !lookup.has_type_or_sequence(&new.1)
     }
 
@@ -265,8 +263,12 @@ impl<'a> World<'a> {
             && drops_tables
         {
             for name in names {
-                // One that isn't there makes the statement fail, or do nothing.
                 let Some((key, known)) = self.find(name) else {
+                    // One that isn't there makes the statement fail, or do nothing. But the name
+                    // of one that has gone can lead to another schema now.
+                    if self.tables.values().any(Option::is_none) {
+                        found.doubt("a statement before it has dropped a table");
+                    }
                     continue;
                 };
                 if let Some(doubt) = known.facts.and_then(|facts| facts.doubt) {

@@ -104,8 +104,8 @@ const BEHIND: [&str; 15] = [
     "create table last as select * from orders",
 ];
 
-/// What was wrong in the fifth review. These run always.
-const FOUND: [(DatabaseKind, &str); 12] = [
+/// What was wrong in the fifth and the sixth review. These run always.
+const FOUND: [(DatabaseKind, &str); 15] = [
     (
         DatabaseKind::Postgres,
         "alter table moved rename column id to nr; update moved set nr = 50 where nr = 1",
@@ -155,6 +155,16 @@ const FOUND: [(DatabaseKind, &str); 12] = [
     (
         DatabaseKind::Postgres,
         "alter table guarded owner to OTHER; delete from guarded where id = 3",
+    ),
+    (DatabaseKind::Postgres, "drop table two; drop table two"),
+    (
+        DatabaseKind::Postgres,
+        "drop table if exists FIRST.two; drop table if exists two",
+    ),
+    (
+        DatabaseKind::Sqlite,
+        "drop table again; create table again (id int, a int primary key); insert into again \
+         values (1, 1); update again set a = 50 where id = 1",
     ),
 ];
 
@@ -369,6 +379,8 @@ async fn no_earlier_statement_hides_what_a_later_one_changes_in_postgres() {
             "insert into MAIN.twin values (1, 'x1'), (3, 'x3')",
             "insert into MAIN.tail values (1, 1), (3, 3)",
             "insert into FIRST.twin values (1, 'x1'), (3, 'x3')",
+            "create table MAIN.two (id int)",
+            "create table FIRST.two (id int)",
             "create table MAIN.solo_tail (id int, t int references MAIN.solo (id) on delete \
              cascade)",
             "insert into MAIN.solo_tail values (1, 1), (3, 3)",
@@ -652,6 +664,12 @@ async fn no_earlier_statement_hides_what_a_later_one_changes_in_sqlite() {
         "insert into hoped values (1, 'x1')",
         "create table hopes (id int, k int references hoped (k) on update cascade)",
         "insert into hopes values (1, 10)",
+        "create table again (id integer primary key, a int)",
+        "insert into again values (1, 1)",
+        // Without a column it means the key that the table has at the time.
+        "create table agains (id int, p int references again on update cascade deferrable \
+         initially deferred)",
+        "insert into agains values (1, 1)",
         "update stamped set at = '2026-01-01' where id = 1",
         "insert into stamps values (1, '2026-01-01')",
         "pragma foreign_keys = on",
@@ -673,6 +691,10 @@ async fn no_earlier_statement_hides_what_a_later_one_changes_in_sqlite() {
         "pragma recursive_triggers = on",
         "pragma defer_foreign_keys = on",
         "drop table orders",
+        "drop table again; create table again (id int, a int primary key); insert into again \
+         values (1, 1)",
+        "drop table again; create table again (id int, n int, a int as (n * 10) stored unique, \
+         primary key (a)); insert into again (id, n) values (1, 1)",
         "drop view if exists seen",
         "reindex orders",
         "insert or replace into spare values (1, 'a', 2)",
@@ -685,6 +707,8 @@ async fn no_earlier_statement_hides_what_a_later_one_changes_in_sqlite() {
         "insert into fresh (id) values (1); drop table fresh",
         "drop table solo",
         "update hoped set id = 51 where id = 1",
+        "update again set a = 50 where id = 1",
+        "insert into again (id, a) values (2, 1) on conflict (a) do update set a = 60",
     ];
     let wrong = check_behind(&mut place, &front, &behind, &[]).await;
     place.session.close().await;

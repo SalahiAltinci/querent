@@ -1508,10 +1508,6 @@ pub(crate) mod tests {
             (Postgres, "drop table log; delete from a where id = 1"),
             (
                 Postgres,
-                "drop table log; create table log (id int); insert into log values (1)",
-            ),
-            (
-                Postgres,
                 "create function f() returns int language sql as 'select 1'; create trigger t after insert on a execute function f()",
             ),
             (
@@ -1563,6 +1559,13 @@ pub(crate) mod tests {
             (Postgres, "drop table log cascade; create table n (id int)"),
             (Postgres, "drop view x; create index i on a (b)"),
             (Postgres, "drop table log; insert into log values (1)"),
+            (
+                Postgres,
+                "drop table log; create table log (id int); insert into log values (1)",
+            ),
+            // Now it can be one in another schema.
+            (Postgres, "drop table log; drop table log"),
+            (Postgres, "drop table log; drop table if exists log"),
             (Postgres, "grant usage on schema x to y; update a set c = 1"),
             (Postgres, "create view x as select 1; update a set c = 1"),
             (Postgres, "analyze a; update a set c = 1"),

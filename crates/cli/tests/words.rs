@@ -329,6 +329,13 @@ impl Place {
         let effects: Vec<_> = asked.iter().flat_map(|one| &one.effects).collect();
         let words: Vec<String> = effects.iter().map(|one| said(one)).collect();
         let is_open = effects.iter().any(|one| is_open(one));
+        // The second one was another table, in another schema. Here they have only their names.
+        let dropped = words.iter().filter(|text| text.starts_with("drop table "));
+        let mut dropped: Vec<_> = dropped.map(|text| text.rsplit(['.', '“']).next()).collect();
+        dropped.sort_unstable();
+        if !is_open && dropped.windows(2).any(|two| two[0] == two[1]) {
+            wrong = Some("two tables of one name have gone".to_owned());
+        }
         for name in &changed {
             if !is_named(&words, name) && !is_open {
                 wrong = Some(format!("{name} has changed"));
