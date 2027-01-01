@@ -180,6 +180,38 @@ return {
     end,
   },
   {
+    'enter in an error goes to where the statement is by now',
+    function()
+      local editor = with('shop', 'select 1;\nselect pg_sleep(2);\nselect nope;\n')
+      local function place()
+        return editor:lua('return { vim.w.querent or "file", vim.api.nvim_win_get_cursor(0) }')
+      end
+      editor:type('jVj<CR>')
+      world.until_it_runs('select pg_sleep(2)')
+      editor:type('ggOselect 0;<CR>select 00;<Esc>')
+      editor:sees('goes to line 5')
+      editor:is_done()
+      -- And once more after the end.
+      editor:type('ggO-- above<Esc>')
+      editor:sees('-- above')
+      editor:type('<C-w>b')
+      editor:until_true('return vim.w.querent == "results"')
+      editor:type('<CR>')
+      editor:until_true('return vim.w.querent == nil')
+      equal(place(), { 'file', { 6, 7 } })
+      -- Nobody knows the place in another text.
+      editor:type('A, 1<Esc>')
+      editor:sees('nope;, 1')
+      editor:type('0wcwother<Esc>')
+      editor:sees('select other')
+      editor:type('<C-w>b')
+      editor:until_true('return vim.w.querent == "results"')
+      editor:type('<CR>')
+      editor:sees('the statement has changed since it ran')
+      equal(place()[1], 'results')
+    end,
+  },
+  {
     'the line above the rows has the whole outcome when the file has no room for it',
     function()
       world.fill()

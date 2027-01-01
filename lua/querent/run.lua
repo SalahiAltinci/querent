@@ -32,6 +32,9 @@ local ages = {}
 --- to the shortest, the `group`, and the `place` of the statement among the others.
 local outcomes = {}
 
+--- Holds the places of statements for what is still asked about them after an edit, see `follow`.
+local followed = vim.api.nvim_create_namespace('querent.run.followed')
+
 --- Takes away what earlier statements have left in the text.
 function M.clear(buffer)
   ages[buffer] = (ages[buffer] or 0) + 1
@@ -199,6 +202,19 @@ vim.api.nvim_create_autocmd({ 'BufUnload', 'BufWipeout' }, {
   end,
 })
 
+--- The text at the place of a statement, and where that begins: line and column from 0.
+local function text_of(buffer, statement)
+  if not vim.api.nvim_buf_is_loaded(buffer) then
+    return nil
+  end
+  local at = vim.api.nvim_buf_get_extmark_by_id(buffer, followed, statement.followed, { details = true })
+  if not at[1] or at[3].invalid then
+    return nil
+  end
+  local lines = vim.api.nvim_buf_get_text(buffer, at[1], at[2], at[3].end_row, at[3].end_col, {})
+  return table.concat(lines, '\n'), at[1], at[2]
+end
+
 --- Takes hold of the places of statements before the first one runs. What is said about them later goes
 --- there, and nowhere when the text has changed meanwhile: it would look as if another one had run.
 local function bind(buffer, statements)
@@ -213,7 +229,36 @@ local function bind(buffer, statements)
       invalidate = true,
       undo_restore = false,
     })
+    statement.followed = vim.api.nvim_buf_set_extmark(buffer, followed, from.line, from.character, {
+      end_row = to.line,
+      end_col = to.character,
+      strict = false,
+      invalidate = true,
+    })
+    statement.as_bound = text_of(buffer, statement)
   end
+end
+
+--- Lets go of the places that nobody asks for any more.
+local function unfollow(buffer, statements)
+  if buffer and vim.api.nvim_buf_is_loaded(buffer) then
+    for _, statement in ipairs(statements) do
+      if statement.followed and not statement.is_asked_for then
+        vim.api.nvim_buf_del_extmark(buffer, followed, statement.followed)
+      end
+    end
+  end
+end
+
+--- Where a place in a statement is by now, also when the lines around it have changed. `line` and
+--- `column` are those at the time when it began. Nothing when its own text is another one.
+local function follow(buffer, statement, line, column)
+  local now, from, character = text_of(buffer, statement)
+  if not now or now ~= statement.as_bound then
+    return nil
+  end
+  local start = statement.range.start
+  return line + from - start.line, line == start.line and column + character - start.character or column
 end
 
 --- Where a statement is by now: its first line, the column there, its last line and the column there,
@@ -319,11 +364,17 @@ local function show_error(order, statement, err, options)
     local became = cancelled and 'cancelled' or err.is_unknown and 'nobody knows whether it worked' or 'failed'
     if data.position and data.position ~= vim.NIL and not cancelled then
       local line, column = place(statement, data.position)
-      local now = find(buffer, statement)
-      line = line + (now or statement.range.start.line) - statement.range.start.line
-      err.line, err.column = line, column
+      statement.is_asked_for = true
+      err.where = function()
+        return follow(buffer, statement, line, column)
+      end
+      local now, now_column = err.where()
+      err.line = now
       -- A mark in a text that has changed since would stand at something else.
-      problems.set(buffer, now and { line = line, column = column, message = util.one_line(err.message) })
+      problems.set(
+        buffer,
+        now and find(buffer, statement) and { line = now, column = now_column, message = util.one_line(err.message) }
+      )
       -- The words of the database stand there already.
       mark_end(buffer, statement, forms_of(statement, '', '', ''), 'QuerentError')
     else
@@ -604,6 +655,7 @@ local function carry_out(order, what, options)
     else
       M.clear(buffer)
       bind(buffer, statements)
+      order.bound = statements
     end
   end
   local choices = {}
@@ -678,6 +730,7 @@ function M.run(session, what, options)
   local ok, worked = xpcall(carry_out, debug.traceback, order, what, vim.deepcopy(options or {}))
   -- Whatever happens, the next statement can run.
   sessions.finish(order)
+  unfollow(options and options.buffer, order.bound or {})
   what.on_ready()
   if order.complaint then
     -- It isn't true any more.
