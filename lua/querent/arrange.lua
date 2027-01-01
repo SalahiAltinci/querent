@@ -206,7 +206,8 @@ local function in_database(tab, wanted, options)
     local its = tab
     its.is_awaited = true
     results().show_info(its)
-    local worked = require('querent.run').run(
+    local ok, worked = pcall(
+      require('querent.run').run,
       tab.session,
       { text = tab.sql },
       vim.tbl_extend('error', more, {
@@ -219,7 +220,11 @@ local function in_database(tab, wanted, options)
         end,
       })
     )
+    -- Whatever happens: closing the tab would cancel what runs then.
     its.is_awaited = nil
+    if not ok then
+      error(worked, 0)
+    end
     return worked
   end
   local worked = run({ arranged = wanted })
