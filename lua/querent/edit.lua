@@ -1680,7 +1680,7 @@ local function carry_out(order, tab)
       renewed = answer.problems
     end
     if entry then
-      history.finish_save(entry, #found.statements, answer, err, renewed)
+      history.finish_save(entry, session, #found.statements, answer, err, renewed)
     end
     if renewed then
       tab.is_saving = false

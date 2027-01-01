@@ -277,9 +277,10 @@ results, and the statement goes into the file above them. On a connection in
 the list at the left it shows only what ran there.
 
 Rows that you have changed and saved are in it too, one entry for each save,
-with `rows:` in front of the statements that ran for it. For passwords, see
-below, all values and columns of the row count too: where the name of a setting
-is `smtp_password`, its value isn't kept.
+with `rows:` in front of the statements that ran for it. After a save in a
+transaction, the list says `3 open`, and `3 undone` once that was rolled back.
+For passwords, see below, all values and columns of the row count too: where
+the name of a setting is `smtp_password`, its value isn't kept.
 
 Each connection keeps at least its last 1,000 statements, in
 `stdpath('state')/querent/history`, unless they are very long together, and
