@@ -884,6 +884,9 @@ fn statement(body: &str, dialect: Dialect, known: bool, style: &Style, place: &P
     for token in &all {
         match token.kind {
             Kind::Symbol(b'{' | b'}') => return Outcome::no_layout("templates"),
+            Kind::Symbol(b'\\') if dialect == Dialect::Mysql => {
+                return Outcome::no_layout("commands of `mysql`");
+            }
             Kind::Symbol(b'\\') => return Outcome::no_layout("commands of psql"),
             Kind::Symbol(b';') => return Outcome::no_layout("procedural code"),
             Kind::Symbol(b'&') if dialect == Dialect::Oracle => {
