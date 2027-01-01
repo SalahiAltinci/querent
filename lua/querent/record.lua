@@ -391,6 +391,21 @@ local function search()
   end)
 end
 
+--- Makes the table the window where somebody was before. That is where Neovim goes when this one
+--- closes, in whatever way, and from here with `Ctrl-W` and a direction. Without this it is the file with
+--- the SQL once another window was open over this one, and there `dd` deletes a line.
+local function come_from_table(its)
+  -- A new window shows this buffer for a moment, before it gets its own.
+  if open ~= its or vim.api.nvim_get_current_win() ~= its.window or not vim.api.nvim_win_is_valid(its.from) then
+    return
+  elseif vim.fn.win_getid(vim.fn.winnr('#')) == its.from then
+    return
+  end
+  for _, window in ipairs({ its.from, its.window }) do
+    vim.cmd(('noautocmd call win_gotoid(%d)'):format(window))
+  end
+end
+
 --- Shows the row under the cursor of the table.
 function M.open()
   local place = results().place(true)
@@ -476,6 +491,12 @@ function M.open()
       if open == its and line ~= its.column then
         results().go_to_cell(its.tab, its.row, line, its.from)
       end
+    end,
+  })
+  vim.api.nvim_create_autocmd('WinEnter', {
+    buffer = buffer,
+    callback = function()
+      come_from_table(its)
     end,
   })
   vim.api.nvim_create_autocmd('BufWriteCmd', {

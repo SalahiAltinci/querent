@@ -233,6 +233,28 @@ return {
     end,
   },
   {
+    'closing or leaving the window after a change leads to the rows, in every way',
+    function()
+      people()
+      local editor = row_of(PEOPLE, { height = 34 })
+      editor:sees('i change')
+      local text = editor:lua([[return vim.api.nvim_buf_get_lines(vim.fn.bufnr('sql'), 0, -1, false)]])
+      for index, way in ipairs({ ':q<CR>', 'ZZ', '<C-w>c', '<C-w>q', ':close<CR>', '<C-w>j', '<C-w>k', '<C-w>p', 'q', '<Esc>' }) do
+        -- Each opens a window over this one.
+        editor:type(({ ('/note<CR>s%d<CR>'):format(index), 'g?q', '/<Esc>', '<CR>q' })[index % 4 + 1])
+        editor:sees_no('╭ Columns')
+        editor:sees('╭ Row 1 of 3')
+        editor:is_done()
+        editor:type(way)
+        editor:sees_no('╭ Row')
+        equal(editor:lua('return vim.bo.filetype'), 'querent-results', way)
+        editor:type('K')
+        editor:sees('╭ Row 1 of 3')
+      end
+      equal(editor:lua([[return vim.api.nvim_buf_get_lines(vim.fn.bufnr('sql'), 0, -1, false)]]), text)
+    end,
+  },
+  {
     'the window goes when another window or another result comes',
     function()
       people()
