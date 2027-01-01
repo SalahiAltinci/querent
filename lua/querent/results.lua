@@ -1320,11 +1320,21 @@ local function add(tab, buffer, instead)
       return says({ { 'follow', 'follows a foreign key' }, { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'history', 'shows what has run' }, { 'help', 'shows all keys' } })
     end,
   }
+  -- The number in front of `G` and `gg` is that of a row, and the row may still be on its way. Where
+  -- there are no rows, as in an error, it is that of a line.
+  local function go(key, otherwise)
+    return function()
+      if tab.kind == 'rows' then
+        M.go_to_row(tab, vim.v.count > 0 and vim.v.count or otherwise())
+      else
+        util.normal((vim.v.count > 0 and vim.v.count or '') .. key)
+      end
+    end
+  end
   keys.map(tab.buffer, 'results', tab.actions, false, tab.explains, {
-    -- The row may still be on its way.
-    gg = function()
-      M.go_to_row(tab, math.max(1, vim.v.count))
-    end,
+    gg = go('gg', function()
+      return 1
+    end),
   })
   -- In Vim, `c` waits for what to change, and whoever types on means the new value. It would lose the
   -- letters that belong to `c`, so it changes nothing.
@@ -1332,10 +1342,9 @@ local function add(tab, buffer, instead)
   vim.keymap.set('n', '.', function()
     util.say('repeating the last change is still to come. In selected rows, one change counts for all of them')
   end, { buffer = tab.buffer, nowait = true, desc = 'Not yet' })
-  -- The number in front of `G` is that of a row, and the row may still be on its way.
-  vim.keymap.set('n', 'G', function()
-    M.go_to_row(tab, vim.v.count > 0 and vim.v.count or height(tab))
-  end, { buffer = tab.buffer, desc = 'Go to a row' })
+  vim.keymap.set('n', 'G', go('G', function()
+    return height(tab)
+  end), { buffer = tab.buffer, desc = 'Go to a row' })
   -- Keys that change text in a file, and `x`, after which somebody could believe that they have
   -- deleted a letter.
   for letter in ('IODSrRxXJ'):gmatch('.') do
