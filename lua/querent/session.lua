@@ -81,6 +81,10 @@ local function end_in_engine(id)
   end
 end
 
+--- For rows that are `gone`, whatever the reason: the engine has ended, or this session, or there was no
+--- room for them any more.
+M.NOT_THERE = 'the engine doesn\'t have these rows any more. Run the statement again'
+
 --- What a lost transaction means. `unsure` when something could have committed it: whoever believes
 --- that it is undone would do everything twice.
 M.LOST = {
@@ -266,7 +270,7 @@ local function execute(order, statement, options)
         done(nil, CANCELLED)
       elseif options.arranged and options.instead.gone then
         -- Another engine has begun, where this number can be that of another result.
-        done(nil, { code = client.OUTDATED, message = 'the engine has ended since these rows were read. Run the statement again' })
+        done(nil, { code = client.OUTDATED, message = M.NOT_THERE })
       elseif statement.how then
         order.request =
           client.send('querent/endTransaction', { session = session.id, how = statement.how }, {}, done)

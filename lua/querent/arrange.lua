@@ -59,7 +59,6 @@ local function name_of(tab, column)
   return vim.trim(name) ~= '' and util.shorten(name, 24) or 'column ' .. column
 end
 
-local ENDED = 'the engine has ended since these rows were read. Run the statement again'
 local WHERE, BY = 'where ', 'by '
 --- So much of a condition stays at least, where there is little room. Before it gets shorter than
 --- `ENOUGH`, the order goes.
@@ -138,6 +137,16 @@ local function latest(tab)
   return tab
 end
 
+--- Why the file of a tab can't read its rows again, if it has another connection by now.
+local function from_elsewhere(tab)
+  if tab.connection ~= tab.session.connection then
+    return ('these rows are from %s, but the file has the connection %s now'):format(
+      tab.connection,
+      tab.session.connection
+    )
+  end
+end
+
 --- Sorts in the engine, which needs all rows for that. Returns whether it has, or an error.
 local function in_engine(tab, wanted)
   local order = wanted.order
@@ -177,14 +186,9 @@ end
 --- Runs the statement with the filter and the order around it. Returns whether that has worked, or an
 --- error. Has to be called with `async.go`. See `M.again` for the options.
 local function in_database(tab, wanted, options)
-  if tab.connection ~= tab.session.connection then
-    return false,
-      {
-        message = ('these rows are from %s, but the file has the connection %s now'):format(
-          tab.connection,
-          tab.session.connection
-        ),
-      }
+  local why = from_elsewhere(tab)
+  if why then
+    return false, { message = why }
   end
   local err
   local function run(more)
@@ -244,9 +248,10 @@ end
 
 --- Whether the rows of a tab can be exchanged at this moment. Says so if not.
 local function is_free(tab)
-  if tab.gone then
-    -- Nobody knows whether the connection is still the one that it was.
-    util.warn(ENDED)
+  -- Without the engine from before, nobody knows whether the connection is still the one that it was.
+  local why = from_elsewhere(tab) or tab.gone and sessions.NOT_THERE
+  if why then
+    util.warn(why)
     return false
   end
   if tab.is_saving then

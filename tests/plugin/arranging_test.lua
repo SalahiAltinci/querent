@@ -462,11 +462,30 @@ local tests = {
       world.kill_engine()
       editor:until_true([[return require('querent.buffers').current_session().current.gone == true]])
       editor:keys('S')
-      editor:sees('the engine has ended since these rows were read')
+      editor:sees('the engine doesn\'t have these rows any more')
       shows(editor, 1, { '120', '119' })
       editor:keys('fdd')
-      editor:sees('the engine has ended since these rows were read')
+      editor:sees('the engine doesn\'t have these rows any more')
       editor:sees_no('deleted')
+    end,
+  },
+  {
+    'rows of the connection from before are neither sorted nor filtered with the new one',
+    function()
+      local editor = rows_of('select * from orders;')
+      editor:keys('<C-w>k')
+      editor:command('Querent connect live')
+      editor:sees('!live')
+      editor:keys('<C-w>jS')
+      editor:sees('these rows are from shop, but the file has the connection live now')
+      shows(editor, 1, { '1', '2' })
+      editor:keys('<C-w>k')
+      editor:command('Querent connect shop')
+      editor:sees_no('!live')
+      -- The engine has forgotten them with their session.
+      editor:keys('<C-w>jf')
+      editor:sees('the engine doesn\'t have these rows any more')
+      editor:sees(' 120 rows')
     end,
   },
   {

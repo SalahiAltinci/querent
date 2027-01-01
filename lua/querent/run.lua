@@ -466,10 +466,10 @@ local function carry_out(order, what, options)
     local is_gone = options.instead and options.instead.gone
     util.warn(
       -- Each engine has versions of its own, so nobody knows whether something has changed.
-      is_gone and 'the engine has ended since these rows were read. Run the statement itself again'
-        or ('`%s` has been changed since, so these rows would come from somewhere else. Run the statement itself again'):format(
-          order.connection
-        )
+      (is_gone and '`%s` may have been changed since, so these rows could come from somewhere else. Run the statement itself again'
+        or '`%s` has been changed since, so these rows would come from somewhere else. Run the statement itself again'):format(
+        order.connection
+      )
     )
     return false
   end
