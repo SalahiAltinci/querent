@@ -1374,6 +1374,8 @@ impl<'a> Layout<'a> {
             (Kind::Symbol(b'(' | b'['), _) => false,
             (Kind::Symbol(b'.'), Kind::Symbol(b'.')) => kept,
             (Kind::Symbol(b'.'), Kind::Number) | (Kind::Number, Kind::Symbol(b'.')) => kept,
+            // `@ .a` of MySQL and SQLite would become one parameter.
+            (Kind::Param, Kind::Symbol(b'.')) => kept,
             (Kind::Symbol(b'.'), _) | (_, Kind::Symbol(b'.')) => false,
             // `x::int`
             (_, Kind::Symbol(b':')) if self.is_cast(at) => false,

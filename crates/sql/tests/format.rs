@@ -409,6 +409,23 @@ proptest! {
     }
 }
 
+/// `@.a` is one parameter, `@ .a` is not.
+#[test]
+fn a_lone_at_sign_keeps_the_blank_before_a_dot() {
+    for dialect in [Dialect::Mysql, Dialect::Sqlite] {
+        for text in [
+            "select   t@ .a from t",
+            "select   @ .a",
+            "select   @@ .a, 1",
+        ] {
+            for style in styles() {
+                check(text, dialect, &style, true);
+                check(text, dialect, &style, false);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_statement_of_more_than_a_megabyte_is_data_and_stays() {
     let text = format!(
