@@ -402,9 +402,11 @@ end
 
 --- Types as a person does, one key after the other.
 function Editor:type(keys)
-  local marked = keys:gsub('<[%w%-]+>', '\1%0\1')
+  -- What a terminal sends for one key comes in one piece. Neovim waits only 50 ms for the rest.
+  local marked = keys:gsub('<[%w%-]+>', '\1%0\1'):gsub('\27%[[%d;]*[%a~]', '\1%0\1')
   for part in marked:gmatch('[^\1]+') do
-    for _, key in ipairs(part:match('^<.+>$') and { part } or vim.fn.split(part, '\\zs')) do
+    local is_one = part:match('^<.+>$') or part:match('^\27%[')
+    for _, key in ipairs(is_one and { part } or vim.fn.split(part, '\\zs')) do
       self:keys(key)
       vim.wait(40)
     end
