@@ -4,7 +4,6 @@
 
 mod objects;
 mod output;
-pub mod plan;
 mod problem;
 mod tools;
 

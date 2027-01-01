@@ -4,8 +4,7 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 
-use querent_core::{Access, DatabaseKind, StatementClass};
-use querent_mcp::plan;
+use querent_core::{Access, DatabaseKind, StatementClass, plan};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{

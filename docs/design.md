@@ -609,7 +609,7 @@ So the recognition is a help against accidents, not a wall. What protects even w
 
 ## Query plans
 
-The tool `explain` and `querent explain <connection> <statement>` ask each database for the plan of a statement (`crates/mcp/src/plan.rs`):
+The tool `explain` and `querent explain <connection> <statement>` ask each database for the plan of a statement (`crates/core/src/plan.rs`):
 
 | Database | Plan | Measured, only `querent explain --analyze` |
 |---|---|---|

@@ -8,7 +8,7 @@
 //! a text that begins with the statement itself is taken: no `analyze`, no `for connection`,
 //! no comment that a server could run.
 
-use querent_core::{Cell, DatabaseKind, Notice, Row};
+use crate::{Cell, DatabaseKind, Notice, Row};
 
 /// MySQL, MariaDB, SQLite and Oracle: the words that a statement can begin with here. Behind
 /// `(` there can only be a query.
