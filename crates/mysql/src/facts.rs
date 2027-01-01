@@ -164,7 +164,7 @@ pub async fn missing_right(wire: &mut Wire) -> Result<Option<MissingRight>, Erro
 
 /// The database as the grants of this login write it already, which can be with `%` or a backslash.
 /// The server takes only one of several that fit. So another way to write it could do nothing, or
-/// take away what the old one gives.
+/// take away what the old one gives. Without one, it is written so that no other database fits.
 fn place_in_grants(rights: &[String], names: &Names) -> String {
     let quoted = |name: &str| format!("`{}`", name.replace('`', "``"));
     let letters = |text: &str| -> Vec<char> { names.folded(text).chars().collect() };
@@ -175,7 +175,14 @@ fn place_in_grants(rights: &[String], names: &Names) -> String {
             || is_like(&letters(&schema), &letters(&names.schema));
         fits.then_some(schema)
     });
-    quoted(&written.unwrap_or_else(|| names.schema.clone()))
+    quoted(&written.unwrap_or_else(|| {
+        let letters = names.schema.chars();
+        let escaped = letters.flat_map(|letter| {
+            let is_special = matches!(letter, '_' | '%' | '\\');
+            is_special.then_some('\\').into_iter().chain([letter])
+        });
+        escaped.collect()
+    }))
 }
 
 async fn table(

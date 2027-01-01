@@ -191,6 +191,7 @@ async fn a_login_without_the_right_learns_which_grant_ends_it() {
         assert_eq!(session.missing_right().await.unwrap(), None);
         // `_` stands for any letter, and the server takes only one of the grants that fit.
         let pattern = database.replacen('_', "\\_", 1);
+        let escaped = database.replace('_', "\\_");
         for (grants, place) in [
             (
                 vec!["grant select on {db}.* to '{user}'@'%'".to_owned()],
@@ -206,6 +207,14 @@ async fn a_login_without_the_right_learns_which_grant_ends_it() {
                     "grant trigger on {db}.a to '{user}'@'%'".to_owned(),
                 ],
                 database,
+            ),
+            // Nothing names the whole database yet.
+            (
+                vec![
+                    "grant select on {db}.a to '{user}'@'%'".to_owned(),
+                    "grant select on {db}.b to '{user}'@'%'".to_owned(),
+                ],
+                &*escaped,
             ),
         ] {
             let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
@@ -236,6 +245,43 @@ async fn a_login_without_the_right_learns_which_grant_ends_it() {
             })
             .await;
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_grant_that_is_shown_reaches_no_database_with_a_similar_name() {
+    in_database(async |session, database| {
+        run(session, "create table a (id int)").await;
+        // Fits when `_` stands for any letter.
+        let similar = database.replace('_', "x");
+        let mut admin = admin().await;
+        run(&mut *admin, &format!("create database {similar}")).await;
+        run(&mut *admin, &format!("create table {similar}.a (id int)")).await;
+        let grants = ["grant select on {db}.a to '{user}'@'%'"];
+        with_login(database, &grants, async |login| {
+            let profile = Profile {
+                user: Some(login.user.clone()),
+                password: login.password.clone(),
+                agent_login: None,
+                ..profile_in(database, &login)
+            };
+            let mut user = connect(&profile, Purpose::User).await;
+            let missing = user.missing_right().await.unwrap().unwrap();
+            user.close().await;
+            run(&mut *admin, &missing.grant).await;
+            let mut user = connect(&profile, Purpose::User).await;
+            let other = format!("{similar}.a");
+            let found = ask(&mut *user, &["a", &other]).await.tables;
+            user.close().await;
+            run(&mut *admin, &format!("drop database {similar}")).await;
+            admin.close().await;
+            assert_eq!(found[0].as_ref().unwrap().doubt, None);
+            // It isn't even there for this login.
+            assert_eq!(found[1], None);
+        })
+        .await;
     })
     .await;
 }
