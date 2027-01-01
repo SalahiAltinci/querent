@@ -2223,7 +2223,7 @@ function M.open_value()
         local now = bound_rows.now(at)
         if now and by_buffer[tab.buffer] == tab then
           M.go_to_cell(tab, now, column)
-          edit.change(vim.tbl_extend('force', options, { large = true }))
+          edit.change(options)
         else
           edit.say_changed()
         end
