@@ -104,8 +104,7 @@ pub fn confirm(question: &str) -> io::Result<bool> {
 /// before the question was there is thrown away: nobody can have meant it as the answer.
 pub fn ask(question: &str) -> io::Result<Option<String>> {
     blank_now();
-    // SAFETY: only takes numbers. For anything but a terminal it fails and changes nothing.
-    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+    forget_typed();
     write!(io::stderr(), "{question}")?;
     let mut answer = Vec::new();
     if io::stdin().lock().read_until(b'\n', &mut answer)? == 0 {
@@ -114,6 +113,22 @@ pub fn ask(question: &str) -> io::Result<Option<String>> {
     Ok(Some(
         String::from_utf8_lossy(answer.trim_ascii()).into_owned(),
     ))
+}
+
+/// Throws away what was typed and nobody has read yet.
+pub fn forget_typed() {
+    // SAFETY: only takes numbers. For anything but a terminal it fails and changes nothing.
+    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+}
+
+/// The start of a line that nobody may overlook, in red where the terminal shows colors.
+pub fn alarm(text: &str) -> String {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let is_dumb = std::env::var_os("TERM").is_some_and(|value| value == "dumb");
+    if no_color || is_dumb || !io::stderr().is_terminal() {
+        return text.to_owned();
+    }
+    format!("\x1b[1;31m{text}\x1b[0m")
 }
 
 /// Shows characters that nobody can see instead of sending them: control characters, which could

@@ -62,6 +62,8 @@ pub struct Options {
     pub separator: char,
     pub header: bool,
     pub byte_order_mark: bool,
+    /// `1234,50`
+    pub decimal_comma: bool,
     /// Texts that a spreadsheet would compute get a `'` in front.
     pub no_formulas: bool,
 }
@@ -290,6 +292,9 @@ impl Writer {
                     safe = format!("'{value}");
                     value = &safe;
                 }
+            } else if self.options.decimal_comma && column.kind == ValueKind::Number {
+                safe = value.replace('.', ",");
+                value = &safe;
             }
             if is_tsv {
                 tab_value(&mut self.text, value);
@@ -343,9 +348,14 @@ fn change(value: &str, change: Change) -> Option<String> {
 }
 
 /// Whether a spreadsheet would compute this text when it opens a CSV file. A number with a sign is
-/// harmless.
+/// harmless, and so is a telephone number such as `+49 (0)30 1234-5`.
 fn is_formula(value: &str) -> bool {
-    value.starts_with(['=', '+', '-', '@', '\t', '\r'])
+    let is_number = value.strip_prefix(['+', '-']).is_some_and(|rest| {
+        rest.chars()
+            .all(|c| c.is_ascii_digit() || " ()-/.".contains(c))
+    });
+    !is_number
+        && value.starts_with(['=', '+', '-', '@', '\t', '\r'])
         && value.len() > 1
         && value.parse::<f64>().is_err()
 }
@@ -404,6 +414,7 @@ mod tests {
             separator: ',',
             header: true,
             byte_order_mark: false,
+            decimal_comma: false,
             no_formulas: false,
         }
     }
@@ -497,6 +508,48 @@ mod tests {
             writer.write(&rows).unwrap();
             assert_eq!(writer.text, expected);
             assert_eq!(writer.formulas, 2);
+        }
+    }
+
+    #[test]
+    fn a_telephone_number_is_no_formula() {
+        for harmless in ["+49 (0)30 1234-5", "-", "+1/2.3", "-12", "-1e5", "a=1"] {
+            assert!(!is_formula(harmless), "{harmless}");
+        }
+        for formula in [
+            "=1",
+            "@SUM(A1)",
+            "+A1",
+            "-1+cmd|' /C calc'!A0",
+            "=1-2",
+            "+1,5",
+        ] {
+            assert!(is_formula(formula), "{formula}");
+        }
+    }
+
+    #[test]
+    fn a_decimal_comma_is_only_for_numbers() {
+        let columns = [
+            column("n", ValueKind::Number),
+            column("version", ValueKind::Text),
+        ];
+        let rows = [
+            vec![text("-1234.50"), text("1.5")],
+            vec![text("7"), Cell::Null],
+        ];
+        for (format, separator, expected) in [
+            (Format::Csv, ';', "n;version\n-1234,50;1.5\n7;\n"),
+            (Format::Csv, ',', "n,version\n\"-1234,50\",1.5\n7,\n"),
+            (Format::Tsv, ',', "n\tversion\n-1234,50\t1.5\n7\t\\N\n"),
+        ] {
+            let options = Options {
+                decimal_comma: true,
+                separator,
+                ..options(format)
+            };
+            let file = written(options, DatabaseKind::Postgres, &columns, &rows);
+            assert_eq!(file, expected);
         }
     }
 

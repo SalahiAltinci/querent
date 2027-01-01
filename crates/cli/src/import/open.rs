@@ -10,13 +10,19 @@ use querent_protocol::{
 };
 use querent_sql::fit::Kept;
 
-use super::{Look, MOST_SHOWN, Plan, count_values};
+use super::{
+    look::{Kind, Look},
+    plan::Plan,
+    show::count_values,
+};
 use crate::{
     Failure,
     run::describe,
     terminal::{printable, quoted},
 };
 
+/// Values that the database refuses are looked for up to this number.
+const MOST_REFUSED: usize = 10;
 /// Of one question.
 const MOST_ROWS: usize = 2_000;
 const ENOUGH: usize = 1024 * 1024;
@@ -102,7 +108,7 @@ impl<'a> Open<'a> {
     pub async fn ask(&mut self, look: &mut Look) -> Result<(), Failure> {
         let mut rows = std::mem::take(&mut self.rows);
         self.size = 0;
-        while !rows.is_empty() && self.reason.is_none() && self.refused < MOST_SHOWN {
+        while !rows.is_empty() && self.reason.is_none() && self.refused < MOST_REFUSED {
             let columns: Vec<usize> = (0..self.plan.targets.len())
                 .filter(|at| rows.iter().any(|row| row.values[*at].is_some()))
                 .collect();
@@ -153,23 +159,20 @@ impl<'a> Open<'a> {
             });
             let single = of_row.clone().count() == 1;
             let at = named.or_else(|| of_row.next().filter(|_| single));
-            let place = at.map_or("a value".to_owned(), |at| {
-                let given = row.values[*at].as_deref().unwrap_or_default();
-                format!(
-                    "{}: `{}`",
-                    quoted(&self.plan.targets[*at].given_name),
-                    shortened(given)
-                )
+            let given = at.and_then(|at| row.values[*at].as_deref());
+            let given = given.map_or("a value".to_owned(), |given| {
+                format!("`{}`", shortened(given))
             });
+            // Without the name of the column, it is at least one of those that were asked about.
+            let of = at.unwrap_or(&columns[0]);
             look.problem(
+                self.plan.targets[*of].from,
+                Kind::Refused,
                 row.line,
-                format!(
-                    "{place} is refused by the database: {}",
-                    failure.error.message
-                ),
+                format!("the database refuses {given}: {}", failure.error.message),
             );
         }
-        if self.refused >= MOST_SHOWN && !rows.is_empty() {
+        if self.refused >= MOST_REFUSED && !rows.is_empty() {
             look.has_more_problems = true;
             return Ok(());
         }
@@ -202,23 +205,21 @@ impl<'a> Open<'a> {
             Kept::Unclear => &mut self.unclear,
             Kept::Lost if self.may_change => &mut self.changed,
             Kept::Lost => {
-                look.problem(
-                    row.line,
-                    format!(
-                        "{}: the database would make `{}` of `{}`. --round allows that",
-                        quoted(&target.given_name),
-                        shortened(stored),
-                        shortened(given)
-                    ),
+                let text = format!(
+                    "the database would make `{}` of `{}`",
+                    shortened(stored),
+                    shortened(given)
                 );
+                look.problem(target.from, Kind::Changed, row.line, text);
                 return;
             }
         };
         counts.entry(at).or_default().add(given, stored);
-        // The rows that the user sees are those that the table will have.
-        let shown = usize::try_from(row.number).ok();
-        if let Some((_, shown)) = shown.and_then(|number| look.first.get_mut(number)) {
-            shown[at] = converted.stored;
+        // The value that the user sees is the one that the table will have.
+        if let Some((number, shown)) = &mut look.first[at]
+            && *number == row.number
+        {
+            *shown = stored.to_owned();
         }
     }
 

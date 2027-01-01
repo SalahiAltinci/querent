@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use super::{Misfit, Reason};
+
 /// `digits` times ten to the power of `exponent`, without zeros at either end. No digits mean zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Number {
@@ -126,45 +128,97 @@ fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Reads a number as people write it. The error says why it is none, and what could help.
-pub fn plain(value: &str, decimal_comma: bool) -> Result<Cow<'_, str>, String> {
+/// Which mark stands in front of the fraction, and which between thousands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Numbers {
+    /// `1234.50`, as databases write it. No mark between thousands.
+    #[default]
+    Point,
+    /// `1.234,50`
+    DecimalComma,
+    /// `1,234.50`
+    ThousandsComma,
+}
+
+/// Currencies, and what else people write next to a number.
+const UNITS: [&str; 26] = [
+    "€", "$", "£", "¥", "₺", "₽", "₹", "₩", "₴", "₪", "₫", "%", "EUR", "USD", "GBP", "TRY", "TL",
+    "CHF", "JPY", "PLN", "SEK", "NOK", "DKK", "kr", "zł", "Kč",
+];
+
+/// What stands next to the digits in `99,90 €` or `$5`, and the number without it.
+pub fn unit(value: &str) -> Option<(&'static str, &str)> {
+    let value = value.trim();
+    UNITS.into_iter().find_map(|unit| {
+        let rest = value
+            .strip_suffix(unit)
+            .or_else(|| value.strip_prefix(unit))?;
+        Some((unit, rest.trim()))
+    })
+}
+
+/// Whether people would call this a number or an amount of money, in whatever form.
+pub fn looks_like_one(value: &str) -> bool {
+    let value = unit(value).map_or(value, |(_, rest)| rest).trim();
+    // Telephone numbers begin with it.
+    !value.starts_with('+')
+        && [
+            Numbers::Point,
+            Numbers::DecimalComma,
+            Numbers::ThousandsComma,
+        ]
+        .into_iter()
+        .any(|numbers| plain(value, numbers).is_ok())
+}
+
+/// Reads a number as people write it. The error says why it is none.
+pub fn plain(value: &str, numbers: Numbers) -> Result<Cow<'_, str>, Misfit> {
     let value = value.trim();
     let is_no_number = || {
         let shown = super::shortened(value);
-        Err(if value.contains(',') && !decimal_comma {
-            format!(
-                "`{shown}` is no number as databases write it. --decimal-comma reads a comma as the \
-                 point"
-            )
-        } else {
-            format!("`{shown}` is no number")
-        })
-    };
-    let changed: Cow<'_, str> = if decimal_comma {
-        let (whole, fraction) = match value.split_once(',') {
-            Some((whole, fraction)) => (whole, Some(fraction)),
-            None => (value, None),
+        let why = match unit(value) {
+            Some((unit, rest)) if rest.contains(|c: char| c.is_ascii_digit()) => {
+                format!(", because of the `{unit}`")
+            }
+            _ => String::new(),
         };
-        // `1.234.567,89`: in every group but the first, there are three digits.
-        let mut groups = whole.trim_start_matches(['-', '+']).split('.');
-        let first = groups.next().unwrap_or_default();
-        let mut has_groups = false;
-        for group in groups {
-            has_groups = true;
-            if group.len() != 3 || !is_digits(group) {
+        Err(Misfit::new(
+            Reason::Number,
+            format!("`{shown}` is no number{why}"),
+        ))
+    };
+    let marks = match numbers {
+        Numbers::Point => None,
+        Numbers::DecimalComma => Some((',', '.')),
+        Numbers::ThousandsComma => Some(('.', ',')),
+    };
+    let changed: Cow<'_, str> = match marks {
+        Some((point, between)) if value.contains([',', '.']) => {
+            let (whole, fraction) = match value.split_once(point) {
+                Some((whole, fraction)) => (whole, Some(fraction)),
+                None => (value, None),
+            };
+            // `1.234.567,89`: in every group but the first, there are three digits.
+            let mut groups = whole.trim_start_matches(['-', '+']).split(between);
+            let first = groups.next().unwrap_or_default();
+            let mut has_groups = false;
+            for group in groups {
+                has_groups = true;
+                if group.len() != 3 || !is_digits(group) {
+                    return is_no_number();
+                }
+            }
+            // `0.125` is no 125.
+            if has_groups && (!(1..=3).contains(&first.len()) || first.starts_with('0')) {
                 return is_no_number();
             }
+            let whole = whole.replace(between, "");
+            Cow::Owned(match fraction {
+                Some(fraction) => format!("{whole}.{fraction}"),
+                None => whole,
+            })
         }
-        if has_groups && !(1..=3).contains(&first.len()) {
-            return is_no_number();
-        }
-        let whole = whole.replace('.', "");
-        Cow::Owned(match fraction {
-            Some(fraction) => format!("{whole}.{fraction}"),
-            None => whole,
-        })
-    } else {
-        Cow::Borrowed(value)
+        _ => Cow::Borrowed(value),
     };
     if Number::read(&changed).is_none() {
         return is_no_number();
@@ -246,10 +300,29 @@ mod tests {
             ("12", "12"),
             (",5", "0.5"),
         ] {
-            assert_eq!(plain(text, true).as_deref(), Ok(number), "{text}");
+            assert_eq!(
+                plain(text, Numbers::DecimalComma).as_deref(),
+                Ok(number),
+                "{text}"
+            );
         }
-        for text in ["1.5", "1.23,4", "1234.567,8", "1,2,3", "1.234,5.6"] {
-            assert!(plain(text, true).is_err(), "{text}");
+        for (text, number) in [
+            ("1,234.50", "1234.50"),
+            ("-1,234,567", "-1234567"),
+            ("0.5", "0.5"),
+            ("1234.5", "1234.5"),
+        ] {
+            assert_eq!(
+                plain(text, Numbers::ThousandsComma).as_deref(),
+                Ok(number),
+                "{text}"
+            );
+        }
+        for text in ["1,5", "0,125", "1,23.4", "1234,567.8", "1.234,5"] {
+            assert!(plain(text, Numbers::ThousandsComma).is_err(), "{text}");
+        }
+        for text in ["1.5", "0.125", "1.23,4", "1234.567,8", "1,2,3", "1.234,5.6"] {
+            assert!(plain(text, Numbers::DecimalComma).is_err(), "{text}");
         }
         for (text, number) in [
             ("1.5", "1.5"),
@@ -258,11 +331,18 @@ mod tests {
             ("-5.", "-5"),
             ("1e5", "1e5"),
         ] {
-            assert_eq!(plain(text, false).as_deref(), Ok(number), "{text}");
+            assert_eq!(plain(text, Numbers::Point).as_deref(), Ok(number), "{text}");
         }
-        assert!(plain("1,5", false).unwrap_err().contains("--decimal-comma"));
+        let error = plain("99,90 €", Numbers::DecimalComma).unwrap_err();
+        assert_eq!(error.text, "`99,90 €` is no number, because of the `€`");
+        for text in ["1.234,50", "1,234.5", "$5", "99,90 €", "12 %", "007"] {
+            assert!(looks_like_one(text), "{text}");
+        }
+        for text in ["", "€", "+49 30 1234", "1.2.3", "192.168.0.1", "12,5o"] {
+            assert!(!looks_like_one(text), "{text}");
+        }
         for text in ["1,234.5", "$5", "5 €", "1 234", "", "inf"] {
-            assert!(plain(text, false).is_err(), "{text}");
+            assert!(plain(text, Numbers::Point).is_err(), "{text}");
         }
     }
 }

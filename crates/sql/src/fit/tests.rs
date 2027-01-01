@@ -31,7 +31,8 @@ fn field(dialect: Dialect, type_name: &str) -> Field {
 
 /// The text, and the note behind a `|`.
 fn fit(field: &Field, value: &str, reading: &Reading) -> Result<String, String> {
-    field.fit(Given::Text(value), reading).map(|fitted| {
+    let fitted = field.fit(Given::Text(value), reading);
+    fitted.map_err(|misfit| misfit.text).map(|fitted| {
         let text = fitted.text.map_or("null".to_owned(), Cow::into_owned);
         match fitted.note {
             None => text,
@@ -164,10 +165,11 @@ fn postgresql_gets_only_what_it_keeps_as_it_is() {
 #[test]
 fn options_say_what_can_mean_two_things() {
     let reading = Reading {
-        decimal_comma: true,
+        numbers: Numbers::DecimalComma,
         dates: Some(DayOrder::DayFirst),
         zone: Some(3600),
         round: true,
+        ..Reading::default()
     };
     check(
         Dialect::Postgres,
@@ -364,7 +366,7 @@ fn a_new_column_gets_the_narrowest_type_that_changes_nothing() {
     let guess = |values: &[&str], dialect| {
         let mut guess = Guess::default();
         for value in values {
-            guess.add(Given::Text(value), false, &Reading::default());
+            guess.add(Given::Text(value), 1, false, &Reading::default());
         }
         guess.type_name(dialect, 23)
     };
@@ -376,7 +378,7 @@ fn a_new_column_gets_the_narrowest_type_that_changes_nothing() {
             "number(19)",
             "integer",
         ),
-        (&["1", "2.50"], "numeric", "decimal(16,1)", "number", "real"),
+        (&["1", "2.50"], "numeric", "decimal(17,2)", "number", "real"),
         (
             &["9223372036854775808"],
             "numeric",
@@ -420,7 +422,7 @@ fn a_new_column_gets_the_narrowest_type_that_changes_nothing() {
         (
             &["0.1", "0.12345678901234567890"],
             "numeric",
-            "decimal(34,19)",
+            "decimal(35,20)",
             "number",
             "text",
         ),
@@ -440,7 +442,7 @@ proptest::proptest! {
     fn no_value_crashes_or_becomes_another(value in "[-+0-9.,eE:/TZ '\\\\xXB]{0,24}|.{0,12}") {
         let readings = [
             Reading::default(),
-            Reading { decimal_comma: true, dates: Some(DayOrder::DayFirst), zone: Some(-3600), round: true },
+            Reading { numbers: Numbers::DecimalComma, dates: Some(DayOrder::DayFirst), zone: Some(-3600), round: true, ..Reading::default() },
         ];
         let types = [
             (Dialect::Postgres, &["integer", "numeric", "numeric(5,2)", "real", "double precision",
@@ -463,7 +465,7 @@ proptest::proptest! {
                     if let Some(text) = &fitted.text
                         && dialect != Dialect::Mysql
                     {
-                        let again = field.fit(Given::Text(text), &Reading { decimal_comma: false, ..*reading });
+                        let again = field.fit(Given::Text(text), &Reading { numbers: Numbers::Point, ..reading.clone() });
                         let again = again.unwrap().text;
                         proptest::prop_assert_eq!(again.as_deref(), Some(&**text), "{} {}", type_name, value);
                     }
@@ -476,7 +478,7 @@ proptest::proptest! {
 #[test]
 fn a_comma_is_never_looked_for_in_a_number_of_json() {
     let reading = Reading {
-        decimal_comma: true,
+        numbers: Numbers::DecimalComma,
         ..Reading::default()
     };
     let field = field(Dialect::Postgres, "numeric");
@@ -488,7 +490,7 @@ fn a_comma_is_never_looked_for_in_a_number_of_json() {
     assert_eq!(fit(Given::Json("1.234")).as_deref(), Ok("1.234"));
     assert_eq!(fit(Given::Text("1.234")).as_deref(), Ok("1234"));
     let mut guess = Guess::default();
-    guess.add(Given::Json("1.234"), false, &reading);
+    guess.add(Given::Json("1.234"), 1, false, &reading);
     assert_eq!(guess.type_name(Dialect::Mysql, 8), "decimal(18,3)");
 }
 
@@ -542,4 +544,157 @@ fn the_database_is_asked_only_where_the_types_are_not_understood() {
         let fitted = field.fit(Given::Text(value), &Reading::default()).unwrap();
         assert_eq!(fitted.is_open, is_open, "{type_name}: {value}");
     }
+}
+
+#[test]
+fn a_misfit_says_what_is_in_the_way_and_belongs_to_its_kind() {
+    for (type_name, value, reason, text) in [
+        ("numeric(10,2)", "1,5", Reason::Number, "`1,5` is no number"),
+        (
+            "numeric(10,2)",
+            "1.234",
+            Reason::Digits,
+            "`1.234` would be rounded to 1.23, because `numeric(10,2)` has 2 digits behind the point",
+        ),
+        (
+            "smallint",
+            "40000",
+            Reason::Range,
+            "`40000` doesn't fit into `smallint`",
+        ),
+        (
+            "date",
+            "31.12.2026",
+            Reason::Day,
+            "`31.12.2026` isn't in the form 2024-01-31",
+        ),
+        (
+            "date",
+            "soon",
+            Reason::Day,
+            "`soon` is no date such as 2024-01-31",
+        ),
+        (
+            "date",
+            "2026-12-31 14:30",
+            Reason::Digits,
+            "`2026-12-31 14:30` has a time, which `date` can't keep",
+        ),
+        (
+            "timestamp with time zone",
+            "2026-12-31 14:30",
+            Reason::Zone,
+            "`2026-12-31 14:30` has no time zone, so nobody knows the moment",
+        ),
+        (
+            "boolean",
+            "ja",
+            Reason::Truth,
+            "`ja` is neither true nor false",
+        ),
+    ] {
+        let field = field(Dialect::Postgres, type_name);
+        let misfit = field
+            .fit(Given::Text(value), &Reading::default())
+            .unwrap_err();
+        assert_eq!(misfit, Misfit::new(reason, text.to_owned()));
+    }
+    let flag = field(Dialect::Mysql, "tinyint(1)");
+    let misfit = flag
+        .fit(Given::Text("ja"), &Reading::default())
+        .unwrap_err();
+    assert_eq!(misfit.reason, Reason::Truth);
+}
+
+#[test]
+fn words_centuries_and_times_are_read_as_somebody_says() {
+    let reading = Reading {
+        dates: Some(DayOrder::DayFirst),
+        century_from: Some(1950),
+        round: true,
+        yes: vec!["ja".to_owned(), "doğru".to_owned()],
+        no: vec!["nein".to_owned()],
+        ..Reading::default()
+    };
+    check(
+        Dialect::Postgres,
+        reading.clone(),
+        &[
+            ("date", "24.12.26", Some("2026-12-24")),
+            ("date", "24.12.86", Some("1986-12-24")),
+            ("date", "24.12.49", Some("2049-12-24")),
+            ("date", "24.12.50", Some("1950-12-24")),
+            ("date", "24.12.2026 14:30", Some("2026-12-24|TimeLost")),
+            ("date", "24.12.126", None),
+            ("boolean", "JA", Some("true")),
+            ("boolean", "Doğru", Some("true")),
+            ("boolean", "nein", Some("false")),
+            ("boolean", "no", Some("false")),
+            ("boolean", "jein", None),
+        ],
+    );
+    check(
+        Dialect::Mysql,
+        reading,
+        &[("tinyint(1)", "Nein", Some("0"))],
+    );
+}
+
+#[test]
+fn a_column_that_becomes_a_text_can_say_why() {
+    let odd = |values: &[&str], reading: &Reading| {
+        let mut guess = Guess::default();
+        for (line, value) in (2..).zip(values) {
+            guess.add(Given::Text(value), line, false, reading);
+        }
+        let odd = guess.odd(Dialect::Postgres, 18);
+        odd.map(|odd| (odd.like, odd.line, odd.text))
+    };
+    let point = Reading::default();
+    for (values, like, line, text) in [
+        (
+            &["1.234,50", "2"][..],
+            Like::Numbers,
+            2,
+            "`1.234,50` is no number",
+        ),
+        (
+            &["99,90 €", "5 €"],
+            Like::Numbers,
+            2,
+            "`99,90 €` is no number, because of the `€`",
+        ),
+        (&["1", "2", "n/a"], Like::Numbers, 4, "`n/a` is no number"),
+        (
+            &["31.12.2026"],
+            Like::Dates,
+            2,
+            "`31.12.2026` isn't in the form 2024-01-31",
+        ),
+        (
+            &["1", "01067"],
+            Like::Numbers,
+            0,
+            "some of its numbers have zeros in front, such as `01067`",
+        ),
+    ] {
+        assert_eq!(
+            odd(values, &point),
+            Some((like, Some(line).filter(|line| *line > 0), text.to_owned()))
+        );
+    }
+    for values in [
+        &["a", "b", "1"][..],
+        &["+49 30 12", "+49 30 13"],
+        &["1", "2"],
+        &[],
+        &["192.168.0.1"],
+    ] {
+        assert_eq!(odd(values, &point), None, "{values:?}");
+    }
+    let comma = Reading {
+        numbers: Numbers::DecimalComma,
+        ..Reading::default()
+    };
+    assert_eq!(odd(&["1.234,50", "2"], &comma), None);
 }

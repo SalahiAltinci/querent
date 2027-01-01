@@ -5,7 +5,7 @@
 //! has no way to write a moment with its zone that all of its versions understand, so such a file
 //! has to set `time_zone` and `sql_mode` first.
 
-use super::{Field, Given, Misfit, Reading, Shape};
+use super::{Field, Given, Reading, Shape};
 use crate::{
     Dialect,
     literal::{Class, literal_in_file},
@@ -13,7 +13,7 @@ use crate::{
 
 impl Field {
     /// `value` as `querent export` writes it into other files. `None` is NULL.
-    pub fn literal(&self, value: Option<&str>) -> Result<String, Misfit> {
+    pub fn literal(&self, value: Option<&str>) -> Result<String, String> {
         let write = |value| literal_in_file(self.dialect, self.class(), &self.type_name, value);
         let Some(value) = value else {
             return write(None);
@@ -21,7 +21,8 @@ impl Field {
         match (&self.shape, self.dialect) {
             // Writes times in one form. For MySQL, it changes the largest `float`, see `float`.
             (Shape::Moment { .. }, Dialect::Oracle) | (Shape::Float { .. }, Dialect::Mysql) => {
-                let fitted = self.fit(Given::Text(value), &Reading::default())?;
+                let fitted = self.fit(Given::Text(value), &Reading::default());
+                let fitted = fitted.map_err(|misfit| misfit.text)?;
                 write(fitted.text.as_deref())
             }
             (Shape::Moment { has_zone: true, .. }, Dialect::Mysql) => {

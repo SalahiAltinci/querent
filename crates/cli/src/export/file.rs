@@ -10,6 +10,7 @@ use std::{
 
 use crate::{
     Failure,
+    question::{self, Answer},
     terminal::{self, quoted},
 };
 
@@ -42,8 +43,9 @@ impl NewFile {
                     if !terminal::can_ask() {
                         return Err(format!("{question}. Say --force to replace it").into());
                     }
-                    if !terminal::confirm(&format!("{question}. Replace it?"))? {
-                        return Err("nothing was exported".into());
+                    let question = format!("{question}. Replace it?");
+                    if question::confirm(&question, false)? != Answer::Yes {
+                        return Err("nothing was exported, and the file is as it was".into());
                     }
                     replaces = true;
                 }

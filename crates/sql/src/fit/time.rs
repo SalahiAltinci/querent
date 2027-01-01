@@ -1,6 +1,6 @@
 //! Dates and times as texts.
 
-use super::shortened;
+use super::{Misfit, Reason, shortened};
 
 /// In which order a date such as `03/02/2024` has its parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +107,16 @@ pub fn zone(text: &str) -> Option<i32> {
 
 impl Moment {
     /// Reads the ISO form, and with an order also the forms that people write.
-    pub fn read(value: &str, order: Option<DayOrder>) -> Result<Self, String> {
+    pub fn read(value: &str, order: Option<DayOrder>) -> Result<Self, Misfit> {
+        Self::read_with(value, order, None)
+    }
+
+    /// A year with two digits is one of the hundred that begin with `century_from`.
+    pub fn read_with(
+        value: &str,
+        order: Option<DayOrder>,
+        century_from: Option<i64>,
+    ) -> Result<Self, Misfit> {
         let text = value.trim();
         let (text, before_christ) = match text.strip_suffix(" BC") {
             Some(text) => (text, true),
@@ -125,26 +134,34 @@ impl Moment {
         let is_free = iso.is_none();
         let (year, month, day) = match iso {
             Some(date) => date,
-            None => Self::free_date(date, order).map_err(|problem| {
+            None => Self::free_date(date, order, century_from).map_err(|problem| {
                 problem.unwrap_or_else(|| {
-                    format!(
-                        "`{}` is no date. It is written as 2024-01-31, with a time as 2024-01-31 \
-                         12:30:00",
-                        shortened(value)
-                    )
+                    let form = if time.is_empty() {
+                        "2024-01-31"
+                    } else {
+                        "2024-01-31 12:30:00"
+                    };
+                    let text = format!("`{}` is no date such as {form}", shortened(value));
+                    Misfit::new(Reason::Day, text)
                 })
             })?,
         };
         if month == 0 || day == 0 {
-            return Err(format!(
-                "`{}` is no day. MySQL writes it when there is none. --null '{}' makes it null",
-                shortened(value),
+            let text = format!(
+                "`{}` is no day. MySQL writes it when there is none",
                 shortened(value)
-            ));
+            );
+            return Err(Misfit::new(Reason::NoDay, text));
         }
         let year = if minus || before_christ { -year } else { year };
         if year == 0 || month > 12 || day > days_of(year, month) {
-            return Err(format!("there is no day `{}`", shortened(value)));
+            let order = match order.filter(|_| is_free) {
+                None => "",
+                Some(DayOrder::DayFirst) => " with the day first",
+                Some(DayOrder::MonthFirst) => " with the month first",
+            };
+            let text = format!("there is no day `{}`{order}", shortened(value));
+            return Err(Misfit::new(Reason::Day, text));
         }
         let mut moment = Self {
             year,
@@ -160,15 +177,17 @@ impl Moment {
         };
         if time.is_empty() {
             return if text.len() > date.len() {
-                Err(format!(
-                    "`{}` has no time behind the date",
-                    shortened(value)
-                ))
+                Err(format!("`{}` has no time behind the date", shortened(value)).into())
             } else {
                 Ok(moment)
             };
         }
-        let wrong = || format!("`{}` has no time that can be read", shortened(value));
+        let wrong = || {
+            Misfit::from(format!(
+                "`{}` has no time that can be read",
+                shortened(value)
+            ))
+        };
         // `12:30:00 +01:00 EUROPE/BERLIN`, `12:30:00+01`, `12:30:00Z`
         let mut rest = time;
         if let Some((before, region)) = time.rsplit_once(' ')
@@ -208,7 +227,11 @@ impl Moment {
     }
 
     /// `31.12.2024` or `12/31/2024`. The error is `None` when it doesn't even look like that.
-    fn free_date(date: &str, order: Option<DayOrder>) -> Result<(i64, u32, u32), Option<String>> {
+    fn free_date(
+        date: &str,
+        order: Option<DayOrder>,
+        century_from: Option<i64>,
+    ) -> Result<(i64, u32, u32), Option<Misfit>> {
         let mark = date
             .chars()
             .find(|c| matches!(c, '/' | '.' | '-'))
@@ -220,26 +243,32 @@ impl Moment {
         let (Some(first), Some(second)) = (digits(first, 1..=2), digits(second, 1..=2)) else {
             return Err(None);
         };
-        let short = digits(year, 2..=2).is_some();
-        let year = digits(year, 4..=4);
-        if year.is_none() && !short {
+        let short = digits(year, 2..=2).map(i64::from);
+        let year = digits(year, 4..=4).map(i64::from);
+        if year.or(short).is_none() {
             return Err(None);
         }
         let Some(order) = order else {
-            return Err(Some(format!(
-                "`{}` can mean two days. --dates day-first or --dates month-first says which one",
-                shortened(date)
+            return Err(Some(Misfit::new(
+                Reason::Day,
+                format!("`{}` isn't in the form 2024-01-31", shortened(date)),
             )));
         };
+        let in_century =
+            |(short, from): (i64, i64)| from + (short - from.rem_euclid(100)).rem_euclid(100);
+        let year = year.or_else(|| short.zip(century_from).map(in_century));
         let Some(year) = year else {
-            return Err(Some(format!(
-                "the year of `{}` has only two digits, so nobody knows the century",
-                shortened(date)
+            return Err(Some(Misfit::new(
+                Reason::Century,
+                format!(
+                    "the year of `{}` has only two digits, so nobody knows the century",
+                    shortened(date)
+                ),
             )));
         };
         Ok(match order {
-            DayOrder::DayFirst => (i64::from(year), second, first),
-            DayOrder::MonthFirst => (i64::from(year), first, second),
+            DayOrder::DayFirst => (year, second, first),
+            DayOrder::MonthFirst => (year, first, second),
         })
     }
 
@@ -365,7 +394,8 @@ mod tests {
     use super::*;
 
     fn read(text: &str, order: Option<DayOrder>) -> Result<String, String> {
-        Moment::read(text, order).map(|moment| {
+        let read = Moment::read(text, order).map_err(|misfit| misfit.text);
+        read.map(|moment| {
             let zone = moment.zone.map(zone_text).unwrap_or_default();
             let era = if moment.year < 0 { " BC" } else { "" };
             format!("{} {}{zone}{era}", moment.date(), moment.clock())
@@ -417,7 +447,7 @@ mod tests {
             assert!(read(text, None).is_err(), "{text}");
         }
         let error = read("03/02/2024", None).unwrap_err();
-        assert!(error.contains("--dates day-first"), "{error}");
+        assert_eq!(error, "`03/02/2024` isn't in the form 2024-01-31");
     }
 
     #[test]

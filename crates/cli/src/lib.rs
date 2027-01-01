@@ -14,6 +14,7 @@ mod interrupt;
 mod lsp;
 mod mcp;
 mod memory;
+mod question;
 mod run;
 mod terminal;
 

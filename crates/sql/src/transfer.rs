@@ -5,7 +5,7 @@ use querent_core::{
     catalog::{Catalog, Relation},
 };
 
-use crate::Dialect;
+use crate::{Dialect, parse::closest};
 
 /// `columns` are the names and types as the catalog has them.
 pub fn load_target<'a>(
@@ -175,6 +175,11 @@ fn is_meant(part: &Part, name: &str, dialect: Dialect) -> bool {
     }
 }
 
+/// The name that somebody has probably meant who has typed another one.
+pub fn likely_name<'n>(typed: &str, names: impl Iterator<Item = &'n str>) -> Option<&'n str> {
+    closest(typed, names)
+}
+
 /// Finds a table or view by what somebody has typed: a name as in a statement, or exactly the name
 /// that it has. The error says what it could have been.
 pub fn find_table<'c>(
@@ -254,7 +259,19 @@ pub fn find_table<'c>(
         .collect();
     alike.truncate(3);
     let hint = match alike.is_empty() {
-        true => String::new(),
+        true => {
+            let own = catalog.schemas.iter().filter(|schema| !schema.system);
+            let known = own.flat_map(|schema| {
+                let relations = schema.relations.iter();
+                relations.map(|found| (&*schema.name, found))
+            });
+            let names = known.clone().map(|(_, found)| &*found.name);
+            likely_name(&wanted, names)
+                .and_then(|name| known.clone().find(|(_, found)| found.name == name))
+                .map_or(String::new(), |found| {
+                    format!(". Did you mean {}?", written(&found))
+                })
+        }
         false => format!(". There is {}", alike.join(" and ")),
     };
     Err(format!("there is no table or view `{text}`{hint}"))
@@ -327,7 +344,10 @@ mod tests {
         assert!(error.ends_with("There is `shop.X`"), "{error}");
         let error = find("hidden", Dialect::Postgres).unwrap_err();
         assert!(error.ends_with("There is `other.hidden`"), "{error}");
-        assert!(find("nothing", Dialect::Postgres).is_err());
+        let error = find("hiden", Dialect::Postgres).unwrap_err();
+        assert!(error.ends_with(". Did you mean `other.hidden`?"), "{error}");
+        let error = find("nothing", Dialect::Postgres).unwrap_err();
+        assert_eq!(error, "there is no table or view `nothing`");
         assert!(find("\"unfinished", Dialect::Postgres).is_err());
     }
 

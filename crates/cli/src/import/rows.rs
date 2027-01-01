@@ -1,10 +1,14 @@
 //! The rows of a file in one of the formats. Nothing is made up here: a row with too few values, or
 //! a quote where none can be, is an error with its line.
 
-use std::{collections::HashMap, fmt, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    path::Path,
+};
 
 use encoding_rs::Encoding;
-use querent_sql::fit::Given;
+use querent_sql::fit::{Given, Guess, Reading};
 use serde::{
     Deserializer,
     de::{MapAccess, Visitor},
@@ -34,12 +38,23 @@ impl Value {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
-    /// Where it begins.
+    /// Where it begins, or its number if the file has several on one line, see `Rows::unit`.
     pub line: u64,
     /// One for each name.
     pub values: Vec<Value>,
     /// From a JSON file, where a text and a number are two things.
     pub is_json: bool,
+}
+
+impl Record {
+    pub fn watch(&self, guesses: &mut [Guess], reading: &Reading) {
+        for (value, guess) in self.values.iter().zip(guesses) {
+            if let Some(given) = value.given() {
+                let is_text = self.is_json && matches!(value, Value::Text(_));
+                guess.add(given, self.line, is_text, reading);
+            }
+        }
+    }
 }
 
 /// How the file has to be read.
@@ -52,7 +67,14 @@ pub struct Form {
     pub nulls: Vec<String>,
     /// Nothing between two separators is an empty text and not null.
     pub empty_is_text: bool,
+    /// Lines in front of the header, such as a title.
+    pub skip: u64,
+    /// Somebody has looked at the names already and said where they go.
+    pub has_maps: bool,
 }
+
+/// What programs write for null. As a text in a table it is hardly ever meant.
+const NULLS: [&str; 5] = ["NULL", "null", "\\N", "(null)", "<null>"];
 
 pub struct Rows {
     text: Text,
@@ -61,6 +83,14 @@ pub struct Rows {
     pub separator: char,
     /// Of the columns. Without a header they are numbers from 1.
     pub names: Vec<String>,
+    /// The columns whose header is empty. Their name is their number.
+    pub nameless: Vec<bool>,
+    /// What a place in the file is called: `line`, or `row` if a line of JSON has several.
+    pub unit: &'static str,
+    /// How often each column has one of `NULLS` as a text.
+    pub null_words: Vec<BTreeMap<&'static str, u64>>,
+    /// Rows so far.
+    count: u64,
     places: HashMap<String, usize>,
     /// Where the rows begin.
     is_in_list: bool,
@@ -88,6 +118,10 @@ impl Rows {
             separator: form.separator.unwrap_or(','),
             form,
             names: Vec::new(),
+            nameless: Vec::new(),
+            unit: "line",
+            null_words: Vec::new(),
+            count: 0,
             places: HashMap::new(),
             is_in_list: false,
             missing: Vec::new(),
@@ -97,7 +131,12 @@ impl Rows {
             Format::Csv | Format::Tsv => rows.read_header()?,
             // Any object can have a name that the ones before don't have.
             Format::Json | Format::Jsonl | Format::Insert => {
-                while let Some((_, pairs)) = rows.object()? {
+                let mut last = 0;
+                while let Some((line, pairs)) = rows.object()? {
+                    if line == last {
+                        rows.unit = "row";
+                    }
+                    last = line;
                     for (name, _) in pairs {
                         if !rows.places.contains_key(&name) {
                             rows.places.insert(name.clone(), rows.names.len());
@@ -107,8 +146,41 @@ impl Rows {
                 }
             }
         }
+        rows.nameless.resize(rows.names.len(), false);
         rows.again()?;
         Ok(rows)
+    }
+
+    /// Reads these texts as null from now on.
+    pub fn add_null(&mut self, text: &str) {
+        self.form.nulls.push(text.to_owned());
+    }
+
+    /// Whether texts can stand for null. JSON has a null of its own.
+    pub fn has_nulls(&self) -> bool {
+        matches!(self.format, Format::Csv | Format::Tsv)
+    }
+
+    /// One for each column.
+    pub fn guesses(&self) -> Vec<Guess> {
+        vec![Guess::default(); self.names.len()]
+    }
+
+    /// A few values of each column from the first rows, to recognize it by.
+    pub fn samples(&mut self) -> Result<Vec<Vec<String>>, Failure> {
+        let mut samples = vec![Vec::new(); self.names.len()];
+        // Whatever is wrong with a row is told when all of them are read.
+        for _ in 0..20 {
+            let Ok(Some(record)) = self.next() else { break };
+            for (found, value) in samples.iter_mut().zip(&record.values) {
+                let text = value.given().map(|given| given.text()).unwrap_or_default();
+                if found.len() < 3 && !text.is_empty() && !found.iter().any(|known| known == text) {
+                    found.push(text.to_owned());
+                }
+            }
+        }
+        self.again()?;
+        Ok(samples)
     }
 
     pub fn encoding(&self) -> &'static str {
@@ -133,13 +205,16 @@ impl Rows {
         self.text.again()?;
         self.is_in_list = false;
         self.missing = vec![0; self.names.len()];
-        self.quoted = 0;
+        self.count = 0;
         if matches!(self.format, Format::Csv | Format::Tsv) {
             self.skip_mark()?;
+            self.skip_lines()?;
             if self.form.has_header {
                 self.cells()?;
             }
         }
+        self.quoted = 0;
+        self.null_words = vec![BTreeMap::new(); self.names.len()];
         Ok(())
     }
 
@@ -164,8 +239,41 @@ impl Rows {
         Ok(Some(separator))
     }
 
+    /// Whatever stands in them, also quotes.
+    fn skip_lines(&mut self) -> Result<(), Failure> {
+        for _ in 0..self.form.skip {
+            loop {
+                let (rest, is_over) = (self.text.rest(), self.text.is_over());
+                let end = rest.find(['\n', '\r']);
+                if let Some(end) = end
+                    && let Some(length) = line_break(&rest[end..], is_over)
+                {
+                    self.text.used(end + length);
+                    break;
+                }
+                if is_over {
+                    let count = self.form.skip;
+                    return Err(format!("the file has no more than {count} lines").into());
+                }
+                self.text.more()?;
+            }
+        }
+        // Often there is an empty line between a title and the names.
+        while self.form.skip > 0 {
+            self.need(2)?;
+            let (rest, is_over) = (self.text.rest(), self.text.is_over());
+            match line_break(rest, is_over) {
+                Some(length) if rest.starts_with(['\n', '\r']) => self.text.used(length),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
     fn read_header(&mut self) -> Result<(), Failure> {
-        if let Some(said) = self.skip_mark()? {
+        let said = self.skip_mark()?;
+        self.skip_lines()?;
+        if let Some(said) = said {
             self.separator = said;
         } else if self.format == Format::Csv && self.form.separator.is_none() {
             self.separator = self.look_for_separator()?;
@@ -178,21 +286,91 @@ impl Rows {
             self.names = (1..=cells.len()).map(|number| number.to_string()).collect();
             return Ok(());
         }
+        let count = cells.len();
+        let has_text = |cells: &[Value]| {
+            let texts = cells.iter().filter(|cell| {
+                let given = cell.given();
+                given.is_some_and(|given| !given.text().trim().is_empty())
+            });
+            texts.count()
+        };
+        // `Customers 2026;;;` above the names, which only the line below can tell from a file with
+        // a separator at the end of each line.
+        if count > 1
+            && !self.form.has_maps
+            && has_text(&cells) == 1
+            && let Ok(Some((_, below))) = self.cells()
+            && has_text(&below) > 1
+        {
+            return Err(self.is_title(line));
+        }
+        let is_guess = self.form.separator.is_none() && said.is_none();
+        if count == 1 && is_guess && !self.form.has_maps && self.is_wider_below()? {
+            return Err(self.is_title(line));
+        }
         for cell in cells {
             let name = match cell {
                 Value::Text(text) | Value::Json(text) => text,
                 Value::Null => String::new(),
             };
-            if !name.is_empty() && self.names.contains(&name) {
+            if !name.trim().is_empty() && self.names.contains(&name) {
                 return Err(format!(
                     "line {line} has two columns with the name {}",
                     crate::terminal::quoted(&name)
                 )
                 .into());
             }
+            self.nameless.push(name.trim().is_empty());
             self.names.push(name);
         }
+        for at in 0..count {
+            if self.nameless[at] {
+                let mut name = (at + 1).to_string();
+                while self.names.contains(&name) {
+                    name.insert(0, '#');
+                }
+                self.names[at] = name;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the two lines below the first one have the same separators, which that one doesn't.
+    fn is_wider_below(&mut self) -> Result<bool, Failure> {
+        const FAR: usize = 64 * 1024;
+        while self.text.rest().len() < FAR
+            && self.text.rest().matches('\n').count() < 2
+            && !self.text.is_over()
+        {
+            self.text.more()?;
+        }
+        let mut lines = self
+            .text
+            .rest()
+            .lines()
+            .filter(|line| !line.trim().is_empty());
+        let (Some(one), Some(two)) = (lines.next(), lines.next()) else {
+            return Ok(false);
+        };
+        let count = |line: &str, separator: char| {
+            // What stands in quotes separates nothing.
+            let outside = line.split('"').step_by(2);
+            outside.map(|part| part.matches(separator).count()).sum()
+        };
+        // A comma is what is taken for the separator anyway.
+        Ok([';', '\t', '|'].into_iter().any(|separator| {
+            let first: usize = count(one, separator);
+            first > 0 && first == count(two, separator)
+        }))
+    }
+
+    fn is_title(&self, line: u64) -> Failure {
+        format!(
+            "line {line} has only one name, as if it was a title. --skip {} leaves out what stands \
+             in front of the names",
+            self.form.skip + 1
+        )
+        .into()
     }
 
     /// The only one of the usual separators that the first line has outside of quotes.
@@ -248,6 +426,7 @@ impl Rows {
                 };
                 let is_blank = values == [Value::Null] || values == [Value::Text(String::new())];
                 if values.len() == self.names.len() {
+                    self.count += 1;
                     return Ok(Some(Record {
                         line,
                         values,
@@ -256,6 +435,10 @@ impl Rows {
                 }
                 if is_blank && self.is_blank_to_the_end()? {
                     return Ok(None);
+                }
+                // The names came from a line with a single text in front of a wider table.
+                if self.names.len() == 1 && self.count == 0 && self.form.has_header && !is_blank {
+                    return Err(self.is_title(line - 1));
                 }
                 Err(if is_blank {
                     format!("line {line} is empty, and there are more rows behind it")
@@ -294,8 +477,9 @@ impl Rows {
                         Value::Null
                     })
                 });
+                self.count += 1;
                 Ok(Some(Record {
-                    line,
+                    line: if self.unit == "row" { self.count } else { line },
                     values: values.collect(),
                     is_json: true,
                 }))
@@ -336,7 +520,8 @@ impl Rows {
                 Ok(Some((length, cells))) => {
                     self.text.used(length);
                     let is_tsv = self.format == Format::Tsv;
-                    let cells = cells.into_iter().map(|cell| self.value(cell, is_tsv));
+                    let cells = cells.into_iter().enumerate();
+                    let cells = cells.map(|(at, cell)| self.value(at, cell, is_tsv));
                     return Ok(Some((line, cells.collect())));
                 }
                 Err((at, problem)) => {
@@ -347,7 +532,7 @@ impl Rows {
         }
     }
 
-    fn value(&mut self, cell: Cell, is_tsv: bool) -> Value {
+    fn value(&mut self, at: usize, cell: Cell, is_tsv: bool) -> Value {
         if cell.is_null || (!cell.is_quoted && self.form.nulls.contains(&cell.text)) {
             return Value::Null;
         }
@@ -357,6 +542,13 @@ impl Rows {
             );
         } else if cell.text.is_empty() && !cell.is_quoted && !self.form.empty_is_text {
             return Value::Null;
+        }
+        // In quotes, somebody has meant the text.
+        if !cell.is_quoted
+            && let Some(word) = NULLS.iter().find(|word| **word == cell.text)
+            && let Some(words) = self.null_words.get_mut(at)
+        {
+            *words.entry(word).or_default() += 1;
         }
         Value::Text(cell.text)
     }
@@ -813,7 +1005,33 @@ mod tests {
         );
         let error = read(b"a,b\n1,2\n1,\xe9\n", None).unwrap_err();
         assert!(
-            error.starts_with("line 3 has a character that isn't UTF-8"),
+            error.starts_with("line 3 has a character that isn't UTF-8. Which of these is it"),
+            "{error}"
+        );
+        let turkish = b"name\nJ\xfcrgen\nAy\xfee A\xf0ao\xf0lu\n";
+        let error = read(turkish, None).unwrap_err();
+        for line in [
+            "line 2 has a character that isn't UTF-8. Which of these is line 3 as it should be?",
+            "\n  --encoding windows-1252  Ayþe Aðaoðlu",
+            "\n  --encoding windows-1254  Ayşe Ağaoğlu",
+            "\n  --encoding macintosh     Ay˛e A",
+        ] {
+            assert!(error.contains(line), "{line}: {error}");
+        }
+        assert_eq!(
+            read(turkish, Some("windows-1254")).unwrap()[2].1,
+            "Ayşe Ağaoğlu"
+        );
+        // Where one can't tell them apart, all of them are named.
+        let error = read(b"a\nJ\xfcrgen\n", None).unwrap_err();
+        assert!(
+            error.contains("Jürgen   (also windows-1254, windows-1250)"),
+            "{error}"
+        );
+        // Line breaks of old programs for the Mac.
+        let error = read(b"a\rJ\x9frgen Gro\xa7\r", None).unwrap_err();
+        assert!(
+            error.contains("--encoding macintosh     Jürgen Groß"),
             "{error}"
         );
         let error = read(b"a,b\n1,\x81\n", Some("windows-1252")).unwrap_err();
@@ -844,6 +1062,59 @@ mod tests {
         let found = read(&format!("a,b\n1,\"{long}\"\n2,y\n"), Format::Csv).unwrap();
         assert_eq!(found[1].1.len(), long.len() + 2);
         assert_eq!(found[2], (3, "2|y".to_owned()));
+    }
+
+    #[test]
+    fn a_title_above_the_names_is_noticed_and_can_be_skipped() {
+        let skip = |skip| Form { skip, ..form() };
+        let read = |text: &str, form| read_with(text.as_bytes(), Format::Csv, None, form);
+        for (text, count) in [
+            ("Customers 2026;;\nid;name;x\n1;a;b\n", 1),
+            ("Customers 2026\nid;name;x\n1;a;b\n", 1),
+            ("\"All\"\r\nof \"them\r\nid;name;x\r\n1;a;b\r\n", 2),
+            ("Customers 2026\r\n\r\nid;name;x\r\n1;a;b\r\n", 1),
+        ] {
+            if count == 1 {
+                let error = read(text, form()).unwrap_err();
+                assert!(error.contains("--skip 1 leaves out"), "{text}: {error}");
+            }
+            let line = count + 2 + u64::from(text.contains("\r\n\r\n"));
+            let expected = rows(&[(0, "id|name|x"), (line, "1|a|b")]);
+            assert_eq!(read(text, skip(count)).unwrap(), expected, "{text}");
+        }
+        // One column of texts is no title.
+        let expected = rows(&[(0, "note"), (2, "a; b"), (3, "c; d")]);
+        assert_eq!(
+            read("note\n\"a; b\"\n\"c; d\"\n", form()).unwrap(),
+            expected
+        );
+        // A separator at the end of each line, and names that somebody has said.
+        let expected = rows(&[(0, "id|2"), (2, "1|∅")]);
+        assert_eq!(read("id;\n1;\n", form()).unwrap(), expected);
+        let mapped = Form {
+            has_maps: true,
+            ..form()
+        };
+        assert_eq!(read("id;\n1;x\n", mapped).unwrap()[1].1, "1|x");
+        assert!(
+            read("a\n", skip(3))
+                .unwrap_err()
+                .contains("no more than 3 lines")
+        );
+    }
+
+    #[test]
+    fn rows_of_json_on_one_line_have_numbers() {
+        let one = "[{\"a\": 1}, {\"a\": 2}]";
+        assert_eq!(
+            read(one, Format::Json).unwrap(),
+            rows(&[(0, "a"), (1, "1"), (2, "2")])
+        );
+        let several = "[\n{\"a\": 1},\n{\"a\": 2}]";
+        assert_eq!(
+            read(several, Format::Json).unwrap(),
+            rows(&[(0, "a"), (2, "1"), (3, "2")])
+        );
     }
 
     #[test]

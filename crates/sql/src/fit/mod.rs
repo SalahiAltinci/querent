@@ -17,7 +17,8 @@ use std::borrow::Cow;
 
 use querent_core::catalog::{Catalog, TypeKind};
 
-pub use guess::Guess;
+pub use guess::{Guess, Like, Odd};
+pub use number::Numbers;
 use number::{Number, plain};
 pub use same::Kept;
 pub use time::DayOrder;
@@ -26,14 +27,19 @@ use time::{Moment, time_of_day, zone_text};
 use crate::Dialect;
 
 /// How to read what can mean more than one thing.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Reading {
-    pub decimal_comma: bool,
+    pub numbers: Numbers,
     pub dates: Option<DayOrder>,
+    /// A year with two digits is one of the hundred that begin with this one.
+    pub century_from: Option<i64>,
     /// Seconds east of UTC, for times that don't say it.
     pub zone: Option<i32>,
     /// Numbers and times may lose digits that their column has no place for.
     pub round: bool,
+    /// Words that mean true, and false, next to those that everybody knows. In small letters.
+    pub yes: Vec<String>,
+    pub no: Vec<String>,
 }
 
 impl Reading {
@@ -76,6 +82,8 @@ pub enum Note {
     /// `007` in a column for numbers.
     ZerosInFront,
     Rounded,
+    /// A date can't keep it.
+    TimeLost,
     /// MySQL cuts blanks at the end of a `char`.
     Blanks,
     /// MySQL fills a `binary` with zeros.
@@ -89,23 +97,71 @@ pub enum Note {
 }
 
 impl Note {
-    /// Behind the number of values.
-    pub fn words(self) -> &'static str {
+    /// What so many values have in common. `count` is a number for people.
+    pub fn words(self, count: &str) -> String {
+        let values = if count == "1" { "value" } else { "values" };
+        let texts = if count == "1" { "text" } else { "texts" };
+        match self {
+            Self::EmptyIsNull => format!("{count} empty {texts}, which Oracle keeps as null"),
+            Self::Rounded => format!("{count} {values} that will be rounded"),
+            other => format!("{count} {values} {}", other.what()),
+        }
+    }
+
+    fn what(self) -> &'static str {
         match self {
             Self::Digits => "with more digits than the column can hold, which loses the last ones",
             Self::ZerosInFront => "with zeros in front, which a number can't keep",
-            Self::Rounded => "that will be rounded",
+            Self::TimeLost => "with a time, which will be left out",
             Self::Blanks => "with blanks at the end, which the database cuts off",
             Self::Filled => "with fewer bytes than the column, which the database fills with zeros",
             Self::Longer => "longer than the type says, which SQLite doesn't mind",
-            Self::EmptyIsNull => "without any letter, which is null for Oracle",
             Self::TextAsBytes => "in another form than bytes, which SQLite keeps as a text",
+            // With words of their own.
+            Self::EmptyIsNull | Self::Rounded => "",
         }
     }
 }
 
-/// What is wrong with a value, for people.
-pub type Misfit = String;
+/// What is wrong with a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Misfit {
+    pub reason: Reason,
+    /// For people. It names no option of a program: which one helps only the whole column can tell.
+    pub text: String,
+}
+
+/// Values of a column with the same one have the same way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reason {
+    Number,
+    /// It would be rounded, or lose its time.
+    Digits,
+    /// Too large, or too long.
+    Range,
+    /// No date, or one that isn't in the ISO form.
+    Day,
+    /// `0000-00-00`
+    NoDay,
+    /// A year with two digits.
+    Century,
+    /// A time without a zone in a column that needs one.
+    Zone,
+    Truth,
+    Other,
+}
+
+impl Misfit {
+    pub fn new(reason: Reason, text: String) -> Self {
+        Self { reason, text }
+    }
+}
+
+impl From<String> for Misfit {
+    fn from(text: String) -> Self {
+        Self::new(Reason::Other, text)
+    }
+}
 
 pub(crate) fn shortened(value: &str) -> String {
     let mut text = String::new();
@@ -303,6 +359,18 @@ impl Field {
         })
     }
 
+    /// What kind of text has more than one form here, so that it depends on the `Reading`.
+    pub fn like(&self) -> Option<Like> {
+        match self.shape {
+            Shape::Integer { .. }
+            | Shape::Decimal { .. }
+            | Shape::Float { .. }
+            | Shape::SqliteNumber(_) => Some(Like::Numbers),
+            Shape::Date | Shape::Moment { .. } => Some(Like::Dates),
+            _ => None,
+        }
+    }
+
     /// Writes a value for the column, if the database would keep it as it is.
     pub fn fit<'v>(&self, given: Given<'v>, reading: &Reading) -> Result<Fitted<'v>, Misfit> {
         let mut fitted = self.fit_alone(given, reading)?;
@@ -340,18 +408,20 @@ impl Field {
     fn fit_alone<'v>(&self, given: Given<'v>, reading: &Reading) -> Result<Fitted<'v>, Misfit> {
         let value = given.text();
         // A number in JSON has a point, whatever the texts in the file have.
-        let plain_reading = Reading {
-            decimal_comma: false,
-            ..*reading
-        };
+        let with_point;
         let reading = match given {
-            Given::Json(_) => &plain_reading,
-            Given::Text(_) => reading,
+            Given::Json(_) if reading.numbers != Numbers::Point => {
+                with_point = Reading {
+                    numbers: Numbers::Point,
+                    ..reading.clone()
+                };
+                &with_point
+            }
+            _ => reading,
         };
         if value.contains('\0') && self.dialect == Dialect::Postgres {
-            return Err(
-                "it has a character with the number 0, which PostgreSQL can't store".into(),
-            );
+            let text = "it has a character with the number 0, which PostgreSQL can't store";
+            return Err(text.to_owned().into());
         }
         if value.is_empty() && self.dialect == Dialect::Oracle {
             return Ok(Fitted {
@@ -372,10 +442,17 @@ impl Field {
                 is_boolean,
                 keeps_zeros,
             } => {
-                if *is_boolean && let Some(truth) = truth(value).filter(|_| is_word(value)) {
+                if *is_boolean && let Some(truth) = truth(value, reading).filter(|_| is_word(value))
+                {
                     return Ok(whole(Cow::Borrowed(if truth { "1" } else { "0" })));
                 }
-                let mut fitted = self.integer(value, *least, *most, reading)?;
+                let mut fitted = match self.integer(value, *least, *most, reading) {
+                    Err(misfit) if *is_boolean && misfit.reason == Reason::Number => {
+                        let text = format!("`{}` is neither true nor false", shortened(value));
+                        return Err(Misfit::new(Reason::Truth, text));
+                    }
+                    fitted => fitted?,
+                };
                 if *keeps_zeros && fitted.note == Some(Note::ZerosInFront) {
                     fitted.note = None;
                 }
@@ -397,17 +474,22 @@ impl Field {
             Shape::SqliteNumber(places) => self.sqlite_number(value, *places, reading),
             Shape::Loose => self.loose(value).map(whole),
             Shape::Text { most, unit, cuts } => self.text(value, *most, *unit, *cuts),
-            Shape::Boolean => match truth(value) {
+            Shape::Boolean => match truth(value, reading) {
                 Some(truth) => Ok(whole(Cow::Borrowed(if truth { "true" } else { "false" }))),
-                None => Err(format!("`{}` is neither true nor false", shortened(value))),
+                None => Err(Misfit::new(
+                    Reason::Truth,
+                    format!("`{}` is neither true nor false", shortened(value)),
+                )),
             },
-            Shape::Date => self.date(value, reading).map(whole),
+            Shape::Date => self.date(value, reading),
             Shape::Time { fraction, is_long } => {
                 let digits = time_of_day(value, *is_long)
                     .ok_or_else(|| format!("`{}` is no time such as 12:30:00", shortened(value)))?;
                 // Rounding could reach the next day.
                 if digits.len() > *fraction {
-                    return Err(self.too_fine(value, *fraction, false));
+                    let mut misfit = self.too_fine(value, *fraction, None);
+                    misfit.reason = Reason::Range;
+                    return Err(misfit);
                 }
                 Ok(whole(Cow::Borrowed(value.trim())))
             }
@@ -433,12 +515,13 @@ impl Field {
                 Err(format!(
                     "`{}` is no value of this type, which has: {known}",
                     shortened(value)
-                ))
+                )
+                .into())
             }
             Shape::Json => match given {
                 Given::Json(json) => Ok(whole(Cow::Borrowed(json))),
                 Given::Text(text) if is_json(text) => Ok(whole(Cow::Borrowed(text))),
-                Given::Text(text) => Err(format!("`{}` is not valid JSON", shortened(text))),
+                Given::Text(text) => Err(format!("`{}` is not valid JSON", shortened(text)).into()),
             },
             Shape::Money => {
                 let behind = value.rsplit_once(',').map(|(_, behind)| behind);
@@ -452,7 +535,8 @@ impl Field {
                     Err(format!(
                         "the comma of `{}` can mean two things. Write the amount as 1234.50",
                         shortened(value)
-                    ))
+                    )
+                    .into())
                 }
             }
             Shape::Moments { has_zone, is_clock } => {
@@ -480,29 +564,28 @@ impl Field {
     }
 
     fn out_of_range(&self, value: &str) -> Misfit {
-        format!(
+        let text = format!(
             "`{}` doesn't fit into `{}`",
             shortened(value),
             self.type_name
-        )
+        );
+        Misfit::new(Reason::Range, text)
     }
 
-    fn too_fine(&self, value: &str, places: usize, can_round: bool) -> Misfit {
-        let help = if can_round {
-            ". --round allows that"
-        } else {
-            ""
-        };
+    /// `rounded` is what would be left of it.
+    fn too_fine(&self, value: &str, places: usize, rounded: Option<&str>) -> Misfit {
         let place = match places {
             0 => "no digits behind the point".to_owned(),
             1 => "one digit behind the point".to_owned(),
             places => format!("{places} digits behind the point"),
         };
-        format!(
-            "`{}` would be rounded, because `{}` has {place}{help}",
+        let to = rounded.map_or(String::new(), |rounded| format!(" to {rounded}"));
+        let text = format!(
+            "`{}` would be rounded{to}, because `{}` has {place}",
             shortened(value),
             self.type_name
-        )
+        );
+        Misfit::new(Reason::Digits, text)
     }
 
     fn integer<'v>(
@@ -512,7 +595,7 @@ impl Field {
         most: i128,
         reading: &Reading,
     ) -> Result<Fitted<'v>, Misfit> {
-        let text = plain(value, reading.decimal_comma)?;
+        let text = plain(value, reading.numbers)?;
         // The usual case, without any detour.
         if let Ok(number) = text.parse::<i128>() {
             if number < least || number > most {
@@ -533,7 +616,7 @@ impl Field {
         } else if reading.round {
             (number.rounded(0), Some(Note::Rounded))
         } else {
-            return Err(self.too_fine(value, 0, true));
+            return Err(self.too_fine(value, 0, Some(&number.rounded(0).plain())));
         };
         let text = number.plain();
         match text.parse::<i128>() {
@@ -564,7 +647,7 @@ impl Field {
                 note: None,
             });
         }
-        let text = plain(value, reading.decimal_comma)?;
+        let text = plain(value, reading.numbers)?;
         let mut number = Number::read(&text).ok_or_else(|| self.out_of_range(value))?;
         // `1.2E+11` in a column that can hold the whole number.
         if text.contains(['e', 'E']) && number.exponent > 0 {
@@ -582,19 +665,26 @@ impl Field {
             && -number.exponent > places
         {
             if !reading.round {
+                let rounded = number.rounded(places).plain();
                 return Err(match most {
-                    Some(most) => format!(
-                        "`{}` has {} digits, and `{}` keeps {most}. --round lets it lose the rest",
-                        shortened(value),
-                        number.digits.len(),
-                        self.type_name
+                    Some(most) => Misfit::new(
+                        Reason::Digits,
+                        format!(
+                            "`{}` has {} digits, and `{}` keeps {most}",
+                            shortened(value),
+                            number.digits.len(),
+                            self.type_name
+                        ),
                     ),
-                    None if places < 0 => format!(
-                        "`{}` would be rounded, because of the type `{}`. --round allows that",
-                        shortened(value),
-                        self.type_name
+                    None if places < 0 => Misfit::new(
+                        Reason::Digits,
+                        format!(
+                            "`{}` would be rounded to {rounded}, because of the type `{}`",
+                            shortened(value),
+                            self.type_name
+                        ),
                     ),
-                    None => self.too_fine(value, places as usize, true),
+                    None => self.too_fine(value, places as usize, Some(&rounded)),
                 });
             }
             number = number.rounded(places);
@@ -647,13 +737,15 @@ impl Field {
                 note: None,
             });
         }
-        let text = plain(value, reading.decimal_comma)?;
+        let text = plain(value, reading.numbers)?;
         let given = Number::read(&text).ok_or_else(|| self.out_of_range(value))?;
         if let Some(places) = fraction
             && given.fraction() > places
         {
             if !reading.round {
-                return Err(self.too_fine(value, usize::try_from(places).unwrap_or(0), true));
+                let rounded = given.rounded(places).plain();
+                let places = usize::try_from(places).unwrap_or(0);
+                return Err(self.too_fine(value, places, Some(&rounded)));
             }
             return Ok(Fitted {
                 is_open: false,
@@ -676,7 +768,8 @@ impl Field {
                 "`{}` is too small for `{}`, which would store 0",
                 shortened(value),
                 self.type_name
-            ));
+            )
+            .into());
         }
         // It compares the text as a longer number with the largest one, which `3.4028235e38` is over.
         let text = match text.parse::<f32>() {
@@ -700,7 +793,7 @@ impl Field {
         places: Option<i64>,
         reading: &Reading,
     ) -> Result<Fitted<'v>, Misfit> {
-        let text = plain(value, reading.decimal_comma)?;
+        let text = plain(value, reading.numbers)?;
         let given = Number::read(&text).ok_or_else(|| self.out_of_range(value))?;
         let stored = sqlite_text(&text);
         if Number::read(&stored).as_ref() != Some(&given) {
@@ -708,7 +801,8 @@ impl Field {
                 "SQLite would store {stored} instead of `{}`, because it has no numbers with this \
                  many digits",
                 shortened(value)
-            ));
+            )
+            .into());
         }
         let note = if places.is_some_and(|places| given.fraction() > places) {
             Some(Note::Longer)
@@ -736,7 +830,8 @@ impl Field {
              numbers",
             shortened(value),
             self.type_name
-        ))
+        )
+        .into())
     }
 
     fn text<'v>(
@@ -756,10 +851,11 @@ impl Field {
             if length > most && self.dialect == Dialect::Sqlite {
                 note = Some(Note::Longer);
             } else if length > most {
-                return Err(format!(
+                let text = format!(
                     "`{}` has {length} {name}, and there is room for {most}",
                     shortened(value)
-                ));
+                );
+                return Err(Misfit::new(Reason::Range, text));
             }
         }
         if cuts && value.ends_with(' ') {
@@ -776,24 +872,33 @@ impl Field {
         self.dialect == Dialect::Postgres && matches!(value.trim(), "infinity" | "-infinity")
     }
 
-    fn date<'v>(&self, value: &'v str, reading: &Reading) -> Result<Cow<'v, str>, Misfit> {
+    fn date<'v>(&self, value: &'v str, reading: &Reading) -> Result<Fitted<'v>, Misfit> {
+        let fitted = |text, note| Fitted {
+            is_open: false,
+            text: Some(text),
+            note,
+        };
         if self.is_endless(value) {
-            return Ok(Cow::Borrowed(value.trim()));
+            return Ok(fitted(Cow::Borrowed(value.trim()), None));
         }
-        let moment = Moment::read(value, reading.dates)?;
-        if moment.has_clock() || moment.zone.is_some() {
-            return Err(format!(
+        let moment = Moment::read_with(value, reading.dates, reading.century_from)?;
+        let is_cut = moment.has_clock();
+        if moment.zone.is_some() || (is_cut && !reading.round) {
+            let reason = if moment.zone.is_some() {
+                Reason::Other
+            } else {
+                Reason::Digits
+            };
+            let text = format!(
                 "`{}` has a time, which `{}` can't keep",
                 shortened(value),
                 self.type_name
-            ));
+            );
+            return Err(Misfit::new(reason, text));
         }
         self.check_year(&moment, value)?;
-        Ok(Cow::Owned(format!(
-            "{}{}",
-            moment.date(),
-            self.era(&moment)
-        )))
+        let text = format!("{}{}", moment.date(), self.era(&moment));
+        Ok(fitted(Cow::Owned(text), is_cut.then_some(Note::TimeLost)))
     }
 
     fn era(&self, moment: &Moment) -> &'static str {
@@ -816,7 +921,8 @@ impl Field {
                 "there is no day `{}` for Oracle, which goes from the 4th to the 15th of October \
                  1582",
                 shortened(value)
-            ))
+            )
+            .into())
         } else if years.contains(&moment.year) {
             Ok(())
         } else {
@@ -846,7 +952,7 @@ impl Field {
                 note: None,
             });
         }
-        let mut moment = Moment::read(value, reading.dates)?;
+        let mut moment = Moment::read_with(value, reading.dates, reading.century_from)?;
         self.check_year(&moment, value)?;
         if self.dialect == Dialect::Sqlite {
             // As it is, because nothing there expects another form.
@@ -864,11 +970,11 @@ impl Field {
         }
         if has_zone && moment.zone.is_none() {
             moment.zone = Some(reading.zone.ok_or_else(|| {
-                format!(
-                    "`{}` has no time zone, so nobody knows the moment. --time-zone +01:00 says \
-                     which one is meant",
+                let text = format!(
+                    "`{}` has no time zone, so nobody knows the moment",
                     shortened(value)
-                )
+                );
+                Misfit::new(Reason::Zone, text)
             })?);
         }
         if !has_zone && moment.zone.is_some() {
@@ -876,12 +982,13 @@ impl Field {
                 "`{}` has a time zone, which `{}` can't keep",
                 shortened(value),
                 self.type_name
-            ));
+            )
+            .into());
         }
         let mut note = None;
         if moment.fraction.len() > places {
             if !reading.round {
-                return Err(self.too_fine(value, places, true));
+                return Err(self.too_fine(value, places, None));
             }
             moment.rounded(places);
             note = Some(Note::Rounded);
@@ -949,14 +1056,16 @@ impl Field {
                 return Err(format!(
                     "`{}` has no time zone, so nobody knows the moment",
                     shortened(part)
-                ));
+                )
+                .into());
             }
             if !has_zone && has_its_zone {
                 return Err(format!(
                     "`{}` has a time zone, which `{}` can't keep",
                     shortened(part),
                     self.type_name
-                ));
+                )
+                .into());
             }
         }
         Ok(())
@@ -985,9 +1094,8 @@ impl Field {
         })?;
         let length = digits.len() / 2;
         if let Some(most) = most.filter(|most| length > *most) {
-            return Err(format!(
-                "it has {length} bytes, and there is room for {most}"
-            ));
+            let text = format!("it has {length} bytes, and there is room for {most}");
+            return Err(Misfit::new(Reason::Range, text));
         }
         let is_filled = is_fixed && most.is_some_and(|most| length < most);
         Ok(Fitted {
@@ -1053,11 +1161,12 @@ fn is_long_form(given: &Number, is_single: bool) -> bool {
 }
 
 fn has_exponent(value: &str) -> Misfit {
-    format!(
+    let text = format!(
         "`{}` has an exponent. Spreadsheets write long numbers like this and leave out digits, so \
          nobody knows the whole number",
         shortened(value)
-    )
+    );
+    text.into()
 }
 
 fn is_usual_uuid(text: &str) -> bool {
@@ -1073,8 +1182,11 @@ fn has_zeros_in_front(number: &str) -> bool {
     digits.first() == Some(&b'0') && digits.get(1).is_some_and(u8::is_ascii_digit)
 }
 
-fn truth(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
+fn truth(value: &str, reading: &Reading) -> Option<bool> {
+    let word = value.trim().to_lowercase();
+    match word.as_str() {
+        _ if reading.yes.contains(&word) => Some(true),
+        _ if reading.no.contains(&word) => Some(false),
         "true" | "t" | "yes" | "y" | "on" | "1" => Some(true),
         "false" | "f" | "no" | "n" | "off" | "0" => Some(false),
         _ => None,
@@ -1082,7 +1194,9 @@ fn truth(value: &str) -> Option<bool> {
 }
 
 fn is_word(value: &str) -> bool {
-    value.trim().starts_with(|c: char| c.is_ascii_alphabetic())
+    !value
+        .trim()
+        .starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+')
 }
 
 fn is_json(text: &str) -> bool {

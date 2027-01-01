@@ -5,8 +5,10 @@ mod file;
 mod format;
 
 use std::{
+    fs::File,
     io::{self, IsTerminal, Read, Write},
-    path::PathBuf,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -17,8 +19,8 @@ use querent_core::{
 use querent_protocol::{
     Client, ClientError,
     methods::{
-        CatalogParams, ConnectionRules, Connections, Empty, GetCatalog, More, MoreParams, Open,
-        OpenParams, Read as ReadRows, ReadParams, Run, RunParams,
+        CatalogParams, ConnectionRules, Connections, Empty, GetCatalog, More, MoreParams,
+        Read as ReadRows, ReadParams, Run, RunParams,
     },
 };
 use querent_sql::{
@@ -38,27 +40,42 @@ use self::{
 use crate::{
     Failure, caller,
     client::{self, block_on},
+    import::in_shell,
     interrupt::Caught,
     run::{describe, print_notices},
     terminal::{self, note, note_wrapped},
 };
 
+/// Each paragraph is one line, because clap breaks them for the width of the terminal.
+const ABOUT: &str = "\
+Writes a table, or the rows of a statement, into a file.
+
+Examples:
+
+  querent export shop orders -o orders.csv
+  querent export shop orders -o orders.csv --excel --decimal-comma
+  querent export shop 'select * from orders where total > 100' -o large.json
+  querent export shop orders -o orders.sql
+
+The rows go straight from the database into the file, so there can be any number of them. The \
+file appears only when it is complete, and only you can read it.
+
+Values are written as the database writes them, dates as 2024-01-31 12:30:00. NULL is nothing \
+at all in CSV, where an empty text is \"\", `\\N` in TSV, and null in JSON. Bytes are written as \
+hexadecimal digits, such as \\x0aff (PostgreSQL), 0x0AFF (MySQL, MariaDB, Oracle) or X'0AFF' \
+(SQLite).
+
+For Excel, add --excel, or it shows letters such as é wrong. A German or Turkish Excel, and any \
+other that writes 1.234,50, needs --excel --decimal-comma.
+
+A spreadsheet computes a cell that begins with =, +, - or @, also when the text comes from a \
+stranger. The file has the values as they are, and a note says how many there are; --no-formulas \
+puts a ' in front of them. Excel also drops zeros at the beginning of a number and all digits \
+after the 15th, which no file can prevent.";
+
 /// Writes a table, or the rows of a statement, into a file.
-///
-/// The rows go straight from the database into the file, so there can be any number of them. The
-/// file appears only when it is complete, and only you can read it.
-///
-/// Values are written as the database writes them, dates as 2024-01-31 12:30:00. NULL is nothing
-/// at all in CSV, where an empty text is "", `\N` in TSV, and null in JSON. Bytes are written as
-/// hexadecimal digits, such as \x0aff (PostgreSQL), 0x0AFF (MySQL, MariaDB, Oracle) or X'0AFF'
-/// (SQLite).
-///
-/// For Excel, add --bom, or it shows letters such as é wrong, and --separator ';' where it wants a
-/// semicolon. A spreadsheet computes a cell that begins with =, +, - or @, also when the text comes
-/// from a stranger. The file has the values as they are, and a note says how many there are;
-/// --no-formulas puts a ' in front of them. Excel also drops zeros at the beginning of a number and
-/// all digits after the 15th, which no file can prevent.
 #[derive(clap::Args)]
+#[command(long_about = ABOUT)]
 pub struct Args {
     /// Name of the connection
     connection: String,
@@ -66,16 +83,20 @@ pub struct Args {
     /// read the statement from stdin
     #[arg(value_name = "TABLE OR STATEMENT", allow_hyphen_values = true)]
     what: String,
+    /// What is typed without `-o`, or a statement without quotes. Only for a better error.
+    #[arg(hide = true, num_args = 0.., allow_hyphen_values = false)]
+    extra: Vec<String>,
     /// By default, what the name of the file ends with, else csv
     #[arg(long, value_enum)]
     format: Option<Format>,
-    /// The file to write, instead of stdout
+    /// The file to write, instead of stdout. `-` is stdout too
     #[arg(long, short, value_name = "FILE")]
     output: Option<PathBuf>,
     /// Replace a file that is there already without asking
     #[arg(long, requires = "output")]
     force: bool,
-    /// Between the values of CSV: one character, or `tab`
+    /// Between the values of CSV: one character, or `tab`. By default a comma, and a semicolon with
+    /// --decimal-comma
     #[arg(long, value_name = "CHARACTER", value_parser = separator)]
     separator: Option<char>,
     /// Where --format insert puts the rows of a statement. A table is its own target
@@ -84,9 +105,12 @@ pub struct Args {
     /// Leave out the line with the names of the columns
     #[arg(long)]
     no_header: bool,
-    /// Begin with a byte order mark, by which Excel knows UTF-8
+    /// Begin the file with the mark that Excel needs to read all letters
     #[arg(long)]
-    bom: bool,
+    excel: bool,
+    /// Write numbers as 1234,50, for a spreadsheet that expects them so
+    #[arg(long)]
+    decimal_comma: bool,
     /// Put a ' in front of texts that a spreadsheet would compute
     #[arg(long)]
     no_formulas: bool,
@@ -102,8 +126,44 @@ pub(crate) fn separator(text: &str) -> Result<char, String> {
     }
 }
 
-pub fn run(args: Args) -> Result<(), Failure> {
+/// Files that hold more than text. Querent writes and reads none of them.
+pub(crate) fn is_spreadsheet(path: &Path) -> bool {
+    let end = path.extension().unwrap_or_default().to_ascii_lowercase();
+    ["xlsx", "xlsm", "xlsb", "xls", "ods", "numbers"]
+        .iter()
+        .any(|known| end == *known)
+}
+
+/// What was typed can't be meant like that.
+fn check_words(args: &Args) -> Result<(), Failure> {
+    match &args.extra[..] {
+        [] => {}
+        [file] if args.output.is_none() => {
+            return Err(format!("Did you mean `-o {}`?", in_shell(file)).into());
+        }
+        _ => {
+            return Err(
+                "there is more than a table. A statement needs quotes around it, such as \
+                        'select * from orders'"
+                    .into(),
+            );
+        }
+    }
+    if let Some(path) = args.output.as_deref().filter(|path| is_spreadsheet(path)) {
+        return Err(format!(
+            "Querent can't write spreadsheets, but text that they open. Try `-o {} --excel`, and \
+             add --decimal-comma for a German or Turkish Excel",
+            in_shell(&path.with_extension("csv").to_string_lossy())
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub fn run(mut args: Args) -> Result<(), Failure> {
     caller::refuse_agents("export")?;
+    check_words(&args)?;
+    args.output = args.output.filter(|path| path.as_os_str() != "-");
     let options = options(&args)?;
     let what = if args.what == "-" {
         let mut text = String::new();
@@ -137,7 +197,13 @@ fn options(args: &Args) -> Result<Options, Failure> {
         ),
         (args.no_header, "--no-header", is_text, "CSV and TSV"),
         (args.no_formulas, "--no-formulas", is_text, "CSV and TSV"),
-        (args.bom, "--bom", is_text, "CSV and TSV"),
+        (args.excel, "--excel", is_text, "CSV and TSV"),
+        (
+            args.decimal_comma,
+            "--decimal-comma",
+            is_text,
+            "CSV and TSV",
+        ),
         (
             args.table.is_some(),
             "--table",
@@ -151,9 +217,12 @@ fn options(args: &Args) -> Result<Options, Failure> {
     }
     Ok(Options {
         format,
-        separator: args.separator.unwrap_or(','),
+        separator: args
+            .separator
+            .unwrap_or(if args.decimal_comma { ';' } else { ',' }),
         header: !args.no_header,
-        byte_order_mark: args.bom,
+        byte_order_mark: args.excel,
+        decimal_comma: args.decimal_comma,
         no_formulas: args.no_formulas,
     })
 }
@@ -177,8 +246,7 @@ async fn export(
     file: Option<NewFile>,
 ) -> Result<(), Failure> {
     let client = client::connect().await?;
-    let connection = args.connection.clone();
-    let opened = client::request::<Open>(&client, OpenParams { connection }).await?;
+    let opened = client::open(&client, &args.connection).await?;
     let rules = rules(&client, &args.connection).await?;
     let mut order = order(
         &client,
@@ -214,7 +282,9 @@ async fn export(
     }
     let started = Instant::now();
     let has_file = file.is_some();
-    let mut progress = Progress::new(has_file, order.estimate, started);
+    // Also with `> orders.csv`. A pipe has a reader of its own, who may write to the terminal too.
+    let is_file = has_file || is_regular_file(&io::stdout());
+    let mut progress = Progress::new(is_file, order.estimate, started);
     let (batches, inbox) = mpsc::channel::<Vec<Row>>(2);
     let (counts, counted) = mpsc::unbounded_channel();
     progress.counted = Some(counted);
@@ -277,6 +347,13 @@ async fn export(
             size(bytes),
             seconds(started.elapsed()),
         );
+    } else if is_file && io::stderr().is_terminal() {
+        note!(
+            "{} ({}, {})",
+            rows(writer.rows),
+            size(bytes),
+            seconds(started.elapsed()),
+        );
     }
     print_notices(&notices);
     for text in &order.notes {
@@ -284,6 +361,12 @@ async fn export(
     }
     remarks(&writer, options);
     Ok(())
+}
+
+fn is_regular_file(stream: &impl AsFd) -> bool {
+    let file = stream.as_fd().try_clone_to_owned().map(File::from);
+    file.and_then(|file| file.metadata())
+        .is_ok_and(|about| about.is_file())
 }
 
 /// Gives the rows of the database to the writer.
@@ -772,6 +855,7 @@ pub(crate) fn written(format: Format, columns: &[Column], rows: &[Row]) -> Strin
         separator: ',',
         header: true,
         byte_order_mark: false,
+        decimal_comma: false,
         no_formulas: false,
     };
     let mut writer = Writer::new(options, DatabaseKind::Postgres, columns, &[], None);

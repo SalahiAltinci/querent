@@ -70,12 +70,11 @@ fn a_file_goes_into_a_table_after_a_question_that_shows_it() {
     let mapped = [&import[..], &["--map", "First Name=first_name"]].concat();
     let said = bad(&home.run(&mapped));
     assert!(said.contains("Say --yes"), "{said}");
-    assert!(said.contains("2 rows") || said.contains("Line 3"), "{said}");
     assert_eq!(sql(&home, SQLITE, "select count(*) from orders"), "0");
 
     for (answer, count) in [("", "0"), ("y", "2")] {
         let mut terminal = home.terminal(&import);
-        terminal.answer("go into \"first_name\"? [y/N]", "y");
+        terminal.answer("go into \"first_name\"? [Y/n]", "");
         terminal.expect("2024-12-31");
         terminal.expect("Not in the file: `note` (null)");
         terminal.answer("Import 2 rows into", answer);
@@ -100,23 +99,20 @@ fn whatever_is_wrong_in_a_file_is_told_before_anything_is_written() {
     for (file, expected) in [
         (
             "id,first_name,total\n1,a,1.5\n2,b,1.505x\n",
-            "line 3, \"total\": `1.505x` is no",
+            "line 3: `1.505x` is no number",
         ),
         (
             "id,first_name,placed\n1,a,03/02/2024\n",
             "--dates day-first",
         ),
-        (
-            "id,first_name\n1,\n",
-            "line 2, \"first_name\": there is no value",
-        ),
-        ("id,first_name\nx,a\n", "line 2, \"id\": `x` is no number"),
+        ("id,first_name\n1,\n", "line 2: there is no value"),
+        ("id,first_name\nx,a\n", "line 2: `x` is no number"),
         ("id,first_name\n1,a", "Say --yes"),
         (
             "id\n1\n",
             "the table needs values that the file doesn't have: `first_name`",
         ),
-        ("id,first_name,what\n1,a,b\n", "--map 'what=column'"),
+        ("id,first_name,what\n1,a,b\n", "--map what=column"),
         ("id,first_name\n", "the file has no rows"),
         ("", "the file is empty"),
         (

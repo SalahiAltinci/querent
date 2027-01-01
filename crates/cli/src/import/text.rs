@@ -3,20 +3,39 @@
 use std::{
     fs::File,
     io::{self, Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use encoding_rs::{Decoder, DecoderResult, Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{
+    Decoder, DecoderResult, Encoding, MACINTOSH, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1250,
+    WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254,
+};
 
-use crate::{Failure, terminal::quoted};
+use crate::{
+    Failure,
+    terminal::{printable, quoted},
+};
 
 /// To read at once. More when a single row needs it.
 const PIECE: usize = 256 * 1024;
 /// Of one row. More than that is a quote without an end.
 const MOST: usize = 64 * 1024 * 1024;
+/// What files that aren't Unicode usually have, for Western Europe, Turkish, Central Europe, old
+/// programs for the Mac, Cyrillic and Greek.
+const LIKELY: [&Encoding; 6] = [
+    WINDOWS_1252,
+    WINDOWS_1254,
+    WINDOWS_1250,
+    MACINTOSH,
+    WINDOWS_1251,
+    WINDOWS_1253,
+];
+/// How far to look for a line that tells them apart.
+const LOOK_AT: u64 = 1024 * 1024;
 
 pub struct Text {
     file: File,
+    path: PathBuf,
     encoding: &'static Encoding,
     decoder: Decoder,
     /// Decoded, and from `at` on nobody has used it yet.
@@ -87,6 +106,7 @@ impl Text {
         };
         let mut text = Self {
             file,
+            path: path.to_owned(),
             encoding,
             decoder: encoding.new_decoder_with_bom_removal(),
             text: String::new(),
@@ -195,10 +215,8 @@ impl Text {
                 }
             }
         }
-        // The old encodings of Windows have a few bytes that mean nothing, and these come out.
         let is_unicode = [UTF_8, UTF_16LE, UTF_16BE].contains(&self.encoding);
-        let odd = |c: char| ('\u{80}'..='\u{9f}').contains(&c);
-        if !is_unicode && let Some(at) = self.text[before..].find(odd) {
+        if !is_unicode && let Some(at) = self.text[before..].find(is_odd) {
             return Err(self.not_in_encoding(before + at));
         }
         Ok(())
@@ -207,13 +225,88 @@ impl Text {
     fn not_in_encoding(&self, at: usize) -> Failure {
         let line = self.line + lines(&self.text[..at]);
         let name = self.encoding.name();
-        let help = if self.encoding == UTF_8 {
-            ". Excel on Windows often writes --encoding windows-1252"
-        } else {
-            ""
+        let wrong = format!("line {line} has a character that isn't {name}");
+        // A file that can't be read a second time has said so before.
+        let likely = File::open(&self.path)
+            .ok()
+            .and_then(|file| in_each_encoding(file, self.encoding));
+        let Some((shown, texts)) = likely else {
+            return format!("{wrong}. --encoding says what it is").into();
         };
-        format!("line {line} has a character that isn't {name}{help}").into()
+        let line = if shown == line {
+            "it".to_owned()
+        } else {
+            format!("line {shown}")
+        };
+        let mut message = format!("{wrong}. Which of these is {line} as it should be?");
+        for (encodings, text) in texts {
+            message += &format!("\n  --encoding {:<14}{text}", encodings[0]);
+            if encodings.len() > 1 {
+                message += &format!("   (also {})", encodings[1..].join(", "));
+            }
+        }
+        message.into()
     }
+}
+
+/// The names of encodings in which a line is the same, and the line.
+type Look = (Vec<String>, String);
+
+/// One line of the file in each of the likely encodings: the first one in which they differ most.
+/// Its number comes with it.
+fn in_each_encoding(file: File, wrong: &'static Encoding) -> Option<(u64, Vec<Look>)> {
+    let mut start = Vec::new();
+    file.take(LOOK_AT).read_to_end(&mut start).ok()?;
+    let mut best: Option<(u64, Vec<Look>)> = None;
+    let mut rest = &start[..];
+    let mut line = 1;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+        let row = &rest[..end.unwrap_or(rest.len())];
+        if std::str::from_utf8(row).is_err() || (wrong != UTF_8 && !row.is_ascii()) {
+            let looks = looks(row, wrong);
+            if looks.len() > best.as_ref().map_or(0, |(_, looks)| looks.len()) {
+                best = Some((line, looks));
+            }
+        }
+        let Some(end) = end else { break };
+        let length = if rest[end..].starts_with(b"\r\n") {
+            2
+        } else {
+            1
+        };
+        rest = &rest[end + length..];
+        line += 1;
+    }
+    best
+}
+
+fn looks(row: &[u8], wrong: &'static Encoding) -> Vec<Look> {
+    // A few characters around the first that isn't plain.
+    let odd = row.iter().position(|byte| !byte.is_ascii()).unwrap_or(0);
+    let start = odd.saturating_sub(12);
+    let piece = &row[start..row.len().min(start + 40)];
+    let mut looks: Vec<Look> = Vec::new();
+    for encoding in LIKELY.into_iter().filter(|encoding| *encoding != wrong) {
+        let Some(text) = encoding.decode_without_bom_handling_and_without_replacement(piece) else {
+            continue;
+        };
+        if text.contains(is_odd) {
+            continue;
+        }
+        let name = encoding.name().to_lowercase();
+        let text = printable(&text);
+        match looks.iter_mut().find(|(_, known)| *known == text) {
+            Some((names, _)) => names.push(name),
+            None => looks.push((vec![name], text)),
+        }
+    }
+    looks
+}
+
+/// The old encodings of Windows have a few bytes that mean nothing, and these come out.
+fn is_odd(c: char) -> bool {
+    ('\u{80}'..='\u{9f}').contains(&c)
 }
 
 /// Line breaks of all three kinds: `\n`, `\r\n` and `\r`.
