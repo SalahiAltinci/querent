@@ -65,6 +65,16 @@ pub struct ColumnSource {
     pub column: String,
 }
 
+/// By which column of a result its rows are sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowOrder {
+    /// From 0.
+    pub column: usize,
+    #[serde(default)]
+    pub descending: bool,
+}
+
 /// How to align and color a value. It says nothing about how to read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

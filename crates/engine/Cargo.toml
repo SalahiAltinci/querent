@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

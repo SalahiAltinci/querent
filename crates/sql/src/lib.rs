@@ -2,6 +2,7 @@
 //! can be typed next, and what is wrong.
 
 mod allowed;
+mod around;
 mod change;
 mod classify;
 mod complete;
@@ -20,6 +21,7 @@ mod live;
 mod marks;
 mod number;
 mod origin;
+mod own_order;
 mod parameters;
 mod parse;
 pub mod redis;
@@ -33,8 +35,12 @@ mod unlimited;
 mod words;
 mod write;
 
+pub use around::{
+    Around, Arrangement, OTHER_COLUMNS, around, complete_condition, condition, doubt,
+    forgets_order, written_names,
+};
 pub use change::{After, Given, GivenKind, Plan, Rounded, Step, plan, rounded};
-pub use classify::{classify, possible_call};
+pub use classify::{classify, keeps_names, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
@@ -45,8 +51,9 @@ pub use format::{Edit, Formatted, KeywordCase, Left, Style, Why, apply, format};
 pub use hover::{Hover, hover, table_at};
 pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
-pub use number::canonical_number;
+pub use number::{canonical_number, compare_numbers};
 pub use origin::origin;
+pub use own_order::{OwnOrder, own_order};
 pub use parameters::{Filled, Parameter, Place, fill, parameters};
 pub use querent_core::StatementClass;
 pub use secret::holds_password;
@@ -57,4 +64,4 @@ pub use transfer::{
     written_name, written_table,
 };
 pub use unlimited::changes_every_row;
-pub use write::{Insert, select_all, single_table};
+pub use write::{Insert, select_all, shows_its_tables, single_table};

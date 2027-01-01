@@ -147,6 +147,21 @@ local function press(key)
   return vim.api.nvim_replace_termcodes(key, true, false, true)
 end
 
+--- Whether one is chosen in the list, and whether it is more than what is there already.
+function M.chosen()
+  if vim.fn.pumvisible() ~= 1 then
+    return false, false
+  end
+  local list = vim.fn.complete_info({ 'selected', 'items' })
+  local item = list.selected >= 0 and list.items[list.selected + 1]
+  if not item then
+    return false, false
+  end
+  local before = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
+  local word = item.word:lower()
+  return true, #word > 0 and before:sub(-#word):lower() ~= word
+end
+
 local function map_keys(buffer, client)
   local function map(key, work, text)
     if is_free(buffer, key) then
@@ -165,31 +180,17 @@ local function map_keys(buffer, client)
     end
     return press(key)
   end
-  --- Whether one is chosen in the list, and whether it is more than what is there already.
-  local function chosen()
-    if vim.fn.pumvisible() ~= 1 then
-      return false, false
-    end
-    local list = vim.fn.complete_info({ 'selected', 'items' })
-    local item = list.selected >= 0 and list.items[list.selected + 1]
-    if not item then
-      return false, false
-    end
-    local before = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
-    local word = item.word:lower()
-    return true, #word > 0 and before:sub(-#word):lower() ~= word
-  end
   map('<Tab>', function()
     if vim.fn.pumvisible() ~= 1 then
       return jump(1, '<Tab>')
     end
-    return press(chosen() and '<C-y>' or '<C-n><C-y>')
+    return press(M.chosen() and '<C-y>' or '<C-n><C-y>')
   end, 'Take it from the list')
   map('<S-Tab>', function()
     return vim.fn.pumvisible() == 1 and press('<C-p>') or jump(-1, '<S-Tab>')
   end, 'Go to the one before in the list')
   map('<CR>', function()
-    local is_any, is_new = chosen()
+    local is_any, is_new = M.chosen()
     if vim.fn.pumvisible() == 1 and not is_any then
       local before = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
       if before:find('[%w_"`]$') and is_chosen_by_now(client, buffer) then
@@ -289,6 +290,137 @@ end
 
 function M.disable(buffer)
   vim.api.nvim_clear_autocmds({ group = group, buffer = buffer })
+end
+
+--- Whether the mouse is over the list. `mouse` is from `getmousepos()`.
+function M.is_under(mouse)
+  local list = vim.fn.pum_getpos()
+  return list.row ~= nil
+    and mouse.screenrow > list.row
+    and mouse.screenrow <= list.row + list.height
+    and mouse.screencol >= list.col
+    and mouse.screencol <= list.col + list.width + 1
+end
+
+--- The same for a line of Querent's own, which has no language server. `read` returns its text, and
+--- `send` gets that, the place of the cursor in characters, and a function for what the engine says:
+--- the `items`, and where the word is that one of them replaces, as `start` and `end`.
+---
+--- Nothing is chosen in the list until somebody does that: Enter has another meaning in such a line.
+---
+--- Returns functions: `ask` shows a list also where none comes by itself, and `expect` says which text
+--- comes next that nobody has typed.
+function M.for_line(buffer, read, send)
+  --- The text and the place for which somebody has asked last.
+  local wanted
+  --- Where no list comes by itself: somebody has taken from it there, or closed it.
+  local done
+  --- How many letters of the word stand behind the cursor. They go with it.
+  local rest = 0
+  --- What the line begins with. Only what somebody types brings a list.
+  local given = read()
+
+  local function is_here()
+    return vim.api.nvim_get_current_buf() == buffer and vim.api.nvim_get_mode().mode:sub(1, 1) == 'i'
+  end
+  local function before_cursor()
+    return vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2]):gsub('%z', '\n')
+  end
+  local function show(answer, position)
+    rest = math.max(0, answer['end'] - position)
+    vim.bo[buffer].completeopt = 'menuone,popup,noselect'
+    local items = {}
+    for _, item in ipairs(answer.items) do
+      local detail = util.one_line(item.detail or '')
+      local short = util.shorten(detail, 40)
+      table.insert(items, {
+        word = item.insert,
+        abbr = item.label,
+        kind = item.kind,
+        menu = detail ~= item.kind and short or '',
+        info = short ~= detail and item.detail or '',
+        user_data = { wants_arguments = item.wantsArguments },
+        icase = 1,
+        dup = 1,
+      })
+    end
+    vim.fn.complete(vim.fn.byteidx((read()), answer.start) + 1, items)
+  end
+
+  local function ask(is_asked_for)
+    if not config.options.completion or not is_here() then
+      return
+    end
+    local place, before = here(), before_cursor()
+    local is_worth_it = before:find('[%w_."`\128-\255]$') or before:find('[%w_,)\128-\255]%s$')
+    if not is_asked_for and (place == wanted or place == done or not is_worth_it) then
+      return
+    end
+    wanted = place
+    local position = vim.fn.strchars((before))
+    send((read()), position, function(answer)
+      if wanted ~= place then
+        return
+      end
+      util.without_null(answer or {})
+      for _, item in ipairs(answer and answer.items or {}) do
+        util.without_null(item)
+      end
+      if answer and #answer.items > 0 and is_here() and here() == place then
+        show(answer, position)
+      end
+    end)
+  end
+
+  --- After a name was put in: what was left of the old one goes, and a function gets its parentheses.
+  local function complete(item)
+    local line, column = unpack(vim.api.nvim_win_get_cursor(0))
+    local behind = vim.api.nvim_get_current_line():sub(column + 1)
+    local length = math.max(0, vim.fn.byteidx(behind, rest))
+    local opens = vim.tbl_get(item, 'user_data', 'wants_arguments') and not behind:find('^%s*%(', length + 1)
+    vim.api.nvim_buf_set_text(buffer, line - 1, column, line - 1, column + length, { opens and '()' or '' })
+    if opens then
+      vim.api.nvim_win_set_cursor(0, { line, column + 1 })
+    end
+  end
+
+  vim.api.nvim_create_autocmd('TextChangedI', {
+    buffer = buffer,
+    callback = function()
+      if read() ~= given then
+        given = nil
+        ask()
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd('TextChangedP', {
+    buffer = buffer,
+    callback = function()
+      -- As in `M.enable`. Whoever goes through the list changes the text too.
+      if vim.fn.complete_info({ 'selected' }).selected < 0 then
+        ask()
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd('CompleteDone', {
+    buffer = buffer,
+    callback = function()
+      local item = vim.v.completed_item
+      local reason = vim.v.event.reason
+      if reason == 'accept' and item.word then
+        complete(item)
+      end
+      if reason == 'accept' or reason == 'cancel' then
+        done = here()
+      end
+    end,
+  })
+  return {
+    ask = ask,
+    expect = function(text)
+      given = text
+    end,
+  }
 end
 
 return M

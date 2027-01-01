@@ -68,16 +68,24 @@ local function pad(text, width, wanted, right)
   return right and space .. text or text .. space
 end
 
+--- How the rows are sorted, as one letter.
+function M.arrow(order)
+  return order.descending and '↓' or '↑'
+end
+
 --- - `columns`: as they come from the engine
 --- - `room`: how many columns the window has
-function M.new(columns, room)
+--- - `order`: by which `column` the rows are sorted, and whether `descending`, for an arrow at its name
+--- - `widths`: how wide the columns are at least
+function M.new(columns, room, order, widths)
   local grid = { columns = columns, widths = {}, names = {} }
   -- One column can have the whole window, such as a query plan. Several share it, but each gets
   -- enough to be of use.
   grid.limit = math.max(40, math.floor(room / math.max(1, #columns)) - 3)
   for index, column in ipairs(columns) do
-    grid.names[index] = util.shorten(visible(column.name), grid.limit)
-    grid.widths[index] = util.width(grid.names[index])
+    local arrow = order and order.column == index and ' ' .. M.arrow(order) or ''
+    grid.names[index] = util.shorten(visible(column.name), grid.limit - util.width(arrow)) .. arrow
+    grid.widths[index] = math.max(util.width(grid.names[index]), widths and widths[index] or 0)
   end
   return grid
 end

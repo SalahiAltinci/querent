@@ -270,7 +270,7 @@ function M.results()
       number = other.number,
       parts = {
         { index .. ' ', 'QuerentTabDim' },
-        { (other.kept and '• ' or '') .. other.title .. (other.unsaved > 0 and ' ~' or ''), other.kind == 'error' and 'QuerentTabError' or nil },
+        { (other.kept and '• ' or '') .. other.title .. require('querent.arrange').mark(other) .. (other.unsaved > 0 and ' ~' or ''), other.kind == 'error' and 'QuerentTabError' or nil },
       },
     })
   end

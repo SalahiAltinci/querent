@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use querent_core::catalog::{Catalog, ObjectPath};
-use querent_protocol::{Notification, RpcError, encode, methods::ConnectionRules};
+use querent_protocol::{
+    Notification, RpcError, encode,
+    methods::{ConnectionRules, ProfileVersion},
+};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -49,6 +52,22 @@ impl Host {
         self.engine
             .catalog(connection, profile, purpose, refresh)
             .await
+    }
+
+    /// The catalog that belongs to a session of this version, if there is one.
+    pub async fn catalog_for(
+        &self,
+        connection: &str,
+        version: ProfileVersion,
+    ) -> Option<Arc<Catalog>> {
+        let engine = &self.engine;
+        let profile = engine.profile(self.role, connection, Need::Schema);
+        let profile = profile.await.ok()?;
+        if engine.catalogs.version(&profile) != version {
+            return None;
+        }
+        let catalog = engine.catalog(connection, profile, self.role.purpose(), false);
+        catalog.await.ok()
     }
 
     pub async fn definition(

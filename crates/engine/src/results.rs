@@ -15,6 +15,9 @@ const MAX_RESULT: usize = 64 * 1024 * 1024;
 /// Of all results of one session. The oldest go first.
 const MAX_SESSION: usize = 256 * 1024 * 1024;
 const MAX_RESULTS: usize = 20;
+/// Of those without rows, and of the statements of them together in bytes.
+const MAX_BARE: usize = 100;
+const MAX_BARE_SIZE: usize = 16 * 1024 * 1024;
 const MAX_NOTICES: usize = 1000;
 /// Of all notices of one statement. They come with its answer, which has to fit into a message.
 const MAX_NOTICES_SIZE: usize = 1024 * 1024;
@@ -95,28 +98,55 @@ impl Collector {
         StoredResult {
             statement: statement.to_owned(),
             schema,
-            may_hide: false,
-            settings: 0,
             columns: self.columns.unwrap_or_default(),
             rows: self.rows,
             size: self.size,
             cell,
             show_cell,
+            ..StoredResult::default()
         }
     }
+}
+
+/// What names of tables mean at a moment. Nobody can ask for that, but one can see when it may have
+/// changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Names {
+    pub session: u64,
+    /// How often something in that session can have given a name another meaning.
+    pub changes: u64,
+}
+
+/// What they mean in a session by now.
+#[derive(Debug, Clone, Default)]
+pub struct NamesNow {
+    pub names: Names,
+    /// What has run there last that can have changed it, for an error.
+    pub last: Option<String>,
 }
 
 #[derive(Default)]
 pub struct StoredResult {
     pub statement: String,
+    /// What the names in the statement meant.
+    pub names: Names,
     /// Where the statement has looked for tables without a schema, if only the session knows it.
     pub schema: Option<String>,
     /// The rows can be those of a temporary table with the name of another one.
     pub may_hide: bool,
     /// How often the settings of its session can have changed before.
     pub settings: u64,
+    /// As in `RunParams`, for when the statement runs again.
+    pub needs_escapes: bool,
+    /// The statement had more rows.
+    pub truncated: bool,
+    /// The database has put the rows in another order than that of the statement, because somebody
+    /// wanted it.
+    pub is_sorted: bool,
     pub columns: Vec<Column>,
     rows: Vec<Row>,
+    /// Where each row was before the engine has sorted them, if it has.
+    places: Option<Vec<usize>>,
     size: usize,
     /// How many characters of a cell are here.
     pub cell: usize,
@@ -191,18 +221,51 @@ impl StoredResult {
         let kept = rows
             .filter(|(at, _)| !deleted.contains(at))
             .map(|(at, row)| changed.remove(&at).unwrap_or_else(|| row.clone()));
-        let rows: Vec<Row> = kept.chain(new).collect();
+        let places = self.places.as_ref().map(|places| {
+            let behind = places.iter().max().map_or(0, |last| last + 1);
+            let kept = places.iter().enumerate();
+            let kept = kept.filter(|(at, _)| !deleted.contains(at));
+            let kept = kept.map(|(_, place)| *place);
+            kept.chain(behind..behind + new.len()).collect()
+        });
+        self.with_rows(kept.chain(new).collect(), places)
+    }
+
+    /// All but the rows.
+    fn bare(&self) -> Self {
+        self.with_rows(Vec::new(), None)
+    }
+
+    fn with_rows(&self, rows: Vec<Row>, places: Option<Vec<usize>>) -> Self {
         Self {
             statement: self.statement.clone(),
+            names: self.names,
             schema: self.schema.clone(),
             may_hide: self.may_hide,
             settings: self.settings,
+            needs_escapes: self.needs_escapes,
+            truncated: self.truncated,
+            is_sorted: self.is_sorted,
             columns: self.columns.clone(),
             size: rows.iter().map(memory).sum(),
             rows,
+            places,
             cell: self.cell,
             show_cell: self.show_cell,
         }
+    }
+
+    /// The same result with its rows in another order. `keeps_places`: one can still go back to
+    /// the one from before.
+    pub fn in_order(&self, order: &[usize], keeps_places: bool) -> Self {
+        let rows = order.iter().map(|at| self.rows[*at].clone()).collect();
+        let places = || order.iter().map(|at| self.place(*at)).collect();
+        self.with_rows(rows, keeps_places.then(places))
+    }
+
+    /// Where a row was before the engine has sorted them.
+    pub fn place(&self, row: usize) -> usize {
+        self.places.as_ref().map_or(row, |places| places[row])
     }
 
     fn shown<'a>(&self, row: &'a Row) -> Cow<'a, Row> {
@@ -245,6 +308,9 @@ pub struct Results {
     /// Those with changes that somebody hasn't saved yet. They stay as long as there are others
     /// to throw away.
     held: HashSet<u64>,
+    /// Those that were thrown away, without their rows. Their statements can still run again with
+    /// something around them.
+    bare: VecDeque<(u64, Arc<StoredResult>)>,
 }
 
 impl Results {
@@ -260,12 +326,27 @@ impl Results {
             };
             self.held.remove(&id);
             size -= gone.size;
+            self.bare.push_back((id, Arc::new(gone.bare())));
+        }
+        let statements = self.bare.iter().map(|(_, result)| result.statement.len());
+        let mut size: usize = statements.sum();
+        while (self.bare.len() > MAX_BARE || size > MAX_BARE_SIZE)
+            && let Some((_, gone)) = self.bare.pop_front()
+        {
+            size -= gone.statement.len();
         }
     }
 
     pub fn get(&self, id: u64) -> Option<Arc<StoredResult>> {
         let (_, result) = self.list.iter().find(|(found, _)| *found == id)?;
         Some(Arc::clone(result))
+    }
+
+    /// As `get`, but also when the rows are gone, and then without them.
+    pub fn get_bare(&self, id: u64) -> Option<Arc<StoredResult>> {
+        let bare = || self.bare.iter().find(|(found, _)| *found == id);
+        let bare = || bare().map(|(_, result)| Arc::clone(result));
+        self.get(id).or_else(bare)
     }
 
     pub fn hold(&mut self, id: u64) {
@@ -278,6 +359,7 @@ impl Results {
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.list.len();
         self.list.retain(|(found, _)| *found != id);
+        self.bare.retain(|(found, _)| *found != id);
         self.held.remove(&id);
         self.list.len() < before
     }
@@ -298,6 +380,37 @@ mod tests {
 
     fn rows(count: usize, length: usize) -> Vec<Row> {
         vec![vec![Cell::Text("x".repeat(length))]; count]
+    }
+
+    #[test]
+    fn rows_that_are_thrown_away_leave_their_statement_behind() {
+        let mut results = Results::default();
+        let add = |results: &mut Results, id: u64| {
+            let result = StoredResult {
+                statement: format!("select {id}"),
+                names: Names {
+                    session: 7,
+                    changes: id,
+                },
+                rows: rows(2, 10),
+                ..StoredResult::default()
+            };
+            results.add(id, Arc::new(result));
+        };
+        for id in 1..=25 {
+            add(&mut results, id);
+        }
+        assert!(results.get(5).is_none() && results.get(6).is_some());
+        let bare = results.get_bare(5).unwrap();
+        assert_eq!((bare.statement.as_str(), bare.len()), ("select 5", 0));
+        assert_eq!(bare.names.changes, 5);
+        assert_eq!(results.get_bare(6).unwrap().len(), 2);
+        results.remove(5);
+        assert!(results.get_bare(5).is_none());
+        for id in 26..=200 {
+            add(&mut results, id);
+        }
+        assert!(results.get_bare(80).is_none() && results.get_bare(81).is_some());
     }
 
     #[test]
@@ -426,8 +539,15 @@ mod tests {
         };
         assert!(result.is_unique(&[0]) && !result.is_unique(&[1]));
         assert!(!result.has_twins(&[0, 1], &[0]) && result.has_twins(&[0], &[1]));
+        let sorted = result.in_order(&[2, 0, 1], true);
         let changed = HashMap::from([(2, row("C"))]);
         let result = result.with(changed, &HashSet::from([0]), vec![row("d")]);
         assert_eq!(result.rows(0, 9), [row("b"), row("C"), row("d")]);
+
+        let changed = HashMap::from([(0, row("C"))]);
+        let sorted = sorted.with(changed, &HashSet::from([1]), vec![row("d"), row("e")]);
+        assert_eq!(sorted.rows(0, 9), [row("C"), row("b"), row("d"), row("e")]);
+        let places: Vec<usize> = (0..4).map(|at| sorted.place(at)).collect();
+        assert_eq!(places, [2, 1, 3, 4]);
     }
 }

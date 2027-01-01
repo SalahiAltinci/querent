@@ -13,8 +13,8 @@ use std::{
 
 use common::{Recorder, TestEngine, TestStore, open, rpc, run, usual_store};
 use querent_core::{
-    AgentAccess, Cell, ErrorKind, Profile, TransactionEnd, TransactionState, catalog::ObjectKind,
-    catalog::ObjectPath, demo,
+    AgentAccess, Cell, ErrorKind, Profile, RowOrder, TransactionEnd, TransactionState,
+    catalog::ObjectKind, catalog::ObjectPath, demo,
 };
 use querent_engine::Outcome;
 use querent_protocol::{
@@ -1050,5 +1050,95 @@ async fn a_transaction_ends_as_the_user_has_chosen() {
     let how = TransactionEnd::Commit;
     let params = EndTransactionParams { session, how };
     let error = rpc(agent.request::<EndTransaction>(params).unwrap().await);
+    assert_eq!(error.code, code::REFUSED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sorting_makes_a_new_result_while_a_statement_runs() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "demo").await.unwrap();
+    let first = run(&client, session, "select rows(1000)").await.unwrap();
+    let result = first.result.unwrap();
+    // The session is busy for as long as this test needs.
+    let busy = client
+        .request::<Run>(RunParams::new(session, "select sleep(600)"))
+        .unwrap();
+    let sort = |result, column, descending| {
+        let order = Some(RowOrder { column, descending });
+        client.request::<Sort>(SortParams { result, order })
+    };
+    let sorted = sort(result, 0, true).unwrap().await.unwrap();
+    assert_ne!(sorted.result, result);
+    assert_eq!((sorted.rows.len(), sorted.row_count), (200, 1000));
+    assert_eq!(sorted.rows[0][0], Cell::Text("1000".to_owned()));
+    assert_eq!(sorted.rows[1][0], Cell::Text("999".to_owned()));
+    let rows = async |result| {
+        let params = RowsParams {
+            result,
+            offset: 999,
+            limit: 1,
+        };
+        client.request::<Rows>(params).unwrap().await.unwrap().rows
+    };
+    assert_eq!(rows(sorted.result).await[0][0], Cell::Text("1".to_owned()));
+    assert_eq!(rows(result).await[0][0], Cell::Text("1000".to_owned()));
+
+    // Back to how they came, also from there.
+    let params = SortParams {
+        result: sorted.result,
+        order: None,
+    };
+    let back = client.request::<Sort>(params).unwrap().await.unwrap();
+    assert_eq!(back.rows, first.rows);
+
+    let error = rpc(sort(result, 2, false).unwrap().await);
+    assert_eq!(error.code, code::INVALID_PARAMS);
+    let error = rpc(sort(result + 1000, 0, false).unwrap().await);
+    assert_eq!(error.code, code::NOT_FOUND);
+    busy.cancel();
+    rpc(busy.await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_without_all_its_rows_is_not_sorted() {
+    let engine = TestEngine::start();
+    let client = engine.client(ClientKind::Editor).await;
+    let session = open(&client, "demo").await.unwrap();
+    let result = run(&client, session, "select rows(5001)").await.unwrap();
+    let params = SortParams {
+        result: result.result.unwrap(),
+        order: Some(RowOrder {
+            column: 0,
+            descending: true,
+        }),
+    };
+    let error = rpc(client.request::<Sort>(params).unwrap().await);
+    assert_eq!(error.code, code::REFUSED);
+    assert!(
+        error.message.contains("only the first 5000 rows"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sorting_and_filtering_are_not_for_agents() {
+    let engine = TestEngine::start();
+    let agent = engine.client(ClientKind::Agent).await;
+    let session = open(&agent, "demo").await.unwrap();
+    let result = run(&agent, session, "select * from orders").await.unwrap();
+    let result = result.result.unwrap();
+    let params = SortParams {
+        result,
+        order: None,
+    };
+    let error = rpc(agent.request::<Sort>(params).unwrap().await);
+    assert_eq!(error.code, code::REFUSED);
+    let params = CellParams {
+        result,
+        row: 0,
+        column: 0,
+    };
+    let error = rpc(agent.request::<GetCondition>(params).unwrap().await);
     assert_eq!(error.code, code::REFUSED);
 }

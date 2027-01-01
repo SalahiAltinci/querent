@@ -80,7 +80,7 @@ querent run shop "select 1"        # `shop` is the name that you gave your conne
 3. PostgreSQL. Done.
 4. SQL language server. Done.
 5. Read-only tools for agents. Done.
-6. Neovim plugin. Connections, running, results, editing rows, values for parameters and the history are done. Sorting and filtering a result, and approving the writes of agents, are not.
+6. Neovim plugin. Connections, running, results, editing rows, values for parameters, the history, and sorting and filtering a result are done. Approving the writes of agents is not.
 7. Oracle. Done.
 8. MySQL, SQLite and Redis. Done.
 9. SSH tunnels, and use from servers. Done.
@@ -197,7 +197,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 [Install](#install) it first. With a copy of the repository instead of `vim.pack`, use `vim.opt.runtimepath:prepend('/path/to/querent')`. Then `vim.pack` doesn't make the index of the help: `:Querent install` and `:Querent build` do, or run `:helptags /path/to/querent/doc`.
 
-`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything, also what is different from DataGrip.
+`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `S` sorts by a column, as a click on its name does, `f` opens a line for a condition, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything, also what is different from DataGrip.
 
 - `gh` lists what has run before and puts it back into the file.
 - `:id`, `?` and `$1` in a statement ask for their values before it runs.
