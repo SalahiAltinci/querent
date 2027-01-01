@@ -102,6 +102,20 @@ M.commands = {
       end
     end,
   },
+  explain = {
+    text = 'Show how the database would run the statement under the cursor, or in a range. `analyze` runs it and measures each step',
+    complete = function()
+      return { 'analyze' }
+    end,
+    run = function(what, _, options)
+      if what and what ~= 'analyze' then
+        util.warn(('`:Querent explain %s` doesn\'t exist. There is only analyze'):format(what))
+      else
+        local lines = options.range > 0 and { options.line1, options.line2 } or nil
+        require('querent.plan').explain(what and 'measured' or 'shown', lines)
+      end
+    end,
+  },
   file = {
     text = 'Run the whole file, one statement after the other, up to the first error',
     run = function()

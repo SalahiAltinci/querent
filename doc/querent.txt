@@ -14,6 +14,7 @@ CONTENTS                                                  *querent-contents*
     5. Running statements .................... |querent-run|
          while typing ........................ |querent-typing|
          parameters such as `:id` .............. |querent-parameters|
+         how a statement runs ................ |querent-explain|
          the history ......................... |querent-history|
     6. Results ............................... |querent-results|
          one whole row ....................... |querent-record|
@@ -270,6 +271,52 @@ Nothing is asked for a `?` that is an operator of PostgreSQL, as in
 Querent takes something for a parameter that is none, the option
 `ask_parameters` turns the window off.
 
+                                                             *querent-explain*
+`:Querent explain` shows the plan of the statement under the cursor: how the
+database would run it. `:Querent explain analyze` runs the statement and
+measures each step. With a range it is the statement in these lines. Both are
+in the menu of the right mouse button as well. In a result they are about the
+statement of this result, and `Backspace` goes back to it.
+
+A measured plan of PostgreSQL or MySQL shows where the time went: in front of
+each step stands the part of the time that it took by itself. The plan behind
+it is as the database has written it. There, the time of a step has that of all
+steps below in it, for each loop: >
+
+     In front: each step's own part of the time. Most: Seq Scan on orders, 81%
+
+      12%  Sort  (cost=9.1..9.4 rows=49 width=61) (actual time=0.05..0.05 ...
+             Sort Key: o.price
+       7%    ->  Hash Join  (cost=1.1..7.7 rows=49 width=61) (actual time= ...
+      81%          ->  Seq Scan on orders o  (cost=0.0..6.5 rows=49 width= ...
+<
+A plan that wasn't measured has no times, only the costs that the database
+estimates. `Y` copies the plan, without what Querent wrote in front.
+
+To measure a statement is to run it, with everything that it changes. So
+Querent asks first, unless the statement certainly only reads. With `begin`
+before it, `:Querent rollback` undoes the changes.
+
+Without `analyze` the statement doesn't run. But a database can call functions
+while it plans, and what these write is undone. Two things stay: what a SQL
+macro of Oracle writes in a transaction of its own, and what a function of
+MariaDB writes into a table without transactions, such as one of MyISAM. On
+production, Querent asks before each plan of Oracle, and elsewhere before that
+of a statement with a function that it doesn't know.
+
+    PostgreSQL    a tree, and with `analyze` the same with times
+    MySQL         a table, and with `analyze` a tree with times. It changes no
+                  row for that, and says when it did not run a statement
+    MariaDB       a table, and with `analyze` the same with what was found
+    SQLite        a tree. Nothing is measured
+    Oracle        a table. Nothing is measured
+    Redis         has no plans
+
+What is only planned isn't in the history. There is no key for it. To give it
+one, for example `gl`: >lua
+
+    vim.keymap.set('n', 'gl', '<Cmd>Querent explain<CR>')
+<
                                                              *querent-history*
 `gh` or `:Querent history` lists what has run in your files, on all
 connections, the newest first. Type to search in the whole statements. `Enter`
@@ -623,6 +670,8 @@ follow.
     :Querent run                     run the statement under the cursor
     :{range}Querent run              run the statements in these lines
     :Querent file                    run the whole file
+    :Querent explain                 show how the database would run it
+    :Querent explain analyze         run it, and show how long each step took
     :Querent history                 show what has run before
     :Querent history off [name]      write no history, also `on` and `clear`
     :Querent cancel                  cancel what runs
@@ -803,6 +852,8 @@ darker. To change one, set the group after the color scheme.
     Change the value there        double click  `i`, and `Ctrl-S` saves
     One row from top to bottom    record view   `K`, and `J` for the next one
     The row that a key points to  related rows  `gd`, and `Backspace` back
+    See why it is slow            Explain Plan  `:Querent explain analyze`, or
+                                                the right mouse button
     Keep a result                 pin the tab   `Ctrl-W b`, `gp`, `Ctrl-W k`
 
 `Cmd-Enter`, `Cmd-E` and `Cmd-B` work here too, also while typing, if the

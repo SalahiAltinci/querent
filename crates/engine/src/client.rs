@@ -25,12 +25,12 @@ use querent_protocol::{
     methods::{
         CellResult, ChangeStatement, Changes, ChangesResult, Close, ConnectionInfo, Connections,
         ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction, ExactResult,
-        ExactValue, Export, Fill, FillResult, Follow, FollowParams, FollowResult, GetCatalog,
-        GetCell, GetExact, GetOrigin, GetRelation, InitializationOptions, Open, OpenResult,
-        Outline, ProfileVersion, ReadKey, ReadKeyResult, RelatedRows, RelationResult, Release,
-        Rows, Run, RunParams, Save, SaveParams, Shutdown, SshCommand, SshLogin, SshLoginDone,
-        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TableName,
-        TestAgentLogin, TestAgentLoginResult, Unlock,
+        ExactValue, Explain, Export, Fill, FillResult, Follow, FollowParams, FollowResult,
+        GetCatalog, GetCell, GetExact, GetOrigin, GetRelation, InitializationOptions, Open,
+        OpenResult, Outline, PlanKind, ProfileVersion, ReadKey, ReadKeyResult, RelatedRows,
+        RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown, SshCommand,
+        SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status, StatusResult,
+        TableName, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
 use querent_sql::{
@@ -58,6 +58,7 @@ use crate::{
     Engine, Look,
     caller::Sign,
     catalogs::Change,
+    explain::explain,
     export::export,
     host::{Host, rules},
     internal,
@@ -540,6 +541,22 @@ impl Client {
                     })
                 })
             }
+            Explain::NAME => {
+                let params = read::<Explain>(params)?;
+                let host = self.host()?;
+                work(async move {
+                    let name = &params.connection;
+                    let profile = client.engine.profile(role, name, Need::Rows).await?;
+                    // Only MariaDB spells it another way.
+                    let server = match (params.how, profile.kind) {
+                        (PlanKind::Measured, DatabaseKind::Mysql) => {
+                            host.catalog(name, false).await?.server.clone()
+                        }
+                        _ => String::new(),
+                    };
+                    explain(profile.kind, &server, &params.sql, params.how)
+                })
+            }
             Fill::NAME => {
                 let params = read::<Fill>(params)?;
                 let encoding = self.hello.get().ok_or_else(crashed)?.language.encoding();
@@ -559,7 +576,14 @@ impl Client {
                     })
                 })
             }
-            Run::NAME => client.run(role, read::<Run>(params)?, cancel)?,
+            Run::NAME => {
+                let mut params = read::<Run>(params)?;
+                if role == Role::Agent {
+                    // Whatever an agent runs can't write and is undone anyway.
+                    params.plan = None;
+                }
+                client.run(role, params, cancel)?
+            }
             EndTransaction::NAME => {
                 let params = read::<EndTransaction>(params)?;
                 let kind = lock(&self.sessions)

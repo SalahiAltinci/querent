@@ -20,10 +20,6 @@ use crate::{
     terminal::{self, note, out_wrapped, set_apart},
 };
 
-/// All that MySQL answers about a change of one table that it was asked to measure, and didn't
-/// run.
-const NOT_RUN: &str = "-> <not executable by iterator executor>";
-
 /// What MySQL and MariaDB answer to a write in a read-only transaction.
 const READ_ONLY_TRANSACTION: &str = "1792";
 
@@ -207,48 +203,9 @@ async fn explain(args: Args, sql: String) -> Result<(), Failure> {
     })?;
     print(kind, &result)?;
     if args.analyze {
-        // The words can also be a part of the statement, so only the whole answer counts.
-        let mut cells = result
-            .rows
-            .iter()
-            .flatten()
-            .filter_map(|cell| cell.as_str());
-        let first = cells.next().map_or("", str::trim);
-        // MariaDB runs what it measures. MySQL reads what a change would read, and stops there.
-        if kind != DatabaseKind::Mysql || is_maria {
-            note!("The statement has run.");
-        } else if first == NOT_RUN && cells.next().is_none() {
-            note!(
-                "MySQL can only measure queries and changes of several tables. The statement did \
-                 not run."
-            );
-        } else if is_change(&sql, first) {
-            note!(
-                "MySQL changes no row when it measures a change. Functions that the statement \
-                 calls may have run."
-            );
-        } else {
-            note!("The statement has run.");
-        }
+        note!("{}", plan::ran(kind, &request.sql, &result.rows));
     }
     Ok(())
-}
-
-/// The first word of a statement that has no comment in front, in small letters.
-fn first_word(sql: &str) -> String {
-    let start = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-    let word = start.chars().take_while(char::is_ascii_alphabetic);
-    word.collect::<String>().to_ascii_lowercase()
-}
-
-/// Whether a measured statement of MySQL changes rows, by its words or by what its plan, which
-/// begins the answer, says: `with` can stand in front of a change too.
-fn is_change(sql: &str, plan: &str) -> bool {
-    let changes = ["insert", "replace", "update", "delete"];
-    changes.contains(&&*first_word(sql))
-        || ["-> Insert", "-> Replace", "-> Update", "-> Delete"]
-            .iter()
-            .any(|start| plan.starts_with(start))
 }
 
 fn is_refused_read_only(result: &Result<RunResult, ClientError>) -> bool {
@@ -287,7 +244,7 @@ struct Guard {
 fn guard(kind: DatabaseKind, sql: &str, class: StatementClass, access: Access) -> Option<Guard> {
     // A read-only connection can't begin any other transaction, and refuses the plan of a write.
     let is_read_only = access == Access::ReadOnly;
-    let is_query = ["select", "with", "table", "values"].contains(&&*first_word(sql));
+    let is_query = ["select", "with", "table", "values"].contains(&&*plan::first_word(sql));
     let (before, after): (&[&str], _) = match kind {
         // After a query, nothing can make the transaction read-write again.
         DatabaseKind::Postgres => (

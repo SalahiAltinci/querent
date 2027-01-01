@@ -72,6 +72,9 @@ methods! {
     /// The statements of a text, or the one at a position, and the connection as it is now. What
     /// comes back goes into `querent/run`, so that nothing else can run than what the user saw.
     Statements = "querent/statements", StatementsParams => StatementsResult;
+    /// The statement that shows how the database would run another one, or how it does. Nothing
+    /// runs: what comes back goes into `querent/run`, together with `plan`.
+    Explain = "querent/explain", ExplainParams => ExplainResult;
     /// Puts values in the place of parameters such as `:id`. What comes back is what the user has
     /// to see before it goes into `querent/run`.
     Fill = "querent/fill", FillParams => FillResult;
@@ -297,6 +300,52 @@ pub struct RunParams {
     /// `NO_BACKSLASH_ESCAPES`, nothing runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_escapes: bool,
+    /// `sql` comes from `querent/explain`. What the database writes while it plans a statement is
+    /// undone, and an open transaction stays as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanKind {
+    /// How the database would run a statement.
+    Shown,
+    /// How it does run it, which takes as long as the statement and does what it does.
+    Measured,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainParams {
+    pub connection: String,
+    /// One statement, without `explain` and without a comment in front.
+    pub sql: String,
+    pub how: PlanKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainResult {
+    pub text: String,
+    /// What it does when it runs with `plan`. Whatever is only shown changes nothing that stays.
+    pub class: StatementClass,
+    /// Nobody is certain that the text changes nothing, also because a database can call a function to
+    /// plan a statement. On production, `querent/run` wants the agreement of the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub doubtful: bool,
+}
+
+/// What a client shows of an answer with a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanResult {
+    /// The plan as lines. `None` where it is a table, which is in the rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// What has become of a statement that was measured, for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl RunParams {
@@ -311,6 +360,7 @@ impl RunParams {
             connection: None,
             version: None,
             needs_escapes: false,
+            plan: None,
         }
     }
 }
@@ -338,6 +388,9 @@ pub struct RunResult {
     pub elapsed_ms: u64,
     pub notices: Vec<Notice>,
     pub transaction: TransactionState,
+    /// For [`RunParams::plan`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanResult>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -850,7 +903,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (8, "10248a1b0bbb24df"),
+            (8, "a1edf0939877dc16"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

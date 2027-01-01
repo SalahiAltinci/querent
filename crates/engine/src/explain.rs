@@ -1,0 +1,376 @@
+//! Has the database make a plan in a session of the user, and leaves nothing of it behind.
+//!
+//! A database can compute parts of a statement while it plans it, and with them functions that
+//! write. So a plan gets a transaction that can't write, or one that is undone. A transaction that
+//! the user has open stays as it is: there the plan gets a savepoint. `querent explain` does the
+//! same in a session of its own, see `explain.rs` there.
+
+use querent_core::{
+    Access, Cell, Column, DatabaseKind, Error, ErrorKind, Limits, Row, Session as Database,
+    StatementClass, TransactionState, plan,
+};
+use querent_protocol::{
+    RpcError, code,
+    methods::{ConnectionRules, ExplainResult, PlanKind, PlanResult},
+};
+use querent_sql::classify;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    results::Collector,
+    session::{Ended, run},
+};
+
+/// What MySQL and MariaDB answer to a write in a read-only transaction.
+const READ_ONLY_TRANSACTION: &str = "1792";
+
+/// Before version 23 Oracle has no sessions that can't write: these are its errors then.
+const NO_READ_ONLY_SESSIONS: [&str; 2] = ["ORA-02248", "ORA-02096"];
+
+/// What Oracle answers to a write in such a session.
+const READ_ONLY_SESSION: &str = "ORA-28193";
+
+/// The statement that shows the plan of another one. `server` is its name and version.
+pub fn explain(
+    kind: DatabaseKind,
+    server: &str,
+    sql: &str,
+    how: PlanKind,
+) -> Result<ExplainResult, RpcError> {
+    let text = match (how, kind) {
+        (PlanKind::Shown, _) => plan::statement(kind, sql),
+        (PlanKind::Measured, DatabaseKind::Sqlite) => Err(
+            "SQLite can't measure a statement while it runs. `:Querent explain` shows its plan"
+                .to_owned(),
+        ),
+        (PlanKind::Measured, DatabaseKind::Oracle) => Err(
+            "Querent can't measure statements of Oracle. `:Querent explain` shows the plan"
+                .to_owned(),
+        ),
+        (PlanKind::Measured, _) => plan::measured(kind, sql, server.contains("MariaDB")),
+    };
+    let text = match kind {
+        DatabaseKind::Postgres => has_plan(sql).and(text),
+        _ => text,
+    };
+    let text = text.map_err(|problem| RpcError::new(code::INVALID_PARAMS, problem))?;
+    let class = match how {
+        PlanKind::Shown => StatementClass::Read,
+        PlanKind::Measured => classify(sql, kind),
+    };
+    let doubtful = classify(&text, kind).may_write();
+    Ok(ExplainResult {
+        text,
+        class,
+        doubtful,
+    })
+}
+
+/// Whether PostgreSQL has a plan of this. It calls everything else a mistake in the statement, and
+/// an editor would mark that in the file.
+fn has_plan(sql: &str) -> Result<(), String> {
+    const WORDS: [&str; 10] = [
+        "select", "with", "table", "values", "insert", "update", "delete", "merge", "execute",
+        "declare",
+    ];
+    // Of what creates something, only what gets its rows from a query.
+    let mut words = sql.split(|c: char| !c.is_alphanumeric());
+    if plan::first_word(sql) == "create" && words.any(|word| word.eq_ignore_ascii_case("as")) {
+        return Ok(());
+    }
+    plan::begins(sql, &WORDS)
+}
+
+/// What runs before and after a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Guard {
+    before: &'static [&'static str],
+    after: &'static [&'static str],
+}
+
+const NONE: Guard = Guard {
+    before: &[],
+    after: &[],
+};
+
+/// For a query in Oracle. It can't be a read-only transaction, because the plan is written into a
+/// temporary table.
+const READ_ONLY_IN_ORACLE: Guard = Guard {
+    before: &["alter session set read_only = true"],
+    after: &["alter session set read_only = false"],
+};
+
+/// `sql` is the statement itself, without the words that ask for its plan.
+fn guard(kind: DatabaseKind, sql: &str, access: Access, transaction: TransactionState) -> Guard {
+    let is_read_only = access == Access::ReadOnly;
+    let first = plan::first_word(sql);
+    let (before, after): (&[&str], &[&str]) = match (kind, transaction) {
+        // The database refuses everything now, and says so.
+        (_, TransactionState::Failed) => return NONE,
+        // After a query, nothing can make the transaction read-write again.
+        (DatabaseKind::Postgres, TransactionState::Idle) => {
+            (&["begin transaction read only", "select 1"], &["rollback"])
+        }
+        // It is read-only up to the end of the savepoint.
+        (DatabaseKind::Postgres, TransactionState::Open) => (
+            &[
+                "savepoint querent_plan",
+                "set transaction read only",
+                "select 1",
+            ],
+            &[
+                "rollback to savepoint querent_plan",
+                "release savepoint querent_plan",
+            ],
+        ),
+        // `start transaction` would commit what the user has open.
+        (DatabaseKind::Mysql, TransactionState::Open) => (
+            &["savepoint querent_plan"],
+            &[
+                "rollback to savepoint querent_plan",
+                "release savepoint querent_plan",
+            ],
+        ),
+        // MySQL and MariaDB refuse the plan of a write in a read-only transaction.
+        (DatabaseKind::Mysql, TransactionState::Idle)
+            if is_read_only
+                || ["select", "with", "table", "values"].contains(&&*first)
+                || !classify(sql, kind).may_write() =>
+        {
+            (&["start transaction read only"], &["rollback"])
+        }
+        (DatabaseKind::Mysql, TransactionState::Idle) => (&["start transaction"], &["rollback"]),
+        // Its driver makes the session read-only for each statement.
+        (DatabaseKind::Oracle, _) if is_read_only => return NONE,
+        (DatabaseKind::Oracle, TransactionState::Open) => (
+            &["savepoint querent_plan"],
+            &["rollback to savepoint querent_plan"],
+        ),
+        // Oracle refuses the plan of a change of rows in a read-only session.
+        (DatabaseKind::Oracle, TransactionState::Idle)
+            if !["select", "with"].contains(&&*first) =>
+        {
+            (&["set transaction read write"], &["rollback"])
+        }
+        (DatabaseKind::Oracle, TransactionState::Idle) => return READ_ONLY_IN_ORACLE,
+        // SQLite computes nothing of a statement while it plans, and the others have no plans.
+        (DatabaseKind::Sqlite | DatabaseKind::Redis | DatabaseKind::Demo, _) => return NONE,
+    };
+    Guard { before, after }
+}
+
+/// Runs the plan of a statement, which is text that [`explain`] has made.
+pub async fn show(
+    database: &mut dyn Database,
+    rules: &ConnectionRules,
+    sql: &str,
+    limits: Limits,
+    cancel: &CancellationToken,
+    collector: &mut Collector,
+) -> Ended {
+    let kind = rules.kind;
+    let Some(explained) = plan::explained(kind, sql) else {
+        let message = "this isn't the plan of a statement, so nothing was run";
+        return Ended::Normally(Err(Error::new(ErrorKind::Unsupported, message)));
+    };
+    let mut guard = guard(kind, explained, rules.access, database.transaction());
+    if guard == READ_ONLY_IN_ORACLE && is_read_only(database, limits, cancel).await {
+        // The user has made it so, and it has to stay so.
+        guard = NONE;
+    }
+    let mut problem = None;
+    for (at, statement) in guard.before.iter().enumerate() {
+        match step(database, statement, limits, cancel).await {
+            Ended::Normally(Ok(_)) => {}
+            Ended::Normally(Err(error)) => {
+                let is_old = error
+                    .code
+                    .as_deref()
+                    .is_some_and(|code| NO_READ_ONLY_SESSIONS.contains(&code));
+                if at == 0 {
+                    // Nothing has begun that would have to end.
+                    guard = NONE;
+                }
+                if !is_old {
+                    problem = Some(Ended::Normally(Err(error)));
+                }
+                break;
+            }
+            ended => return ended,
+        }
+    }
+    let mut ended = match problem {
+        Some(problem) => problem,
+        None => run(database, sql, limits, cancel, collector).await,
+    };
+    if let Ended::Normally(Err(error)) = &mut ended
+        && kind == DatabaseKind::Mysql
+        && error.code.as_deref() == Some(READ_ONLY_TRANSACTION)
+    {
+        error.hint = Some(
+            "Querent plans a query in a read-only transaction, because functions can write while \
+             they are planned. This one writes or locks something. After `start transaction` the \
+             plan is made there, and what comes of it is undone"
+                .to_owned(),
+        );
+    }
+    if matches!(ended, Ended::GivenUp) {
+        return ended;
+    }
+    for statement in guard.after {
+        // Also after a cancelled plan.
+        let never = CancellationToken::new();
+        let done = step(database, statement, Limits::default(), &never).await;
+        if !matches!(done, Ended::Normally(Ok(_))) {
+            return if database.is_lost() {
+                ended
+            } else {
+                Ended::NotUndone
+            };
+        }
+    }
+    ended
+}
+
+/// Whether a session of Oracle is read-only. Somebody without special rights learns that only from a
+/// write that is refused. This one deletes no row from the table that Oracle writes its plans into.
+async fn is_read_only(
+    database: &mut dyn Database,
+    limits: Limits,
+    cancel: &CancellationToken,
+) -> bool {
+    let write = "delete from plan_table where 1 = 0";
+    let ended = step(database, write, limits, cancel).await;
+    matches!(ended, Ended::Normally(Err(error)) if error.code.as_deref() == Some(READ_ONLY_SESSION))
+}
+
+async fn step(
+    database: &mut dyn Database,
+    sql: &str,
+    limits: Limits,
+    cancel: &CancellationToken,
+) -> Ended {
+    run(database, sql, limits, cancel, &mut Collector::default()).await
+}
+
+/// What a client shows of an answer with a plan.
+pub fn answer(
+    kind: DatabaseKind,
+    how: PlanKind,
+    sql: &str,
+    columns: &[Column],
+    rows: &[Row],
+) -> PlanResult {
+    let text = plan::lines(kind, rows).or_else(|| {
+        // The one long text of `explain analyze` in MySQL.
+        (columns.len() == 1).then(|| {
+            let lines = rows.iter().flatten().filter_map(Cell::as_str);
+            lines.collect::<Vec<_>>().join("\n")
+        })
+    });
+    let note = (how == PlanKind::Measured).then(|| plan::ran(kind, sql, rows).to_owned());
+    PlanResult { text, note }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transaction_of_the_user_is_never_ended_by_a_plan() {
+        let kinds = [
+            DatabaseKind::Postgres,
+            DatabaseKind::Mysql,
+            DatabaseKind::Oracle,
+            DatabaseKind::Sqlite,
+        ];
+        for kind in kinds {
+            for sql in ["select 1", "delete from t", "(select f(1))"] {
+                for access in [Access::ReadWrite, Access::ReadOnly] {
+                    let guard = guard(kind, sql, access, TransactionState::Open);
+                    for statement in guard.before.iter().chain(guard.after) {
+                        let is_safe = statement.contains("savepoint")
+                            || *statement == "select 1"
+                            || *statement == "set transaction read only"
+                                && guard.before[0].starts_with("savepoint");
+                        assert!(is_safe, "{kind} {sql}: {statement}");
+                    }
+                }
+            }
+            let failed = guard(
+                kind,
+                "select 1",
+                Access::ReadWrite,
+                TransactionState::Failed,
+            );
+            assert_eq!(failed, NONE);
+        }
+    }
+
+    #[test]
+    fn what_has_no_plan_is_not_called_a_mistake() {
+        let explain = |sql| explain(DatabaseKind::Postgres, "", sql, PlanKind::Shown);
+        for sql in [
+            "(select 1)",
+            "TABLE t",
+            "merge into t using u on true when matched then delete",
+            "create table t as select 1",
+            "create materialized view v\nas select 1",
+        ] {
+            assert!(explain(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "begin",
+            "create table t (id int)",
+            "call f()",
+            "explain select 1",
+            "vacuum",
+        ] {
+            let error = explain(sql).unwrap_err();
+            assert!(error.message.contains("begins with select"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_a_change_is_planned_where_it_could_write() {
+        let first = |kind, sql, access| {
+            guard(kind, sql, access, TransactionState::Idle)
+                .before
+                .first()
+                .copied()
+        };
+        let (free, fixed) = (Access::ReadWrite, Access::ReadOnly);
+        let mysql = DatabaseKind::Mysql;
+        for (kind, sql, access, expected) in [
+            (mysql, "select f(1)", free, "start transaction read only"),
+            (mysql, "  (SELECT 1)", free, "start transaction read only"),
+            (mysql, "delete from t", free, "start transaction"),
+            (mysql, "delete from t", fixed, "start transaction read only"),
+            (
+                DatabaseKind::Postgres,
+                "delete from t",
+                free,
+                "begin transaction read only",
+            ),
+            (
+                DatabaseKind::Oracle,
+                "with a as (select 1 from dual) select * from a",
+                free,
+                "alter session set read_only = true",
+            ),
+            (
+                DatabaseKind::Oracle,
+                "merge into t using u on (1 = 1)",
+                free,
+                "set transaction read write",
+            ),
+        ] {
+            assert_eq!(first(kind, sql, access), Some(expected), "{kind} {sql}");
+        }
+        assert_eq!(
+            first(DatabaseKind::Oracle, "select 1 from dual", fixed),
+            None
+        );
+        assert_eq!(first(DatabaseKind::Sqlite, "delete from t", free), None);
+    }
+}

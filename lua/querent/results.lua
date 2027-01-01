@@ -15,6 +15,7 @@ local grid = require('querent.grid')
 local keys = require('querent.keys')
 local parameters = require('querent.parameters')
 local picker = require('querent.picker')
+local plan = require('querent.plan')
 local problems = require('querent.problems')
 local record = require('querent.record')
 local bound_rows = require('querent.rows')
@@ -136,6 +137,8 @@ local function title_with(statement, instead)
     return instead.title
   elseif statement.title then
     return statement.title
+  elseif statement.plan then
+    return (statement.plan == 'shown' and 'plan: ' or 'measured: ') .. title_with(statement.explains)
   elseif not statement.values then
     return title(statement.text)
   end
@@ -206,6 +209,8 @@ local function info(tab)
   local parts = {}
   if tab.kind == 'error' then
     table.insert(parts, tab.cancelled and 'cancelled' or tab.is_unknown and 'nobody knows whether it worked' or 'failed')
+  elseif tab.plan then
+    table.insert(parts, tab.plan == 'shown' and 'planned, not run' or 'measured')
   elseif tab.kind == 'rows' then
     if tab.truncated then
       local key = tab.class == 'read' and not tab.many and keys.first('results', 'more')
@@ -297,6 +302,7 @@ local function info(tab)
             { 'copy', 'copy' },
             { 'help', 'keys' },
           }
+          or tab.kind == 'plan' and { { 'back', 'back' }, { 'copy', 'copy' }, { 'help', 'keys' } }
           or { { 'back', 'back' }, { 'help', 'keys' } }
       ) do
         local key = hint[1] == ':w' and ':w' or keys.first('results', hint[1])
@@ -1015,10 +1021,13 @@ local function put(window, tab)
   shown_last[window] = tab.buffer
   vim.api.nvim_win_set_buf(window, tab.buffer)
   local rows = tab.kind == 'rows'
+  local wraps = not rows and not (tab.plan and tab.database == 'oracle')
   util.plain_window(window, {
     winbar = '%{%v:lua.require\'querent.bar\'.results()%}',
-    wrap = not rows,
-    linebreak = not rows,
+    wrap = wraps,
+    linebreak = wraps,
+    breakindent = wraps,
+    breakindentopt = tab.kind == 'plan' and 'shift:11' or '',
     cursorline = rows,
     -- The first two lines cover those that are scrolled to the top.
     scrolloff = rows and math.max(TOP, vim.go.scrolloff) or 0,
@@ -1065,10 +1074,9 @@ local function make_room(session, from)
   for index = #session.tabs, 1, -1 do
     local tab = session.tabs[index]
     if not tab.kept and tab.unsaved == 0 and not tab.editing and not (from and tab.number == from.number) then
-      if tab.kind == 'rows' then
-        others = others + 1
-      end
-      if tab.kind ~= 'rows' or others >= MOST_TABS then
+      local stays = tab.kind == 'rows' or tab.kind == 'plan'
+      others = others + (stays and 1 or 0)
+      if not stays or others >= MOST_TABS then
         table.insert(gone, table.remove(session.tabs, index))
       end
     end
@@ -1493,6 +1501,7 @@ end
 --- `sql`, and with the `connection` and its `version`.
 ---
 --- - `database`: the kind of it
+--- - `plan`: the rows or the text are how the database runs the statement in `planned`, see `plan.lua`
 --- - `unsaved`: how many rows have changes. These are in `edits`, see `edit.lua`
 --- - `turn`: grows with each change of them
 --- - `undo`, `redo`: earlier and later states of `edits`
@@ -1522,6 +1531,8 @@ local function new_tab(order, statement, options)
     vanished = {},
     title = title_with(statement, options.instead),
     sql = statement.text,
+    plan = statement.plan,
+    planned = statement.plan and statement.explains.text,
     -- As it was written, with parameters. The rows for other values take its place.
     written = statement.source or options.instead and options.instead.written,
     from = options.from or options.instead and options.instead.from,
@@ -1557,7 +1568,7 @@ function M.add(order, statement, answer, options)
     many = options.many,
     table = answer.table,
     was_cancelled = options.cancelled,
-    kind = answer.columns and 'rows' or 'text',
+    kind = answer.plan and answer.plan.text and 'plan' or answer.columns and 'rows' or 'text',
   })
   -- A list of keys in Redis. Enter goes on to the value of one.
   tab.is_keys = order.rules.kind == 'redis'
@@ -1577,16 +1588,24 @@ function M.add(order, statement, answer, options)
   end
   local display = add(tab, options.buffer, options.instead)
   local is_replaced = old and old ~= tab and not vim.list_contains(session.tabs, old)
-  if tab.kind == 'text' then
+  if tab.kind ~= 'rows' then
     local lines = { info(tab), '' }
-    if session.transaction == 'open' then
+    if session.transaction == 'open' and (not tab.plan or tab.class ~= 'read') then
       tab.advice = #lines
       tab.is_mixed = session.mixed
       table.insert(lines, session.mixed and OPEN_MIXED or OPEN)
       table.insert(lines, '')
     end
+    local first = #lines
+    if tab.kind == 'plan' then
+      tab.id = answer.result
+      vim.list_extend(lines, plan.lines(tab, answer.plan))
+    end
     vim.list_extend(lines, notice_lines(tab.notices))
     util.set_lines(tab.buffer, 0, -1, lines)
+    if tab.kind == 'plan' then
+      plan.paint(tab, first)
+    end
     display()
     return tab
   end
@@ -1991,8 +2010,8 @@ function M.pick(place)
       parts = {
         { ('%2d '):format(index), 'QuerentDim' },
         { other.kept and '• ' or '  ' },
-        { util.shorten(util.one_line(other.sql), 60) },
-        { '  ' .. (other.kind == 'rows' and util.many(other.count, 'row') or other.is_unknown and 'unknown' or other.cancelled and 'cancelled' or other.kind == 'error' and 'failed' or 'done'), 'QuerentDim' },
+        { util.shorten(util.one_line(other.planned or other.sql), 60) },
+        { '  ' .. (other.kind == 'error' and (other.is_unknown and 'unknown' or other.cancelled and 'cancelled' or 'failed') or other.plan and 'plan' or other.kind == 'rows' and util.many(other.count, 'row') or 'done'), 'QuerentDim' },
       },
     })
   end
@@ -2408,6 +2427,11 @@ end
 function M.copy(format, first_line, last_line)
   local tab, row = cell_under_cursor()
   if not tab then
+    tab = current()
+    if tab and tab.kind == 'plan' and not format then
+      local lines = first_line and vim.api.nvim_buf_get_lines(tab.buffer, first_line - 1, last_line, false)
+      take(lines and table.concat(lines, '\n') or tab.tree.text, lines and 'the selected text' or 'the plan', 'value')
+    end
     return
   end
   if format and not first_line then

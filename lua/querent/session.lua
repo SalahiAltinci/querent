@@ -247,6 +247,7 @@ local function execute(order, statement, options)
       version = order.version,
       sql = statement.text,
       needsEscapes = statement.needsEscapes,
+      plan = statement.plan,
       maxRows = options.max_rows or config.options.max_rows,
       maxCell = MAX_CELL,
       showCell = SHOW_CELL,

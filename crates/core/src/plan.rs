@@ -1,5 +1,5 @@
-//! How to ask each database for the plan of a statement, and what its answer looks like. The
-//! tool `explain` and `querent explain` share this.
+//! How to ask each database for the plan of a statement, and what its answer looks like. The engine,
+//! the tool `explain` and `querent explain` share this.
 //!
 //! Every database has a form that runs the statement to measure it, `explain analyze` or
 //! `analyze`. Without `--analyze`, the text that somebody else has written must not be able to
@@ -22,6 +22,18 @@ const SQLITE: [&str; 7] = [
 ];
 const ORACLE: [&str; 6] = ["select", "with", "insert", "update", "delete", "merge"];
 
+/// What stands in front of a statement to ask for its plan.
+const POSTGRES_PLAN: &str = "explain (costs on) ";
+const MYSQL_PLAN: &str = "explain format=traditional ";
+const SQLITE_PLAN: &str = "explain query plan ";
+const ORACLE_PLAN: &str = "explain plan for ";
+/// In MySQL, and not in MariaDB.
+const MYSQL_MEASURES: &str = "explain analyze ";
+
+/// All that MySQL answers about a change of one table that it was asked to measure, and didn't
+/// run.
+const NOT_RUN: &str = "-> <not executable by iterator executor>";
+
 /// What to tell somebody who asks for the plan of a command of Redis.
 pub const REDIS: &str = "Redis has no query plans: it runs each command as it is written. The \
      documentation of a command says how its time grows with the data, and `memory usage <key>` \
@@ -31,19 +43,19 @@ pub const REDIS: &str = "Redis has no query plans: it runs each command as it is
 pub fn statement(kind: DatabaseKind, sql: &str) -> Result<String, String> {
     match kind {
         // With the parentheses, PostgreSQL doesn't accept `analyze` in the statement.
-        DatabaseKind::Postgres => Ok(format!("explain (costs on) {sql}")),
+        DatabaseKind::Postgres => Ok(format!("{POSTGRES_PLAN}{sql}")),
         DatabaseKind::Mysql => {
             begins(sql, &MYSQL)?;
-            Ok(format!("explain format=traditional {sql}"))
+            Ok(format!("{MYSQL_PLAN}{sql}"))
         }
         // Not without the check: some pragmas act while SQLite prepares them.
         DatabaseKind::Sqlite => {
             begins(sql, &SQLITE)?;
-            Ok(format!("explain query plan {sql}"))
+            Ok(format!("{SQLITE_PLAN}{sql}"))
         }
         DatabaseKind::Oracle => {
             begins(sql, &ORACLE)?;
-            Ok(format!("explain plan for {sql}"))
+            Ok(format!("{ORACLE_PLAN}{sql}"))
         }
         DatabaseKind::Redis => Err(REDIS.to_owned()),
         DatabaseKind::Demo => Err("the demo database has no query plans".to_owned()),
@@ -57,8 +69,8 @@ pub fn measured(kind: DatabaseKind, sql: &str, maria: bool) -> Result<String, St
         DatabaseKind::Postgres => Ok(format!("explain (analyze, buffers) {sql}")),
         DatabaseKind::Mysql => {
             begins(sql, &MYSQL_MEASURED)?;
-            let form = if maria { "analyze" } else { "explain analyze" };
-            Ok(format!("{form} {sql}"))
+            let form = if maria { "analyze " } else { MYSQL_MEASURES };
+            Ok(format!("{form}{sql}"))
         }
         DatabaseKind::Sqlite => Err("SQLite can't measure a statement while it runs. Leave out \
              --analyze for its plan, and `querent run` runs it"
@@ -70,8 +82,58 @@ pub fn measured(kind: DatabaseKind, sql: &str, maria: bool) -> Result<String, St
     }
 }
 
-/// Whether the text begins with one of the words, or with `(`.
-fn begins(sql: &str, words: &[&str]) -> Result<(), String> {
+/// The statement whose plan a text asks for that [`statement`] has made.
+pub fn explained(kind: DatabaseKind, text: &str) -> Option<&str> {
+    text.strip_prefix(match kind {
+        DatabaseKind::Postgres => POSTGRES_PLAN,
+        DatabaseKind::Mysql => MYSQL_PLAN,
+        DatabaseKind::Sqlite => SQLITE_PLAN,
+        DatabaseKind::Oracle => ORACLE_PLAN,
+        DatabaseKind::Redis | DatabaseKind::Demo => return None,
+    })
+}
+
+/// What has become of a statement that was measured, for the user. `text` is from [`measured`], and
+/// `rows` are the answer.
+pub fn ran(kind: DatabaseKind, text: &str, rows: &[Row]) -> &'static str {
+    const RAN: &str = "The statement has run.";
+    let sql = text.strip_prefix(MYSQL_MEASURES);
+    // MariaDB runs what it measures. MySQL reads what a change would read, and stops there.
+    let Some(sql) = sql.filter(|_| kind == DatabaseKind::Mysql) else {
+        return RAN;
+    };
+    // The words can also be a part of the statement, so only the whole answer counts.
+    let mut cells = rows.iter().flatten().filter_map(Cell::as_str);
+    let first = cells.next().map_or("", str::trim);
+    if first == NOT_RUN && cells.next().is_none() {
+        "MySQL can only measure queries and changes of several tables. The statement did not run."
+    } else if is_change(sql, first) {
+        "MySQL changes no row when it measures a change. Functions that the statement calls may \
+         have run."
+    } else {
+        RAN
+    }
+}
+
+/// Whether a measured statement of MySQL changes rows, by its words or by what its plan, which
+/// begins the answer, says: `with` can stand in front of a change too.
+fn is_change(sql: &str, plan: &str) -> bool {
+    let changes = ["insert", "replace", "update", "delete"];
+    changes.contains(&&*first_word(sql))
+        || ["-> Insert", "-> Replace", "-> Update", "-> Delete"]
+            .iter()
+            .any(|start| plan.starts_with(start))
+}
+
+/// The first word of a statement that has no comment in front, in small letters.
+pub fn first_word(sql: &str) -> String {
+    let start = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+    let word = start.chars().take_while(char::is_ascii_alphabetic);
+    word.collect::<String>().to_ascii_lowercase()
+}
+
+/// Whether the text begins with one of the words, or with `(`. The error is for the user.
+pub fn begins(sql: &str, words: &[&str]) -> Result<(), String> {
     let text = sql.trim_start_matches([' ', '\t', '\r', '\n']);
     let word: String = text
         .chars()
@@ -188,6 +250,55 @@ mod tests {
         // In MariaDB, `analyze table t` is something else.
         assert!(measured(DatabaseKind::Mysql, "table t", true).is_err());
         assert!(measured(DatabaseKind::Sqlite, "select 1", false).is_err());
+    }
+
+    #[test]
+    fn the_statement_is_found_behind_the_words_that_ask_for_its_plan() {
+        for kind in KINDS.into_iter().chain([DatabaseKind::Postgres]) {
+            let text = statement(kind, "delete from t").unwrap();
+            assert_eq!(explained(kind, &text), Some("delete from t"));
+            assert_eq!(explained(kind, "delete from t"), None);
+        }
+        let text = measured(DatabaseKind::Postgres, "delete from t", false).unwrap();
+        assert_eq!(explained(DatabaseKind::Postgres, &text), None);
+    }
+
+    #[test]
+    fn whether_a_measured_statement_has_run_is_told() {
+        let said = |kind, sql, maria, answer: &str| {
+            let rows = [vec![Cell::Text(answer.to_owned())]];
+            ran(kind, &measured(kind, sql, maria).unwrap(), &rows)
+        };
+        let mysql = DatabaseKind::Mysql;
+        for (kind, sql, maria, answer, expected) in [
+            (mysql, "select 1", false, "-> Rows fetched", "has run"),
+            (mysql, "delete from t", false, NOT_RUN, "did not run"),
+            (
+                mysql,
+                "delete a from a, b",
+                false,
+                "-> Delete from a",
+                "changes no row",
+            ),
+            (
+                mysql,
+                "with c as (select 1) delete a from a, c",
+                false,
+                "-> Delete",
+                "changes no row",
+            ),
+            (mysql, "delete from t", true, "1", "has run"),
+            (
+                DatabaseKind::Postgres,
+                "delete from t",
+                false,
+                "Delete on t",
+                "has run",
+            ),
+        ] {
+            let said = said(kind, sql, maria, answer);
+            assert!(said.contains(expected), "{sql}: {said}");
+        }
     }
 
     #[test]

@@ -197,7 +197,7 @@ Requests, all with camelCase fields:
 | `querent/sshLogin` | `connection` | `server`, and `command` with `login`, `program`, `arguments`, `environment` and `folder`: what to run in a terminal to sign in at the SSH server. `command` is null when the tunnel is open already. Only for the user, on the machine of the engine. |
 | `querent/sshLoginDone` | `login` | The command has ended well, and the engine takes over. Only for the user. |
 | `querent/close` | `session` | |
-| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?`, `connection?`, `version?`, `needsEscapes?` | see below |
+| `querent/run` | `session`, `sql` (one statement), `maxRows?`, `maxCell?`, `showCell?`, `confirmed?`, `connection?`, `version?`, `needsEscapes?`, `plan?` | see below |
 | `querent/endTransaction` | `session`, `how` (`commit` or `rollback`) | As `querent/run`. The engine sends the statement that the database has for it: Redis knows `exec` and `discard`. |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
 | `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
@@ -215,6 +215,7 @@ Requests, all with camelCase fields:
 | `querent/attach` | `uri`, `connection` | Ties an editor buffer to a connection, for completion and checks. |
 | `querent/statementAt` | `uri`, `position` | `range`, `text` and `class` (`read`, `write`, `schema`, `transaction` or `unknown`) of the statement at a position in a buffer, or null |
 | `querent/statements` | `connection`, `text`, `position?` or `range?` | `statements` of the text, each as in `querent/statementAt` and with `everyRow` when an `update` or `delete` has no `where` or there is a `truncate`, with `mayCommit` when it could commit the open transaction or a part of it, and with `step` (`begin`, `commit` or `rollback`) when it does that to the transaction; with `parameters` (the `name`, `shared` when the same name in another statement means the same, and `list` when it stands alone in `in (...)`), and with `secret` when it could hold a password; and the `rules` and the `version` of the connection as they are now. A `range` is split as if there was nothing around it. |
+| `querent/explain` | `connection`, `sql` (one statement without a comment in front), `how` (`shown` or `measured`) | `text`: the statement that asks for the plan of `sql`, for `querent/run` with `plan`; its `class`; and `doubtful` when nobody is certain that it changes nothing. Nothing runs. Only for the user, see "Query plans". |
 | `querent/fill` | `connection`, `statements`: each with its `text` and `values`, what somebody has typed for each parameter, or null | `statements`: for each one the finished `statement` as in `querent/statements`, the `places` of the values in it and of their parameters in the original, counted in characters, `problems`, and `needsEscapes` when a text has two backslashes for one; and `rules` and `version` as above |
 | `querent/tableAt` | `uri`, `position` | The `kind`, `schema` and `name` of the table or view whose own name is at a position in a buffer, or null |
 | `querent/shutdown` | | |
@@ -222,6 +223,8 @@ Requests, all with camelCase fields:
 `querent/run` returns `result`, `columns`, `table` when each row is a row of one table or a part of it, the first 200 `rows`, `rowCount`, `truncated`, `affected`, `elapsedMs`, `notices` and `transaction` (`idle`, `open` or `failed`). For a statement that returns no rows, `result` and `columns` are null. The engine keeps up to `maxRows` rows (default 5,000) and at most 64 MB of one result, and hands out the rest through `querent/rows`. It keeps the last 20 results of a session, and at most 256 MB of them, until the session is closed. One answer carries at most about 8 MB of rows, so `rows` can hold fewer than asked for; go on from there until `rowCount`. The answer to `querent/run` can even come without any rows, when a single one is too large for a message: a statement that has run is always reported. Of the notices of one statement the engine keeps 1,000 and at most 1 MB, and the last one then says how many are missing.
 
 `table` is there when all columns are from one table, none of them twice, and the statement uses that table once. It is for copying rows as `insert`. What changes rows, or follows a key, asks `querent/origin`, which knows more.
+
+With `plan`, which says `how` as in `querent/explain`, `sql` has to be a `text` of that request. The answer then has a `plan` too: its `text`, the plan in lines, unless the database gives a table, which is in `rows`; and a `note` on what has become of a statement that was measured.
 
 With `connection` and `version`, `querent/run` runs the statement only if the session belongs to this connection, was opened with this version of its file, and the file still has it. Otherwise the error is `-32006` and nothing has run. An editor sends both with every statement, see "Neovim plugin".
 
@@ -620,9 +623,9 @@ So the recognition is a help against accidents, not a wall. What protects even w
 
 ## Query plans
 
-The tool `explain` and `querent explain <connection> <statement>` ask each database for the plan of a statement (`crates/core/src/plan.rs`):
+The tool `explain`, `querent explain <connection> <statement>` and `:Querent explain` in Neovim ask each database for the plan of a statement. `crates/core/src/plan.rs` knows how, for all three:
 
-| Database | Plan | Measured, only `querent explain --analyze` |
+| Database | Plan | Measured, only for a person |
 |---|---|---|
 | PostgreSQL | `explain (costs on)` | `explain (analyze, buffers)` |
 | MySQL | `explain format=traditional` | `explain analyze` |
@@ -644,6 +647,23 @@ The tool `explain` and `querent explain <connection> <statement>` ask each datab
 - What this doesn't stop is what a read can do there, see the drivers: among others, in PostgreSQL a function can end other sessions, and in MariaDB a function can write a file with `select ... into outfile` if its maker may. In Oracle a SQL macro with a transaction of its own can write while it is explained, because it can switch the read-only session off; before version 23 there is no such session at all. The Oracle of the tests is 26ai.
 - On a production database `querent explain` asks before a plan that could call a function, as the engine does for every statement that may write, and says `--yes` without a terminal. In Oracle that is every plan: a SQL macro with `pragma autonomous_transaction` can run `alter session set read_only = false`, write and commit while its query is explained, also behind a view. On other databases of Oracle nothing asks, and such a macro writes.
 - `--analyze` runs the statement, and what it changes stays. It asks first when the statement may write or the database is a production one, or takes `--yes`. An agent can't use it. MariaDB runs everything that it measures, also writes. MySQL changes no row: it measures queries, and of a change only what it reads, and some changes not at all. `querent explain` says which of these happened.
+
+**In Neovim** the plan is made in the session of the file and not in one of its own, because temporary tables, settings such as `enable_seqscan`, and rows of an open transaction belong to the question. `explain.rs` in the engine puts the same transactions around it as `querent explain`. While the user has a transaction open, a `begin` would commit it in MySQL, and the `rollback` afterwards would undo it in PostgreSQL. So there it is a savepoint:
+
+- PostgreSQL: `savepoint`, `set transaction read only`, a query, the plan, `rollback to savepoint`. The savepoint takes the read-only state back with it. An error in the plan doesn't fail the user's transaction.
+- MySQL and MariaDB: `savepoint` and `rollback to savepoint`. A function that writes while a query is planned can do so there, and it is undone in tables with transactions. Outside of a transaction such a plan is refused, and the hint names `start transaction` as the way.
+- Oracle: `savepoint` and `rollback to savepoint`, because a session can't become read-only inside of a transaction (ORA-65023). What a SQL macro writes with `pragma autonomous_transaction` stays.
+- Outside of a transaction, a session of Oracle that its user has made read-only has to stay so. Somebody without special rights learns that only from a write that is refused, so `delete from plan_table where 1 = 0` comes first. In MySQL and MariaDB a transaction that begins gives up the locks of `lock tables`, and so does a plan.
+- In a failed transaction nothing is put around it, and the database refuses the plan like everything else.
+- When what comes afterwards fails, nobody knows in what state the session is. It is given up, and the user is told that it has lost its transaction.
+
+`querent/explain` gives the statement to run and says two things about it. `class` is what it does to the data: `read` for every plan that is only shown, otherwise the class of the statement itself, because `analyze select` is a query in MariaDB and `analyze table` a change. `doubtful` says that nobody is certain that it changes nothing. So the plugin asks before it measures anything that may write, on every connection, and on production also before a plan that could call something that writes. `querent/run` checks the second by itself.
+
+- The first line of the result says `planned, not run`, or `measured` with the time. A plan that is only shown isn't in the history, because nothing has run. One that was measured is, with the words in front that did it, so that nobody takes it for the statement alone.
+- The plan stays as the database has written it. PostgreSQL and MySQL say how long a step took together with all steps below, for each of its loops, so the numbers alone don't show which one was slow. `plan.lua` works out what each step took by itself and writes its part in front, as a percentage: the time of the step times its loops, without the steps below. Below `Gather` the loops of several processes count as one time. The time of a `with` counts where it was read, and triggers, such as the check of a foreign key after a `delete`, count as steps. These parts come only from measured times. Costs are estimates in a unit that means nothing, and a percentage of them would look like a measurement.
+- The plans that are tables, those of MySQL and MariaDB without measuring and all of MariaDB, are shown as rows.
+- The values for `:id` are asked for as for a run. A plan for the parameter itself would need `prepare`, and isn't the one that runs.
+- What has no plan, such as `begin` or `create table t (id int)`, is refused before anything runs. PostgreSQL would call it a mistake in the statement, and the plugin would mark that in the file.
 
 ## Neovim plugin
 
@@ -706,6 +726,8 @@ Between a key and its effect there is always a wait: for the engine, the network
 **One whole row.** `record.lua` shows the row under the cursor of the table with a line for each column. The window holds no state of the row and has no actions of its own but going to another row and finding a column: its cursor is the cursor of the table, turned by a quarter. `results.place` says which value is meant, whichever of the two windows the cursor is in, so every key of the table works there with the same code, and the table behind shows what it does. `cell.lua` opens the window for a value where `record.place` says. The type and the keys of the columns come from `querent/relation`, once for each result.
 
 **Following a key.** `follow.lua` asks `querent/follow` for the statements. One opens at once, several are a list. The rows are a result like any other, right behind the one that they come from, whose tab is never the one that has to make room. The new tab keeps the number and the statement of that one (`tab.from`), so the way back also finds it after its statement has run again. A statement that runs again takes the place of its last tab. So when somebody goes from an order to its customer, to the orders of that customer and to the same customer again, the first tab of the customer gets the new rows, and keeps its own way back: otherwise Backspace would go around in a circle (`way_back`). What is typed right behind `gd` waits for the rows, because it is meant for them.
+
+**Plans.** See "Query plans". `plan.lua` turns a statement into the one for its plan before anything is asked, so the order, the questions and the errors are those of `run.lua`. The place of an error is counted from the statement itself. There is no key for it, because the letters that would say what it does, such as `ge`, have a meaning in Neovim. The entries of the right mouse button are put into Neovim's own menu right before it opens, and taken out again for other files, because there is one menu for all windows.
 
 **Questions.** `run.lua` asks before statements that may write on a production database, and on every connection before an `update` or `delete` without a `where`. The engine refuses the former without `confirmed`. Enter, Esc, `n`, `q` and closing the window mean no. A key counts only when none came in the 300 ms before it, so typing on answers nothing. A click answers when the button is up, or it would move the cursor in the window behind.
 
@@ -770,7 +792,7 @@ Between a key and its effect there is always a wait: for the engine, the network
 
 **Completion** is Neovim's own, with two differences: it also asks after a space, and the first entry is chosen from the start where only something that exists can stand. The engine decides that and says it with `preselect` on the first entry. It chooses none where no word has begun, except for the condition behind `on`, and none where somebody can write a name of their own: behind a table, behind an expression in `select`, and after `as`. There Enter ends the line, however many letters are typed, and Tab takes the first entry. Because one letter can decide it, the engine calls such a list incomplete and Neovim asks again with the next letter. The list moves to the left where it would be cut. Neovim shows whichever answer comes last, so `client.lua` lets only the answer to the last question through, and only while the text still fits. When there is no list because the engine is still reading the catalog, it asks again. Next to nvim-cmp, blink.cmp, mini.completion or coq_nvim it stays off.
 
-**Modules.** `client.lua` is the only one that talks to the engine, `buffers.lua` knows which buffer has which connection, `run.lua` runs, `results.lua` shows, `edit.lua` changes rows, `record.lua`, `follow.lua`, `history.lua`, `parameters.lua` and `reopen.lua` do what their names say. What waits for an answer is written as a coroutine, see `async.lua`, and nothing blocks. Modules tell each other about changes with `events.lua`.
+**Modules.** `client.lua` is the only one that talks to the engine, `buffers.lua` knows which buffer has which connection, `run.lua` runs, `results.lua` shows, `edit.lua` changes rows, `record.lua`, `follow.lua`, `plan.lua`, `history.lua`, `parameters.lua` and `reopen.lua` do what their names say. What waits for an answer is written as a coroutine, see `async.lua`, and nothing blocks. Modules tell each other about changes with `events.lua`.
 
 ## Packages
 

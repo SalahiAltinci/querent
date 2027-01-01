@@ -4,6 +4,7 @@
 pub mod caller;
 mod catalogs;
 mod client;
+mod explain;
 mod export;
 mod host;
 mod language;
