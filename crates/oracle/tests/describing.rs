@@ -7,9 +7,13 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    panic::{AssertUnwindSafe, resume_unwind},
+    time::{Duration, Instant},
+};
 
 use common::{DEVELOPER, admin, agent_as, as_user, connect, in_schema, run, value, with_user};
+use futures_util::FutureExt;
 use querent_core::{
     ErrorKind, Purpose, Session, TransactionState,
     catalog::{
@@ -701,27 +705,131 @@ async fn tables_that_only_serve_others_are_left_out() {
     .await;
 }
 
+/// Time says little about that on a busy server. But the server itself says which plans it will
+/// replace the next time that somebody asks the same.
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
-async fn the_catalog_costs_the_server_little_also_from_the_second_time_on() {
-    in_schema(async |session, schema| {
+async fn the_server_keeps_its_plans_for_the_catalog() {
+    with_objects(async |session, _| {
         let mut admin = admin().await;
-        // Unlike the time on the clock, it says nothing about how busy the server is.
-        let computed = format!(
-            "select sum(used.value) from v$sesstat used join v$statname name on \
-             name.statistic# = used.statistic# join v$session session_ on session_.sid = used.sid \
-             where name.name = 'CPU used by this session' and session_.username = '{schema}'"
-        );
-        let mut hundredths: Vec<u32> = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             session.catalog().await.unwrap();
-            let computed = value(&mut *admin, &computed).await;
-            hundredths.push(computed.parse().unwrap());
+            let plans = "from v$sql where parsing_schema_name = 'SYS' \
+                         and sql_text like 'select /*+ %sys.all\\_%' escape '\\'";
+            // Another test can push a plan out of the server's memory, but hardly all of them.
+            let count = value(&mut *admin, &format!("select count(*) {plans}")).await;
+            assert!(count.parse::<usize>().unwrap() > 5, "{count}");
+            let replaced = format!(
+                "select listagg(regexp_substr(sql_text, 'sys\\.all_[a-z_]+'), ' ') {plans} \
+                 and is_reoptimizable = 'Y'"
+            );
+            assert_eq!(value(&mut *admin, &replaced).await, "∅");
         }
-        println!("computed after each time: {hundredths:?}");
-        // The first time it plans the queries. It learns from that how to plan them the next time,
-        // and can learn the wrong thing: this has been 40 seconds. Now it is 1 to 3.
-        assert!(hundredths[2] - hundredths[0] < 1_500, "{hundredths:?}");
+    })
+    .await;
+}
+
+/// The queries name the schemas in lists of a fixed length, and these are more than fit into one.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn many_schemas_are_complete_and_hold_only_what_the_user_may_see() {
+    let stress = std::env::var_os("QUERENT_STRESS").is_some();
+    let (count, tables) = if stress { (60, 300) } else { (12, 2) };
+    with_user("create session", "", async |admin, login| {
+        let reader = login.user.to_uppercase();
+        // The reader sees all tables of a schema but the last, and the routine and the type of all
+        // schemas but the first.
+        let make = "declare
+              s varchar2(128);
+              procedure run(what varchar2) is
+              begin
+                execute immediate replace(replace(what, 'SCHEMA', s), 'READER', '<reader>');
+              end;
+            begin
+              for i in 1..<count> loop
+                s := '<reader>_' || i;
+                run('create user SCHEMA identified by \"only-a-test\"');
+                run('grant unlimited tablespace to SCHEMA');
+                for t in 1..<tables> loop
+                  run('create table SCHEMA.t' || t || ' (id number primary key, parent number default 1 '
+                    || 'references SCHEMA.t1, check (parent > 0)) segment creation deferred');
+                  if t < <tables> then
+                    run('grant read on SCHEMA.t' || t || ' to READER');
+                  end if;
+                end loop;
+                run('comment on column SCHEMA.t1.id is ''of SCHEMA''');
+                run('create type SCHEMA.pair as object (a number, b number)');
+                run('create procedure SCHEMA.work(a number) is begin null; end;');
+                if i > 1 then
+                  run('grant execute on SCHEMA.pair to READER');
+                  run('grant execute on SCHEMA.work to READER');
+                end if;
+              end loop;
+            end;";
+        let make = make
+            .replace("<reader>", &reader)
+            .replace("<count>", &count.to_string())
+            .replace("<tables>", &tables.to_string());
+        let mut names: Vec<String> = (1..=count).map(|i| format!("{reader}_{i}")).collect();
+        let catalog = AssertUnwindSafe(async {
+            run(admin, &make).await;
+            let mut session = connect(&as_user(login), Purpose::User).await;
+            let started = Instant::now();
+            let catalog = session.catalog().await.unwrap();
+            println!("{count} schemas: {:?}", started.elapsed());
+            session.close().await;
+            catalog
+        })
+        .catch_unwind()
+        .await;
+        for name in &names {
+            run(admin, &format!("drop user if exists {name} cascade")).await;
+        }
+        let catalog = catalog.unwrap_or_else(|panic| resume_unwind(panic));
+        names.sort();
+        let schemas = catalog.schemas.iter();
+        let found: Vec<_> = schemas.filter(|s| names.contains(&s.name)).collect();
+        assert_eq!(found.len(), count);
+        for schema in found {
+            assert_eq!(schema.relations.len(), tables - 1, "{}", schema.name);
+            for table in &schema.relations {
+                assert_eq!(table.columns.len(), 2);
+                assert_eq!(table.columns[1].default.as_deref(), Some("1"));
+                assert!(table.primary_key.is_some());
+                assert_eq!(table.foreign_keys[0].target_columns, ["ID"]);
+                assert_eq!((table.checks.len(), table.indexes.len()), (1, 1));
+            }
+            let comment = relation(schema, "T1").columns[0].comment.clone();
+            assert_eq!(comment, Some(format!("of {}", schema.name)));
+            let seen = usize::from(schema.name != format!("{reader}_1"));
+            assert_eq!((schema.types.len(), schema.routines.len()), (seen, seen));
+            assert!(schema.types.iter().all(|pair| pair.fields.len() == 2));
+            assert!(schema.routines.iter().all(|work| work.arguments.len() == 1));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn many_packages_have_all_their_members() {
+    in_schema(async |session, schema| {
+        // Making so many takes minutes, see `scripts/test-oracle.sh`.
+        let stress = std::env::var_os("QUERENT_STRESS").is_some();
+        let count = if stress { 2_000 } else { 20 };
+        let sql = "declare members varchar2(4000); begin for i in 1..20 loop members := members || \
+                   'procedure p' || i || '(a number, b varchar2); '; end loop; for i in 1..COUNT \
+                   loop execute immediate 'create package k' || i || ' as ' || members || 'end;'; \
+                   execute immediate 'create synonym s' || i || ' for k' || i; end loop; end;";
+        run(session, &sql.replace("COUNT", &count.to_string())).await;
+        let started = Instant::now();
+        let catalog = session.catalog().await.unwrap();
+        println!("{count} packages: {:?}", started.elapsed());
+        let schema = schema_of(&catalog, schema);
+        // Once in the package, and once in its synonym.
+        assert_eq!(schema.types.len(), 2 * count);
+        assert_eq!(schema.routines.len(), 2 * 20 * count);
+        assert!(schema.routines.iter().all(|one| one.arguments.len() == 2));
     })
     .await;
 }
