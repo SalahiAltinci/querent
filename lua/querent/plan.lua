@@ -79,7 +79,8 @@ end
 -- Where the time went
 
 --- The steps of a plan, by line: their name, how deep they are, and how long one took in milliseconds,
---- with those below it and by itself. Nothing for a plan without times.
+--- with those below it and by itself. Also how many `rows` came out of each, in how many `loops`, and in
+--- PostgreSQL the `filter` and how many rows it has `removed`. Nothing for a plan without times.
 ---
 --- PostgreSQL and MySQL write them alike: a step begins with `->`, further to the right than the one
 --- that it belongs to, and has `(actual time=0.01..0.25 rows=3 loops=2)`, for each loop.
@@ -97,6 +98,7 @@ function M.steps(lines)
       local above = stack[#stack]
       local time, loops = line:match('actual time=%S-%.%.(%S+) .-loops=([^%s%)]+)')
       time, loops = tonumber(time), tonumber(loops)
+      local rows = line:match('actual time=%S+ rows=([^%s%)]+)')
       are_timed = are_timed or time ~= nil
       local split = above and above.splits or 1
       local its = {
@@ -108,6 +110,8 @@ function M.steps(lines)
         total = time and time * (loops or 1) / split or 0,
         splits = split,
         cte = cte,
+        rows = tonumber(rows),
+        loops = loops,
       }
       cte = nil
       table.insert(stack, its)
@@ -116,6 +120,11 @@ function M.steps(lines)
       local workers = tonumber(line:match('^%s*Workers Launched: (%d+)'))
       if workers and #stack > 0 then
         stack[#stack].splits = stack[#stack].splits * (workers + 1)
+      end
+      local its = stack[#stack]
+      if its then
+        its.filter = line:match('^%s*Filter: (.+)$') or its.filter
+        its.removed = tonumber(line:match('^%s*Rows Removed by Filter: (%d+)')) or its.removed
       end
       cte = line:match('^%s*CTE (.+)$')
       -- A foreign key that has to be checked can take most of the time.
@@ -144,6 +153,102 @@ function M.steps(lines)
     end
   end
   return vim.list_extend(steps, extras)
+end
+
+--- The column of a table that one side of a comparison is, or nothing when it is something else. `alias`:
+--- how the plan calls the table.
+local function column_in(side, alias)
+  local name = vim.trim((side:gsub('::.*$', ''):gsub('^%(+', ''):gsub('%)+$', '')))
+  local table_name, column = name:match('^([%w_$"`]+)%.([%w_$"`]+)$')
+  column = column or name:match('^[%a_"`][%w_$"`]*$')
+  if not column or table_name and table_name ~= alias or vim.list_contains({ 'true', 'false', 'null' }, column:lower()) then
+    return nil
+  end
+  return (column:gsub('["`]', ''))
+end
+
+--- Whether one side of a comparison is the same for all rows of a table: a value, a list of them, or a
+--- column of another table.
+local function is_fixed(side, alias)
+  local text = side:gsub('::[%w_ ]+', ''):gsub('([%w_$"`]+)%.[%w_$"`]+', function(table_name)
+    return table_name ~= alias and '' or nil
+  end)
+  for _, known in ipairs({ 'ANY', 'now%(%)', 'CURRENT_%u+', 'TIMESTAMP', 'DATE' }) do
+    text = text:gsub(known, '')
+  end
+  return not text:find('%a')
+end
+
+--- The columns that a condition compares, if an index on one of them could find the rows: not with `or`,
+--- and nothing for a comparison such as `<>` or `like`, or for what a function makes of a column.
+local function columns_of(condition, alias)
+  local text = condition:gsub("'[^']*'", "''")
+  if (' ' .. text:lower() .. ' '):find('%Wor%W') then
+    return {}
+  end
+  local found = {}
+  for _, part in ipairs(vim.split(text:gsub('%s[Aa][Nn][Dd]%s', '\0'), '\0', { plain = true })) do
+    local left, comparison, right = part:match('^(.-)%s+([<>=]+)%s+(.+)$')
+    if not left then
+      left, comparison = part:match('^(.-)%s+(between)%s*'), '='
+    end
+    local column
+    if left and comparison ~= '<>' then
+      column = is_fixed(right or '', alias) and column_in(left, alias) or right and is_fixed(left, alias) and column_in(right, alias)
+    end
+    if column and not vim.list_contains(found, column) then
+      table.insert(found, column)
+    end
+  end
+  return found
+end
+
+--- From so many rows on it matters how they are found, and if at most this part of them was kept.
+local MANY, FEW = 1000, 0.1
+
+--- One plain sentence about the slowest step, when it has read a table row by row and kept few of them.
+--- These are the numbers of the plan. That an index would be faster is likely and not certain. Nothing when
+--- the numbers don't show it.
+function M.advice(lines)
+  local steps, sum = M.steps(lines), 0
+  for _, its in ipairs(steps) do
+    sum = sum + math.max(0, its.own)
+  end
+  local slowest
+  for _, its in ipairs(steps) do
+    local own, read, kept, condition = math.max(0, its.own), nil, nil, nil
+    local name = its.name:match('Seq Scan on (.+)$')
+    if name and its.rows and its.removed then
+      kept, condition = its.rows * its.loops, its.filter
+      read = kept + its.removed * its.loops
+    elseif its.above and its.above.rows and its.rows and its.above.name:find('^Filter: ') then
+      -- MySQL writes the condition as a step of its own.
+      name = its.name:match('^Table scan on (.+)$')
+      kept, condition = its.above.rows * its.above.loops, its.above.name:match('^Filter: (.+)$')
+      read, own = its.rows * its.loops, own + math.max(0, its.above.own)
+    end
+    if name and read and read >= MANY and kept <= read * FEW and sum > 0 and own / sum >= MUCH and own > (slowest and slowest.own or 0) then
+      slowest = { own = own, read = read, kept = kept, name = name, condition = condition or '', is_rounded = its.loops > 1 }
+    end
+  end
+  if not slowest then
+    return nil
+  end
+  -- `orders o`: the second name is how the rest of the plan calls it.
+  local relation, alias = slowest.name:match('^(%S+)%s*(%S*)$')
+  relation = relation or slowest.name
+  alias = alias ~= '' and alias or relation:match('[^.]+$')
+  local columns = columns_of(slowest.condition, alias)
+  -- For more than one loop, the database gives only the average.
+  local about = slowest.is_rounded and 'about ' or ''
+  return ('The database has read %s%s of %s, one after the other, and kept %s%s.%s'):format(
+    about,
+    util.many(math.floor(slowest.read + 0.5), 'row'),
+    relation,
+    about,
+    util.count(math.floor(slowest.kept + 0.5)),
+    #columns > 0 and #columns <= 3 and (' An index on %s may help.'):format(table.concat(columns, ' or ')) or ''
+  )
 end
 
 --- What part of all the time each step took by itself, by line, and the line with the most.
@@ -195,6 +300,10 @@ function M.lines(tab, its)
       )
     else
       shares = nil
+    end
+    local advice = not tab.truncated and M.advice(text)
+    if advice then
+      table.insert(lines, ' ' .. advice)
     end
   end
   if #lines > 0 then

@@ -308,6 +308,75 @@ local tests = {
     end,
   },
   {
+    'a slow step is explained in one sentence when its numbers show it',
+    function()
+      world.querent('run', 'shop', 'create table events as select g as id, g % 3000 as "Order", g % 2 as kind from generate_series(1, 30000) g')
+      local editor = world.with('shop', 'select * from events where "Order" = 77;\nselect * from events where kind = 1;\n', { width = 120, setup = { max_rows = 2 } })
+      explain(editor, 'analyze')
+      editor:sees('The database has read 30,000 rows of events, one after the other, and kept 10. An index on Order may help.')
+      -- The limit for rows isn't one for the lines of a plan.
+      has(plan(editor), 'Execution Time: ')
+      editor:keys('2G')
+      explain(editor, 'analyze')
+      editor:sees('2 measured: ')
+      equal(plan(editor):find('may help', 1, true), nil)
+      world.querent('run', 'shop', 'drop table events')
+      local advice = function(text)
+        return require('querent.plan').advice(vim.split(text, '\n'))
+      end
+      local function scan(filter, kept, name)
+        return ('Seq Scan on %s  (cost=1..2 rows=3 width=4) (actual time=0.1..9.000 rows=%s loops=1)\n  Filter: %s\n  Rows Removed by Filter: 5000'):format(name or 't', kept or '7.00', filter)
+      end
+      for filter, columns in pairs({
+        ["((status)::text = 'it''s or'::text)"] = 'status',
+        ['((a = 7) AND (b > 3))'] = 'a or b',
+        ['(7 = a)'] = 'a',
+        ["(id = ANY ('{1,2}'::integer[]))"] = 'id',
+        -- No index helps here, or only one of another kind.
+        ['((a = 7) OR (b = 3))'] = false,
+        ["(note ~~ '%x%'::text)"] = false,
+        ["(lower(name) = 'a'::text)"] = false,
+        ['(a <> 7)'] = false,
+        ['(a = b)'] = false,
+        ['(price > (amount * 2))'] = false,
+      }) do
+        local said = advice(scan(filter))
+        has(said, 'The database has read 5,007 rows of t, one after the other, and kept 7.')
+        equal(said:match('An index on (.*) may help'), columns or nil, filter)
+      end
+      has(advice(scan('(o.a = 7)', nil, 'orders o')), 'rows of orders, one after the other, and kept 7. An index on a may')
+      equal(advice(scan('(a = 7)', '4000.00')), nil, 'most rows were kept')
+      equal(advice((scan('(a = 7)'):gsub('\n.*', ''))), nil, 'all rows were wanted')
+      equal(advice((scan('(a = 7)'):gsub('5000', '90'))), nil, 'there are few rows')
+      -- Three processes, and the numbers are those of one.
+      has(
+        advice([[
+Gather  (cost=1..2 rows=3 width=4) (actual time=1.000..10.000 rows=3.00 loops=1)
+  Workers Launched: 2
+  ->  Parallel Seq Scan on t  (cost=1..2 rows=3 width=4) (actual time=0.010..9.000 rows=22.33 loops=3)
+        Filter: (a = 7)
+        Rows Removed by Filter: 66644]]),
+        'The database has read about 199,999 rows of t, one after the other, and kept about 67.'
+      )
+      -- Another step is the slow one.
+      equal(
+        advice([[
+Sort  (cost=1..2 rows=3 width=4) (actual time=99.000..100.000 rows=7.00 loops=1)
+  ->  Seq Scan on t  (cost=1..2 rows=3 width=4) (actual time=0.010..9.000 rows=7.00 loops=1)
+        Filter: (a = 7)
+        Rows Removed by Filter: 5000]]),
+        nil
+      )
+      equal(
+        advice([[
+-> Sort: t.a  (cost=1.2 rows=3) (actual time=90..90 rows=3 loops=1)
+    -> Filter: (t.a = 77)  (cost=1.2 rows=3) (actual time=0.01..89 rows=3 loops=1)
+        -> Table scan on t  (cost=1.2 rows=3) (actual time=0.01..70 rows=2e+5 loops=1)]]),
+        'The database has read 200,000 rows of t, one after the other, and kept 3. An index on a may help.'
+      )
+    end,
+  },
+  {
     'what has no plan is not marked as a mistake in the file',
     function()
       local editor = world.with('shop', 'create table never (id int);\nselect 1;\n', { width = 120 })

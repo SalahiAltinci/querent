@@ -295,6 +295,15 @@ steps below in it, for each loop: >
        7%    ->  Hash Join  (cost=1.1..7.7 rows=49 width=61) (actual time= ...
       81%          ->  Seq Scan on orders o  (cost=0.0..6.5 rows=49 width= ...
 <
+When the slowest step has read a table row by row and kept few of them, one
+sentence above the plan says so, with the numbers of the plan: >
+
+     The database has read 30,000 rows of events, one after the other, and
+     kept 10. An index on order_id may help.
+<
+It names a column only for a simple comparison, and can't know whether an index
+would be used.
+
 A plan that wasn't measured has no times, only the costs that the database
 estimates. `Y` copies the plan, without what Querent wrote in front.
 
