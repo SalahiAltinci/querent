@@ -229,6 +229,9 @@ local function has_same_text(path, file)
   return ok and answer.code == 77
 end
 
+--- So many letters of the name of its computer are in a swap file.
+local HOST = 39
+
 --- What the swap files say about some `files`, by file, each with a `path` to its swap file:
 ---
 --- - `text`: has text that was never saved, with the `time` of the last change
@@ -243,6 +246,7 @@ local function swaps(files)
     wanted_files[its.file] = true
   end
   local found = {}
+  local here = vim.uv.os_gethostname():sub(1, HOST)
   for _, path in ipairs(vim.fn.swapfilelist()) do
     local info = vim.fn.swapinfo(path)
     local file = type(info.fname) == 'string' and info.fname:gsub('^~[^/]*', vim.uv.os_homedir()) or ''
@@ -250,7 +254,7 @@ local function swaps(files)
     if not info.error and wanted_files[file] then
       local about = found[file] or { needless = {} }
       found[file] = about
-      local host = info.host ~= vim.uv.os_gethostname() and info.host or nil
+      local host = info.host ~= here and info.host or nil
       local stat = vim.uv.fs_stat(path)
       local swap = { path = path, host = host, time = stat and stat.mtime.sec or info.mtime }
       if not host and info.pid ~= 0 or host and info.dirty == 0 then

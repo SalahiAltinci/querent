@@ -660,6 +660,8 @@ fn a_new_server_that_wants_a_password_is_reached_with_a_login_at_a_terminal() {
     // Leaving in the middle leaves nothing behind.
     let mut terminal = login();
     terminal.wait_for("(yes/no");
+    // A signal between the question of `ssh` and the moment it begins to read can be lost.
+    sleep(Duration::from_millis(300));
     terminal.press(CTRL_C);
     terminal.end();
     home.assert_nothing_is_left(&[]);

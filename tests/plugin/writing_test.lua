@@ -179,7 +179,17 @@ return {
       local editor = write()
       editor:keys('iselect nam from customers<Esc>')
       editor:sees('Did you mean `name`?')
-      editor:keys('K')
+      -- When the database needs more than a second, the engine shows what it knows by then.
+      for _ = 1, 10 do
+        editor:keys('K')
+        local is_there = vim.wait(3000, function()
+          return editor:screen():find('name text NOT NULL', 1, true) ~= nil
+        end, 50)
+        if is_there then
+          break
+        end
+        editor:keys('hl')
+      end
       editor:sees('name text NOT NULL')
     end,
   },

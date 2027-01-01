@@ -3,6 +3,8 @@
 --- When insert mode ends, Neovim moves the cursor of the current window one letter to the left, and by
 --- then that is the window behind. With two statements on a line, the next Enter would run the other
 --- one. So every window with typing remembers the place before it opens and goes back through here.
+local async = require('querent.async')
+
 local M = {}
 
 local marks = vim.api.nvim_create_namespace('querent.typing')
@@ -25,6 +27,16 @@ function M.remember()
     -- The text can change meanwhile, for example when another program has written the file.
     mark = vim.api.nvim_buf_set_extmark(buffer, marks, cursor[1] - 1, cursor[2], { strict = false }),
   }
+end
+
+--- Ends insert mode. `stopinsert` alone only asks for that: until Neovim has taken over again, insert
+--- mode lasts, and a `startinsert` for another window does nothing. Has to be called with `async.go`.
+function M.leave()
+  vim.cmd.stopinsert()
+  local latest = vim.uv.hrtime() + 1e9
+  while is_inserting() and vim.uv.hrtime() < latest do
+    async.sleep(1)
+  end
 end
 
 --- Where a place is by now, or nothing when its window shows something else.
@@ -54,6 +66,7 @@ function M.back(place, done, is_over)
   end
   local cursor = find(place)
   local goes_on = place.was_typing and not is_over
+  local type_on
   if cursor then
     local line = vim.api.nvim_buf_get_lines(place.buffer, cursor[1] - 1, cursor[1], false)[1] or ''
     local column = cursor[2]
@@ -62,15 +75,26 @@ function M.back(place, done, is_over)
     end
     pcall(vim.api.nvim_win_set_cursor, place.window, { cursor[1], column })
     if goes_on and not is_inserting() then
-      vim.cmd.startinsert({ bang = column >= #line })
+      type_on = function()
+        if vim.api.nvim_get_current_win() == place.window then
+          vim.cmd.startinsert({ bang = column >= #line })
+        end
+      end
+      type_on()
     end
   end
   if not goes_on then
     -- Also when it hasn't begun yet.
     vim.cmd.stopinsert()
   end
+  local latest = vim.uv.hrtime() + 1e9
   local function go_on()
     if not goes_on and is_inserting() then
+      vim.defer_fn(go_on, 5)
+      return
+    elseif type_on and not is_inserting() and vim.uv.hrtime() < latest then
+      -- The end of the terminal mode forgets that insert mode was wanted.
+      type_on()
       vim.defer_fn(go_on, 5)
       return
     elseif goes_on then
