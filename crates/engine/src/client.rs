@@ -30,9 +30,9 @@ use querent_protocol::{
         ExactResult, ExactValue, Export, Fill, FillResult, GetCatalog, GetCell, GetExact,
         GetOrigin, GetRelation, InitializationOptions, Open, OpenResult, Outline, ProfileVersion,
         ReadKey, ReadKeyResult, RefuseChange, RelationResult, Release, RequestChange, Rows, Run,
-        RunParams, Save, SaveParams, Shutdown, SilenceChanges, SshCommand, SshLogin, SshLoginDone,
-        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TestAgentLogin,
-        TestAgentLoginResult, TryApproval, Unlock,
+        RunParams, Save, SaveParams, Shutdown, ShutdownResult, SilenceChanges, SshCommand,
+        SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status, StatusResult,
+        TestAgentLogin, TestAgentLoginResult, TryApproval, Unlock,
     },
 };
 use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, rounded, select_all};
@@ -489,7 +489,9 @@ impl Client {
         Ok(match method {
             // Of the Language Server Protocol. The client says `exit` next.
             "shutdown" => ready(&Value::Null),
-            Shutdown::NAME => ready(&Empty {}),
+            Shutdown::NAME => ready(&ShutdownResult {
+                window_open: self.engine.approvals.has_window(),
+            }),
             Status::NAME => work(async move { client.status(role).await }),
             Unlock::NAME => {
                 let params = read::<Unlock>(params)?;
@@ -1150,6 +1152,7 @@ impl Client {
                 (None, _) => None,
             },
             notes: engine.origin.note().into_iter().collect(),
+            window_open: role == Role::User && engine.approvals.has_window(),
         })
     }
 

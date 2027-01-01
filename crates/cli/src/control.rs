@@ -5,15 +5,18 @@ use std::time::Duration;
 use querent_engine::is_engine_of;
 use querent_protocol::{
     Client, ClientError, ClientKind, ConnectError, Connector,
-    methods::{Empty, Shutdown, Status},
+    methods::{Empty, Shutdown, ShutdownResult, Status},
 };
 use tokio::time::timeout;
 
 use crate::{
     Failure, caller,
-    client::{self, block_on},
-    terminal::{self, out},
+    client::{self, MAY_HAVE_WINDOW, SLOW, block_on},
+    terminal::{self, note, out},
 };
+
+const HAS_WINDOW: &str = "the one for Touch ID or your password is open, and the engine ends only \
+                          when you have closed it";
 
 pub fn status() -> Result<(), Failure> {
     block_on(async {
@@ -38,6 +41,9 @@ pub fn status() -> Result<(), Failure> {
         let own = caller::sign().map(ToString::to_string);
         if let Some(reason) = own.or(status.agent) {
             labelled("caller    ", &format!("an AI agent: {reason}"))?;
+        }
+        if status.window_open {
+            labelled("window    ", HAS_WINDOW)?;
         }
         for note in status.notes {
             labelled("note      ", &note)?;
@@ -67,31 +73,64 @@ pub fn stop() -> Result<(), Failure> {
         let process = stream.peer_cred()?.pid();
         // Without `initialize`, which an engine of another version might refuse.
         let client = Client::raw(stream);
-        match timeout(SILENT, client.request::<Shutdown>(Empty {})?).await {
-            Ok(Ok(_)) => {}
+        let mut answer = client.request::<Shutdown>(Empty {})?;
+        let is_told = match timeout(SILENT, &mut answer).await {
+            Ok(Ok(stopped)) => say_window(stopped),
             // It takes everybody for an agent when it lives in a sandbox.
             Ok(Err(ClientError::Rpc(error))) => {
                 let why = format!("the engine refuses to stop: {error}");
                 end(&connector, process, &why, libc::SIGTERM)?;
+                false
             }
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => {
                 end(&connector, process, SILENT_ENGINE, libc::SIGTERM)?;
-                // One that hangs, or is paused, doesn't act on that.
-                if timeout(PATIENCE, client.closed()).await.is_err() {
-                    end(&connector, process, SILENT_ENGINE, libc::SIGKILL)?;
+                // One that hangs, or is paused, doesn't act on that. One that was only slow may
+                // have a window open, and must not be killed: the rest of a password would go to
+                // whatever is behind it.
+                let late = async {
+                    tokio::select! {
+                        () = client.closed() => None,
+                        answer = &mut answer => answer.ok(),
+                    }
+                };
+                match timeout(PATIENCE, late).await {
+                    Ok(Some(stopped)) => say_window(stopped),
+                    ended => {
+                        if ended.is_err() {
+                            end(&connector, process, SILENT_ENGINE, libc::SIGKILL)?;
+                        }
+                        out!(
+                            "The engine did not answer for {} seconds and was ended by a signal.",
+                            SILENT.as_secs()
+                        )?;
+                        false
+                    }
                 }
-                out!(
-                    "The engine did not answer for {} seconds and was ended by a signal.",
-                    SILENT.as_secs()
-                )?;
             }
-        }
+        };
         // Its sessions may take some seconds to roll back.
-        client.closed().await;
+        if timeout(SLOW, client.closed()).await.is_err() {
+            if !is_told {
+                note!("{MAY_HAVE_WINDOW}");
+            }
+            client.closed().await;
+        }
         out!("Stopped.")?;
         Ok(())
     })?
+}
+
+/// True when there is something to say.
+fn say_window(stopped: ShutdownResult) -> bool {
+    if stopped.window_open {
+        note!(
+            "The window for Touch ID or your password is open, for a change that an AI agent wants \
+             or for a try. Its answer doesn't count any more, and nothing of it will run. Close it: \
+             only then the engine ends, so that the rest of a password goes nowhere else."
+        );
+    }
+    stopped.window_open
 }
 
 /// How long an engine may say nothing to `stop` before a signal ends it.

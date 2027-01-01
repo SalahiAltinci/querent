@@ -513,8 +513,13 @@ async fn an_engine_that_is_stopped_waits_for_the_window() {
     let (_agent, shown) = scene.asked(DELETE).await;
     let _user = scene.approve(&shown);
     scene.window().await;
+    for (client, is_told) in [(&scene.user, true), (&scene.agent, false)] {
+        let status = client.request::<Status>(Empty {}).unwrap().await.unwrap();
+        assert_eq!(status.window_open, is_told);
+    }
     let other = scene.engine.client(ClientKind::Cli).await;
-    other.request::<Shutdown>(Empty {}).unwrap().await.unwrap();
+    let stopped = other.request::<Shutdown>(Empty {}).unwrap().await.unwrap();
+    assert!(stopped.window_open);
     // Sessions only get 10 seconds to say goodbye.
     sleep(Duration::from_secs(11)).await;
     assert!(scene.has_window() && !scene.engine.task.is_finished());

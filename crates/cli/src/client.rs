@@ -32,7 +32,10 @@ pub fn block_on<F: Future>(work: F) -> std::io::Result<F::Output> {
 }
 
 /// Starting an engine takes less.
-const SLOW: Duration = Duration::from_secs(3);
+pub const SLOW: Duration = Duration::from_secs(3);
+pub const MAY_HAVE_WINDOW: &str = "Waiting for the engine. One that was stopped ends only when \
+                                   nobody can type into its window for Touch ID or your password \
+                                   any more, so close that if it is open.";
 
 /// An engine that goes on running when a new version is installed.
 pub const OLD_ENGINE: &str = "the running engine is older than this program and doesn't know this \
@@ -53,10 +56,7 @@ pub async fn connect_as_anybody() -> Result<Client, Failure> {
     let client = tokio::select! {
         client = &mut connected => client?,
         () = tokio::time::sleep(SLOW) => {
-            note!(
-                "Waiting for the engine. One that was stopped ends only when nobody can type into \
-                 its window for Touch ID or your password any more, so close that if it is open."
-            );
+            note!("{MAY_HAVE_WINDOW}");
             connected.await?
         }
     };

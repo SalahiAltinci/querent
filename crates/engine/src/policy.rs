@@ -339,6 +339,13 @@ mod tests {
             "querent/refuseChange",
             "querent/tryApproval",
             "querent/silenceChanges",
+            // Each of these belongs to changing rows in Neovim, without the window of the system.
+            "querent/origin",
+            "querent/exact",
+            "querent/changes",
+            "querent/save",
+            "querent/fill",
+            "querent/tableAt",
             "textDocument/didOpen",
             "x",
         ] {

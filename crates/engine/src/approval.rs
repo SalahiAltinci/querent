@@ -9,7 +9,7 @@ mod words;
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -77,6 +77,8 @@ pub struct Approvals {
     /// Counts the changes of the list.
     changes: watch::Sender<u64>,
     watchers: Arc<AtomicUsize>,
+    /// Somebody can type a password into it now.
+    is_open: AtomicBool,
 }
 
 /// What became of the last windows.
@@ -122,6 +124,7 @@ impl Approvals {
             window: Arc::default(),
             changes: watch::Sender::new(0),
             watchers: Arc::default(),
+            is_open: AtomicBool::new(false),
         }
     }
 
@@ -229,9 +232,15 @@ impl Approvals {
         drop(self.window.lock().await);
     }
 
+    pub fn has_window(&self) -> bool {
+        self.is_open.load(Ordering::SeqCst)
+    }
+
     async fn show_window(&self, question: &str, window: &mut Window) -> Proof {
         let asked = Instant::now();
+        self.is_open.store(true, Ordering::SeqCst);
         let proof = self.presence.ask(question).await;
+        self.is_open.store(false, Ordering::SeqCst);
         window.closed(&proof);
         match proof {
             Proof::Given if asked.elapsed() > PROOF_IN => Proof::Missing(format!(

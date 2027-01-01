@@ -77,7 +77,7 @@ methods! {
     TableAt = "querent/tableAt", StatementAtParams => Option<ObjectPath>;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
-    Shutdown = "querent/shutdown", Empty => Empty;
+    Shutdown = "querent/shutdown", Empty => ShutdownResult;
     /// Signs in as agents do, if they have a login of their own, and tells the user what is wrong
     /// with it. If it works, agents may use it again at once.
     TestAgentLogin = "querent/testAgentLogin", OpenParams => TestAgentLoginResult;
@@ -168,6 +168,17 @@ pub struct StatusResult {
     /// What a person should know about this engine, for example that it lives in a sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The system asks for the proof that a person is there. An agent doesn't learn it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window_open: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownResult {
+    /// The engine ends only when the user has closed the window of the system for a proof.
+    #[serde(default)]
+    pub window_open: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1065,7 +1076,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (6, "55ba86e824d8d008"),
+            (6, "919dac054db6401a"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

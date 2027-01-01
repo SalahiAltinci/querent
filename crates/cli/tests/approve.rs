@@ -512,9 +512,16 @@ fn an_engine_that_is_stopped_while_the_window_is_open_says_so() {
     while !home.path("state/presence.question").exists() {
         sleep(Duration::from_millis(10));
     }
-    let mut stop = home
+    let status = good(&home.run(&["status"]));
+    assert!(
+        status.contains("\nwindow    the one for Touch ID"),
+        "{status}"
+    );
+    let stop = home
         .command(&["stop"])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     terminal.expect("The engine was stopped. Nothing was run");
@@ -523,7 +530,13 @@ fn an_engine_that_is_stopped_while_the_window_is_open_says_so() {
     let mut status = home.terminal(&["connection", "list"]);
     status.expect("close that if it is open");
     window(&home, "yes");
-    assert!(stop.wait().unwrap().success());
+    let stopped = stop.wait_with_output().unwrap();
+    let told = text(&stopped.stderr);
+    assert!(
+        told.starts_with("The window for Touch ID") && !told.contains("Waiting for"),
+        "{told}"
+    );
+    assert_eq!(text(&stopped.stdout), "Stopped.\n");
     terminal.expect("The engine was stopped.");
     let said = answer(agent).1;
     assert!(said.contains("engine"), "{said}");
