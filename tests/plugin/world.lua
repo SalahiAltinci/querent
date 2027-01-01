@@ -221,6 +221,9 @@ function M.set_up(root)
 end
 
 function M.tear_down()
+  if not M.folder then
+    return
+  end
   -- First, because a Neovim that still runs starts the engine again.
   M.close_all()
   for _, env in ipairs(others) do
@@ -234,6 +237,7 @@ function M.tear_down()
   end
   pcall(M.querent, 'stop')
   vim.fn.delete(M.folder, 'rf')
+  M.folder = nil
 end
 
 --- Writes a file and returns its path.
@@ -273,11 +277,21 @@ function M.editor(options)
         },
         paste = { ['+'] = function() return vim.split(_G.outside or _G.copied or '', '\n') end, ['*'] = function() return {} end },
       }
+      -- The window belongs to a process of its own. This one can outlive it, and a loop without an end
+      -- also keeps it from hearing a signal. So a thread ends it when the tests are gone.
+      vim.fn.writefile({ tostring(vim.fn.getpid()) }, %q)
+      _G.watch = vim.uv.new_thread(function(tests, own)
+        while vim.uv.kill(tests, 0) == 0 do
+          vim.uv.sleep(500)
+        end
+        vim.uv.sleep(5000)
+        vim.uv.kill(own, 'sigkill')
+      end, %d, vim.fn.getpid())
       vim.opt.rtp:prepend(%q)
       vim.o.swapfile = false
       %s
       require('querent').setup(%s)
-    ]]):format(M.root, options.before or '', vim.inspect(setup))
+    ]]):format(socket .. '.pid', vim.fn.getpid(), M.root, options.before or '', vim.inspect(setup))
   )
   local command = { vim.v.progpath, '--listen', socket, '-u', init }
   if not options.keeps then
@@ -285,7 +299,7 @@ function M.editor(options)
   end
   table.insert(command, options.file)
   local buffer = vim.api.nvim_create_buf(false, true)
-  local self = setmetatable({ buffer = buffer }, Editor)
+  local self = setmetatable({ buffer = buffer, socket = socket }, Editor)
   vim.api.nvim_buf_call(buffer, function()
     self.job = vim.fn.jobstart(command, {
       term = true,
@@ -422,6 +436,33 @@ function Editor:has_ended()
   end, 20)
 end
 
+--- Whether the Neovim behind the window still runs. Its number could belong to another program by now.
+local function stays(editor)
+  local ok, lines = pcall(vim.fn.readfile, editor.socket .. '.pid')
+  local process = ok and tonumber(lines[1])
+  if not process or vim.uv.kill(process, 0) ~= 0 then
+    return nil
+  end
+  local command = vim.system({ 'ps', '-o', 'args=', '-p', tostring(process) }, { text = true }):wait().stdout or ''
+  return command:find(editor.socket, 1, true) and process or nil
+end
+
+--- Takes the terminal away, as when its window is closed. Returns whether Neovim has left with it. One
+--- that stays is ended.
+function Editor:loses_its_terminal()
+  if not self.ended then
+    vim.fn.jobstop(self.job)
+  end
+  local has_left = vim.wait(PATIENCE, function()
+    return stays(self) == nil
+  end, 20)
+  local process = not has_left and stays(self)
+  if process then
+    vim.uv.kill(process, 'sigkill')
+  end
+  return has_left
+end
+
 --- A question ignores what is typed before anybody can have read it.
 function Editor:answers(key)
   vim.wait(400)
@@ -450,14 +491,14 @@ function M.with(connection, text, options)
   return editor, name
 end
 
+--- How many Neovims have stayed without their terminal.
+M.stayed = 0
+
 --- Ends all Neovims, but `kept`.
 function M.close_all(kept)
   for _, editor in ipairs(open) do
-    if editor ~= kept and not editor.ended then
-      vim.fn.jobstop(editor.job)
-      vim.wait(5000, function()
-        return editor.ended == true
-      end, 10)
+    if editor ~= kept and not editor:loses_its_terminal() then
+      M.stayed = M.stayed + 1
     end
   end
   open = { kept }

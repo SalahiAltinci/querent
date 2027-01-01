@@ -48,6 +48,8 @@ local function run(name, wanted)
       return
     end
     world.set_up(root)
+    -- Also when somebody ends the tests before they are over.
+    vim.api.nvim_create_autocmd('VimLeavePre', { once = true, callback = world.tear_down })
     for _, test in ipairs(tests) do
       count = count + 1
       local ok, message = xpcall(test[2], debug.traceback)
@@ -56,6 +58,11 @@ local function run(name, wanted)
         io.stdout:write(('\nFAILED: %s\n%s\n%s\n'):format(test[1], message, world.screens()))
       end
       world.close_all()
+      if world.stayed > 0 then
+        failed = failed + (ok and 1 or 0)
+        world.stayed = 0
+        io.stdout:write(('\nFAILED: %s\na Neovim went on without its terminal and had to be ended\n'):format(test[1]))
+      end
     end
   end, debug.traceback)
   world.tear_down()
@@ -77,8 +84,18 @@ for _, name in ipairs(FILES) do
   local command = { vim.v.progpath, '--clean', '--headless', '-l', script, '--file', name, arg[1] }
   table.insert(running, { name = name, process = vim.system(command, { text = true }) })
 end
+vim.api.nvim_create_autocmd('VimLeavePre', {
+  callback = function()
+    for _, one in ipairs(running) do
+      if not one.is_over then
+        vim.uv.kill(one.process.pid, 'sigterm')
+      end
+    end
+  end,
+})
 for _, one in ipairs(running) do
   local answer = one.process:wait()
+  one.is_over = true
   local output = answer.stdout or ''
   local its_count, its_failed = output:match('RESULT (%d+) (%d+)')
   count = count + (tonumber(its_count) or 0)
