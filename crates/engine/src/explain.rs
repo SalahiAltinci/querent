@@ -134,7 +134,9 @@ fn guard(kind: DatabaseKind, sql: &str, access: Access, transaction: Transaction
         // MySQL and MariaDB refuse the plan of a write in a read-only transaction.
         (DatabaseKind::Mysql, TransactionState::Idle)
             if is_read_only
-                || ["select", "with", "table", "values"].contains(&&*first)
+                || ["select", "table", "values"].contains(&&*first)
+                // It can stand in front of a change too.
+                || first == "with" && classify(sql, kind) != StatementClass::Write
                 || !classify(sql, kind).may_write() =>
         {
             (&["start transaction read only"], &["rollback"])
@@ -344,6 +346,18 @@ mod tests {
         for (kind, sql, access, expected) in [
             (mysql, "select f(1)", free, "start transaction read only"),
             (mysql, "  (SELECT 1)", free, "start transaction read only"),
+            (
+                mysql,
+                "with a as (select f(1)) select * from a",
+                free,
+                "start transaction read only",
+            ),
+            (
+                mysql,
+                "with a as (select 1 as id) update t, a set t.n = 1 where t.id = a.id",
+                free,
+                "start transaction",
+            ),
             (mysql, "delete from t", free, "start transaction"),
             (mysql, "delete from t", fixed, "start transaction read only"),
             (

@@ -244,7 +244,10 @@ struct Guard {
 fn guard(kind: DatabaseKind, sql: &str, class: StatementClass, access: Access) -> Option<Guard> {
     // A read-only connection can't begin any other transaction, and refuses the plan of a write.
     let is_read_only = access == Access::ReadOnly;
-    let is_query = ["select", "with", "table", "values"].contains(&&*plan::first_word(sql));
+    let first = plan::first_word(sql);
+    // `with` can stand in front of a change too.
+    let is_query = ["select", "table", "values"].contains(&&*first)
+        || first == "with" && class != StatementClass::Write;
     let (before, after): (&[&str], _) = match kind {
         // After a query, nothing can make the transaction read-write again.
         DatabaseKind::Postgres => (
