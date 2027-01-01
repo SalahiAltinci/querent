@@ -263,14 +263,14 @@ local function is_free(tab)
   return true
 end
 
---- Gives the rows of a tab another filter and another order. `what` is the title of the question about
---- changes that aren't saved. Calls `done` at the end: whether it has worked, and if not, maybe with an
---- error. Without one, the user knows already why the rows are still the same.
-local function apply(tab, wanted, what, done)
+--- Gives the rows of a tab another order with `is_sort`, or another filter. The same filter once more
+--- asks the database again, whose rows can be others by now. Calls `done` at the end: whether it has
+--- worked, and if not, maybe with an error. Without one, the user knows already why the rows are still
+--- the same.
+local function apply(tab, wanted, is_sort, done)
   local is_done, is_held, worked, err = false, true, false, nil
-  local is_sort = wanted.filter == (tab.arranged or {}).filter
   local function work()
-    local choice = edit.decide(tab, what)
+    local choice = edit.decide(tab, is_sort and 'Sort the rows' or 'Filter the rows')
     if not choice or choice == 'save' and not edit.save(tab) then
       return
     end
@@ -340,7 +340,7 @@ function M.sort(tab, column)
   if before and before.descending then
     order = nil
   end
-  apply(tab, { filter = its.filter, order = order, total = its.total }, 'Sort the rows', function(_, err)
+  apply(tab, { filter = its.filter, order = order, total = its.total }, true, function(_, err)
     if err then
       util.warn('the rows can\'t be sorted: ' .. client.describe(err))
     end
@@ -639,7 +639,7 @@ local function ask(tab, window, text, problem)
       total = not tab.truncated and tab.count or nil
     end
     local wanted = { filter = vim.trim(typed) ~= '' and typed or nil, order = its.order, total = total }
-    apply(tab, wanted, 'Filter the rows', function(has_worked, err)
+    apply(tab, wanted, false, function(has_worked, err)
       if has_worked then
         return
       end

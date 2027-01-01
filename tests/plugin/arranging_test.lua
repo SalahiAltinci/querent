@@ -282,6 +282,13 @@ local tests = {
       shows(editor, 1, { '9', '8' })
       equal(sql('select count(*), max(name) from p where id > 6'), '2\tname 9')
       equal(sql('select name from p where id = 8'), 'eight')
+      -- The same condition once more gets what others have changed meanwhile.
+      sql("insert into p values (10, 'ten')")
+      opens_line(editor)
+      editor:sees(' where id > 6 ')
+      editor:keys('<CR>')
+      shows(editor, 1, { '10', '9', '8' })
+      editor:sees(' 3 of 8 rows · where id > 6')
     end,
   },
   {
