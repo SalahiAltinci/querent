@@ -713,9 +713,16 @@ async fn the_server_keeps_its_plans_for_the_catalog() {
     with_objects(async |session, _| {
         let mut admin = admin().await;
         for _ in 0..2 {
+            let now = "select to_char(sysdate, 'yyyymmddhh24miss') from dual";
+            let started = value(&mut *admin, now).await;
             session.catalog().await.unwrap();
-            let plans = "from v$sql where parsing_schema_name = 'SYS' \
-                         and sql_text like 'select /*+ %sys.all\\_%' escape '\\'";
+            // Only plans that somebody has used since then. The server is shared, and can still have
+            // those of an engine that did it right.
+            let plans = format!(
+                "from v$sql where parsing_schema_name = 'SYS' \
+                 and sql_text like 'select /*+ %sys.all\\_%' escape '\\' \
+                 and last_active_time >= to_date('{started}', 'yyyymmddhh24miss')"
+            );
             // Only to see that this finds them. How many there are says nothing, because other tests
             // push plans out of the server's memory: the large ones had left 5 of 20.
             let count = value(&mut *admin, &format!("select count(*) {plans}")).await;
@@ -730,7 +737,8 @@ async fn the_server_keeps_its_plans_for_the_catalog() {
     .await;
 }
 
-/// The queries name the schemas in lists of a fixed length, and these are more than fit into one.
+/// The queries name the schemas in lists of a fixed length, and these are more than fit into one. The
+/// last schema has the name of the first in small letters, and comes into another list than that one.
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn many_schemas_are_complete_and_hold_only_what_the_user_may_see() {
@@ -744,11 +752,15 @@ async fn many_schemas_are_complete_and_hold_only_what_the_user_may_see() {
               s varchar2(128);
               procedure run(what varchar2) is
               begin
-                execute immediate replace(replace(what, 'SCHEMA', s), 'READER', '<reader>');
+                execute immediate replace(replace(replace(what, 'SCHEMA', s), 'READER', '<reader>'),
+                  'NAME', trim('\"' from s));
               end;
             begin
               for i in 1..<count> loop
                 s := '<reader>_' || i;
+                if i = <count> then
+                  s := '\"' || lower('<reader>_1') || '\"';
+                end if;
                 run('create user SCHEMA identified by \"only-a-test\"');
                 run('grant unlimited tablespace to SCHEMA');
                 for t in 1..<tables> loop
@@ -758,7 +770,7 @@ async fn many_schemas_are_complete_and_hold_only_what_the_user_may_see() {
                     run('grant read on SCHEMA.t' || t || ' to READER');
                   end if;
                 end loop;
-                run('comment on column SCHEMA.t1.id is ''of SCHEMA''');
+                run('comment on column SCHEMA.t1.id is ''of NAME''');
                 run('create type SCHEMA.pair as object (a number, b number)');
                 run('create procedure SCHEMA.work(a number) is begin null; end;');
                 if i > 1 then
@@ -771,42 +783,88 @@ async fn many_schemas_are_complete_and_hold_only_what_the_user_may_see() {
             .replace("<reader>", &reader)
             .replace("<count>", &count.to_string())
             .replace("<tables>", &tables.to_string());
-        let mut names: Vec<String> = (1..=count).map(|i| format!("{reader}_{i}")).collect();
-        let catalog = AssertUnwindSafe(async {
+        let mut names: Vec<String> = (1..count).map(|i| format!("{reader}_{i}")).collect();
+        names.push(format!("{reader}_1").to_lowercase());
+        let catalogs = AssertUnwindSafe(async {
             run(admin, &make).await;
             let mut session = connect(&as_user(login), Purpose::User).await;
             let started = Instant::now();
             let catalog = session.catalog().await.unwrap();
             println!("{count} schemas: {:?}", started.elapsed());
+            for setting in ["nls_sort = binary_ci", "nls_comp = linguistic"] {
+                run(&mut *session, &format!("alter session set {setting}")).await;
+            }
+            let without_case = session.catalog().await.unwrap();
             session.close().await;
-            catalog
+            [catalog, without_case]
         })
         .catch_unwind()
         .await;
         for name in &names {
-            run(admin, &format!("drop user if exists {name} cascade")).await;
+            run(admin, &format!("drop user if exists \"{name}\" cascade")).await;
         }
-        let catalog = catalog.unwrap_or_else(|panic| resume_unwind(panic));
+        let catalogs = catalogs.unwrap_or_else(|panic| resume_unwind(panic));
         names.sort();
-        let schemas = catalog.schemas.iter();
-        let found: Vec<_> = schemas.filter(|s| names.contains(&s.name)).collect();
-        assert_eq!(found.len(), count);
-        for schema in found {
-            assert_eq!(schema.relations.len(), tables - 1, "{}", schema.name);
-            for table in &schema.relations {
-                assert_eq!(table.columns.len(), 2);
-                assert_eq!(table.columns[1].default.as_deref(), Some("1"));
-                assert!(table.primary_key.is_some());
-                assert_eq!(table.foreign_keys[0].target_columns, ["ID"]);
-                assert_eq!((table.checks.len(), table.indexes.len()), (1, 1));
+        for catalog in catalogs {
+            let schemas = catalog.schemas.iter();
+            let found: Vec<_> = schemas.filter(|s| names.contains(&s.name)).collect();
+            assert_eq!(found.len(), count);
+            for schema in found {
+                assert_eq!(schema.relations.len(), tables - 1, "{}", schema.name);
+                for table in &schema.relations {
+                    assert_eq!(table.columns.len(), 2);
+                    assert_eq!(table.columns[1].default.as_deref(), Some("1"));
+                    assert!(table.primary_key.is_some());
+                    assert_eq!(table.foreign_keys[0].target_columns, ["ID"]);
+                    assert_eq!((table.checks.len(), table.indexes.len()), (1, 1));
+                }
+                let comment = relation(schema, "T1").columns[0].comment.clone();
+                assert_eq!(comment, Some(format!("of {}", schema.name)));
+                let seen = usize::from(schema.name != format!("{reader}_1"));
+                assert_eq!((schema.types.len(), schema.routines.len()), (seen, seen));
+                assert!(schema.types.iter().all(|pair| pair.fields.len() == 2));
+                assert!(schema.routines.iter().all(|work| work.arguments.len() == 1));
             }
-            let comment = relation(schema, "T1").columns[0].comment.clone();
-            assert_eq!(comment, Some(format!("of {}", schema.name)));
-            let seen = usize::from(schema.name != format!("{reader}_1"));
-            assert_eq!((schema.types.len(), schema.routines.len()), (seen, seen));
-            assert!(schema.types.iter().all(|pair| pair.fields.len() == 2));
-            assert!(schema.routines.iter().all(|work| work.arguments.len() == 1));
         }
+    })
+    .await;
+}
+
+/// Different queries find these, and the columns are only read for schemas that one of them has found.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_schema_of_which_only_a_view_or_an_object_table_is_seen_shows_their_columns() {
+    with_user("unlimited tablespace", "", async |_, viewed| {
+        with_user("unlimited tablespace", "", async |_, typed| {
+            with_user("create session", "", async |admin, login| {
+                let viewed = viewed.user.to_uppercase();
+                let typed = typed.user.to_uppercase();
+                let reader = &login.user;
+                for sql in [
+                    format!("create table {viewed}.hidden (a number, b number)"),
+                    format!("create view {viewed}.seen as select a, b from {viewed}.hidden"),
+                    format!("grant read on {viewed}.seen to {reader}"),
+                    format!("create type {typed}.pair as object (a number, b number)"),
+                    format!("create table {typed}.seen of {typed}.pair"),
+                    format!("grant read on {typed}.seen to {reader}"),
+                ] {
+                    run(admin, &sql).await;
+                }
+                let mut session = connect(&as_user(login), Purpose::User).await;
+                let catalog = session.catalog().await.unwrap();
+                session.close().await;
+                for (name, kind) in [(viewed, RelationKind::View), (typed, RelationKind::Table)] {
+                    let relations = &schema_of(&catalog, &name).relations;
+                    assert_eq!(relations.len(), 1, "{relations:?}");
+                    assert_eq!((&relations[0].name[..], relations[0].kind), ("SEEN", kind));
+                    let columns = relations[0].columns.iter();
+                    let columns: Vec<_> = columns.map(|column| &column.name[..]).collect();
+                    assert_eq!(columns, ["A", "B"]);
+                }
+            })
+            .await;
+        })
+        .await;
     })
     .await;
 }

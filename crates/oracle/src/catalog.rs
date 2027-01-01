@@ -40,7 +40,8 @@ const MOST_STEPS: usize = 5;
 // through the objects of everybody, for a handful of tables as for thousands. So only the queries
 // that find objects do that. Those that describe them name the schemas that have some, and the
 // server goes straight to these. The texts are the same for every user and schema, because planning
-// a new one takes the server longer than answering it.
+// a new one takes the server longer than answering it. The first column of a query that describes is
+// the one that its condition compares with the names of the schemas, see `Only::ask`.
 
 /// Without this, the server compares how many rows it expected with how many came, and plans the
 /// query anew the next time, up to six times in a row and not always better. The parameter exists
@@ -121,11 +122,12 @@ from sys.all_indexes where index_type <> 'LOB' and {only:table_name:table_owner}
 order by index_name";
 
 const INDEX_COLUMNS: &str = "\
-select index_owner, index_name, column_position, column_name from sys.all_ind_columns \
-where {only:table_name:table_owner} order by index_owner, index_name, column_position";
+select table_owner, index_owner, index_name, column_position, column_name \
+from sys.all_ind_columns where {only:table_name:table_owner} \
+order by index_owner, index_name, column_position";
 
 const INDEX_EXPRESSIONS: &str = "\
-select index_owner, index_name, column_position, column_expression \
+select table_owner, index_owner, index_name, column_position, column_expression \
 from sys.all_ind_expressions where {only:table_name:table_owner}";
 
 const TRIGGERS: &str = "\
@@ -214,7 +216,13 @@ impl Only<'_> {
                     // The places that are left name the first one again.
                     let mut names = some.to_vec();
                     names.resize(places, some[0]);
-                    rows.extend(ask(server, query, &condition, &names).await?);
+                    let mut found = ask(server, query, &condition, &names).await?;
+                    // A session can compare without regard to case (`nls_comp`). Then the rows of
+                    // `"a"` come for `A` too, and once more when `"a"` is in another list.
+                    found.retain(
+                        |row| matches!(&row[..], [Some(owner), ..] if some.contains(&&owner[..])),
+                    );
+                    rows.extend(found);
                 }
                 Ok(rows)
             }
@@ -602,13 +610,13 @@ async fn load_indexes(
 ) -> Result<(), Error> {
     let mut expressions: HashMap<(Path, String), String> = HashMap::new();
     for row in only.ask(server, INDEX_EXPRESSIONS).await? {
-        let [owner, name, position, expression] = row_of(row)?;
+        let [_, owner, name, position, expression] = row_of(row)?;
         let key = (path_of([owner, name]), text(position));
         expressions.insert(key, text(expression).trim().to_owned());
     }
     let mut parts: HashMap<Path, Vec<IndexPart>> = HashMap::new();
     for row in only.ask(server, INDEX_COLUMNS).await? {
-        let [owner, name, position, column] = row_of(row)?;
+        let [_, owner, name, position, column] = row_of(row)?;
         let key = (path_of([owner, name]), text(position));
         let part = match expressions.remove(&key) {
             // A column in descending order counts as an expression too.
