@@ -107,7 +107,7 @@ impl std::fmt::Display for Why {
             Self::Setting => write!(out, "another server setting would read it differently"),
             Self::Continued => write!(
                 out,
-                "its first line would end in `-`, which joins the next one in SQL*Plus"
+                "a first line that ends in `-` joins the next one in SQL*Plus"
             ),
             Self::TooLong => write!(out, "longer than 1 MB"),
             Self::NoLayout(what) => write!(out, "no layout for {what}"),
@@ -292,9 +292,11 @@ pub fn format(
         let oracle = !known || dialect == Dialect::Oracle;
         let outcome = match &outcome.new {
             Some(new)
-                if oracle
-                    && new != part
-                    && continued(new, &text[body.end..end_of_line(body.end)]) =>
+                if oracle && new != part && {
+                    // One that ends in `-` already is joined to its next line, and must stay so.
+                    let rest = &text[body.end..end_of_line(body.end)];
+                    continued(new, rest) || continued(part, rest)
+                } =>
             {
                 Outcome::stays(0, Why::Continued)
             }
@@ -824,7 +826,7 @@ fn tree(atoms: &[Atom]) -> Option<Vec<Node>> {
     open.is_empty().then_some(nodes)
 }
 
-/// Whether the first line of the statement `new` ends in `-`, also in a comment: SQL*Plus then
+/// Whether the first line of the statement ends in `-`, also in a comment: SQL*Plus then
 /// reads the next line with it, and a `--` comment takes that line away. `rest` is what follows
 /// the statement on its line, which is on the first line when the statement has only one.
 fn continued(new: &str, rest: &str) -> bool {

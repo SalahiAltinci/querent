@@ -741,7 +741,7 @@ fn a_first_line_ending_in_a_hyphen_is_not_made_for_oracle() {
     let why: Vec<String> = done.left.iter().map(|left| left.why.to_string()).collect();
     assert_eq!(
         why,
-        ["its first line would end in `-`, which joins the next one in SQL*Plus"]
+        ["a first line that ends in `-` joins the next one in SQL*Plus"]
     );
     // Behind the `;` is on the same line.
     let behind = "select   1 from dual; -- ---";
@@ -924,6 +924,13 @@ fn two_dollars_are_a_name_in_mariadb_and_open_nothing() {
         true,
     );
     assert!(new.contains("' $$;  select   1;  x'"), "{new}");
+}
+
+/// SQL*Plus joins the two lines, so that `- 2` is one number there and `-2` another.
+#[test]
+fn an_oracle_statement_whose_first_line_ends_in_a_hyphen_stays() {
+    let text = "select 7, -\n 2 from dual";
+    assert_eq!(check(text, Dialect::Oracle, &Style::default(), true), text);
 }
 
 #[test]
