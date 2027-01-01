@@ -331,6 +331,41 @@ local tests = {
     end,
   },
   {
+    'who has waited for the rows can sort and filter again the moment they come',
+    function()
+      local editor = rows_of('select * from orders;')
+      -- It takes longer than a key is held back, and the row under the cursor isn't among them.
+      filters(editor, 'id > 7 and id < 10 and pg_sleep(0.4) is not null')
+      editor:sees(' 2 of 120 rows · where id > 7')
+      editor:keys('S')
+      editor:sees('by id ↑')
+      editor:is_done()
+      filters(editor, 'id > 17 and id < 20 and pg_sleep(0.4) is not null')
+      editor:sees(' 2 of 120 rows · where id > 17')
+      editor:click('id ↑ │', 1)
+      editor:sees('by id ↓')
+      shows(editor, 1, { '19', '18' })
+      editor:is_done()
+      filters(editor, 'id > 27 and id < 30 and pg_sleep(0.4) is not null')
+      editor:sees(' 2 of 120 rows · where id > 27')
+      filters(editor, 'id < 3')
+      editor:sees(' 2 of 120 rows · where id < 3')
+      shows(editor, 1, { '2', '1' })
+      editor:sees_no('not saved')
+      -- Only the very first key. In the middle of a word it is a letter.
+      local mode = editor:lua([[
+        require('querent.util').swallow(nil, function(typed)
+          return typed == 'S'
+        end)
+        vim.api.nvim_feedkeys('iSmith', 'tx', false)
+        return vim.api.nvim_get_mode().mode
+      ]])
+      equal(mode, 'n')
+      editor:sees('by id ↓')
+      editor:sees_no('not saved')
+    end,
+  },
+  {
     'the rows of a table from the list are sorted and filtered as a whole',
     function()
       local editor = world.editor({ setup = { max_rows = 5 }, width = 130 })

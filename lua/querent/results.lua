@@ -51,7 +51,7 @@ local sticky = {}
 --- the user has scrolled to the side with the mouse or `zl`.
 local seen = {}
 
-local visible, stick, arrange, fill, read_on, complete, keep_columns, set_cursor, map_clicks
+local visible, stick, arrange, fill, read_on, complete, keep_columns, set_cursor, map_clicks, needs_no_row
 
 function M.tab_of(buffer)
   return by_buffer[buffer]
@@ -816,7 +816,9 @@ local function put_back(window, tab, place)
   -- While a key is held back, nothing else was typed.
   local is_sure = place.goes_first and util.is_holding()
   if not place.found and has_key and not is_sure and window == vim.api.nvim_get_current_win() then
-    util.swallow(edit.say_changed)
+    util.swallow(edit.say_changed, function(typed)
+      return needs_no_row(tab, typed)
+    end)
   end
 end
 
@@ -2510,6 +2512,34 @@ local function top_under_mouse(tab)
   return line, mouse.wincol - (tab.kind == 'rows' and 1 or 0), mouse.winid
 end
 
+--- The name of the key whose hint is at a column of the first line.
+local function hint_at(tab, column)
+  for _, hint in ipairs(tab.hints or {}) do
+    if column > hint[1] and column <= hint[2] then
+      return hint[3]
+    end
+  end
+end
+
+--- Whether a key means a column or all rows, and not the row under the cursor. Whoever has waited for
+--- sorted rows presses these the moment that they come.
+function needs_no_row(tab, typed)
+  local names = { 'sort', 'filter' }
+  for _, name in ipairs(names) do
+    for _, key in ipairs(keys.of('results', name)) do
+      if vim.keycode(key) == typed then
+        return true
+      end
+    end
+  end
+  if vim.endswith(typed, vim.keycode('<LeftMouse>')) or vim.endswith(typed, vim.keycode('<LeftRelease>')) then
+    local line, column = top_under_mouse(tab)
+    local hint = line == 1 and hint_at(tab, column)
+    return line == TOP or line == 1 and (not hint or vim.list_contains(names, hint))
+  end
+  return false
+end
+
 --- Sorts by the column whose name is under the mouse.
 local function click_name(tab, column, window)
   column = column + vim.fn.getwininfo(window)[1].leftcol
@@ -2559,11 +2589,9 @@ function M.click(tab)
       keys.help('results')
     end,
   }
-  for _, hint in ipairs(tab.hints or {}) do
-    if column > hint[1] and column <= hint[2] and actions[hint[3]] then
-      actions[hint[3]]()
-      break
-    end
+  local work = actions[hint_at(tab, column)]
+  if work then
+    work()
   end
   return true
 end

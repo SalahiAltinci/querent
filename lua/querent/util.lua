@@ -357,8 +357,8 @@ end
 --- As long as somebody types on without a break, in nanoseconds.
 M.PAUSE = 300000000
 
---- What the last call of `swallow` ignores: in which `window`, the time of the `last` key, and how to
---- `explain` it.
+--- What the last call of `swallow` ignores: in which `window`, the time of the `last` key, how to
+--- `explain` it, and whether the first key `is_clear`.
 local ignored = nil
 
 local function stop_ignoring(its)
@@ -375,7 +375,7 @@ local function goes_on(its)
   if now - its.last > M.PAUSE or vim.api.nvim_get_current_win() ~= its.window then
     return false
   end
-  its.last = now
+  its.last, its.is_clear = now, nil
   if its.explain then
     vim.schedule(its.explain)
     its.explain = nil
@@ -385,11 +385,13 @@ end
 
 --- Ignores what somebody types on, after a key that would have begun a text and couldn't. In a table
 --- these letters are keys that do something else. `explain` says why, with the first of them.
-function M.swallow(explain)
+--- `is_clear` gets the very first key as it was pressed. If it returns true, nothing is ignored.
+function M.swallow(explain, is_clear)
   local its = {
     window = vim.api.nvim_get_current_win(),
     last = vim.uv.hrtime(),
     explain = explain,
+    is_clear = is_clear,
     watching = vim.api.nvim_create_namespace(''),
   }
   ignored = its
@@ -397,7 +399,10 @@ function M.swallow(explain)
     if are_own or key == M.WAKE or (key == '' and typed == '') then
       return
     end
-    if typed == vim.keycode('<Esc>') or typed == vim.keycode('<C-c>') or not goes_on(its) then
+    local is_clear_now = typed == vim.keycode('<Esc>')
+      or typed == vim.keycode('<C-c>')
+      or its.is_clear ~= nil and its.is_clear(typed)
+    if is_clear_now or not goes_on(its) then
       stop_ignoring(its)
       return
     end
