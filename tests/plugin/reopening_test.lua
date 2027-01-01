@@ -603,6 +603,34 @@ return {
     end,
   },
   {
+    'a console that can not be saved says so once, and is saved when that works again',
+    function()
+      local env, home = world.fresh_home()
+      local folder = home .. '/consoles/more/shop'
+      local path = folder .. '/notes.sql'
+      local editor = world.with('shop', 'select 1;\n', { env = env })
+      editor:command('Querent console shop notes')
+      editor:sees('console notes')
+      vim.uv.fs_chmod(folder, tonumber('500', 8))
+      editor:type('iselect 5;')
+      editor:sees("this console can't be saved")
+      editor:sees('E212')
+      -- Typing goes on.
+      editor:type(' -- more<Esc>')
+      editor:lua([[require('querent.util').clear_message()]])
+      editor:sees_no("can't be saved")
+      editor:type('A, again<Esc>')
+      vim.wait(800)
+      equal(editor:screen():find("can't be saved", 1, true), nil, 'it is said once')
+      editor:sees('console notes+ shop')
+      equal(vim.uv.fs_stat(path), nil)
+      vim.uv.fs_chmod(folder, tonumber('700', 8))
+      editor:type('A.<Esc>')
+      editor:until_true('return not vim.bo.modified')
+      equal(vim.fn.readfile(path), { 'select 5; -- more, again.' })
+    end,
+  },
+  {
     'a new name of a connection that differs only in its letters loses nothing',
     function()
       world.add_connection('mixed')

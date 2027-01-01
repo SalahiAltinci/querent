@@ -140,7 +140,9 @@ connection in the list, where `Enter` opens one, `n` gives it another name and
 empty one goes away when you close its tab.
 
 A console saves itself half a second after you stop typing, and whenever
-something in it runs. It has no swap file.
+something in it runs. It has no swap file. When it can't be saved, for example
+because the disk is full, a message says so once, and Querent tries it again
+when you go on typing.
 
                                                               *querent-tabs*
 All open files with a connection are tabs in the bar at the top of the window:
