@@ -23,6 +23,7 @@ local FILES = {
   'record',
   'follow',
   'plan',
+  'repeat',
   'tabs',
   'windows',
   'writing',

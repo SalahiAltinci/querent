@@ -65,6 +65,7 @@ M.options = {
       undo = 'u',
       redo = '<C-r>',
       revert = 'U',
+      again = '.',
       save = '<C-s>',
       select_down = '<S-Down>',
       select_up = '<S-Up>',

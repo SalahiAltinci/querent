@@ -1483,7 +1483,7 @@ return {
     end,
   },
   {
-    'the keys of other programs save and select and a dot promises nothing',
+    'the keys of other programs save and select',
     function()
       people()
       local editor = rows_of(PEOPLE, { width = 80 })
@@ -1492,8 +1492,6 @@ return {
       editor:keys('<S-Down><S-Up>')
       editor:keys('gn')
       editor:sees('2 changed')
-      editor:keys('.')
-      editor:sees('repeating the last change is still to come')
       editor:keys('u0<Tab>AX<C-s>')
       editor:sees('Save on shop')
       editor:answers('<CR>')

@@ -1290,6 +1290,7 @@ local function add(tab, buffer, instead)
     paste = both(edit.paste),
     null = both(edit.null),
     revert = both(edit.revert),
+    again = both(edit.again),
     new_row = edit.add,
     copy_to_new = edit.copy,
     follow = single(follow.follow),
@@ -1347,9 +1348,6 @@ local function add(tab, buffer, instead)
   -- In Vim, `c` waits for what to change, and whoever types on means the new value. It would lose the
   -- letters that belong to `c`, so it changes nothing.
   keys.explain_c(tab.buffer)
-  vim.keymap.set('n', '.', function()
-    util.say('repeating the last change is still to come. In selected rows, one change counts for all of them')
-  end, { buffer = tab.buffer, nowait = true, desc = 'Not yet' })
   vim.keymap.set('n', 'G', go('G', function()
     return height(tab)
   end), { buffer = tab.buffer, desc = 'Go to a row' })

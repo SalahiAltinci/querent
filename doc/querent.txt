@@ -446,6 +446,8 @@ You change the rows of a result as text, and `Ctrl-S` or `:w` saves them: >
     o           add a row, and write its first value
     yp          add a row like this one
     dd          delete the row; `3dd` deletes three
+    .           do the last change again here: the same value, null, or as
+                many deleted rows. `3.` does it in three rows
     u, Ctrl-R   undo and redo, step by step
     U           take back all changes of the row
     Ctrl-S, :w  show what this means as SQL, and save it after a yes
@@ -740,6 +742,7 @@ your files a mapping of yours always wins, also a global one;
     undo             `u`         undo a change that isn't saved
     redo             `<C-r>`     do it again
     revert           `U`         take back all changes of the row
+    again            `.`         do the last change again here
     save             `<C-s>`     show the changes as SQL, then save them
     select_down      `<S-Down>`  select this row and the next ones
     select_up        `<S-Up>`    the same upwards

@@ -466,6 +466,10 @@ local function find_again(place)
   return true
 end
 
+--- What `.` repeats: a `value`, which can be null, or how many rows were `deleted`. `is_many`: each row
+--- got a text of its own, which nothing can repeat. Any result can be where it happened.
+local last_change
+
 --- Takes a value that was typed or pasted. `original` is what the database has in the only row, if it
 --- is longer than what the table knows.
 local function take(tab, rows, column, value, original)
@@ -483,6 +487,7 @@ local function take(tab, rows, column, value, original)
     return
   end
   set(tab, rows, column, value, #rows == 1 and original or nil)
+  last_change = { value = value }
   if type(value) == 'string' and value:lower() == 'null' and null then
     tell(util.say, ('this is the word `%s`. %s sets no value at all'):format(value, null))
   end
@@ -747,6 +752,7 @@ function M.null(selected)
     local rows = rows_for(place.tab, place.row, place.selected)
     if rows then
       set(place.tab, rows, place.column, vim.NIL)
+      last_change = { value = vim.NIL }
     end
   end)
 end
@@ -767,6 +773,7 @@ local function put_lines(tab, first, column, lines)
     set(tab, vim.tbl_keys(values), column, function(row)
       return values[row]
     end)
+    last_change = { is_many = true }
   end
   if skipped > 0 then
     util.warn(('%s stayed as before: marked as deleted, or without a text where a %s is needed'):format(util.many(skipped, 'row'), NEEDS[its.kind] or 'value'))
@@ -807,6 +814,7 @@ function M.put(value, place, is_exact)
       return
     elseif value == vim.NIL then
       set(tab, rows, column, value)
+      last_change = { value = value }
       return
     end
     local lines = vim.split((value:gsub('\r?\n$', '')), '\r?\n')
@@ -828,6 +836,31 @@ function M.put(value, place, is_exact)
           end
         end
       end)
+    end
+  end)
+end
+
+--- Repeats the last change where the cursor is, as Vim does: the same text or null in the value there,
+--- or as many rows marked as deleted. With a number in front, in so many rows from the cursor on.
+function M.again(selected)
+  local its, count = last_change, vim.v.count
+  if not its or its.is_many then
+    util.say(
+      its and 'the last change gave each row a text of its own, and that can\'t be repeated'
+        or 'there is no change yet to repeat'
+    )
+    return
+  elseif its.deleted then
+    M.delete(selected and selected[1], selected and selected[2], count > 0 and count or its.deleted, true)
+    return
+  end
+  local here = not selected and count > 1 and results().place()
+  with_origin(M.place_for(here and { here.row, here.row + count - 1 } or selected), check_cell, function(place)
+    local rows = rows_for(place.tab, place.row, place.selected)
+    if rows and its.value == vim.NIL then
+      set(place.tab, rows, place.column, vim.NIL)
+    elseif rows then
+      take(place.tab, rows, place.column, its.value)
     end
   end)
 end
@@ -997,8 +1030,8 @@ function M.copy()
 end
 
 --- Marks rows as deleted, or takes the marks away if all of them have one. New rows just go. Without
---- `first` and `last`, so many rows from the cursor on.
-function M.delete(first, last, count)
+--- `first` and `last`, so many rows from the cursor on. `is_again`: it only ever marks.
+function M.delete(first, last, count, is_again)
   local here = not first and count and count > 1 and results().place()
   if here then
     first, last = here.row, here.row + count - 1
@@ -1024,12 +1057,18 @@ function M.delete(first, last, count)
       util.warn(('more than %s rows can\'t be saved at once. A `delete` can do it'):format(util.count(MOST)))
       return
     end
+    local are_marked = before ~= nil
+    for row = from, math.min(to, tab.count) do
+      are_marked = are_marked and before.deleted[row] == true
+    end
+    if is_again and are_marked and to <= tab.count then
+      util.say(from == to and 'this row is marked as deleted already' or 'these rows are marked as deleted already')
+      return
+    elseif to > tab.count or not are_marked then
+      last_change = { deleted = to - from + 1 }
+    end
     remember(tab)
     local edits = tab.edits
-    local are_marked = true
-    for row = from, math.min(to, tab.count) do
-      are_marked = are_marked and edits.deleted[row] == true
-    end
     for row = from, math.min(to, tab.count) do
       edits.deleted[row] = not are_marked or nil
     end
