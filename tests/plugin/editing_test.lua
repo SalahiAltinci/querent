@@ -169,6 +169,30 @@ return {
     end,
   },
   {
+    'a short value is changed in its place, also after Enter, and a long one in a larger window',
+    function()
+      people()
+      sql("update p set note = repeat('long ', 40) where id = 2")
+      local editor = rows_of(PEOPLE)
+      local function is_large()
+        return editor:lua('return vim.api.nvim_win_get_config(0).border ~= "none" and vim.api.nvim_win_get_height(0) > 1')
+      end
+      editor:type('<Tab><CR>')
+      editor:sees('i changes it')
+      editor:type('i')
+      editor:sees('Enter or Esc Esc takes it')
+      equal(is_large(), false)
+      editor:type('X<CR>')
+      editor:sees('*XAda')
+      editor:type('j<Tab><CR>')
+      editor:sees('i changes it')
+      editor:type('i')
+      editor:sees('Ctrl-J new line')
+      equal(is_large(), true)
+      editor:type('<C-c>ZQ')
+    end,
+  },
+  {
     'the window of a value can change it and json keeps its meaning',
     function()
       local editor = rows_of('select id, detail from orders where id = 5')
@@ -1483,7 +1507,7 @@ return {
     end,
   },
   {
-    'the keys of other programs save and select and a dot promises nothing',
+    'the keys of other programs save and select',
     function()
       people()
       local editor = rows_of(PEOPLE, { width = 80 })
@@ -1492,8 +1516,6 @@ return {
       editor:keys('<S-Down><S-Up>')
       editor:keys('gn')
       editor:sees('2 changed')
-      editor:keys('.')
-      editor:sees('repeating the last change is still to come')
       editor:keys('u0<Tab>AX<C-s>')
       editor:sees('Save on shop')
       editor:answers('<CR>')

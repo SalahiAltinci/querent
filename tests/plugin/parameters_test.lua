@@ -171,7 +171,7 @@ return {
       editor:sees('select \'something long\', nope')
       editor:until_true([[
         local tab = require('querent.buffers').current_session().current
-        return tab.kind == 'error' and tab.line == 1
+        return tab.kind == 'error' and tab.where() == 1
       ]])
       -- The one of the run, and not that of the language server, which knows only the file.
       local column = editor:lua([[
@@ -372,6 +372,25 @@ return {
       editor:sees('2 rows changed')
       editor:is_done()
       equal(world.count(), 11)
+    end,
+  },
+  {
+    'what is typed behind Enter is no part of the value, which is the one that ran',
+    function()
+      local editor = world.with('shop', 'select :a + 1 as next;\n', { env = world.fresh_home() })
+      editor:type('<CR>')
+      editor:sees('Values for shop')
+      vim.wait(400)
+      editor:keys('5<CR>77')
+      editor:sees('1 row,')
+      editor:sees(':a = 5')
+      equal(editor:screen():find(':a = 57', 1, true), nil)
+      editor:type('<Esc>')
+      editor:is_done()
+      editor:type('<CR>')
+      editor:sees('Values for shop')
+      editor:sees('select 5 + 1 as next')
+      editor:type('<Esc>')
     end,
   },
   {

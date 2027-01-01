@@ -553,7 +553,8 @@ async fn quietly(
                 notices,
             })
         }
-        Ended::GivenUp => Err(given_up()),
+        // The second is only for the plan of a statement.
+        Ended::GivenUp | Ended::NotUndone => Err(given_up()),
     }
 }
 

@@ -3,9 +3,9 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, ChangeProblem, Column, Converted, DatabaseKind, Error, Notice,
-    Origin, Row, RowChange, Secret, Span, StatementClass, TransactionEnd, TransactionState,
-    TransactionStep,
+    Access, AgentAccess, Cell, ChangeProblem, Column, ColumnSource, Converted, DatabaseKind, Error,
+    NewValue, Notice, Origin, Row, RowChange, Secret, Span, StatementClass, TransactionEnd,
+    TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -52,6 +52,8 @@ methods! {
     GetOrigin = "querent/origin", OriginParams => Origin;
     /// The values of a row that the result shows only rounded, for a copy of the row.
     GetExact = "querent/exact", ExactParams => ExactResult;
+    /// The statements that read the rows that belong to a value by a foreign key. Nothing runs.
+    Follow = "querent/follow", FollowParams => FollowResult;
     /// The statements that changes of rows mean, for the user to read. Nothing runs.
     Changes = "querent/changes", ChangesParams => ChangesResult;
     /// Runs these statements, all of them or none.
@@ -70,11 +72,14 @@ methods! {
     /// The statements of a text, or the one at a position, and the connection as it is now. What
     /// comes back goes into `querent/run`, so that nothing else can run than what the user saw.
     Statements = "querent/statements", StatementsParams => StatementsResult;
+    /// The statement that shows how the database would run another one, or how it does. Nothing
+    /// runs: what comes back goes into `querent/run`, together with `plan`.
+    Explain = "querent/explain", ExplainParams => ExplainResult;
     /// Puts values in the place of parameters such as `:id`. What comes back is what the user has
     /// to see before it goes into `querent/run`.
     Fill = "querent/fill", FillParams => FillResult;
     /// The table or view whose name is at a position in a buffer. `None` for anything else.
-    TableAt = "querent/tableAt", StatementAtParams => Option<ObjectPath>;
+    TableAt = "querent/tableAt", StatementAtParams => Option<TableAtResult>;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
@@ -315,6 +320,52 @@ pub struct RunParams {
     /// `NO_BACKSLASH_ESCAPES`, nothing runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_escapes: bool,
+    /// `sql` comes from `querent/explain`. What the database writes while it plans a statement is
+    /// undone, and an open transaction stays as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanKind {
+    /// How the database would run a statement.
+    Shown,
+    /// How it does run it, which takes as long as the statement and does what it does.
+    Measured,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainParams {
+    pub connection: String,
+    /// One statement, without `explain` and without a comment in front.
+    pub sql: String,
+    pub how: PlanKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainResult {
+    pub text: String,
+    /// What it does when it runs with `plan`. Whatever is only shown changes nothing that stays.
+    pub class: StatementClass,
+    /// Nobody is certain that the text changes nothing, also because a database can call a function to
+    /// plan a statement. On production, `querent/run` wants the agreement of the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub doubtful: bool,
+}
+
+/// What a client shows of an answer with a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanResult {
+    /// The plan as lines. `None` where it is a table, which is in the rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// What has become of a statement that was measured, for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl RunParams {
@@ -329,6 +380,7 @@ impl RunParams {
             connection: None,
             version: None,
             needs_escapes: false,
+            plan: None,
         }
     }
 }
@@ -356,6 +408,9 @@ pub struct RunResult {
     pub elapsed_ms: u64,
     pub notices: Vec<Notice>,
     pub transaction: TransactionState,
+    /// For [`RunParams::plan`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanResult>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -467,6 +522,18 @@ pub struct OriginParams {
     pub hold: bool,
 }
 
+/// What is at a position, if there is anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TableAtResult {
+    Found(ObjectPath),
+    /// Nobody knows yet, because the tables of the connection are still being read. Clients from
+    /// before this was said take it for nothing.
+    Reading {
+        reading: bool,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExactParams {
@@ -490,6 +557,50 @@ pub struct ExactValue {
     /// `None` when the database doesn't say, because the row has changed since for example.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowParams {
+    pub result: u64,
+    /// From 0. `None` for a new row, which has only `values`.
+    #[serde(default)]
+    pub row: Option<usize>,
+    /// From 0.
+    pub column: usize,
+    /// What the user has changed in this row and not saved yet.
+    #[serde(default)]
+    pub values: Vec<NewValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowResult {
+    /// The column of a table that the value is from, if it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ColumnSource>,
+    /// One for each foreign key, first those of the value itself.
+    pub related: Vec<RelatedRows>,
+    /// Without any: why there are none, for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedRows {
+    pub table: TableName,
+    /// Those of its columns that are compared.
+    pub columns: Vec<String>,
+    /// These rows point to the one with the value. Otherwise it points to them.
+    pub points_here: bool,
+    /// What tells these rows from the others of the table, such as `id = 3`.
+    pub condition: String,
+    /// Goes into `querent/run`, like a statement of the user.
+    pub text: String,
+    /// For [`RunParams::needs_escapes`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_escapes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1013,7 +1124,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (6, "d7eb996c42d92995"),
+            (8, "fd478aa4c0e4a1d0"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

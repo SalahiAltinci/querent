@@ -49,6 +49,9 @@ M.options = {
     },
     results = {
       open = { '<CR>', '<2-LeftRelease>' },
+      record = 'K',
+      follow = 'gd',
+      back = { '<BS>', '<C-o>' },
       copy = 'Y',
       copy_cell = 'yc',
       copy_row = 'yy',
@@ -69,6 +72,7 @@ M.options = {
       undo = 'u',
       redo = '<C-r>',
       revert = 'U',
+      again = '.',
       save = '<C-s>',
       select_down = '<S-Down>',
       select_up = '<S-Up>',
@@ -83,6 +87,13 @@ M.options = {
       cancel = '<C-c>',
       hide = 'q',
       help = 'g?',
+    },
+    --- In the window with one row. All others are those of the results.
+    record = {
+      next_row = 'J',
+      previous_row = 'K',
+      search = '/',
+      leave = { 'q', '<Esc>' },
     },
     sidebar = {
       open = '<CR>',

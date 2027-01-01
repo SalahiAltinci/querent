@@ -190,7 +190,7 @@ impl Saving<'_> {
                     notices,
                 })
             }
-            Ended::GivenUp => {
+            Ended::GivenUp | Ended::NotUndone => {
                 self.given_up = true;
                 Err(Error::new(
                     ErrorKind::Lost,

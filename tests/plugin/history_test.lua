@@ -152,6 +152,148 @@ return {
     end,
   },
   {
+    'a save in a transaction says what became of it',
+    function()
+      world.querent('run', 'shop', 'drop table if exists kept')
+      world.querent('run', 'shop', 'create table kept (id int primary key, name text)')
+      world.querent('run', 'shop', "insert into kept values (1, 'Ada')")
+      local env, home = world.fresh_home()
+      local path = home .. '/history/shop.jsonl'
+      local editor = world.with('shop', 'begin;\nselect * from kept;\n', { env = env, width = 120 })
+      local function saves(value)
+        editor:type('gg<CR>')
+        editor:sees('transaction open')
+        editor:is_done()
+        editor:type('j<CR>')
+        editor:sees('row 1 ')
+        editor:is_done()
+        editor:type('<C-w>j')
+        editor:sees('i change')
+        editor:type('gg0<Tab>s' .. value .. '<CR>')
+        editor:sees('1 changed')
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers('y')
+        editor:sees('1 row changed in the open')
+        editor:is_done()
+        editor:type('<C-w>k')
+      end
+      local function shows(what, value)
+        editor:type('gh')
+        editor:sees(what .. '  rows: update')
+        editor:type(value)
+        editor:sees('-- From changed rows of a result')
+        local is_undone = editor:screen():find('undone with its transaction', 1, true) ~= nil
+        equal(is_undone, what:find('undone') ~= nil)
+        editor:type('<Esc>')
+        editor:sees_no('-- From changed rows')
+      end
+      saves('Eva')
+      shows('1 open', 'Eva')
+      editor:command('Querent rollback')
+      editor:sees_no('transaction open')
+      shows('1 undone', 'Eva')
+      saves('Bo')
+      editor:command('Querent commit')
+      editor:sees_no('transaction open')
+      shows('1 changed', 'Bo')
+      -- Whoever closes the terminal leaves it to the engine, which rolls back.
+      saves('Mia')
+      editor:loses_its_terminal()
+      local records = lines_of(path)
+      local last = records[#records]
+      equal({ last.became, last.sql }, { 'undone', nil })
+      assert(records[#records - 1].sql:find("'Mia'", 1, true), vim.inspect(records))
+      equal(last.of, records[#records - 1].at)
+    end,
+  },
+  {
+    'a refused commit leaves a save undone, and only going back to a savepoint makes its end unknown',
+    function()
+      local function sql(statement)
+        world.querent('run', 'shop', statement)
+      end
+      sql('drop table if exists part, whole')
+      sql('create table whole (id int primary key)')
+      sql('create table part (id int primary key, name text, whole int references whole deferrable initially deferred)')
+      sql("insert into part values (1, 'Ada')")
+      local env, home = world.fresh_home()
+      local path = home .. '/history/shop.jsonl'
+      local text = 'begin;\nselect id, name from part;\nselect 1 / 0;\ninsert into part values (2, null, 99);\n'
+        .. 'savepoint a;\nrollback to a;\ncommit;\n'
+      local editor = world.with('shop', text, { env = env, width = 120, height = 40 })
+      --- Each statement leaves a line in the history when it is over.
+      local function runs(line, outcome)
+        local before = vim.uv.fs_stat(path) and #lines_of(path) or 0
+        editor:type(line .. 'G<CR>')
+        assert(vim.wait(10000, function()
+          return vim.uv.fs_stat(path) ~= nil and #lines_of(path) > before
+        end, 20), 'line ' .. line .. ' did not run')
+        editor:is_done()
+        if outcome then
+          editor:sees(outcome)
+        end
+      end
+      local function saves(value)
+        runs(1, 'transaction open')
+        runs(2, 'row 1 ')
+        editor:type('<C-w>j')
+        editor:sees('i change')
+        editor:type('gg0<Tab>s' .. value .. '<CR>')
+        editor:sees('1 changed')
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers('y')
+        editor:sees('1 row changed in the open')
+        editor:is_done()
+        editor:type('<C-w>k')
+      end
+      --- What the file says about the save with this value, and the list too.
+      local function became(value, what, shown)
+        editor:until_true('return require("querent.buffers").current_session().transaction == "idle"')
+        editor:is_done()
+        local at, found
+        for _, record in ipairs(lines_of(path)) do
+          if record.saved and record.sql:find("'" .. value .. "'", 1, true) then
+            at = record.at
+          elseif at and record.of == at then
+            found = record.became
+          end
+        end
+        equal({ value, found }, { value, what })
+        editor:type('gh')
+        editor:sees('Type to search')
+        editor:type(value)
+        editor:sees('-- From changed rows of a result')
+        editor:sees(shown .. '  rows: update')
+        editor:type('<Esc>')
+        editor:sees_no('-- From changed rows')
+      end
+      saves('Eva')
+      runs(3, 'transaction failed')
+      runs(7, 'nothing was saved')
+      became('Eva', 'undone', '1 undone')
+      saves('Bo')
+      runs(3, 'transaction failed')
+      editor:command('Querent commit')
+      editor:sees('nothing was saved')
+      became('Bo', 'undone', '1 undone')
+      saves('Mia')
+      runs(4)
+      runs(7, 'violates foreign key')
+      became('Mia', 'undone', '1 undone')
+      saves('Kim')
+      runs(5)
+      runs(7)
+      became('Kim', 'kept', '1 changed')
+      saves('Lea')
+      runs(5)
+      runs(6)
+      runs(7)
+      became('Lea', 'unknown', 'unknown')
+    end,
+  },
+  {
     'a password in a saved row is not in the history when the word for it is only beside it',
     function()
       local function sql(statement)
@@ -235,6 +377,63 @@ return {
           equal(table.concat(vim.fn.readfile(name), '\n'):find('geheim'), nil, name)
         end
       end
+    end,
+  },
+  {
+    'a capital letter in what is typed counts',
+    function()
+      local editor = world.with('shop', "select 'Ada';\nselect 'ada';\nSELECT 3;\n", { env = world.fresh_home() })
+      run(editor, 'gg<CR>', '1 row,')
+      run(editor, 'j<CR>', "2 select 'ada'")
+      run(editor, 'j<CR>', '3 SELECT 3')
+      editor:type('gh')
+      editor:sees('1 row  SELECT 3')
+      editor:type('ada')
+      editor:sees_no('1 row  SELECT 3')
+      editor:sees("select 'Ada'")
+      editor:sees("select 'ada'")
+      editor:type('<C-u>SE')
+      editor:sees_no("select 'Ada'")
+      editor:sees('1 row  SELECT 3')
+      -- As in Neovim, one capital letter counts for all that is typed.
+      editor:type('<C-u>select A')
+      editor:sees("1 row  select 'Ada'")
+      editor:sees_no("select 'ada'")
+      editor:sees_no('SELECT 3')
+      editor:type('<C-u>select a')
+      editor:sees("1 row  select 'ada'")
+      editor:type('<Esc>')
+      editor:sees_no('Type to search')
+    end,
+  },
+  {
+    'the name of a connection shows what has run there, also when it is gone',
+    function()
+      local env = world.fresh_home()
+      local editor = world.with('shop', 'SELECT 3;\n', { env = env })
+      run(editor, '<CR>', '1 row,')
+      local live = world.with('live', 'select 12345;\n', { env = env })
+      run(live, '<CR>', '1 row,')
+      editor:command('Querent history live')
+      editor:sees('History of live')
+      editor:sees('1 row  select 12345')
+      editor:sees_no('SELECT 3 ')
+      editor:type('<Esc>')
+      editor:sees_no('Type to search')
+      editor:command('Querent history nowhere')
+      editor:sees('there is no connection `nowhere`')
+      local function completes(line)
+        return editor:lua('return vim.fn.getcompletion(..., "cmdline")', line)
+      end
+      assert(vim.list_contains(completes('Querent history '), 'off'))
+      equal(completes('Querent history li'), { 'live' })
+      equal(completes('Querent history off li'), { 'live' })
+      equal(completes('Querent history live li'), {})
+      -- One that is gone still has its history.
+      editor:lua('require("querent.memory").append("history/gone", { at = 1, sql = "select 777" }, 100)')
+      equal(completes('Querent history go'), { 'gone' })
+      editor:command('Querent history gone')
+      editor:sees('select 777')
     end,
   },
   {

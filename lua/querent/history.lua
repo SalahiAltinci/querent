@@ -6,6 +6,7 @@ local async = require('querent.async')
 local client = require('querent.client')
 local config = require('querent.config')
 local connections = require('querent.connections')
+local events = require('querent.events')
 local float = require('querent.float')
 local memory = require('querent.memory')
 local picker = require('querent.picker')
@@ -103,17 +104,51 @@ function M.finish(entry, answer, err)
   write(entry)
 end
 
+--- What was saved in transactions that are still open, by their session: the connection and the time of
+--- each entry, which is its name.
+local open = {}
+
 --- The same for a save of changed `rows`, by their number. `is_renewed`: it has to be asked about once more, and nothing
 --- has run.
-function M.finish_save(entry, rows, answer, err, is_renewed)
+function M.finish_save(entry, session, rows, answer, err, is_renewed)
   if is_renewed then
     running[entry] = nil
   elseif answer and answer.outcome ~= 'notSaved' and answer.outcome ~= 'unknown' then
+    if answer.outcome == 'open' then
+      entry.open = true
+      open[session] = open[session] or {}
+      table.insert(open[session], { connection = entry.connection, of = entry.at })
+    end
     M.finish(entry, { affected = rows })
   else
     M.finish(entry, nil, err or { is_unknown = answer.outcome == 'unknown' })
   end
 end
+
+--- Notes what became of the entries of a transaction. Lines in the log never change, so these are new ones.
+--- `is_left`: nobody has ended it, so the engine rolls it back.
+local function close(session, is_left)
+  local became = 'unknown'
+  if session.ended == 'commit' then
+    became = 'kept'
+  elseif session.ended == 'rollback' or session.ended == 'lost' then
+    became = 'undone'
+  elseif not session.ended and (is_left or session.closed) and not session.may_commit and not session.mixed then
+    became = 'undone'
+  end
+  for _, its in ipairs(open[session]) do
+    write({ connection = its.connection, of = its.of, became = became })
+  end
+  open[session] = nil
+end
+
+events.on('sessions', function()
+  for session in pairs(open) do
+    if session.transaction == 'idle' then
+      close(session)
+    end
+  end
+end)
 
 vim.api.nvim_create_autocmd('VimLeavePre', {
   group = vim.api.nvim_create_augroup('querent.history', {}),
@@ -121,6 +156,9 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
     for entry in pairs(running) do
       entry.failed = 'unknown'
       write(entry)
+    end
+    for session in pairs(open) do
+      close(session, true)
     end
   end,
 })
@@ -130,6 +168,11 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
 local function outcome(entry)
   if entry.failed then
     return entry.failed, 'QuerentError'
+  elseif entry.open and entry.became == 'unknown' then
+    return 'unknown', 'QuerentError'
+  elseif entry.open and entry.became ~= 'kept' then
+    -- Without a word about its end, the transaction is open, or its Neovim has crashed.
+    return util.count(entry.changed) .. (entry.became == 'undone' and ' undone' or ' open'), 'QuerentWarning'
   elseif entry.rows then
     return (entry.more and '%s+ rows' or entry.rows == 1 and '%s row' or '%s rows'):format(util.count(entry.rows))
   elseif entry.changed then
@@ -140,7 +183,11 @@ end
 
 --- What is in the log of a connection, the newest first, and each statement only once.
 local function entries_of(connection)
+  local became = {}
   local records = vim.tbl_filter(function(record)
+    if type(record.of) == 'number' then
+      became[record.of] = record.became
+    end
     return type(record.at) == 'number' and (type(record.sql) == 'string' or type(record.withheld) == 'string')
   end, memory.records(log(connection)))
   local list, seen = {}, {}
@@ -148,7 +195,7 @@ local function entries_of(connection)
     local entry = records[index]
     if not entry.sql or not seen[entry.sql] then
       seen[entry.sql or ''] = entry.sql ~= nil
-      entry.connection, entry.order = connection, index
+      entry.connection, entry.order, entry.became = connection, index, became[entry.at]
       table.insert(list, entry)
     end
   end
@@ -349,11 +396,13 @@ function M.show(connection)
     empty = is_off and 'The history is off. `:Querent history on` turns it on.'
       or 'Nothing yet. What runs in a file will be here.',
     nothing = 'No statement has this in it.',
+    smartcase = true,
     looks_first = true,
     footer = 'Type to search, Enter puts it into the file and runs nothing',
     preview = function(item)
       local entry = item.entry
-      local from = entry.saved and '-- From changed rows of a result\n\n' or ''
+      local undone = entry.became == 'undone' and ', and undone with its transaction' or ''
+      local from = entry.saved and ('-- From changed rows of a result%s\n\n'):format(undone) or ''
       if not entry.sql then
         return from .. '-- ' .. withheld(entry)
       end
@@ -390,6 +439,36 @@ function M.show(connection)
     end
     update(items_of(all))
   end)
+end
+
+--- The connections that have a history or can get one. `known` are those that exist.
+function M.names(known)
+  local all = {}
+  for _, name in ipairs(vim.list_extend(memory.logs('history'), known)) do
+    all[name] = true
+  end
+  local sorted = vim.tbl_keys(all)
+  table.sort(sorted)
+  return sorted
+end
+
+--- Shows what has run on a connection, also on one that is gone. Has to be called with `async.go`.
+function M.show_of(name)
+  if not connections.list then
+    connections.load()
+  end
+  local known = vim.tbl_map(function(connection)
+    return connection.name
+  end, connections.list or {})
+  if vim.list_contains(M.names(known), name) then
+    M.show(name)
+  else
+    util.warn(
+      ('there is no connection `%s`. `:Querent history` shows what has run on all, and `off`, `on` and `clear` change it'):format(
+        name
+      )
+    )
+  end
 end
 
 -- Turning it off, and emptying it

@@ -8,6 +8,7 @@ mod complete;
 mod dialect;
 mod document;
 pub mod fit;
+mod follow;
 mod format;
 mod hover;
 mod index;
@@ -37,6 +38,7 @@ pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
+pub use follow::{Related, follow};
 #[doc(hidden)]
 pub use format::verbatim;
 pub use format::{Edit, Formatted, KeywordCase, Left, Style, Why, apply, format};

@@ -99,10 +99,7 @@ return {
       editor:sees('division by zero')
       editor:is_done()
       vim.wait(300)
-      editor:command('only')
-      editor:command('vnew')
-      editor:command('wincmd p')
-      editor:command('normal! gg0')
+      editor:lua('vim.cmd("only | vnew | wincmd p | normal! gg0")')
       local found = {}
       for _, options in ipairs({
         'wrap',
@@ -112,7 +109,7 @@ return {
         'nolist nonumber signcolumn=no nowrap',
         'number',
       }) do
-        editor:command('setlocal ' .. options)
+        editor:lua('vim.cmd("setlocal " .. ...)', options)
         local seen = editor:lua([[
           local window, seen = vim.api.nvim_get_current_win(), {}
           local wraps = vim.wo.wrap
@@ -152,6 +149,67 @@ return {
       for _, form in ipairs({ '', '1row,ms', '1row', '✓', 'failed', '✗' }) do
         assert(found[form], form .. ' was never there: ' .. vim.inspect(found))
       end
+    end,
+  },
+  {
+    'the outcomes of statements in one line stand in their order, and none is cut',
+    function()
+      world.fill()
+      local editor = with('shop', 'update t set id = 1 where id = 1; select 2 as b;\n', { width = 150 })
+      editor:type('V<CR>')
+      editor:sees('statement 2 of 2')
+      editor:is_done()
+      editor:sees('select 2 as b;   1 row changed, ')
+      editor:lua('vim.cmd("only | vnew | wincmd p")')
+      local seen = editor:lua([[
+        local window, seen = vim.api.nvim_get_current_win(), {}
+        for width = 50, 110 do
+          vim.api.nvim_win_set_width(window, width)
+          vim.cmd.redraw()
+          local at, cells = vim.fn.screenpos(window, 1, 1), {}
+          for column = at.col, at.col + width - 1 do
+            table.insert(cells, vim.fn.screenstring(at.row, column))
+          end
+          local rest = table.concat(cells):match('as b;(.*)$'):gsub('[%d.]+ m?s', 'ms'):gsub('%s+$', '')
+          if seen[#seen] ~= rest then
+            table.insert(seen, rest)
+          end
+        end
+        return seen
+      ]])
+      equal(seen, { '', ' ✓ ✓', '   1 row changed   1 row', '   1 row changed, ms   1 row, ms' })
+    end,
+  },
+  {
+    'enter in an error goes to where the statement is by now',
+    function()
+      local editor = with('shop', 'select 1;\nselect pg_sleep(4);\nselect nope;\n')
+      local function place()
+        return editor:lua('return { vim.w.querent or "file", vim.api.nvim_win_get_cursor(0) }')
+      end
+      editor:type('jVj<CR>')
+      world.until_it_runs('select pg_sleep(4)')
+      editor:type('ggOselect 0;<CR>select 00;<Esc>')
+      editor:sees('goes to line 5')
+      editor:is_done()
+      -- And once more after the end.
+      editor:type('ggO-- above<Esc>')
+      editor:sees('-- above')
+      editor:type('<C-w>b')
+      editor:until_true('return vim.w.querent == "results"')
+      editor:type('<CR>')
+      editor:until_true('return vim.w.querent == nil')
+      equal(place(), { 'file', { 6, 7 } })
+      -- Nobody knows the place in another text.
+      editor:type('A, 1<Esc>')
+      editor:sees('nope;, 1')
+      editor:type('0wcwother<Esc>')
+      editor:sees('select other')
+      editor:type('<C-w>b')
+      editor:until_true('return vim.w.querent == "results"')
+      editor:type('<CR>')
+      editor:sees('the statement has changed since it ran')
+      equal(place()[1], 'results')
     end,
   },
   {
@@ -240,28 +298,42 @@ return {
     end,
   },
   {
-    'the outcome of a quick statement does not go to the one that runs right after it',
+    'an outcome comes with the rows, and only the highlight stays a little longer',
     function()
-      local editor = with('shop', 'select 1;\nselect pg_sleep(4);\n')
-      -- The highlight stays for a moment, and here for a longer one.
+      local editor = with('shop', 'select 1;\nselect pg_sleep(6);\n')
+      -- Here that is much longer, and the statement takes no time, however busy the computer is.
       editor:lua([[
-        local defer = vim.defer_fn
+        local defer, now = vim.defer_fn, vim.uv.hrtime
+        vim.uv.hrtime = function()
+          return debug.getinfo(2, 'S').source:find('run.lua') and 0 or now()
+        end
         vim.defer_fn = function(work, wait)
-          return defer(work, wait <= 150 and debug.getinfo(2, 'S').source:find('run.lua') and 1200 or wait)
+          return defer(work, wait <= 150 and debug.getinfo(2, 'S').source:find('run.lua') and 3000 or wait)
         end
       ]])
-      -- The first one also connects, which takes longer than that.
-      for _ = 1, 2 do
-        editor:type('<CR>')
-        editor:sees('1 row ·')
-        editor:is_done()
+      local function highlighted()
+        return editor:lua([[
+          local found = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_get_namespaces()['querent.run'], 0, -1, { details = true })
+          return vim.tbl_map(function(mark)
+            return mark[2]
+          end, vim.tbl_filter(function(mark)
+            return mark[4].hl_group == 'QuerentRunning'
+          end, found))
+        ]])
       end
+      editor:type('<CR>')
+      editor:sees('1 row ·')
+      editor:sees('select 1;   1 row, ')
+      equal(highlighted(), { 0 })
+      editor:is_done()
+      -- And its end isn't that of another statement, which has the same place by now.
       editor:type('dd<CR>')
-      world.until_it_runs('select pg_sleep(4)')
-      vim.wait(1400)
+      world.until_it_runs('select pg_sleep(6)')
+      vim.wait(3300)
+      equal(highlighted(), { 0 })
       editor:sees('running')
       equal(editor:screen():find(';   1 row, ', 1, true), nil)
-      editor:sees('select pg_sleep(4);   1 row, 4')
+      editor:sees('select pg_sleep(6);   1 row, 6')
     end,
   },
   {

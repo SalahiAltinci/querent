@@ -18,7 +18,7 @@ use querent_protocol::{
     methods::{
         Attach, AttachParams, Empty, FillProblem, FillStatement, FilledPlace, FilledStatement,
         ParameterInfo, Position, Range, StatementAt, StatementAtParams, StatementAtResult,
-        StatementsParams, TableAt,
+        StatementsParams, TableAt, TableAtResult,
     },
 };
 use querent_sql::{
@@ -668,17 +668,24 @@ impl Inner {
 
     /// The kind and index of a connection. Waits a moment for one that is still loading.
     async fn known(self: &Arc<Self>, connection: Option<&str>) -> Known {
+        self.known_so_far(connection).await.0
+    }
+
+    /// The same, and whether it is still loading after that moment.
+    async fn known_so_far(self: &Arc<Self>, connection: Option<&str>) -> (Known, bool) {
         let Some(connection) = connection else {
-            return Known::default();
+            return (Known::default(), false);
         };
         let known = self.state().connections.get(connection).cloned();
         let known = known.unwrap_or_default();
         if known.index.is_some() {
-            return known;
+            return (known, false);
         }
-        let _ = timeout(PATIENCE, self.load(connection)).await;
+        let is_over = timeout(PATIENCE, self.load(connection)).await.is_ok();
         let known = self.state().connections.get(connection).cloned();
-        known.unwrap_or_default()
+        let known = known.unwrap_or_default();
+        let is_loading = !is_over && known.index.is_none();
+        (known, is_loading)
     }
 
     // Requests
@@ -803,8 +810,13 @@ impl Inner {
         let mut text = found.text;
         if let (Some(object), Some(connection)) = (found.object, &snapshot.connection) {
             let is_relation = object.kind == ObjectKind::Relation;
-            let definition = self.host.definition(connection, object);
-            if let Ok(Ok(sql)) = timeout(DEFINITION, definition).await {
+            let definition = self.host.definition(connection, object.clone());
+            let sql = match timeout(DEFINITION, definition).await {
+                Ok(sql) => sql.ok(),
+                // It still arrives, and is there for the next time.
+                Err(_) => self.host.kept_definition(connection, &object).await,
+            };
+            if let Some(sql) = sql {
                 let sql = format!("```sql\n{}\n```", sql.trim_end());
                 // The definition of a function doesn't always repeat its comment.
                 text = if is_relation {
@@ -821,11 +833,15 @@ impl Inner {
     }
 
     async fn table_at(self: Arc<Self>, snapshot: Snapshot) -> Answer {
-        let known = self.known(snapshot.connection.as_deref()).await;
+        let (known, is_loading) = self.known_so_far(snapshot.connection.as_deref()).await;
         let dialect = known.kind.and_then(Dialect::of);
         let found = match (dialect, known.index) {
             (Some(dialect), Some(index)) => {
-                table_at(&snapshot.text, snapshot.offset, dialect, &index)
+                table_at(&snapshot.text, snapshot.offset, dialect, &index).map(TableAtResult::Found)
+            }
+            // Redis has no tables.
+            _ if is_loading && known.kind != Some(DatabaseKind::Redis) => {
+                Some(TableAtResult::Reading { reading: true })
             }
             _ => None,
         };

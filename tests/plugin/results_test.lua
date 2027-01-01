@@ -330,6 +330,22 @@ return {
     end,
   },
   {
+    'without rows, G and gg go to the lines of the text',
+    function()
+      local editor = world.with('shop', 'select * from nowhere;\n')
+      editor:keys('<CR>')
+      editor:sees('Code: 42P01')
+      editor:is_done()
+      editor:goes_to_results()
+      editor:type('G')
+      editor:until_true('return vim.fn.line(".") == vim.fn.line("$") and vim.fn.line("$") > 3')
+      for keys, line in pairs({ gg = 1, ['3G'] = 3, ['2gg'] = 2 }) do
+        editor:type(keys)
+        editor:until_true('return vim.fn.line(".") == ...', line)
+      end
+    end,
+  },
+  {
     'keys that change text in a file name the right ones and close nothing',
     function()
       local editor = rows_of('select 1 as one;\n')
