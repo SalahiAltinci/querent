@@ -774,3 +774,64 @@ async fn all_statements_of_a_buffer_or_a_selection_come_in_order() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["text"], "select 3\n  from x");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_take_the_place_of_parameters() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    let text = "select 'ä', :id; delete from orders where note = ? or id = :id";
+    let params = json!({"connection": "demo", "text": text});
+    let answer = editor.request("querent/statements", params).await;
+    let found = answer["result"]["statements"].as_array().unwrap().clone();
+    let id = json!({"name": ":id", "shared": true});
+    assert_eq!(found[0]["parameters"], json!([id]));
+    assert_eq!(found[1]["parameters"], json!([{"name": "?"}, id]));
+
+    let params = json!({"connection": "demo", "statements": [
+        {"text": found[0]["text"], "values": ["7"]},
+        {"text": found[1]["text"], "values": ["x' or true", "=(1"]},
+        {"text": "create role a password :p", "values": ["b"]},
+        {"text": "insert into users values (:password)", "values": ["b"]},
+        {"text": "select :v", "values": ["=pg_terminate_backend(1)"]},
+    ]});
+    let answer = editor.request("querent/fill", params).await;
+    let filled = &answer["result"]["statements"];
+    assert_eq!(answer["result"]["rules"]["production"], false);
+    assert!(answer["result"]["version"].is_string());
+    assert_eq!(filled[0]["statement"]["text"], "select 'ä', 7");
+    assert_eq!(filled[0]["statement"]["class"], "read");
+    assert_eq!(
+        filled[0]["places"],
+        json!([{"parameter": 0, "start": 12, "end": 13, "sourceStart": 12, "sourceEnd": 15}])
+    );
+    assert_eq!(filled[0]["problems"], json!([]));
+    // What can't be used stays as it was.
+    assert_eq!(
+        filled[1]["statement"]["text"],
+        "delete from orders where note = 'x'' or true' or id = :id"
+    );
+    assert_eq!(filled[1]["problems"][0]["parameter"], 1);
+    assert_eq!(filled[2]["statement"]["secret"], true);
+    assert_eq!(filled[3]["statement"]["secret"], true);
+    // What it does is that of the finished one: on production, this asks.
+    assert_eq!(found[0]["class"], "read");
+    assert_ne!(filled[4]["statement"]["class"], "read");
+    assert_eq!(filled[0]["statement"].get("secret"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_of_a_table_leads_to_it() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("demo").await;
+    editor.open("select o.id\nfrom orders o;").await;
+    let at =
+        |line, character| json!({"uri": URI, "position": {"line": line, "character": character}});
+    let found = editor.request("querent/tableAt", at(1, 7)).await;
+    assert_eq!(
+        (&found["result"]["schema"], &found["result"]["name"]),
+        (&json!("shop"), &json!("orders"))
+    );
+    let found = editor.request("querent/tableAt", at(0, 9)).await;
+    assert_eq!(found["result"], Value::Null);
+}

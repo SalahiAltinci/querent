@@ -266,16 +266,9 @@ impl Worker {
                     break;
                 }
                 Job::Ask { sql, answer } => {
-                    let mut collector = Collector::default();
-                    let limits = Limits {
-                        may_write: false,
-                        ..Limits::default()
-                    };
-                    let never = CancellationToken::new();
-                    let ended = run(&mut *database, &sql, limits, &never, &mut collector).await;
-                    let row = (collector.rows.len() == 1).then(|| collector.rows.remove(0));
+                    let (row, is_usable) = ask(&mut *database, &sql).await;
                     let _ = answer.send(row);
-                    if matches!(ended, Ended::GivenUp) || database.is_lost() {
+                    if !is_usable {
                         usable = false;
                         break;
                     }
@@ -340,6 +333,24 @@ impl Worker {
             if let Some(error) = refused {
                 let _ = answer.send((Err(error), None));
                 continue;
+            }
+            if params.needs_escapes && self.rules.kind == DatabaseKind::Mysql {
+                let mode = ask(&mut *database, "select @@sql_mode").await;
+                let (row, is_usable) = mode;
+                let mode = row.as_ref().and_then(|row| row.first()?.as_str());
+                if mode.is_none_or(|mode| mode.contains("NO_BACKSLASH_ESCAPES")) {
+                    let message = "a value has a backslash, and this session has \
+                                   `NO_BACKSLASH_ESCAPES` in its `sql_mode`, with which it would be \
+                                   stored twice. Nothing was run";
+                    let error = Error::new(ErrorKind::Unsupported, message);
+                    let error = failure(error, database.transaction(), &[]);
+                    let _ = answer.send((Err(error), None));
+                    if !is_usable {
+                        usable = false;
+                        break;
+                    }
+                    continue;
+                }
             }
             may_hide |= can_hide_tables(&params.sql, self.rules.kind);
             let sets = can_change_settings(&params.sql, self.rules.kind, settings > 0);
@@ -671,6 +682,20 @@ pub async fn run(
     done.cancel();
     let _ = stopping.await;
     ended
+}
+
+/// Reads one row. `None` when the database doesn't answer with one. Also whether the connection is
+/// still usable.
+async fn ask(database: &mut dyn Database, sql: &str) -> (Option<Row>, bool) {
+    let mut collector = Collector::default();
+    let limits = Limits {
+        may_write: false,
+        ..Limits::default()
+    };
+    let never = CancellationToken::new();
+    let ended = run(&mut *database, sql, limits, &never, &mut collector).await;
+    let row = (collector.rows.len() == 1).then(|| collector.rows.remove(0));
+    (row, !matches!(ended, Ended::GivenUp) && !database.is_lost())
 }
 
 /// Once `cancel` fires, asks the database to stop until `done` fires. A single request can come

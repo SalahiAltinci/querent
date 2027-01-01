@@ -9,9 +9,11 @@ local events = require('querent.events')
 local float = require('querent.float')
 local keys = require('querent.keys')
 local memory = require('querent.memory')
+local reopen = require('querent.reopen')
 local results = require('querent.results')
 local run = require('querent.run')
 local sessions = require('querent.session')
+local typing = require('querent.typing')
 local util = require('querent.util')
 
 local M = {}
@@ -36,6 +38,21 @@ local bare = {}
 
 local forget
 
+--- When the last keys were typed, and which ones: the present one and the one before.
+local typed = { at = 0, before = 0, key = '', last = '' }
+vim.on_key(function(_, key)
+  if key ~= '' then
+    typed.before, typed.at = typed.at, vim.uv.hrtime()
+    typed.last, typed.key = typed.key, key
+  end
+end)
+
+--- Whether somebody has gone to an entry in the list of completion with the key before this one.
+local function has_chosen()
+  local arrows = vim.tbl_map(vim.keycode, { '<C-n>', '<C-p>', '<Down>', '<Up>' })
+  return vim.fn.pumvisible() == 1 and vim.list_contains(arrows, typed.last)
+end
+
 local BAR = '%{%v:lua.require\'querent.bar\'.sql()%}'
 
 local function file_of(buffer)
@@ -43,27 +60,39 @@ local function file_of(buffer)
   return name ~= '' and vim.bo[buffer].buftype == '' and util.real(name) or nil
 end
 
---- What to call a buffer. Says the folder too when two files have the same name.
-function M.title(buffer)
-  local file = file_of(buffer)
-  if not file then
-    return 'no name'
-  elseif consoles.connection_of(file) then
-    return 'console'
+--- What to call a file next to others. Says the folder too when two have the same name.
+local function title_of(file, others)
+  if consoles.connection_of(file) then
+    return consoles.title(file)
   end
   local name = vim.fs.basename(file)
-  for _, other in ipairs(M.tabs()) do
-    local its = other ~= buffer and file_of(other)
-    if its and vim.fs.basename(its) == name and not consoles.connection_of(its) then
+  for _, its in ipairs(others) do
+    if its ~= file and vim.fs.basename(its) == name and not consoles.connection_of(its) then
       return vim.fs.basename(vim.fs.dirname(file)) .. '/' .. name
     end
   end
   return name
 end
 
+--- The files of all tabs.
+local function files_of_tabs()
+  local files = {}
+  for _, buffer in ipairs(M.tabs()) do
+    table.insert(files, file_of(buffer))
+  end
+  return files
+end
+
+--- What to call a buffer.
+function M.title(buffer)
+  local file = file_of(buffer)
+  return file and title_of(file, files_of_tabs()) or 'no name'
+end
+
 local function label(buffer)
   local title = M.title(buffer)
-  return title == 'console' and 'the console' or title
+  local file = file_of(buffer)
+  return file and consoles.connection_of(file) and 'the ' .. title or title
 end
 
 local function show_bar(buffer)
@@ -190,6 +219,10 @@ local function attach(buffer, quiet)
   return err == nil
 end
 
+local function also_while_typing(work)
+  return { n = work, i = work }
+end
+
 local function map(buffer)
   keys.map(buffer, 'sql', {
     run = {
@@ -203,6 +236,31 @@ local function map(buffer)
     run_file = function()
       M.run_file(buffer)
     end,
+    run_always = {
+      n = function()
+        M.run_statement(buffer)
+      end,
+      x = function()
+        M.run_selection(buffer)
+      end,
+      i = function()
+        M.run_while_typing(buffer)
+      end,
+    },
+    run_typing = {
+      i = function()
+        -- A terminal without bracketed paste sends a pasted line break as the same key. Half a
+        -- statement would run then. So a key that comes with others is a line break.
+        local is_pasted = typed.at - typed.before < 10000000 or vim.fn.getchar(1) ~= 0
+        if is_pasted then
+          -- With a list of completion open, a line break alone takes its first entry.
+          local close = vim.fn.pumvisible() == 0 and '' or has_chosen() and '<C-y>' or '<C-e>'
+          vim.api.nvim_feedkeys(vim.keycode(close) .. '\n', 'ni', false)
+        else
+          M.run_while_typing(buffer)
+        end
+      end,
+    },
     cancel = {
       n = function()
         M.cancel()
@@ -229,6 +287,18 @@ local function map(buffer)
     close = function()
       M.close(buffer)
     end,
+    history = function()
+      require('querent.history').show()
+    end,
+    history_always = also_while_typing(function()
+      require('querent.history').show()
+    end),
+    table = function()
+      M.go_to_table(buffer)
+    end,
+    table_always = also_while_typing(function()
+      M.go_to_table(buffer)
+    end),
     help = function()
       keys.help('sql')
     end,
@@ -258,6 +328,25 @@ local function offer(buffer)
     end,
     connection = function()
       M.connect(buffer)
+    end,
+    run_always = also_while_typing(function()
+      M.run_statement(buffer)
+    end),
+    -- These work without one.
+    history_always = also_while_typing(function()
+      require('querent.history').show()
+    end),
+    table_always = also_while_typing(function()
+      util.say('a file without a connection has no tables')
+    end),
+    history = function()
+      require('querent.history').show()
+    end,
+    tabs = function()
+      M.pick(vim.v.count)
+    end,
+    help = function()
+      keys.help('sql')
     end,
   }, true)
   show_bar(buffer)
@@ -503,27 +592,59 @@ end
 --- Runs a part of the buffer as it is at this moment: the text is taken before anything else, and
 --- nothing that happens later changes what runs or where.
 local function order_now(buffer, part)
+  -- First, because it counts as a change.
+  consoles.keep(buffer)
   local what = { text = part.text or text_of(buffer), position = part.position, range = part.range }
   local tick = vim.b[buffer].changedtick
+  local is_typing = vim.startswith(vim.api.nvim_get_mode().mode, 'i')
+  local is_ready = false
+  what.on_ready = function()
+    is_ready = true
+  end
+  --- Whether nothing has to be asked or started before.
+  local is_quick = M.state[buffer] and not M.state[buffer].problem and client.is_running()
   async.go(function()
     local session = session_of(buffer)
     if not session then
       return
     end
-    run.run(session, what, { buffer = buffer, tick = tick })
+    run.run(session, what, { buffer = buffer, tick = tick, is_typing = is_typing })
     local state = M.state[buffer]
     local running = client.is_running() and client.get()
     if state and running and (state.problem or not vim.lsp.buf_is_attached(buffer, running.id)) then
       -- The key was locked, or the engine gone.
       attach(buffer)
     end
+    is_ready = true
   end)
+  if is_quick then
+    -- What somebody types right behind the key is for the window that asks for values, if there is one.
+    util.hold(function()
+      return is_ready
+    end, 300)
+  end
 end
 
 function M.run_statement(buffer)
   -- The engine counts bytes, as Neovim does, because both can.
   local cursor = vim.api.nvim_win_get_cursor(0)
   order_now(buffer, { position = { line = cursor[1] - 1, character = cursor[2] } })
+end
+
+--- Runs the statement at the cursor and stays in insert mode.
+function M.run_while_typing(buffer)
+  if has_chosen() then
+    -- This entry was chosen, so it belongs to the text. First it, then the statement.
+    local run_it = '<C-y><Cmd>lua require(\'querent.buffers\').run_statement(%d)<CR>'
+    vim.api.nvim_feedkeys(vim.keycode(run_it:format(buffer)), 'ni', false)
+    return
+  end
+  M.run_statement(buffer)
+  if vim.fn.pumvisible() == 1 then
+    -- Closes the list and leaves the text as it was when the key came. Before all keys that are
+    -- waiting: without a list, this one takes a letter from the line below.
+    vim.api.nvim_feedkeys(vim.keycode('<C-e>'), 'ni', false)
+  end
 end
 
 function M.run_file(buffer)
@@ -592,6 +713,55 @@ function M.run_selection(buffer)
   })
 end
 
+--- Shows the table or view under the cursor in the list of connections. On everything else, the key
+--- does what it does in Neovim, but not while somebody types.
+function M.go_to_table(buffer)
+  local state, window = M.state[buffer], vim.api.nvim_get_current_win()
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local function as_usual()
+    if vim.startswith(vim.api.nvim_get_mode().mode, 'i') then
+      util.say('there is no table or view at the cursor')
+    else
+      vim.api.nvim_feedkeys('gd', 'ni', false)
+    end
+  end
+  if not state or state.problem or not client.is_running() then
+    as_usual()
+    return
+  end
+  client.send('querent/tableAt', {
+    uri = vim.uri_from_bufnr(buffer),
+    position = { line = cursor[1] - 1, character = cursor[2] },
+  }, { buffer = buffer }, function(found)
+    if
+      vim.api.nvim_get_current_win() ~= window
+      or vim.api.nvim_win_get_buf(window) ~= buffer
+      or not vim.deep_equal(vim.api.nvim_win_get_cursor(window), cursor)
+    then
+      -- The user has gone on.
+      return
+    elseif found and found.name then
+      local place = typing.remember()
+      local function show()
+        require('querent.sidebar').show_table(state.session.connection, found.schema, found.name, place)
+      end
+      if place.was_typing then
+        -- `q` in the list leads back to this place, so it isn't used up here.
+        typing.back(typing.remember(), show, true)
+      else
+        show()
+      end
+    else
+      as_usual()
+    end
+  end)
+end
+
+--- "Go to definition", from Neovim's own menu or a key of the user's, means the same.
+client.on_definition = function(connection, table)
+  require('querent.sidebar').show_table(connection, table.schema, table.name)
+end
+
 --- The session that a command means: the one of the buffer, or of the results on the screen.
 function M.current_session()
   local buffer = vim.api.nvim_get_current_buf()
@@ -657,7 +827,12 @@ function M.step(by)
   end
 end
 
---- Goes to a tab by its place, or lets the user pick one.
+--- Gives a buffer that was opened for that the connection that it had, as a tab at the end.
+function M.restore(buffer, connection)
+  async.go(set, buffer, connection, true)
+end
+
+--- Goes to a tab by its place, or lets the user pick one, also of those that were closed.
 function M.pick(place)
   if place > 0 then
     local buffer = M.tabs()[place]
@@ -667,12 +842,19 @@ function M.pick(place)
     return
   end
   local items, widest = {}, 0
-  for _, buffer in ipairs(M.tabs()) do
-    widest = math.max(widest, util.width(M.title(buffer)))
+  local closed = reopen.closed()
+  local files = files_of_tabs()
+  for _, its in ipairs(closed) do
+    table.insert(files, its.file)
+  end
+  widest = #files < #M.tabs() + #closed and #'no name' or 0
+  for _, file in ipairs(files) do
+    widest = math.max(widest, util.width(title_of(file, files)))
   end
   for index, buffer in ipairs(M.tabs()) do
     local name = M.state[buffer].session.connection
-    local title = M.title(buffer)
+    local file = file_of(buffer)
+    local title = file and title_of(file, files) or 'no name'
     local parts = {
       { ('%2d '):format(index), 'QuerentDim' },
       { title .. (' '):rep(widest + 2 - util.width(title)) },
@@ -683,6 +865,19 @@ function M.pick(place)
     end
     table.insert(items, { text = title .. ' ' .. name, parts = parts, buffer = buffer })
   end
+  for _, its in ipairs(closed) do
+    local title = title_of(its.file, files)
+    table.insert(items, {
+      text = title .. ' ' .. its.connection .. ' closed',
+      parts = {
+        { '   ' .. title .. (' '):rep(widest + 2 - util.width(title)), 'QuerentDim' },
+        { its.connection .. '  ', 'QuerentDim' },
+        its.swap and { 'has unsaved text', 'QuerentWarning' } or { 'closed ' .. util.when(its.at), 'QuerentDim' },
+        { connections.is_production(its.connection) and '  PRODUCTION' or '', 'QuerentError' },
+      },
+      closed = its,
+    })
+  end
   local current = place_of(vim.api.nvim_get_current_buf())
   require('querent.picker').pick({
     title = 'Files with a connection',
@@ -690,15 +885,17 @@ function M.pick(place)
     selected = current,
     empty = 'No file has a connection yet.',
   }, function(item)
-    if item then
+    if item and item.closed then
+      reopen.open_closed(item.closed)
+    elseif item then
       vim.api.nvim_set_current_win(util.main_window())
       M.show(item.buffer)
     end
   end)
 end
 
---- Closes the tab of a buffer. Its windows stay and show another one.
-function M.close(buffer)
+--- Closes the tab of a buffer. Its windows stay and show another one. Calls `after` when it is closed.
+function M.close(buffer, after)
   local state = M.state[buffer]
   if not state then
     return
@@ -744,6 +941,9 @@ function M.close(buffer)
     if not M.discard(plan) then
       return
     end
+    if file and consoles.connection_of(file) then
+      consoles.clean_up(buffer)
+    end
     local place = place_of(buffer)
     if not place then
       return
@@ -757,15 +957,23 @@ function M.close(buffer)
     end
     forget(buffer)
     vim.api.nvim_buf_delete(buffer, { force = true })
+    if after then
+      after()
+    end
   end)
 end
 
 --- Forgets a buffer that is gone. An open transaction stays, so that nothing is lost by a
 --- `:bdelete` that nobody can stop.
-function forget(buffer)
+---
+--- - `keeps_file`: only its connection is gone
+function forget(buffer, keeps_file)
   local state = M.state[buffer]
   if not state then
     return
+  end
+  if state.file and not keeps_file then
+    reopen.closed_now(state.file, state.session.connection, buffer)
   end
   local place = place_of(buffer)
   if place then
@@ -934,7 +1142,7 @@ vim.api.nvim_create_autocmd('BufDelete', {
 vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
   group = group,
   callback = function(event)
-    if M.state[event.buf] then
+    if M.state[event.buf] and not consoles.is_only_saved(event.buf) then
       run.clear(event.buf)
     end
   end,
@@ -1000,7 +1208,7 @@ function M.disconnect(buffer)
     if state.file then
       memory.set(state.file, nil)
     end
-    forget(buffer)
+    forget(buffer, true)
     offer(buffer)
   end)
 end

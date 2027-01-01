@@ -56,6 +56,9 @@ function M.load()
       rules[connection.name] = connection.rules or known[connection.name]
     end
     if not M.locked then
+      if next(known) then
+        require('querent.history').look_for_renamed(known, rules)
+      end
       memory.set_rules(rules)
     end
   else
@@ -311,7 +314,9 @@ function M.rename(old, new)
   if terminal.querent({ 'connection', 'rename', old, new }, { title = 'Rename ' .. old, close = true }) then
     buffers.discard_all(plans)
     require('querent.memory').rename(old, new)
-    require('querent.consoles').rename(old, new)
+    local moved = require('querent.consoles').rename(old, new)
+    require('querent.reopen').rename(old, new, moved)
+    require('querent.history').rename(old, new)
     require('querent.buffers').rename(old, new)
     M.load()
   end

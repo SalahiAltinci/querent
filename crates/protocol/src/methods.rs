@@ -69,6 +69,11 @@ methods! {
     /// The statements of a text, or the one at a position, and the connection as it is now. What
     /// comes back goes into `querent/run`, so that nothing else can run than what the user saw.
     Statements = "querent/statements", StatementsParams => StatementsResult;
+    /// Puts values in the place of parameters such as `:id`. What comes back is what the user has
+    /// to see before it goes into `querent/run`.
+    Fill = "querent/fill", FillParams => FillResult;
+    /// The table or view whose name is at a position in a buffer. `None` for anything else.
+    TableAt = "querent/tableAt", StatementAtParams => Option<ObjectPath>;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
@@ -285,6 +290,10 @@ pub struct RunParams {
     /// has changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<ProfileVersion>,
+    /// A text in it has two backslashes for one. If the session doesn't read them so, as MySQL with
+    /// `NO_BACKSLASH_ESCAPES`, nothing runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_escapes: bool,
 }
 
 impl RunParams {
@@ -298,6 +307,7 @@ impl RunParams {
             confirmed: false,
             connection: None,
             version: None,
+            needs_escapes: false,
         }
     }
 }
@@ -682,6 +692,85 @@ pub struct StatementAtResult {
     /// What it does to the transaction as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<TransactionStep>,
+    /// What needs a value before it can run, each once, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<ParameterInfo>,
+    /// It holds a password, so nobody should write it down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParameterInfo {
+    /// As it is written: `:id`, `$1` or `?`.
+    pub name: String,
+    /// The same one in another statement means the same, as `:id` does and `$1` doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// Several values make sense, because it stands alone in the brackets of `in (...)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillParams {
+    pub connection: String,
+    pub statements: Vec<FillStatement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillStatement {
+    pub text: String,
+    /// What somebody has typed for each of its `parameters`, or null: `42`, `null`, `=now()` for an
+    /// expression, and anything else for a text, with or without quotes.
+    pub values: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillResult {
+    /// One for each, in their order.
+    pub statements: Vec<FilledStatement>,
+    /// As the connection file is at this moment.
+    pub rules: ConnectionRules,
+    pub version: ProfileVersion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilledStatement {
+    /// The finished statement, and what it does. Its `range` is that of the whole text.
+    pub statement: StatementAtResult,
+    /// Where the values are, in their order.
+    pub places: Vec<FilledPlace>,
+    pub problems: Vec<FillProblem>,
+    /// For [`RunParams::needs_escapes`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_escapes: bool,
+}
+
+/// All numbers count characters from 0, as positions in errors do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilledPlace {
+    /// The number of the parameter, from 0.
+    pub parameter: usize,
+    pub start: usize,
+    pub end: usize,
+    /// Of the parameter in the statement that was sent.
+    pub source_start: usize,
+    pub source_end: usize,
+}
+
+/// Why a value can't be used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillProblem {
+    pub parameter: usize,
+    pub message: String,
 }
 
 #[cfg(test)]
@@ -714,7 +803,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (3, "af8680a09e0c5af5"),
+            (4, "67dfdf586b14267b"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

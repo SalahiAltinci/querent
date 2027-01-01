@@ -8,6 +8,8 @@ M.places = {
   sql = {
     title = 'SQL with a connection',
     { 'run', 'Run the statement under the cursor, or the selection', 'run' },
+    { 'run_typing', 'While typing: run the statement at the cursor' },
+    { 'run_always', 'Run the statement, also while typing, if the terminal sends this key' },
     { 'run_file', 'Run the whole file, one statement after the other', 'file' },
     { 'cancel', 'Cancel what is running', 'cancel' },
     { 'connection', 'Use another connection for this file', 'connect' },
@@ -15,8 +17,13 @@ M.places = {
     { 'previous', 'Go to the previous tab', 'previous' },
     { 'tabs', 'Pick a tab from a list; 3gb goes to the third', 'tabs' },
     { 'close', 'Close this tab', 'close' },
+    { 'history', 'Show what has run before, and put one of it here', 'history' },
+    { 'table', 'Show the table under the cursor at the left' },
+    { 'history_always', 'Show what has run before, also while typing' },
+    { 'table_always', 'Show the table at the left, also while typing' },
     { 'help', 'Show these keys', 'keys' },
     extra = {
+      { ':id  ?  $1', 'Parameters in a statement. Running it asks for their values' },
       { 'K', 'Show how the table under the cursor is built' },
       { 'Tab, Enter', 'While typing: take from the list. The arrows go through it' },
       { 'Ctrl-W j', 'Go down to the results. Ctrl-W k comes back' },
@@ -75,6 +82,8 @@ M.places = {
     { 'expand', 'Open it' },
     { 'collapse', 'Close it, or go to what it is in' },
     { 'console', 'Write SQL for this connection, in a file that is kept', 'console' },
+    { 'new_console', 'List such files of this connection, or make another one', 'console' },
+    { 'history', 'Show what has run on this connection' },
     { 'use', 'Use this connection for the SQL file next to this window' },
     { 'rows', 'Show the first rows of a table or view' },
     { 'definition', 'Show the SQL that creates something' },
@@ -82,9 +91,9 @@ M.places = {
     { 'refresh', 'Ask the database again', 'refresh' },
     { 'add', 'Add a connection', 'add' },
     { 'edit', 'Change a connection', 'edit' },
-    { 'rename', 'Give a connection another name', 'rename' },
+    { 'rename', 'Give a connection another name, or a console', 'rename' },
     { 'test', 'Test a connection', 'test' },
-    { 'remove', 'Delete a connection', 'remove' },
+    { 'remove', 'Delete a connection, or a console', 'remove' },
     { 'hide', 'Hide this window. `:Querent` brings it back' },
     { 'help', 'Show these keys' },
     extra = {
@@ -105,6 +114,7 @@ end
 
 local NAMES = {
   ['<CR>'] = 'Enter',
+  ['<C-CR>'] = 'Ctrl-Enter',
   ['<Tab>'] = 'Tab',
   ['<S-Tab>'] = 'Shift-Tab',
   ['<2-LeftRelease>'] = 'double click',
@@ -113,6 +123,10 @@ local NAMES = {
 }
 
 function M.readable(key)
+  local letter = key:match('^<D%-(.+)>$')
+  if letter then
+    return 'Cmd-' .. (letter == 'CR' and 'Enter' or letter:upper())
+  end
   return NAMES[key]
     or key:gsub('<CR>', ' Enter'):gsub('<C%-(.)>', function(letter)
       return 'Ctrl-' .. letter:upper()
@@ -296,8 +310,10 @@ function M.help(place)
         break
       end
       local mapping = vim.fn.maparg(key, 'n', false, true)
-      if vim.tbl_isempty(mapping) then
-        mapping = vim.fn.maparg(key, 'x', false, true)
+      for _, mode in ipairs({ 'x', 'i' }) do
+        if vim.tbl_isempty(mapping) then
+          mapping = vim.fn.maparg(key, mode, false, true)
+        end
       end
       -- Otherwise the user has a mapping of their own here.
       if not has_keys or (sequences[buffer] or {})[key] or (mapping.desc or ''):find('^Querent: ') then
