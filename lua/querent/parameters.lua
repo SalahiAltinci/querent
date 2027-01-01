@@ -356,9 +356,12 @@ local function open(connection, statements, fields, uses, does, done)
     sending = true
     -- The previews that are on their way would take away what is said now.
     asked = asked + 1
-    local all = {}
+    local all, sent = {}, {}
     for number, statement in ipairs(statements) do
       all[number] = to_send(statement, uses[number])
+    end
+    for _, field in ipairs(fields) do
+      sent[field] = field.typed
     end
     client.send('querent/fill', { connection = connection, statements = all }, {}, function(answer, err)
       sending = false
@@ -380,6 +383,10 @@ local function open(connection, statements, fields, uses, does, done)
           draw()
           return
         end
+      end
+      -- What somebody has typed on meanwhile hasn't run.
+      for field, typed in pairs(sent) do
+        field.typed = typed
       end
       finish(answer)
     end)

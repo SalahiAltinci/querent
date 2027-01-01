@@ -375,6 +375,25 @@ return {
     end,
   },
   {
+    'what is typed behind Enter is no part of the value, which is the one that ran',
+    function()
+      local editor = world.with('shop', 'select :a + 1 as next;\n', { env = world.fresh_home() })
+      editor:type('<CR>')
+      editor:sees('Values for shop')
+      vim.wait(400)
+      editor:keys('5<CR>77')
+      editor:sees('1 row,')
+      editor:sees(':a = 5')
+      equal(editor:screen():find(':a = 57', 1, true), nil)
+      editor:type('<Esc>')
+      editor:is_done()
+      editor:type('<CR>')
+      editor:sees('Values for shop')
+      editor:sees('select 5 + 1 as next')
+      editor:type('<Esc>')
+    end,
+  },
+  {
     'typing on after the key gives no value and spoils no text',
     function()
       world.fill()
