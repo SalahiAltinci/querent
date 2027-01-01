@@ -63,7 +63,7 @@ if [ "$part" = all ] || [ "$part" = random ]; then
 fi
 if [ "$part" = all ] || [ "$part" = large ]; then
     QUERENT_STRESS=1 cargo test --locked --quiet -p querent-oracle --test describing -- \
-        --include-ignored
+        --include-ignored --nocapture
 fi
 if [ "$part" = all ]; then
     echo "All tests of the Oracle driver passed."

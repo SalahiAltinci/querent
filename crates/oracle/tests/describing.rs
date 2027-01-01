@@ -716,9 +716,10 @@ async fn the_server_keeps_its_plans_for_the_catalog() {
             session.catalog().await.unwrap();
             let plans = "from v$sql where parsing_schema_name = 'SYS' \
                          and sql_text like 'select /*+ %sys.all\\_%' escape '\\'";
-            // Another test can push a plan out of the server's memory, but hardly all of them.
+            // Only to see that this finds them. How many there are says nothing, because other tests
+            // push plans out of the server's memory: the large ones had left 5 of 20.
             let count = value(&mut *admin, &format!("select count(*) {plans}")).await;
-            assert!(count.parse::<usize>().unwrap() > 5, "{count}");
+            assert_ne!(count, "0");
             let replaced = format!(
                 "select listagg(regexp_substr(sql_text, 'sys\\.all_[a-z_]+'), ' ') {plans} \
                  and is_reoptimizable = 'Y'"
