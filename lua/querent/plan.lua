@@ -285,6 +285,9 @@ function M.lines(tab, its)
     table.remove(text)
   end
   local lines, shares, most = {}, nil, nil
+  if tab.truncated then
+    table.insert(lines, ' This plan is too long to be all here. A part of it is missing.')
+  end
   if tab.plan == 'shown' and MEASURES[tab.database] then
     table.insert(lines, ' Estimates. `:Querent explain analyze` runs the statement and measures.')
   elseif tab.plan == 'measured' then
@@ -292,7 +295,8 @@ function M.lines(tab, its)
       -- What the statement has changed matters more than how long that took.
       table.insert(lines, ' ' .. its.note)
     end
-    shares, most = M.shares(text)
+    -- Of a part of the plan, they would be wrong.
+    shares, most = M.shares(tab.truncated and {} or text)
     if vim.tbl_count(shares) > 1 then
       table.insert(
         lines,

@@ -211,6 +211,9 @@ local function info(tab)
     table.insert(parts, tab.cancelled and 'cancelled' or tab.is_unknown and 'nobody knows whether it worked' or 'failed')
   elseif tab.plan then
     table.insert(parts, tab.plan == 'shown' and 'planned, not run' or 'measured')
+    if tab.truncated then
+      table.insert(parts, 'too long to be all here')
+    end
   elseif tab.kind == 'rows' then
     if tab.truncated then
       local key = tab.class == 'read' and not tab.many and keys.first('results', 'more')
@@ -1596,7 +1599,7 @@ function M.add(order, statement, answer, options)
   local display = add(tab, options.buffer, options.instead)
   local is_replaced = old and old ~= tab and not vim.list_contains(session.tabs, old)
   if tab.kind ~= 'rows' then
-    local lines = { info(tab), '' }
+    local lines = { '', '' }
     if session.transaction == 'open' and (not tab.plan or tab.class ~= 'read') then
       tab.advice = #lines
       tab.is_mixed = session.mixed
@@ -1605,10 +1608,11 @@ function M.add(order, statement, answer, options)
     end
     local first = #lines
     if tab.kind == 'plan' then
-      tab.id = answer.result
+      tab.id, tab.truncated = answer.result, answer.truncated
       vim.list_extend(lines, plan.lines(tab, answer.plan))
     end
     vim.list_extend(lines, notice_lines(tab.notices))
+    lines[1] = info(tab)
     util.set_lines(tab.buffer, 0, -1, lines)
     if tab.kind == 'plan' then
       plan.paint(tab, first)

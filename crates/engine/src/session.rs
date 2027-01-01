@@ -564,12 +564,13 @@ impl Worker {
                 let columns = collector.columns.clone();
                 let notices_size = collector.notices_size;
                 let mut notices = collector.take_notices();
-                let plan = params.plan.map(|how| {
+                let answer = params.plan.map(|how| {
                     notices = plan::remarks(std::mem::take(&mut notices));
                     let columns = columns.as_deref().unwrap_or_default();
                     explain::answer(self.rules.kind, how, &params.sql, columns, &collector.rows)
                 });
-                let truncated = summary.truncated || collector.full;
+                let (plan, is_cut) = answer.unzip();
+                let truncated = summary.truncated || collector.full || is_cut == Some(true);
                 let mut stored =
                     collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
                 stored.may_hide = may_hide;
@@ -583,7 +584,9 @@ impl Worker {
                 let page = stored.page(0, FIRST_ROWS);
                 // The next statement has to wait too. Otherwise a client that doesn't read
                 // could pile up any number of answers.
-                let taken = room.take(page.size + notices_size).await;
+                let plan_size = plan.as_ref().and_then(|plan| plan.text.as_ref());
+                let plan_size = plan_size.map_or(0, String::len);
+                let taken = room.take(page.size + notices_size + plan_size).await;
                 let table = Dialect::of(self.rules.kind)
                     .and_then(|dialect| single_table(columns.as_deref()?, &params.sql, dialect))
                     .map(|source| TableName {

@@ -32,7 +32,12 @@ const NO_READ_ONLY_SESSIONS: [&str; 2] = ["ORA-02248", "ORA-02096"];
 /// What Oracle answers to a write in such a session.
 const READ_ONLY_SESSION: &str = "ORA-28193";
 
-/// The statement that shows the plan of another one. `server` is its name and version.
+/// How much of a plan an answer has, in bytes. JSON can need six for one, and a message has to stay
+/// below 64 MB: after a change was measured, nothing else tells the user that it has run.
+const MAX_PLAN: usize = 8 * 1024 * 1024;
+
+/// The statement that shows the plan of another one. `catalog` is needed to measure in MySQL and
+/// MariaDB.
 pub fn explain(
     kind: DatabaseKind,
     catalog: Option<&Catalog>,
@@ -347,16 +352,30 @@ pub fn answer(
     sql: &str,
     columns: &[Column],
     rows: &[Row],
-) -> PlanResult {
-    let text = plan::lines(kind, rows).or_else(|| {
+) -> (PlanResult, bool) {
+    let mut text = plan::lines(kind, rows).or_else(|| {
         // The one long text of `explain analyze` in MySQL.
         (columns.len() == 1).then(|| {
             let lines = rows.iter().flatten().filter_map(Cell::as_str);
             lines.collect::<Vec<_>>().join("\n")
         })
     });
+    let mut is_cut = false;
+    if let Some(text) = &mut text {
+        is_cut = rows
+            .iter()
+            .flatten()
+            .any(|cell| matches!(cell, Cell::Cut { .. }));
+        if text.len() > MAX_PLAN {
+            is_cut = true;
+            text.truncate(text.floor_char_boundary(MAX_PLAN));
+            if let Some(end) = text.rfind('\n') {
+                text.truncate(end);
+            }
+        }
+    }
     let note = (how == PlanKind::Measured).then(|| plan::ran(kind, sql, rows).to_owned());
-    PlanResult { text, note }
+    (PlanResult { text, note }, is_cut)
 }
 
 #[cfg(test)]
@@ -458,6 +477,57 @@ mod tests {
         let (ended, ran) = with_failure("start transaction read only", false).await;
         assert!(matches!(ended, Ended::Normally(Err(_))));
         assert_eq!(ran.len(), 1, "{ran:?}");
+    }
+
+    #[test]
+    fn a_plan_that_is_too_long_for_a_message_is_cut_at_a_line() {
+        let line = |length: usize| vec![Cell::Text("x".repeat(length))];
+        let shown = |rows: &[Row]| {
+            let (kind, sql) = (DatabaseKind::Postgres, "explain (analyze, buffers) delete");
+            let (plan, is_cut) = answer(kind, PlanKind::Measured, sql, &[], rows);
+            assert_eq!(plan.note.unwrap(), "The statement has run.");
+            (plan.text.unwrap(), is_cut)
+        };
+        let (text, is_cut) = shown(&vec![line(1000); 20]);
+        assert_eq!((text.len(), is_cut), (20 * 1001 - 1, false));
+        let (text, is_cut) = shown(&vec![line(1_000_000); 20]);
+        assert_eq!((text.len(), is_cut), (8 * 1_000_001 - 1, true));
+        let (text, is_cut) = shown(&[line(2 * MAX_PLAN)]);
+        assert_eq!((text.len(), is_cut), (MAX_PLAN, true));
+        let start = "Seq Scan".to_owned();
+        let (text, is_cut) = shown(&[vec![Cell::Cut { start, length: 90 }]]);
+        assert_eq!((&*text, is_cut), ("Seq Scan", true));
+    }
+
+    #[test]
+    fn a_transaction_of_the_user_is_never_ended_by_a_plan() {
+        let kinds = [
+            DatabaseKind::Postgres,
+            DatabaseKind::Mysql,
+            DatabaseKind::Oracle,
+            DatabaseKind::Sqlite,
+        ];
+        for kind in kinds {
+            for sql in ["select 1", "delete from t", "(select f(1))"] {
+                for access in [Access::ReadWrite, Access::ReadOnly] {
+                    let guard = guard(kind, sql, access, TransactionState::Open);
+                    for statement in guard.before.iter().chain(guard.after) {
+                        let is_safe = statement.contains("savepoint")
+                            || *statement == "select 1"
+                            || *statement == "set transaction read only"
+                                && guard.before[0].starts_with("savepoint");
+                        assert!(is_safe, "{kind} {sql}: {statement}");
+                    }
+                }
+            }
+            let failed = guard(
+                kind,
+                "select 1",
+                Access::ReadWrite,
+                TransactionState::Failed,
+            );
+            assert_eq!(failed, NONE);
+        }
     }
 
     #[test]

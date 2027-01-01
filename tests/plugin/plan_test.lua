@@ -377,6 +377,21 @@ Sort  (cost=1..2 rows=3 width=4) (actual time=99.000..100.000 rows=7.00 loops=1)
     end,
   },
   {
+    'a plan that is not all here says so, and nothing is worked out from it',
+    function()
+      local tab = { plan = 'measured', class = 'write', database = 'postgres', truncated = true }
+      local text = [[
+Sort  (cost=1..2 rows=3 width=4) (actual time=9.500..10.000 rows=3.00 loops=1)
+  ->  Seq Scan on a  (cost=1..2 rows=3 width=4) (actual time=0.010..2.000 rows=3.00 loops=1)]]
+      local lines = require('querent.plan').lines(tab, { text = text, note = 'The statement has run.' })
+      equal(vim.list_slice(lines, 1, 3), { ' This plan is too long to be all here. A part of it is missing.', ' The statement has run.', '' })
+      equal(tab.tree.shares, nil)
+      tab.truncated = nil
+      lines = require('querent.plan').lines(tab, { text = text, note = 'The statement has run.' })
+      has(lines[2], 'Most: Sort, 80%')
+    end,
+  },
+  {
     'what has no plan is not marked as a mistake in the file',
     function()
       local editor = world.with('shop', 'create table never (id int);\nselect 1;\n', { width = 120 })
