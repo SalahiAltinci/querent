@@ -144,6 +144,7 @@ return {
       local third = text:find('select :id', 1, true) - 1
       for _, column in ipairs({ third, third + 5, #text - 3 }) do
         for _, keys in ipairs({ '<Esc><CR>', '<C-c><CR>', '<CR><CR>' }) do
+          editor:is_done()
           go(editor, column)
           editor:lua('require("querent.buffers").current_session().current = nil')
           editor:keys('<CR>')
