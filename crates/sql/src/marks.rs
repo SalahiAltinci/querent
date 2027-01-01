@@ -161,8 +161,14 @@ pub(crate) fn is_command(text: &str, tokens: &[Token], dialect: Dialect) -> bool
     let word = text[first.start..first.end].to_ascii_lowercase();
     match dialect {
         Dialect::Postgres => tokens.iter().any(|token| token.is(b'\\')),
-        Dialect::Oracle => first.is(b'@') || crate::split::is_sqlplus(&word) || word == "set",
-        Dialect::Mysql => matches!(word.as_str(), "source" | "use" | "delimiter"),
+        Dialect::Oracle => {
+            first.is(b'@') || first.is(b'!') || crate::split::is_sqlplus(&word) || word == "set"
+        }
+        Dialect::Mysql => {
+            first.is(b'\\')
+                || matches!(word.as_str(), "use" | "delimiter")
+                || crate::split::is_mysql_line(&word)
+        }
         Dialect::Sqlite => first.is(b'.'),
     }
 }

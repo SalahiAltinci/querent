@@ -10,7 +10,7 @@ use std::{
 };
 
 use common::{Recorder, TestEngine, open, run, usual_store};
-use querent_core::{Secret, StatementClass};
+use querent_core::{DatabaseKind, Secret, StatementClass};
 use querent_protocol::{Client, ClientKind, FrameReader, code, encode, methods::*};
 use serde_json::{Value, json};
 use tokio::{
@@ -783,6 +783,46 @@ async fn all_statements_of_a_buffer_or_a_selection_come_in_order() {
     let found = answer["result"]["statements"].as_array().unwrap().clone();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["text"], "select 3\n  from x");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_behind_a_line_command_of_a_client_runs_alone() {
+    let store = common::TestStore::new([
+        ("shop", querent_core::Profile::new(DatabaseKind::Mysql)),
+        ("file", querent_core::Profile::new(DatabaseKind::Sqlite)),
+    ]);
+    let engine = TestEngine::with(store, Recorder::default(), Duration::from_secs(60));
+    let mut editor = Editor::start(&engine).await;
+    for (connection, command) in [
+        ("shop", "prompt it's"),
+        ("shop", r"\! echo it's"),
+        ("shop", "system echo Don't"),
+        ("file", ".print Don't worry"),
+    ] {
+        for newline in ["\n", "\r\n"] {
+            let text = format!("{command}{newline}select 1; -- don't{newline}{command}");
+            // What Enter runs on each of the three lines, and then the whole buffer.
+            for (line, expected) in [
+                (Some(0), vec![command]),
+                (Some(1), vec!["select 1"]),
+                (Some(2), vec![command]),
+                (None, vec![command, "select 1", command]),
+            ] {
+                let mut params = json!({"connection": connection, "text": text});
+                if let Some(line) = line {
+                    params["position"] = json!({"line": line, "character": 2});
+                }
+                let answer = editor.request("querent/statements", params).await;
+                let found = answer["result"]["statements"].as_array();
+                let found: Vec<&str> = found
+                    .unwrap_or_else(|| panic!("{answer}"))
+                    .iter()
+                    .map(|statement| statement["text"].as_str().unwrap())
+                    .collect();
+                assert_eq!(found, expected, "{connection} {text:?}");
+            }
+        }
+    }
 }
 
 // Formatting

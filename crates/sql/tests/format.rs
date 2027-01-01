@@ -984,7 +984,7 @@ fn every_fixed_reason_fits_on_the_line_of_neovim() {
         (Dialect::Postgres, false, "select E'a\\'b';\nselect   1;"),
         (Dialect::Postgres, true, &long),
         (Dialect::Postgres, true, "select {x} from t;"),
-        (Dialect::Mysql, true, "select 1 \\x from t;"),
+        (Dialect::Postgres, true, "\\d orders"),
         (
             Dialect::Postgres,
             true,
@@ -1002,6 +1002,8 @@ fn every_fixed_reason_fits_on_the_line_of_neovim() {
             "delimiter $$\nselect   1$$\ndelimiter ;\n",
         ),
         (Dialect::Mysql, true, "use shop;"),
+        (Dialect::Mysql, true, "select 1 \\';"),
+        (Dialect::Mysql, true, "use it's"),
     ] {
         let done = format(text, dialect, known, None, &Style::default());
         seen.extend(done.left.iter().map(|left| left.why.to_string()));
@@ -1015,7 +1017,9 @@ fn every_fixed_reason_fits_on_the_line_of_neovim() {
     assert_eq!(
         seen,
         [
+            "a `\\` outside of quotes",
             "a setting may change it",
+            "an open quote at `use`",
             "first line ends in `-`",
             "its meaning might change",
             "longer than 1 MB",
@@ -1029,6 +1033,98 @@ fn every_fixed_reason_fits_on_the_line_of_neovim() {
             "no layout for this",
         ]
     );
+}
+
+/// `mysql` and `sqlite3` end these lines at their end, so an apostrophe there opens nothing.
+#[test]
+fn a_line_command_keeps_its_apostrophe_to_itself() {
+    use Dialect::{Mysql, Oracle, Sqlite};
+    let comment = "select 1 as a; -- don't;  delete from t;";
+    let old_comment = "select 1 as a; -- it's old;  select   2;  delete from t;";
+    let string = "select 'a;  select   1;  b' as c; -- it's";
+    // `None` is a database that nobody knows.
+    for (dialect, command) in [
+        (Some(Mysql), "prompt it's>"),
+        (Some(Mysql), "system echo Don't"),
+        (Some(Mysql), "source it's.sql"),
+        (Some(Mysql), "tee it's.log"),
+        (Some(Mysql), "warnings it's"),
+        (Some(Mysql), r"\! echo it's"),
+        (Some(Mysql), r"\. it's.sql"),
+        (Some(Mysql), r"\T it's.log"),
+        (Some(Mysql), r"\C it's"),
+        (Some(Mysql), r"\R it's>"),
+        (Some(Sqlite), ".print Don't worry"),
+        (Some(Sqlite), ".read it's.sql"),
+        (Some(Oracle), "! echo it's"),
+        (None, "system echo Don't"),
+        (None, "source it's.sql"),
+        (None, ".print Don't worry"),
+        (None, "prompt it's>"),
+        (None, r"\! echo it's"),
+    ] {
+        let reading = dialect.unwrap_or(Dialect::Postgres);
+        for behind in [comment, old_comment, string] {
+            // In front of the statements, and as a last line without a line break.
+            for text in [
+                format!("{command}\n{behind}\nselect count(*) from t;\n"),
+                format!("{behind}\n{command}"),
+            ] {
+                for text in [text.replace('\n', "\r\n"), text] {
+                    let done = format(&text, reading, dialect.is_some(), None, &Style::default());
+                    let new = apply(&text, &done.edits);
+                    assert!(new.contains(command), "{dialect:?}: {new:?}");
+                    assert!(new.contains(behind), "{dialect:?}: {new:?}");
+                    let why: Vec<String> =
+                        done.left.iter().map(|left| left.why.to_string()).collect();
+                    let command = match command.starts_with('\\') {
+                        true => "no layout for `\\` command",
+                        false => "no layout for a command",
+                    };
+                    assert!(why.iter().any(|why| why == command), "{text:?}: {why:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn from_a_backslash_outside_of_quotes_on_mysql_statements_stay() {
+    let string = "select 'a;  select   1;  b' as c;";
+    for (backslash, why) in [
+        (
+            format!("select 1 \\'; {string}"),
+            "a `\\` outside of quotes",
+        ),
+        (
+            format!("select 1; \\' {string}"),
+            "a `\\` outside of quotes",
+        ),
+        (
+            format!("use it's\n{string} -- it's"),
+            "an open quote at `use`",
+        ),
+    ] {
+        let text = format!("select   1;\n{backslash}\nselect   2;\n");
+        for text in [text.replace('\n', "\r\n"), text] {
+            let new = check(&text, Dialect::Mysql, &Style::default(), true);
+            assert_eq!(new, text.replacen("select   1", "select 1", 1));
+            let done = format(&text, Dialect::Mysql, true, None, &Style::default());
+            let reasons: Vec<String> = done.left.iter().map(|left| left.why.to_string()).collect();
+            assert!(reasons.iter().all(|it| it == why), "{reasons:?}");
+            assert!(!reasons.is_empty());
+        }
+    }
+    // Without a database, `use` counts all the same.
+    let text = format!("use it's\n{string} -- it's\nselect   2;\n");
+    assert_eq!(
+        check(&text, Dialect::Postgres, &Style::default(), false),
+        text
+    );
+    // What is no `\` of that kind, and a `use` that shares its line.
+    let text = "select   '\\\\'; use a; select   2\\G\nuse `b`\nselect   \\N;";
+    let new = check(text, Dialect::Mysql, &Style::default(), true);
+    assert!(new.contains("select 2\\G"), "{new:?}");
 }
 
 #[test]

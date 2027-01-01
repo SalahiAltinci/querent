@@ -14,7 +14,7 @@ use std::{borrow::Cow, collections::HashSet, ops::Range};
 use crate::{
     Dialect,
     marks::{check, is_command},
-    split::{Piece, split},
+    split::{Piece, split, split_guessing},
     token::{Kind, Lexer, Token},
 };
 pub use safety::verbatim;
@@ -95,6 +95,11 @@ pub enum Why {
     Setting,
     /// In Oracle, where SQL*Plus would read the next line as part of the first one.
     Continued,
+    /// In MySQL, a `\` that may or may not take a quote with it: nobody knows where the strings
+    /// are from there on.
+    Backslash,
+    /// A line with `use` that opens a quote and leaves it open, which `mysql` ends with the line.
+    OpenUse,
     TooLong,
     /// What there is no layout for.
     NoLayout(String),
@@ -107,6 +112,8 @@ impl std::fmt::Display for Why {
             Self::Unsure => write!(out, "its meaning might change"),
             Self::Setting => write!(out, "a setting may change it"),
             Self::Continued => write!(out, "first line ends in `-`"),
+            Self::Backslash => write!(out, "a `\\` outside of quotes"),
+            Self::OpenUse => write!(out, "an open quote at `use`"),
             Self::TooLong => write!(out, "longer than 1 MB"),
             Self::NoLayout(what) => write!(out, "no layout for {what}"),
         }
@@ -156,7 +163,10 @@ pub fn format(
     range: Option<Range<usize>>,
     style: &Style,
 ) -> Formatted {
-    let pieces = split(text, Some(dialect));
+    let pieces = match known {
+        true => split(text, Some(dialect)),
+        false => split_guessing(text),
+    };
     let lines = range.map(|range| whole_lines(text, &range));
     let newline = line_end(text);
     let style = Style {
@@ -180,6 +190,7 @@ pub fn format(
     let data = copy_data(text, &statements, dialect);
     let oracle = !known || dialect == Dialect::Oracle;
     let agreed = (!known).then(|| cut_by_all(text));
+    let lost = lost(text, &statements, dialect, known);
     let mut result = Formatted::default();
     let mut changes = Vec::new();
     let mut before: Option<Before> = None;
@@ -280,8 +291,16 @@ pub fn format(
         let cut_alike = agreed
             .as_ref()
             .is_none_or(|agreed| agreed.contains(&(body.start, body.end)));
+        let lost = lost.as_ref().filter(|lost| body.start >= lost.0);
         let outcome = if delimited[number] {
             Outcome::no_layout("`delimiter`")
+        } else if let Some((_, why)) = lost {
+            Outcome::stays(0, why.clone())
+        } else if piece.command {
+            Outcome::no_layout(match part.starts_with('\\') {
+                true => "`\\` command",
+                false => "a command",
+            })
         } else if part.len() > LONGEST_STATEMENT {
             Outcome::stays(0, Why::TooLong)
         } else {
@@ -428,6 +447,44 @@ pub fn format(
     result.left.sort_by_key(|left| left.at);
     merge_adjacent(&mut result.edits);
     result
+}
+
+/// The first statement from which on `mysql` may take something else for a string than the lexer
+/// does, and why: every statement from there on stays.
+fn lost(text: &str, statements: &[&Piece], dialect: Dialect, known: bool) -> Option<(usize, Why)> {
+    let mysql = dialect == Dialect::Mysql;
+    if !mysql && known {
+        return None;
+    }
+    let tokens = |part| {
+        let mut lexer = Lexer::new(part, 0, Dialect::Mysql);
+        std::iter::from_fn(move || lexer.next())
+    };
+    let mut statements = statements.iter().filter(|piece| !piece.command);
+    statements.find_map(|piece| {
+        let body = &text[piece.body.clone()];
+        // `\N` is a value, and `\G` behind a statement isn't a part of it.
+        let stray = mysql
+            && tokens(body).any(|token| token.is(b'\\') && !body[token.end..].starts_with('N'));
+        let is_use = body
+            .get(..3)
+            .is_some_and(|word| word.eq_ignore_ascii_case("use"))
+            && !body
+                .as_bytes()
+                .get(3)
+                .is_some_and(u8::is_ascii_alphanumeric);
+        let open = || {
+            let rest = &text[piece.body.start..];
+            let line = rest.split('\n').next().unwrap_or_default();
+            tokens(line).any(|token| !token.closed)
+        };
+        let why = match () {
+            () if stray => Why::Backslash,
+            () if is_use && open() => Why::OpenUse,
+            () => return None,
+        };
+        Some((piece.body.start, why))
+    })
 }
 
 /// How many columns blanks take.

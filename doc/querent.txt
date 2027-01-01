@@ -763,7 +763,7 @@ selection. A statement is always formatted as a whole. A `formatexpr` or
 
 Only blanks and line breaks change, and the case of keywords if you set the
 option `keyword_case`. Comments stay. A statement with a mistake, a procedure
-or function, PL/SQL, commands of `psql`, `mysql` or SQL*Plus and what follows
+or function, PL/SQL, commands of `psql`, `mysql`, `sqlite3` or SQL*Plus and what follows
 `delimiter` stay as they are, and a line at the bottom says why.
 
 That line is short. "a setting may change it" means that a server with a setting
