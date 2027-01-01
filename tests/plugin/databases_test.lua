@@ -260,14 +260,17 @@ return vim.list_extend(tests, {
           editor:until_true([[return vim.fn.search(..., 'w') > 0]], text)
           editor:keys('<CR>')
         end
+        -- Other tests have tables in the same schema, so this may be below the edge of the window.
+        local function lists(text)
+          editor:until_true([[return vim.fn.search(..., 'nw') > 0]], text)
+        end
         editor:command('Querent')
         editor:sees('ora Oracle')
         open('▸ ora Oracle')
-        editor:sees('▾ QUERENT')
-        editor:sees('types')
+        lists('▾ QUERENT')
         open('▸ functions')
-        editor:sees('TWICE')
-        editor:sees('HELLO')
+        lists('TWICE')
+        lists('HELLO')
         open('▸ types')
         editor:until_true([[return vim.fn.search(...) > 0]], '▾ types')
         editor:until_true([[return vim.fn.search(...) > 0]], package .. '\\>')

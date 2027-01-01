@@ -145,6 +145,20 @@ function M.dropping_port(target, wanted)
   end
 end
 
+--- Waits until the database runs a statement that begins with `text`, in small letters. `running` on
+--- the screen says less: a session may have to be opened first.
+function M.until_it_runs(text)
+  local count = ("select count(*) from pg_stat_activity where state = 'active' and datname = '%s' and lower(query) like '%s%%'"):format(
+    M.database,
+    text
+  )
+  local limit = vim.uv.hrtime() + PATIENCE * 1000000
+  while tonumber(M.querent('run', 'test-postgres', count):match('%d+')) == 0 do
+    assert(vim.uv.hrtime() < limit, 'the database never runs ' .. text)
+    vim.wait(50)
+  end
+end
+
 --- Ends the engine of these tests at once, by its number, as a crash would.
 function M.kill_engine()
   local process = tonumber(M.querent('status'):match('process%s+(%d+)'))
