@@ -12,6 +12,17 @@ use tokio::net::UnixStream;
 
 const KINDS: [&str; 5] = ["postgres", "mysql", "mariadb", "sqlite", "oracle"];
 
+/// Whether `QUERENT_TEST_SKIP` doesn't leave this database out. Only the workflow on GitHub sets it,
+/// which has no Oracle.
+fn is_there(kind: &str) -> bool {
+    let skipped = std::env::var("QUERENT_TEST_SKIP").unwrap_or_default();
+    !skipped.split(',').any(|skipped| skipped == kind)
+}
+
+fn kinds() -> impl Iterator<Item = &'static str> {
+    KINDS.into_iter().filter(|kind| is_there(kind))
+}
+
 /// An engine with a connection to each database, and tables that only this test has.
 struct Home {
     folder: TempDir,
@@ -429,7 +440,7 @@ fn samples(kind: &str) -> Vec<Sample> {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn values_of_every_type_come_back_as_they_were_saved() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let (shop, other) = (home.open(kind).await, home.open(kind).await);
         let table = shop.table("t");
         let samples = samples(kind);
@@ -535,7 +546,7 @@ async fn values_of_every_type_come_back_as_they_were_saved() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn what_somebody_else_has_changed_is_never_overwritten() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let (shop, other) = (home.open(kind).await, home.open(kind).await);
         let table = shop.fill().await;
         let select = format!("select * from {table} order by id");
@@ -634,7 +645,7 @@ async fn no_change_is_lost_when_several_programs_save_at_once() {
     const PROGRAMS: usize = 4;
     const TIMES: usize = 10;
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = home.open(kind).await;
         let table = shop.fill().await;
         let select = format!("select * from {table} order by id");
@@ -675,7 +686,7 @@ async fn no_change_is_lost_when_several_programs_save_at_once() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn all_changes_are_saved_or_none() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let (shop, other) = (home.open(kind).await, home.open(kind).await);
         let table = shop.fill().await;
         let select = format!("select * from {table} order by id");
@@ -750,7 +761,7 @@ async fn all_changes_are_saved_or_none() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_new_row_shows_what_the_database_has_filled_in() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = home.open(kind).await;
         let table = shop.table("n");
         let columns = match kind {
@@ -860,7 +871,7 @@ async fn a_statement_that_would_change_something_else_does_not_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
-async fn a_key_that_a_trigger_gives_may_be_left_out() {
+async fn a_key_that_a_trigger_of_oracle_gives_may_be_left_out() {
     let home = Home::new().await;
     let shop = home.open("oracle").await;
     let (table, trigger) = (shop.table("g"), shop.table("gt"));
@@ -1053,7 +1064,7 @@ async fn a_connection_that_ends_tells_whether_anybody_can_know() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_table_whose_name_differs_only_in_capitals_is_left_alone() {
     let home = Home::new().await;
-    for kind in ["mysql", "mariadb", "sqlite", "postgres", "oracle"] {
+    for kind in kinds() {
         let shop = home.open(kind).await;
         let tail = &home.tail;
         let names = match kind {
@@ -1203,7 +1214,10 @@ async fn digits_that_got_lost_are_told() {
             "12345678901234567890123456789012345678901234567890",
             Some("12345678901234567890123456789012345678900000000000"),
         ),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(kind, ..)| is_there(kind))
+    {
         let shop = home.open(kind).await;
         let table = shop.table("d");
         shop.run(&format!(
@@ -1302,7 +1316,7 @@ async fn a_date_means_the_same_in_every_session() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn keys_can_move_up_but_not_trade_places() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = home.open(kind).await;
         let table = shop.fill().await;
         let select = format!("select * from {table} order by id");
@@ -1329,7 +1343,7 @@ async fn keys_can_move_up_but_not_trade_places() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_long_value_next_to_a_change_is_no_conflict() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = home.open(kind).await;
         let table = shop.fill().await;
         shop.run(&format!(
@@ -1355,7 +1369,7 @@ async fn a_long_value_next_to_a_change_is_no_conflict() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
-async fn a_statement_that_changes_the_schema_of_its_session_has_no_certain_table() {
+async fn a_statement_that_changes_the_schema_of_its_oracle_session_has_no_certain_table() {
     let home = Home::new().await;
     let shop = home.open("oracle").await;
     let table = shop.fill().await;
@@ -1381,7 +1395,7 @@ async fn a_statement_that_changes_the_schema_of_its_session_has_no_certain_table
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_copy_of_a_row_gets_the_digits_that_the_result_hides() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = home.open(kind).await;
         let table = shop.table("f");
         let float = match kind {
@@ -1455,7 +1469,7 @@ fn add_value(value: &str) -> [RowChange; 1] {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_value_that_the_table_refuses_is_known_before_the_question() {
     let home = Home::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = home.open(kind).await;
         let table = shop.table("a");
         shop.run(&format!(
@@ -1506,7 +1520,10 @@ async fn a_value_that_the_table_refuses_is_known_before_the_question() {
         ("postgres", "int check (v::text in ('1','2'))", "01"),
         ("oracle", "number check (v in ('1','2'))", "1.0"),
         ("sqlite", "int check (v in ('1','2'))", "01"),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(kind, ..)| is_there(kind))
+    {
         let shop = home.open(kind).await;
         let table = shop.table("w");
         shop.run(&format!(
