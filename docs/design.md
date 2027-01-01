@@ -545,7 +545,8 @@ An editor changes rows of a result as text, and the engine turns that into state
 - A key of several columns needs the values of all of them, from the same row. The statement has to use the table exactly once for that. If one is missing, the answer names it.
 - A key that a table has twice under different names is one. In PostgreSQL the keys of a partitioned table count for its partitions, and a partition doesn't repeat those of the whole table.
 - Views, calculated values and tables that the catalog doesn't know lead nowhere, and a null points to nothing. Each has its sentence. Redis has no foreign keys; there `querent/readKey` leads from the name of a key to its value.
-- SQLite has foreign keys in its catalog also when it doesn't look after them, so the row can be missing. Then the result is empty.
+- SQLite has foreign keys in its catalog also when it doesn't look after them, so the row can be missing. Then the result is empty. It also keeps the target as it was written, in any case, so the catalog takes the names that the table and its columns have.
+
 
 ## Language server
 
