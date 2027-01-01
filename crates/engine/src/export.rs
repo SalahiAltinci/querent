@@ -110,21 +110,35 @@ fn csv_line<'a>(text: &mut String, values: impl Iterator<Item = Option<&'a str>>
         if index > 0 {
             text.push(',');
         }
-        let Some(value) = value else { continue };
-        // Quotes also around an empty text, because NULL is nothing at all.
-        if value.is_empty() || value.contains([',', '"', '\n', '\r']) {
-            text.push('"');
-            text.push_str(&value.replace('"', "\"\""));
-            text.push('"');
-        } else {
-            text.push_str(value);
+        if let Some(value) = value {
+            csv_value(text, value, ',');
         }
     }
     text.push('\n');
 }
 
+pub fn csv_value(text: &mut String, value: &str, separator: char) {
+    // Quotes also around an empty text, because NULL is nothing at all.
+    if value.is_empty() || value.contains([separator, '"', '\n', '\r']) {
+        quoted(text, value);
+    } else {
+        text.push_str(value);
+    }
+}
+
+pub fn quoted(text: &mut String, value: &str) {
+    text.push('"');
+    for (index, part) in value.split('"').enumerate() {
+        if index > 0 {
+            text.push_str("\"\"");
+        }
+        text.push_str(part);
+    }
+    text.push('"');
+}
+
 /// As JSON texts. A name that comes twice gets a number, because an object can't have both.
-fn json_names(columns: &[Column]) -> Vec<String> {
+pub fn json_names(columns: &[Column]) -> Vec<String> {
     let mut used: HashSet<String> = HashSet::new();
     let names = columns.iter().map(|column| {
         let mut name = column.name.clone();
@@ -142,7 +156,7 @@ fn json_text(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
-fn json_value(text: &mut String, cell: &Cell, kind: ValueKind) {
+pub fn json_value(text: &mut String, cell: &Cell, kind: ValueKind) {
     let Some(value) = cell.as_str() else {
         text.push_str("null");
         return;

@@ -345,6 +345,15 @@ register that you name before, as in `"ayy`.
 Searching with `/` finds everything in results of up to 5,000 rows. In larger
 ones it finds only rows that have been on the screen.
 
+                                                            *querent-export*
+A whole table goes into a file, and a file into a table, in a terminal: >
+
+    querent export shop orders -o orders.csv
+    querent import shop orders orders.csv
+<
+Both work with any number of rows. The import shows what it will do and asks
+first. `--help` behind either tells the formats and options.
+
 ==============================================================================
 7. CHANGING ROWS                                           *querent-editing*
 

@@ -7,12 +7,15 @@ mod control;
 mod drivers;
 mod engine;
 mod explain;
+mod export;
 mod format;
 mod hidden;
+mod import;
 mod interrupt;
 mod lsp;
 mod mcp;
 mod memory;
+mod question;
 mod run;
 mod terminal;
 
@@ -37,6 +40,9 @@ enum Command {
     Explain(explain::Args),
     /// Format a file of SQL
     Format(format::Args),
+    // The first lines of its documentation, which clap takes for the list of commands too.
+    Export(export::Args),
+    Import(import::Args),
     /// Manage the connections
     Connection(connection::Args),
     /// Open the SSH key, so that the engine can read the connection files
@@ -84,6 +90,8 @@ fn run_command(command: Command, trust_clients: bool) -> Result<(), Failure> {
         Command::Run(args) => run::run(args),
         Command::Explain(args) => explain::run(args),
         Command::Format(args) => format::run(args),
+        Command::Export(args) => export::run(args),
+        Command::Import(args) => import::run(args),
         Command::Connection(args) => connection::run(args),
         Command::Unlock => control::unlock(),
         Command::Status => control::status(),

@@ -84,6 +84,11 @@ pub async fn admin() -> Box<dyn Session> {
 /// worktrees share one, so a limit says no more than that nobody has waited for something endless.
 pub const SOON: Duration = Duration::from_secs(60);
 
+/// A request that is cancelled right after it was sent can leave a cursor open on the server, and
+/// a session may usually have 300 of them. Tests that cancel more often than this begin a new
+/// one.
+pub const CANCELS: u32 = 200;
+
 /// What other sessions with this user are doing.
 async fn is_running(admin: &mut dyn Session, user: &str) -> bool {
     let sql = format!(

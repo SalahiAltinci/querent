@@ -84,7 +84,7 @@ querent run shop "select 1"        # `shop` is the name that you gave your conne
 7. Oracle. Done.
 8. MySQL, SQLite and Redis. Done.
 9. SSH tunnels, and use from servers. Done.
-10. Query plans and formatting are done. Comparing schemas, import and export are not.
+10. Query plans, formatting, export and import are done. Comparing schemas is not.
 11. Packages to install, and tests on GitHub. Done, but nothing is released yet.
 
 The code refers to these numbers, for example as "task 4".
@@ -167,6 +167,21 @@ querent run shop "select 1"
 ```
 
 Querent never asks for your passphrase there, so unlock on your own computer. The administrator of the server can use that socket too, for as long as you are connected. Delete `querent.sock` there before you connect again, because `ssh` doesn't. Choose a folder that only you can write to: whoever puts a socket there first sees your SQL and can answer with rows of their own. The engine still ends after 30 minutes without clients, and nobody can start it from the server.
+
+## Tables into files and back
+
+```sh
+querent export shop orders -o orders.csv
+querent export shop "select * from orders where total > 100" -o large.jsonl
+querent import shop orders orders.csv
+querent import shop new_table orders.csv --create
+```
+
+- The formats are `csv`, `tsv`, `json` and `jsonl`, and for an export also `insert` (`.sql`), which `psql`, `mysql`, `sqlplus` or `sqlite3` run. A table can have any size: the rows go straight through.
+- An import shows first what goes where, which values don't fit, and how many rows there are. Then it asks. All rows go in, or none.
+- Nothing is guessed. A file from Excel may need `--decimal-comma`, `--dates day-first` or `--encoding windows-1252`. The import has then tried which of them fits, says so, and asks whether to read the file again like that.
+- For Excel, export with `--excel`, and for a German or Turkish one with `--excel --decimal-comma`. A text that begins with `=` is a formula to a spreadsheet; `--no-formulas` prevents that.
+- `querent export --help` and `querent import --help` have the rest. AI agents can use neither.
 
 ## Linux
 

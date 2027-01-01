@@ -30,6 +30,8 @@ pub fn screen(bytes: &str, columns: u16) -> Screen {
                 while let Some(digit) = chars.next_if(char::is_ascii_digit) {
                     count.push(digit);
                 }
+                // `ESC [ 1 ; 31 m`, a color.
+                while chars.next_if(|c| c.is_ascii_digit() || *c == ';').is_some() {}
                 let count = count.parse().unwrap_or(1);
                 match chars.next() {
                     Some('K') => lines[row].truncate(column),
