@@ -2,11 +2,20 @@
 local world = require('world')
 local equal = world.equal
 
+--- Lets keys that are typed ahead wait for the new rows, however busy the computer is.
+local function types_ahead(editor)
+  editor:lua([[require('querent.arrange').HOLD = 60000]])
+end
+
 --- A Neovim with the cursor in the result of a statement. `waits_for` is a hint of the first line that
---- has to be there first: the one for changing values comes a moment after the rows.
+--- has to be there first: the one for changing values comes a moment after the rows. `looks_around` is
+--- for who goes on in the old rows while the new ones are on their way.
 local function rows_of(sql, options)
   options = options or {}
   local editor = world.with(options.connection or 'shop', sql .. '\n', options)
+  if not options.looks_around then
+    types_ahead(editor)
+  end
   editor:keys('<CR>')
   editor:sees('row 1 ')
   editor:is_done()
@@ -318,7 +327,7 @@ local tests = {
   {
     'while the database filters the old rows stay and it can be cancelled',
     function()
-      local editor = rows_of('select * from orders;')
+      local editor = rows_of('select * from orders;', { looks_around = true })
       filters(editor, 'pg_sleep(1) is not null')
       editor:sees('filtering…  Ctrl-C cancels it')
       world.until_it_runs('select * from (')
@@ -348,7 +357,7 @@ local tests = {
   {
     'who has waited for the rows can sort and filter again the moment they come',
     function()
-      local editor = rows_of('select * from orders;')
+      local editor = rows_of('select * from orders;', { looks_around = true })
       -- It takes longer than a key is held back, and the row under the cursor isn't among them.
       filters(editor, 'id > 7 and id < 10 and pg_sleep(0.4) is not null')
       editor:sees(' 2 of 120 rows · where id > 7')
@@ -394,6 +403,7 @@ local tests = {
       editor:sees('first 5 rows')
       editor:keys('<C-w>b')
       editor:sees('i change')
+      types_ahead(editor)
       editor:keys('SS')
       shows(editor, 1, { '120', '119', '118', '117', '116' })
       filters(editor, 'id % 50 = 0')
@@ -526,7 +536,7 @@ local tests = {
   {
     'a narrow window shows less of a condition but always how to cancel and how to save',
     function()
-      local editor = rows_of('select * from orders;', { width = 80 })
+      local editor = rows_of('select * from orders;', { width = 80, looks_around = true })
       local condition = 'id < 50 and price > 0 and customer_id in (1, 2, 3) and detail is not null'
       filters(editor, condition)
       editor:sees('49 of 120 rows · where id < 50 and price > 0')

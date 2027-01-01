@@ -26,8 +26,8 @@ local M = {}
 local marks = vim.api.nvim_create_namespace('querent.arrange')
 
 --- How long the next keys wait for the new rows, in milliseconds. They are meant for these. Whoever
---- waits longer wants to look around in the old ones.
-local HOLD = 500
+--- waits longer wants to look around in the old ones. Tests that type ahead wait as long as it takes.
+M.HOLD = 500
 
 --- It needs this module.
 local function results()
@@ -340,7 +340,7 @@ local function apply(tab, wanted, is_sort, done)
   -- A question needs its keys.
   local _, is_interrupted = util.hold(function()
     return is_done or asks
-  end, HOLD)
+  end, M.HOLD)
   is_held = false
   if is_done then
     finish()
