@@ -237,12 +237,43 @@ return {
       editor:sees('1 row saved')
       equal(names(), 'AdaX Eva Bo')
       editor:keys('AY<CR>')
+      editor:sees('*AdaXY')
       world.querent('stop')
       editor:until_true([[return not require('querent.client').is_running()]])
       editor:keys(':w<CR>')
-      editor:sees('the engine has ended since')
+      editor:sees('the engine doesn\'t have these rows any more')
       editor:sees('*AdaXY')
       equal(names(), 'AdaX Eva Bo')
+    end,
+  },
+  {
+    'rows that nobody can save any more are not changed either, and the reason is the true one',
+    function()
+      people()
+      local editor = open()
+      editor:type('<C-w>k')
+      editor:command('Querent connect reports')
+      editor:until_true('return vim.b.querent == "reports"')
+      editor:type('<C-w>j')
+      editor:until_true('return vim.w.querent == "results"')
+      editor:sees_no('i change')
+      for _, keys in ipairs({ 'i', 'A', 'dd', 'o' }) do
+        editor:type(keys)
+        editor:sees('these rows are from shop, and the file has')
+        editor:type('<Esc>l')
+        editor:lua('require("querent.util").clear_message()')
+        editor:sees_no('these rows are from')
+      end
+      equal(editor:lua('return require("querent.buffers").current_session().current.unsaved'), 0)
+      -- The same connection as before is another session all the same.
+      editor:type('<C-w>k')
+      editor:command('Querent connect shop')
+      editor:until_true('return vim.b.querent == "shop"')
+      editor:type('<C-w>j')
+      editor:until_true('return vim.w.querent == "results"')
+      editor:type('i')
+      editor:sees('the engine doesn\'t have these rows any more')
+      editor:sees_no('has ended')
     end,
   },
   {

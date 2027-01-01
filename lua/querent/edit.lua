@@ -166,12 +166,21 @@ end
 
 -- Why something can't be changed
 
+--- Why the engine can't change or save these rows any more, or nothing. Their session ends when the file
+--- gets another connection, and with the engine.
+local function why_gone(tab)
+  if tab.connection ~= tab.session.connection then
+    return ('these rows are from %s, and the file has the connection %s now'):format(tab.connection, tab.session.connection)
+  end
+  return tab.gone and 'the engine doesn\'t have these rows any more' or nil
+end
+
 --- What `querent/origin` says about a result. Has to be called with `async.go`.
 local function learn(tab)
   if tab.origin then
     return tab.origin
   elseif tab.gone then
-    return nil, 'the engine has ended since, and with it what it knew about these rows. Run the statement again'
+    return nil, why_gone(tab) .. '. Run the statement again to change them'
   end
   if tab.learning then
     -- Somebody else has asked already.
@@ -212,7 +221,11 @@ end
 --- What it knows by the next key. Waits a moment for the answer, because whatever is typed next
 --- depends on it.
 local function known(tab, milliseconds)
-  if tab.origin and not tab.origin.problem then
+  local gone = why_gone(tab)
+  if gone then
+    -- Nothing could save it.
+    return nil, gone .. '. Run the statement again to change them'
+  elseif tab.origin and not tab.origin.problem then
     return tab.origin
   end
   -- The table can have a key by now, or the engine can have read it.
@@ -230,12 +243,12 @@ local function known(tab, milliseconds)
 end
 
 function M.is_editable(tab)
-  return tab.origin ~= nil and tab.origin.table ~= nil
+  return tab.origin ~= nil and tab.origin.table ~= nil and not why_gone(tab)
 end
 
 --- Whether rows can be added, but not changed, because the table has no key.
 function M.only_adds(tab)
-  return tab.origin ~= nil and tab.origin.table == nil and tab.origin.addsTo ~= nil
+  return tab.origin ~= nil and tab.origin.table == nil and tab.origin.addsTo ~= nil and not why_gone(tab)
 end
 
 --- Why no row can be deleted here, or nothing.
@@ -1758,11 +1771,8 @@ function M.save(tab, within)
   elseif tab.unsaved == 0 then
     util.say('there is nothing to save. The rows are as they were read')
     return true
-  elseif tab.gone then
-    util.warn('the engine has ended since these rows were read, so they can\'t be saved from here. ' .. STILL_HERE .. ' to read and copy')
-    return false
-  elseif tab.connection ~= tab.session.connection then
-    util.warn(('these rows are from %s, but the file has the connection %s now'):format(tab.connection, tab.session.connection))
+  elseif why_gone(tab) then
+    util.warn(('%s, so they can\'t be saved from here. %s to read and copy'):format(why_gone(tab), STILL_HERE))
     return false
   end
   local session = tab.session
