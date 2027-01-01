@@ -773,6 +773,74 @@ return {
     end,
   },
   {
+    'staying with changed rows keeps the windows and the cursor where they were',
+    function()
+      people()
+      local function places(editor)
+        return editor:lua([[
+          local list = {}
+          for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+            if vim.api.nvim_win_get_config(window).relative == '' then
+              local name = vim.fs.basename(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(window)))
+              local size = vim.api.nvim_win_get_height(window) .. 'x' .. vim.api.nvim_win_get_width(window)
+              table.insert(list, { name, vim.w[window].querent or 'file', size })
+            end
+          end
+          return { list, vim.fs.basename(vim.api.nvim_buf_get_name(0)), vim.api.nvim_win_get_cursor(0) }
+        ]])
+      end
+      local function stays(editor, keys, answers)
+        local before = places(editor)
+        editor:keys(keys)
+        editor:sees('Leave Neovim')
+        for _, answer in ipairs(answers) do
+          editor:sees(answer[1])
+          editor:answers(answer[2])
+          editor:sees_no(answer[1])
+        end
+        local after
+        vim.wait(3000, function()
+          after = places(editor)
+          return vim.deep_equal(after, before)
+        end, 50)
+        equal(after, before, keys .. ' and ' .. answers[#answers][2])
+        editor:sees('*AdaX')
+      end
+      local enter, escape = { { 'Throw them away', '<CR>' } }, { { 'Throw them away', '<Esc>' } }
+      local no = { { 'Throw them away', 's' }, { 'Save on shop', '<CR>' } }
+      for _, has_list in ipairs({ false, true }) do
+        local editor = rows_of(PEOPLE)
+        editor:keys('<Tab>AX<CR>')
+        editor:sees('*AdaX')
+        editor:keys('3<C-w>-<C-w>k')
+        if has_list then
+          editor:command('Querent')
+          editor:sees('shop PostgreSQL')
+          editor:keys('5<C-w>><C-w>l<C-w>k')
+        end
+        equal(places(editor)[2]:match('%.sql$'), '.sql')
+        for _, keys in ipairs({ ':q<CR>', ':qa<CR>', 'ZZ', ':wq<CR>', ':x<CR>' }) do
+          stays(editor, keys, enter)
+        end
+        stays(editor, ':q<CR>', escape)
+        stays(editor, ':q<CR>', no)
+        stays(editor, ':qa<CR>', no)
+        -- From the rows too, and with another file.
+        editor:keys('<C-w>j')
+        stays(editor, ':qa<CR>', enter)
+        editor:keys('<C-w>k')
+        editor:command('edit ' .. world.file('second.sql', 'select 2;\n'))
+        editor:command('Querent connect shop')
+        editor:sees('second.sql shop')
+        editor:command('buffer #')
+        editor:sees('*AdaX')
+        stays(editor, ':qa<CR>', enter)
+        stays(editor, ':qa<CR>', no)
+        world.close_all()
+      end
+    end,
+  },
+  {
     'rows with changes go only when new ones come',
     function()
       people()

@@ -9,7 +9,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{DEVELOPER, agent_as, as_user, connect, in_schema, run, value, with_user};
+use common::{DEVELOPER, admin, agent_as, as_user, connect, in_schema, run, value, with_user};
 use querent_core::{
     ErrorKind, Purpose, Session, TransactionState,
     catalog::{
@@ -643,6 +643,85 @@ async fn describing_leaves_an_open_transaction_as_it_was() {
         assert!(schema_of(&catalog, "SYSTEM").system);
         let current = "select sys_context('userenv', 'current_schema') from dual";
         assert_eq!(value(session, current).await, "SYSTEM");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn tables_that_only_serve_others_are_left_out() {
+    in_schema(async |session, schema| {
+        let mut admin = admin().await;
+        // Nothing reads or writes the file.
+        let folder = format!("{schema}_FOLDER");
+        run(&mut *admin, &format!("create directory {folder} as '/tmp'")).await;
+        let grant = format!("grant read, write on directory {folder} to {schema}");
+        run(&mut *admin, &grant).await;
+        let outside = format!(
+            "create table outside (a number) organization external (type oracle_loader default \
+             directory {folder} location ('nothing.csv'))"
+        );
+        for sql in [
+            "create table long_rows (a number primary key, b varchar2(4000)) organization index \
+             including a overflow",
+            "create type names as table of varchar2(20)",
+            "create table teams (id number, members names) nested table members store as members",
+            "create table dropped (a number)",
+            "insert into dropped values (1)",
+            "drop table dropped",
+            "create table parts (a number) partition by range (a) (partition few values less than \
+             (10), partition many values less than (maxvalue))",
+            "create view shown as select a from parts",
+            "create materialized view kept as select a from parts",
+            &outside,
+        ] {
+            run(session, sql).await;
+        }
+        let served = "select count(*) from user_tables where iot_type = 'IOT_OVERFLOW' or nested = \
+                      'YES' or dropped = 'YES'";
+        let served = value(session, served).await;
+        let catalog = session.catalog().await;
+        run(&mut *admin, &format!("drop directory {folder}")).await;
+        assert_ne!(served, "0");
+        let catalog = catalog.unwrap();
+        let relations = schema_of(&catalog, schema).relations.iter();
+        let found: Vec<_> = relations
+            .map(|found| (&found.name[..], found.kind))
+            .collect();
+        let wanted = [
+            ("KEPT", RelationKind::MaterializedView),
+            ("LONG_ROWS", RelationKind::Table),
+            ("OUTSIDE", RelationKind::ForeignTable),
+            ("PARTS", RelationKind::PartitionedTable),
+            ("SHOWN", RelationKind::View),
+            ("TEAMS", RelationKind::Table),
+        ];
+        assert_eq!(found, wanted);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn the_catalog_costs_the_server_little_also_from_the_second_time_on() {
+    in_schema(async |session, schema| {
+        let mut admin = admin().await;
+        // Unlike the time on the clock, it says nothing about how busy the server is.
+        let computed = format!(
+            "select sum(used.value) from v$sesstat used join v$statname name on \
+             name.statistic# = used.statistic# join v$session session_ on session_.sid = used.sid \
+             where name.name = 'CPU used by this session' and session_.username = '{schema}'"
+        );
+        let mut hundredths: Vec<u32> = Vec::new();
+        for _ in 0..3 {
+            session.catalog().await.unwrap();
+            let computed = value(&mut *admin, &computed).await;
+            hundredths.push(computed.parse().unwrap());
+        }
+        println!("computed after each time: {hundredths:?}");
+        // The first time it plans the queries. It learns from that how to plan them the next time,
+        // and can learn the wrong thing: this has been 40 seconds. Now it is 1 to 3.
+        assert!(hundredths[2] - hundredths[0] < 1_500, "{hundredths:?}");
     })
     .await;
 }

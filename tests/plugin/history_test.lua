@@ -1,0 +1,418 @@
+--- The history of statements.
+local world = require('world')
+local equal = world.equal
+
+local function lines_of(path)
+  local found = {}
+  for line in io.lines(path) do
+    if line ~= '' then
+      table.insert(found, vim.json.decode(line))
+    end
+  end
+  return found
+end
+
+--- Presses a key that runs something and waits for its end.
+local function run(editor, keys, outcome)
+  editor:type(keys)
+  editor:sees(outcome)
+  editor:is_done()
+end
+
+local function buffer_of(editor)
+  return editor:lua('return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\\n")')
+end
+
+return {
+  {
+    'a statement of the history comes back below the one at the cursor and does not run',
+    function()
+      world.fill()
+      local env = world.fresh_home()
+      local text = 'select nope;\ndelete from t where id = 1;\n\nselect 42 as answer\n\n\n'
+      local editor = world.with('shop', text, { env = env })
+      run(editor, 'gg<CR>', 'column "nope" does not exist')
+      run(editor, 'j<CR>', '1 row changed')
+      editor:type('4Ggh')
+      editor:sees('1 changed  delete from t where id = 1')
+      editor:sees('failed  select nope')
+      editor:type('delete')
+      editor:sees_no('failed')
+      editor:type('<CR>')
+      editor:sees_no('Type to search')
+      editor:until_true('return vim.api.nvim_buf_line_count(0) == 8')
+      -- The statement before had no semicolon, so both would be one.
+      equal(
+        buffer_of(editor),
+        'select nope;\ndelete from t where id = 1;\n\nselect 42 as answer;\n\ndelete from t where id = 1;\n\n'
+      )
+      equal(editor:lua('return vim.api.nvim_win_get_cursor(0)'), { 6, 0 })
+      vim.wait(300)
+      editor:is_done()
+      equal(world.count(), 9)
+      editor:type('u')
+      editor:until_true('return vim.api.nvim_buf_line_count(0) == 6')
+    end,
+  },
+  {
+    'only the user can read the history, and it holds no password',
+    function()
+      local env, home = world.fresh_home()
+      local text = 'alter role nobody_has_this password \'geheim\';\nselect 7;\n'
+      local editor = world.with('shop', text, { env = env })
+      run(editor, 'gg<CR>', 'does not exist')
+      run(editor, 'j<CR>', '1 row,')
+      local path = home .. '/history/shop.jsonl'
+      local entries = lines_of(path)
+      equal({ entries[1].withheld, entries[1].sql, entries[1].failed }, { 'alter', nil, 'failed' })
+      equal(entries[2].sql, 'select 7')
+      assert(not table.concat(vim.fn.readfile(path)):find('geheim'))
+      editor:type('gh')
+      editor:sees('alter ... not kept: it could hold a password')
+      editor:type('alter')
+      editor:sees_no('select 7  ')
+      editor:type('<CR>')
+      editor:sees('this statement isn\'t kept')
+      equal(vim.uv.fs_stat(path).mode % 512, tonumber('600', 8))
+      equal(vim.uv.fs_stat(home .. '/history').mode % 512, tonumber('700', 8))
+    end,
+  },
+  {
+    'the first rows of a table and more rows are not in the history',
+    function()
+      local env, home = world.fresh_home()
+      local editor = world.with('shop', 'select generate_series(1, 9);\n', { env = env, setup = { max_rows = 5 } })
+      run(editor, 'gg<CR>', 'first 5 rows')
+      editor:type('<C-w>jM')
+      editor:sees('9 rows')
+      equal(#lines_of(home .. '/history/shop.jsonl'), 1)
+    end,
+  },
+  {
+    'the history can be turned off for one connection and emptied',
+    function()
+      local env, home = world.fresh_home()
+      local editor = world.with('shop', 'select 1;\nselect 2;\nselect 3;\n', { env = env })
+      run(editor, 'gg<CR>', '1 row,')
+      editor:command('Querent history off shop')
+      editor:sees('nothing more is written down for shop')
+      run(editor, 'j<CR>', '1 row,')
+      local path = home .. '/history/shop.jsonl'
+      equal(#lines_of(path), 1)
+      editor:command('Querent history on shop')
+      editor:sees('from now on')
+      run(editor, 'j<CR>', '1 row,')
+      equal(#lines_of(path), 2)
+      editor:command('Querent history clear shop')
+      editor:sees('for good')
+      editor:answers('y')
+      editor:sees('is empty')
+      equal(vim.uv.fs_stat(path), nil)
+      editor:type('gh')
+      editor:sees('Nothing yet.')
+    end,
+  },
+  {
+    'a damaged line loses no other, and two Neovims write into one history',
+    function()
+      local env, home = world.fresh_home()
+      local first = world.with('shop', 'select 11;\n', { env = env })
+      run(first, '<CR>', '1 row,')
+      local file = assert(io.open(home .. '/history/shop.jsonl', 'a'))
+      file:write('\n{"at":1,"sql":"sel')
+      file:close()
+      local second = world.with('shop', 'select 22;\n', { env = env })
+      run(second, '<CR>', '1 row,')
+      run(first, 'x<CR>', 'syntax error')
+      second:type('gh')
+      second:sees('select 11')
+      second:sees('select 22')
+      second:sees('failed  elect 11')
+    end,
+  },
+  {
+    'the history stays off for a connection that got another name in a shell',
+    function()
+      world.add_connection('quiet')
+      local env, home = world.fresh_home()
+      local editor = world.with('quiet', 'select 1;\n', { env = env })
+      editor:command('Querent history off quiet')
+      editor:sees('nothing more is written down for quiet')
+      world.querent('connection', 'remove', 'quiet', '--yes')
+      world.add_connection('silent')
+      editor:command('Querent connect silent')
+      editor:until_true('return vim.b.querent == "silent"')
+      editor:type('<CR>')
+      editor:sees('the history of silent is off, because it was off for quiet')
+      editor:sees('1 row,')
+      equal(vim.uv.fs_stat(home .. '/history/silent.jsonl'), nil)
+      -- One that is new later has nothing to do with it.
+      world.add_connection('loud')
+      editor:command('Querent connect loud')
+      editor:until_true('return vim.b.querent == "loud"')
+      editor:type('<CR>')
+      editor:until_true('return #require("querent.memory").records("history/loud") == 1')
+      world.querent('connection', 'remove', 'loud', '--yes')
+      editor:type('<CR>')
+      editor:sees('there is no connection named `loud`. `gs` chooses another')
+      -- In Neovim the wish goes along with the name.
+      editor:lua('require("querent.history").rename("silent", "silent2")')
+      equal(editor:lua('return require("querent.memory").history().off'), { silent2 = true })
+      -- Also when Neovim has never seen both names, and hears of the old one first.
+      local other = world.with('shop', 'select 1;\n', { env = world.fresh_home() })
+      world.add_connection('soft')
+      other:command('Querent history off soft')
+      other:sees('nothing more is written down for soft')
+      world.querent('connection', 'remove', 'soft', '--yes')
+      other:lua('require("querent.async").go(require("querent.connections").load)')
+      other:until_true('return require("querent.memory").rules().soft == nil')
+      world.add_connection('softer')
+      other:command('Querent connect softer')
+      other:until_true('return vim.b.querent == "softer"')
+      other:type('<CR>')
+      other:until_true('return require("querent.memory").history().off.softer == true')
+      world.querent('connection', 'remove', 'softer', '--yes')
+    end,
+  },
+  {
+    'nothing is written by a statement that has never begun, or that ends after the history was turned off',
+    function()
+      world.fill()
+      local env, home = world.fresh_home()
+      local text = 'delete from t where id = 1;\nselect pg_sleep(1);\n'
+      local editor = world.with('live', text, { env = env })
+      editor:type('<CR>')
+      editor:sees('This statement may change')
+      editor:answers('<CR>')
+      editor:sees('nothing was run')
+      editor:type('j<CR>')
+      editor:sees('running')
+      editor:command('Querent history off live')
+      editor:sees('nothing more is written down')
+      editor:is_done()
+      equal(vim.uv.fs_stat(home .. '/history/live.jsonl'), nil)
+      editor:lua('require("querent.history").finish({ connection = "shop", at = 1, sql = "x" }, nil, { code = "stopped" })')
+      equal(vim.uv.fs_stat(home .. '/history/shop.jsonl'), nil)
+    end,
+  },
+  {
+    'the option turns the history off, and only the beginning of a very long statement is kept',
+    function()
+      local env, home = world.fresh_home()
+      local off = world.with('shop', 'select 1;\n', { env = env, setup = { history = false } })
+      run(off, '<CR>', '1 row,')
+      equal(vim.uv.fs_stat(home .. '/history'), nil)
+      local text = ('select \'%s\' as long;\n'):format(('ä'):rep(60000))
+      local editor = world.with('shop', text, { env = env })
+      -- A file from a backup that others could read.
+      vim.fn.mkdir(home .. '/history', 'p')
+      vim.fn.writefile({ '' }, home .. '/history/shop.jsonl')
+      vim.uv.fs_chmod(home .. '/history/shop.jsonl', tonumber('644', 8))
+      editor:type('gg<CR>')
+      editor:until_true('return #require("querent.memory").records("history/shop") == 1')
+      local entry = lines_of(home .. '/history/shop.jsonl')[1]
+      equal(entry.length, #text - 2)
+      assert(#entry.sql < 1100, #entry.sql)
+      equal(vim.uv.fs_stat(home .. '/history/shop.jsonl').mode % 512, tonumber('600', 8))
+      editor:type('gh')
+      editor:sees('Only this beginning was kept')
+      editor:type('<CR>')
+      editor:sees('only the beginning of this statement was kept')
+    end,
+  },
+  {
+    'what still runs when Neovim ends is in the history',
+    function()
+      local env, home = world.fresh_home()
+      local editor = world.with('shop', 'select pg_sleep(30);\n', { env = env })
+      editor:type('<CR>')
+      editor:sees('running')
+      editor:command('qall!')
+      assert(editor:has_ended())
+      local entry = lines_of(home .. '/history/shop.jsonl')[1]
+      equal({ entry.sql, entry.failed }, { 'select pg_sleep(30)', 'unknown' })
+    end,
+  },
+  {
+    'emptying takes the older file too, and a new name loses nothing when the disk is full',
+    function()
+      local env, home = world.fresh_home()
+      local editor = world.editor({ env = env })
+      local function names()
+        return vim.fn.sort(vim.fn.readdir(home .. '/history'))
+      end
+      editor:lua([[
+        local memory = require('querent.memory')
+        for _, name in ipairs({ 'a', 'b' }) do
+          memory.append('history/' .. name, { at = 1, sql = 'old ' .. name }, 100)
+          local path = memory.folder() .. '/history/' .. name .. '.jsonl'
+          vim.uv.fs_rename(path, path .. '.1')
+          memory.append('history/' .. name, { at = 2, sql = 'new ' .. name }, 100)
+        end
+      ]])
+      equal(#names(), 4)
+      local problem = editor:lua([[
+        local write = vim.uv.fs_write
+        vim.uv.fs_write = function() return nil, 'ENOSPC: no space left on device' end
+        local problem = require('querent.memory').rename_log('history/a', 'history/b')
+        vim.uv.fs_write = write
+        return problem
+      ]])
+      equal(problem, 'ENOSPC: no space left on device')
+      equal(#names(), 4)
+      equal(editor:lua('return require("querent.memory").rename_log("history/a", "history/b") == nil'), true)
+      equal(names(), { 'b.jsonl', 'b.jsonl.1' })
+      equal(editor:lua('return #require("querent.memory").records("history/b")'), 4)
+      editor:lua('require("querent.memory").delete_log("history/b")')
+      equal(names(), {})
+    end,
+  },
+  {
+    'the first click in the history only chooses, and the place is that of the cursor when it opened',
+    function()
+      local env = world.fresh_home()
+      local options = { env = env, before = 'vim.o.mouse = "a"' }
+      local editor = world.with('shop', 'select 1;\n\nselect 2;\n\nselect 3;\n', options)
+      run(editor, 'gg<CR>', '1 row,')
+      editor:type('gh')
+      editor:sees('1 row  select 1')
+      editor:lua('for _, w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative == "" then pcall(vim.api.nvim_win_set_cursor, w, { 5, 0 }) end end')
+      editor:click('1 row  select 1')
+      vim.wait(200)
+      editor:sees('Type to search')
+      editor:click('1 row  select 1')
+      editor:sees_no('Type to search')
+      editor:until_true('return vim.api.nvim_buf_line_count(0) == 7')
+      equal(buffer_of(editor), 'select 1;\n\nselect 1;\n\nselect 2;\n\nselect 3;')
+    end,
+  },
+  {
+    'the history, the list of files and the keys work in a file without a connection',
+    function()
+      local env = world.fresh_home()
+      local first = world.with('shop', 'select 1;\n', { env = env })
+      run(first, '<CR>', '1 row,')
+      local editor = world.editor({ env = env, file = world.file('bare.sql', 'select 2;\n') })
+      editor:sees('no connection')
+      editor:type('gh')
+      editor:sees('1 row  select 1')
+      editor:type('nowhere')
+      editor:sees('No statement has this in it.')
+      editor:type('<Esc>')
+      -- As a terminal sends Cmd-E, also while typing.
+      editor:type('i')
+      vim.fn.chansend(editor.job, '\27[101;9u')
+      vim.wait(100)
+      editor:sees('Type to search')
+      -- The first one leads back to typing.
+      editor:keys('<Esc>')
+      editor:sees_no('Type to search')
+      editor:sees('-- INSERT --')
+      vim.wait(100)
+      editor:type('<Esc>gb')
+      editor:sees('Files with a connection')
+      editor:type('<Esc>g?')
+      editor:sees('Run the statement under the cursor')
+      editor:type('q')
+      equal(buffer_of(editor), 'select 2;')
+    end,
+  },
+  {
+    'several Neovims lose nothing of each other when the history begins a new file',
+    function()
+      local _, home = world.fresh_home()
+      local script = world.file('append.lua', [[
+        package.path = arg[1] .. '/lua/?.lua;' .. package.path
+        local memory = require('querent.memory')
+        for number = 1, 600 do
+          assert(not memory.append('history/many', { who = arg[2], number = number }, 300))
+          vim.wait(3)
+        end
+        -- Until the last look whether there are enough lines.
+        vim.wait(1200)
+      ]])
+      local writers = {}
+      for number = 1, 4 do
+        writers[number] = vim.system(
+          { vim.v.progpath, '--clean', '--headless', '-l', script, world.root, tostring(number) },
+          { env = { XDG_STATE_HOME = vim.fs.dirname(vim.fs.dirname(home)) }, text = true }
+        )
+      end
+      for _, writer in ipairs(writers) do
+        local answer = writer:wait()
+        equal(answer.code, 0, answer.stderr)
+      end
+      local lines = {}
+      for _, name in ipairs({ 'many.jsonl.1', 'many.jsonl' }) do
+        if vim.uv.fs_stat(home .. '/history/' .. name) then
+          vim.list_extend(lines, lines_of(home .. '/history/' .. name))
+        end
+      end
+      assert(#lines >= 300, #lines)
+      assert(#lines < 2400, 'no line has gone')
+      -- Of each one, the last lines are there without a gap.
+      local expected = {}
+      for _, line in ipairs(lines) do
+        if expected[line.who] then
+          equal(line.number, expected[line.who], 'number of ' .. line.who)
+        end
+        expected[line.who] = line.number + 1
+      end
+      equal(expected, { ['1'] = 601, ['2'] = 601, ['3'] = 601, ['4'] = 601 })
+    end,
+  },
+  {
+    'a block of oracle keeps its slash and gets no second semicolon',
+    function()
+      world.add_lines('orablock', {
+        'kind = "oracle"',
+        'host = "127.0.0.1"',
+        'port = 15219',
+        'database = "querent"',
+        'user = "querent"',
+        'password = "querent"',
+      })
+      local editor = world.with('orablock', 'begin\n  null;\nend;\n/\n', { env = world.fresh_home() })
+      run(editor, 'gg<CR>', 'done')
+      editor:type('gh')
+      editor:sees('done  begin null; end;')
+      editor:type('<CR>')
+      editor:until_true('return vim.api.nvim_buf_line_count(0) > 4')
+      equal(buffer_of(editor), 'begin\n  null;\nend;\n/\n\nbegin\n  null;\nend;')
+    end,
+  },
+  {
+    'in redis, a command comes back as a line of its own',
+    function()
+      world.add_lines('keys', { 'kind = "redis"', 'host = "127.0.0.1"', 'port = 63799', 'user = "default"', 'password = "querent"' })
+      local editor = world.with('keys', 'exists nobody:has?this\nauth geheim\ndbsize\n', { env = world.fresh_home() })
+      run(editor, 'gg<CR>', '1 row,')
+      editor:type('j<CR>')
+      editor:sees('failed')
+      run(editor, 'j<CR>', '1 row,')
+      editor:type('gggh')
+      editor:sees('exists nobody:has?this')
+      editor:sees('dbsize')
+      editor:sees_no('auth geheim   ')
+      equal(editor:lua('return #require("querent.memory").records("history/keys")'), 3)
+      editor:type('exists<CR>')
+      editor:until_true('return vim.api.nvim_buf_line_count(0) == 4')
+      equal(buffer_of(editor), 'exists nobody:has?this\nexists nobody:has?this\nauth geheim\ndbsize')
+    end,
+  },
+  {
+    'without a file, a statement of the history goes into the console of its connection',
+    function()
+      local env = world.fresh_home()
+      local editor = world.with('live', 'select 5;\n', { env = env })
+      run(editor, '<CR>', '1 row,')
+      local other = world.editor({ env = env })
+      other:command('Querent history')
+      other:sees('select 5')
+      other:type('<CR>')
+      other:sees('PRODUCTION live')
+      other:until_true('return vim.b.querent == "live"')
+      other:until_true('return vim.api.nvim_get_current_line() == "select 5;"')
+    end,
+  },
+}

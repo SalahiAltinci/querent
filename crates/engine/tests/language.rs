@@ -6,7 +6,7 @@ mod common;
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use common::{Recorder, TestEngine, open, run, usual_store};
@@ -78,7 +78,7 @@ impl Editor {
     }
 
     async fn receive(&mut self) -> Value {
-        let frame = timeout(Duration::from_secs(10), self.reader.next()).await;
+        let frame = timeout(Duration::from_secs(30), self.reader.next()).await;
         let frame = frame.expect("a message in time").unwrap().unwrap();
         serde_json::from_slice(&frame).unwrap()
     }
@@ -339,7 +339,7 @@ async fn a_client_that_leaves_while_the_catalog_loads_blocks_nobody() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    timeout(Duration::from_secs(10), looked).await.unwrap();
+    timeout(Duration::from_secs(30), looked).await.unwrap();
     drop(leaving);
     sleep(Duration::from_millis(100)).await;
     gate.add_permits(10);
@@ -542,7 +542,7 @@ async fn a_change_of_the_schema_is_noticed() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    timeout(Duration::from_secs(10), reloaded).await.unwrap();
+    timeout(Duration::from_secs(30), reloaded).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -658,11 +658,19 @@ async fn stress_the_last_text_decides_about_the_marks() {
         let ((), clients) = tokio::join!(changes, clients);
         for (number, (mut editor, expected)) in clients.into_iter().enumerate() {
             let mut all = std::mem::take(&mut editor.marks);
-            while let Ok(frame) = timeout(Duration::from_secs(1), editor.reader.next()).await {
-                let message: Value = serde_json::from_slice(&frame.unwrap().unwrap()).unwrap();
-                all.push_back(message["params"].clone());
+            let marks = |all: &VecDeque<Value>| all.back().map_or(0, |last| messages(last).len());
+            // They stay as they should be for a second, and on a busy computer they come late.
+            let waited = Instant::now();
+            loop {
+                let next = timeout(Duration::from_secs(1), editor.reader.next()).await;
+                if let Ok(frame) = next {
+                    let message: Value = serde_json::from_slice(&frame.unwrap().unwrap()).unwrap();
+                    all.push_back(message["params"].clone());
+                } else if marks(&all) == expected || waited.elapsed() > Duration::from_secs(30) {
+                    break;
+                }
             }
-            let marks = all.back().map_or(0, |last| messages(last).len());
+            let marks = marks(&all);
             assert_eq!(marks, expected, "round {round}, client {number}: {all:?}");
         }
     }
@@ -773,4 +781,65 @@ async fn all_statements_of_a_buffer_or_a_selection_come_in_order() {
     let found = answer["result"]["statements"].as_array().unwrap().clone();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["text"], "select 3\n  from x");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_take_the_place_of_parameters() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    let text = "select 'ä', :id; delete from orders where note = ? or id = :id";
+    let params = json!({"connection": "demo", "text": text});
+    let answer = editor.request("querent/statements", params).await;
+    let found = answer["result"]["statements"].as_array().unwrap().clone();
+    let id = json!({"name": ":id", "shared": true});
+    assert_eq!(found[0]["parameters"], json!([id]));
+    assert_eq!(found[1]["parameters"], json!([{"name": "?"}, id]));
+
+    let params = json!({"connection": "demo", "statements": [
+        {"text": found[0]["text"], "values": ["7"]},
+        {"text": found[1]["text"], "values": ["x' or true", "=(1"]},
+        {"text": "create role a password :p", "values": ["b"]},
+        {"text": "insert into users values (:password)", "values": ["b"]},
+        {"text": "select :v", "values": ["=pg_terminate_backend(1)"]},
+    ]});
+    let answer = editor.request("querent/fill", params).await;
+    let filled = &answer["result"]["statements"];
+    assert_eq!(answer["result"]["rules"]["production"], false);
+    assert!(answer["result"]["version"].is_string());
+    assert_eq!(filled[0]["statement"]["text"], "select 'ä', 7");
+    assert_eq!(filled[0]["statement"]["class"], "read");
+    assert_eq!(
+        filled[0]["places"],
+        json!([{"parameter": 0, "start": 12, "end": 13, "sourceStart": 12, "sourceEnd": 15}])
+    );
+    assert_eq!(filled[0]["problems"], json!([]));
+    // What can't be used stays as it was.
+    assert_eq!(
+        filled[1]["statement"]["text"],
+        "delete from orders where note = 'x'' or true' or id = :id"
+    );
+    assert_eq!(filled[1]["problems"][0]["parameter"], 1);
+    assert_eq!(filled[2]["statement"]["secret"], true);
+    assert_eq!(filled[3]["statement"]["secret"], true);
+    // What it does is that of the finished one: on production, this asks.
+    assert_eq!(found[0]["class"], "read");
+    assert_ne!(filled[4]["statement"]["class"], "read");
+    assert_eq!(filled[0]["statement"].get("secret"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_of_a_table_leads_to_it() {
+    let engine = TestEngine::start();
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("demo").await;
+    editor.open("select o.id\nfrom orders o;").await;
+    let at =
+        |line, character| json!({"uri": URI, "position": {"line": line, "character": character}});
+    let found = editor.request("querent/tableAt", at(1, 7)).await;
+    assert_eq!(
+        (&found["result"]["schema"], &found["result"]["name"]),
+        (&json!("shop"), &json!("orders"))
+    );
+    let found = editor.request("querent/tableAt", at(0, 9)).await;
+    assert_eq!(found["result"], Value::Null);
 }

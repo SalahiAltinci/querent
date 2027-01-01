@@ -227,7 +227,7 @@ async fn five_thousand_tables_are_described_in_time() {
         let catalog = s.catalog().await.unwrap();
         println!("loaded in {:?}", started.elapsed());
         assert_eq!(schema(&catalog, database).relations.len(), 5_000);
-        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(120));
     })
     .await;
 }

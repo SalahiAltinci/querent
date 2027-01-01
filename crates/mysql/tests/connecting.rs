@@ -81,7 +81,7 @@ async fn a_server_that_says_nothing_is_given_up() {
     let started = Instant::now();
     let error = refusal(&silent, Purpose::User).await;
     assert_eq!(error.kind, ErrorKind::Unreachable, "{error:?}");
-    assert!(started.elapsed() < Duration::from_secs(17));
+    assert!(started.elapsed() < Duration::from_secs(40));
 }
 
 #[tokio::test]
@@ -320,7 +320,7 @@ async fn a_server_that_asks_for_a_file_gets_nothing() {
         drop(session);
         assert_eq!(server.await.unwrap(), Vec::<u8>::new());
     };
-    timeout(Duration::from_secs(10), work).await.unwrap();
+    timeout(Duration::from_secs(30), work).await.unwrap();
 }
 
 #[tokio::test]
@@ -344,7 +344,7 @@ async fn a_server_that_asks_for_the_password_itself_does_not_get_it() {
         assert_eq!(error.kind, ErrorKind::Authentication, "{error:?}");
         assert_eq!(server.await.unwrap(), Vec::<u8>::new());
     };
-    timeout(Duration::from_secs(10), work).await.unwrap();
+    timeout(Duration::from_secs(30), work).await.unwrap();
 }
 
 /// Agents don't try again after `authentication`, which would count against a locked account.

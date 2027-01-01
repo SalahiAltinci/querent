@@ -3,6 +3,7 @@
 local async = require('querent.async')
 local float = require('querent.float')
 local program = require('querent.program')
+local typing = require('querent.typing')
 local util = require('querent.util')
 
 local M = {}
@@ -55,7 +56,7 @@ function M.run(command, options)
     swallow_last_q()
   end
   return async.wait(function(done)
-    local before = vim.api.nvim_get_current_win()
+    local before = typing.remember()
     vim.cmd.stopinsert()
     local buffer = vim.api.nvim_create_buf(false, true)
     vim.bo[buffer].bufhidden = 'wipe'
@@ -74,10 +75,7 @@ function M.run(command, options)
       end
       ended = true
       pcall(vim.api.nvim_win_close, window, true)
-      if vim.api.nvim_win_is_valid(before) then
-        vim.api.nvim_set_current_win(before)
-      end
-      vim.schedule(function()
+      typing.back(before, function()
         done(worked)
       end)
     end

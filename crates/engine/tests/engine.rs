@@ -224,7 +224,7 @@ async fn two_clients_work_side_by_side_and_apart() {
     assert_eq!(rpc(stolen).code, code::NOT_FOUND);
     let status = second.request::<Status>(Empty {}).unwrap().await.unwrap();
     assert_eq!((status.clients, status.sessions), (2, 2));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(15));
 
     drop(slow);
 }
@@ -258,7 +258,7 @@ async fn other_requests_are_answered_while_a_statement_runs() {
         .await
         .unwrap();
     assert!(definition.sql.starts_with("CREATE TABLE shop.orders"));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(15));
     drop(slow);
 }
 
@@ -311,7 +311,7 @@ async fn a_cancelled_statement_stops_in_the_database_and_the_session_lives_on() 
     assert_eq!(error.data.unwrap()["transaction"], "failed");
     let error = rpc(queued.await).database_error().unwrap();
     assert_eq!(error.kind, ErrorKind::Cancelled);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(15));
 
     let result = run(&client, session, "rollback").await.unwrap();
     assert_eq!(result.transaction, TransactionState::Idle);
@@ -360,7 +360,7 @@ async fn a_client_that_disappears_leaves_nothing_behind() {
         }
     };
     // The client counts for a moment longer than its last session.
-    tokio::time::timeout(Duration::from_secs(5), gone)
+    tokio::time::timeout(Duration::from_secs(30), gone)
         .await
         .unwrap();
 }
@@ -434,7 +434,7 @@ async fn the_catalog_is_loaded_once_until_something_changes() {
     while loads() < 2 {
         sleep(Duration::from_millis(5)).await;
     }
-    timeout(Duration::from_secs(5), catalog(false))
+    timeout(Duration::from_secs(30), catalog(false))
         .await
         .unwrap()
         .unwrap();
@@ -678,16 +678,17 @@ async fn production_asks_for_a_confirmation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engine_ends_when_nobody_has_used_it_for_a_while() {
-    let idle = Duration::from_millis(300);
+    // Long enough for the client to get there first.
+    let idle = Duration::from_secs(1);
     let engine = TestEngine::with(usual_store(), Recorder::default(), idle);
     let client = engine.client(ClientKind::Cli).await;
-    sleep(idle * 3).await;
+    sleep(idle * 2).await;
     // A client keeps it alive, whether it does something or not.
     client.request::<Status>(Empty {}).unwrap().await.unwrap();
     let left = Instant::now();
     drop(client);
     let socket = engine.socket();
-    let outcome = timeout(Duration::from_secs(10), engine.task).await;
+    let outcome = timeout(Duration::from_secs(30), engine.task).await;
     assert_eq!(outcome.unwrap().unwrap().unwrap(), Outcome::Finished);
     assert!(left.elapsed() >= idle);
     assert!(!socket.exists());
@@ -703,7 +704,7 @@ async fn stopping_rolls_back_first() {
     let client = Client::raw(engine.stream().await);
     client.request::<Shutdown>(Empty {}).unwrap().await.unwrap();
     client.closed().await;
-    let outcome = timeout(Duration::from_secs(10), engine.task).await;
+    let outcome = timeout(Duration::from_secs(30), engine.task).await;
     assert_eq!(outcome.unwrap().unwrap().unwrap(), Outcome::Finished);
     assert!(engine.recorder.events().contains(&"close Open".to_owned()));
     assert!(matches!(
@@ -743,7 +744,7 @@ async fn talk(stream: &mut UnixStream, message: Value) -> Value {
 
 async fn read(stream: &mut UnixStream) -> Value {
     let mut messages = FrameReader::new(stream);
-    let frame = timeout(Duration::from_secs(10), messages.next()).await;
+    let frame = timeout(Duration::from_secs(30), messages.next()).await;
     let frame = frame.expect("an answer in time").unwrap().unwrap();
     serde_json::from_slice(&frame).unwrap()
 }

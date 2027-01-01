@@ -9,7 +9,7 @@ Querent is a Neovim plugin and a background program, the engine. The engine hold
 
 ## What it will do
 
-- **In Neovim:** a list of all connections with their tables and other objects, running the statement under the cursor, results in tabs, and editing rows as text. Completion and error marks come from a built-in language server.
+- **In Neovim:** a list of all connections with their tables and other objects, running the statement under the cursor, results in tabs, editing rows as text, values for parameters such as `:id`, and a history. Completion and error marks come from a built-in language server.
 - **For AI agents:** tools over MCP that can only read. Agents see how the tables are built, and they see rows only if you allow it for that connection.
 - **Passwords:** one encrypted file for each connection, which your SSH key opens. To use a connection on a server, add the key of that server to it.
 - **Databases:** PostgreSQL, Oracle, MySQL, MariaDB, SQLite and Redis. None of them needs a client library. Oracle was only tested with version 26ai.
@@ -197,7 +197,17 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 [Install](#install) it first. With a copy of the repository instead of `vim.pack`, use `vim.opt.runtimepath:prepend('/path/to/querent')`. Then `vim.pack` doesn't make the index of the help: `:Querent install` and `:Querent build` do, or run `:helptags /path/to/querent/doc`.
 
-`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything. A connection that is marked as production has a red bar, and asks before each statement that may change something.
+`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything, also what is different from DataGrip.
+
+- `gh` lists what has run before and puts it back into the file.
+- `:id`, `?` and `$1` in a statement ask for their values before it runs.
+- `Ctrl-J` runs the statement while you type.
+- `gd` on a table shows it in the list of connections.
+- The next day, `:Querent` and `Enter` bring your files back.
+
+A key for the list is a line in your `init.lua`: `vim.keymap.set('n', '<Space>q', '<Cmd>Querent<CR>')`.
+
+A connection that is marked as production has a red bar, and asks before each statement that may change something.
 
 ## Let an AI agent look into a database
 

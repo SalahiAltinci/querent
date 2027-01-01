@@ -25,12 +25,12 @@ use querent_protocol::{
     methods::{
         CellResult, ChangeStatement, Changes, ChangesResult, Close, ConnectionInfo, Connections,
         ConnectionsResult, Convert, Definition, DefinitionResult, Empty, EndTransaction,
-        ExactResult, ExactValue, Export, GetCatalog, GetCell, GetExact, GetOrigin, GetRelation,
-        GetStructure, Import, ImportEnd, ImportParams, ImportResult, ImportRows,
-        InitializationOptions, More, Open, OpenResult, Outline, ProfileVersion, Read, ReadKey,
-        ReadKeyResult, RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown,
-        SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status,
-        StatusResult, StructureResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        ExactResult, ExactValue, Export, Fill, FillResult, GetCatalog, GetCell, GetExact,
+        GetOrigin, GetRelation, GetStructure, Import, ImportEnd, ImportParams, ImportResult,
+        ImportRows, InitializationOptions, More, Open, OpenResult, Outline, ProfileVersion, Read,
+        ReadKey, ReadKeyResult, RelationResult, Release, Rows, Run, RunParams, Save, SaveParams,
+        Shutdown, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult,
+        Status, StatusResult, StructureResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
 use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, rounded, select_all};
@@ -59,7 +59,7 @@ use crate::{
     export::export,
     host::{Host, rules},
     internal,
-    language::{Answer, Language, statements},
+    language::{Answer, Language, filled, statements},
     policy::{self, Need, Role},
     results::StoredResult,
     room::{Room, Taken},
@@ -548,6 +548,25 @@ impl Client {
                         .await
                         .map_err(|_| crashed())?;
                     Ok(StatementsResult {
+                        statements,
+                        rules,
+                        version,
+                    })
+                })
+            }
+            Fill::NAME => {
+                let params = read::<Fill>(params)?;
+                let encoding = self.hello.get().ok_or_else(crashed)?.language.encoding();
+                work(async move {
+                    let engine = &client.engine;
+                    let profile = engine.profile(role, &params.connection, Need::Rows).await?;
+                    let version = engine.catalogs.version(&profile);
+                    let fill = move || filled(params.statements, encoding, profile.kind);
+                    let rules = rules(&profile);
+                    let statements = tokio::task::spawn_blocking(fill)
+                        .await
+                        .map_err(|_| crashed())?;
+                    Ok(FillResult {
                         statements,
                         rules,
                         version,

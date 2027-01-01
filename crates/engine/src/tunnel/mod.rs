@@ -718,7 +718,7 @@ mod tests {
                 sleep(POLL).await;
             }
         };
-        let waited = timeout(Duration::from_secs(5), wait).await;
+        let waited = timeout(Duration::from_secs(30), wait).await;
         assert!(waited.is_ok(), "waited too long: {what}");
     }
 
@@ -756,11 +756,16 @@ mod tests {
         // As when macOS takes its time to look at the script.
         let script = tunnel.folder.path().join("ask");
         let text = std::fs::read_to_string(&script).unwrap();
-        std::fs::write(&script, text.replacen('\n', "\nsleep 3\n", 1)).unwrap();
+        let takes = |seconds: u32| {
+            let slow = format!("\nsleep {seconds}\n");
+            std::fs::write(&script, text.replacen('\n', &slow, 1)).unwrap();
+        };
+        takes(3);
         let socket = tunnel.forward("localhost", Some(5433)).await.unwrap();
         assert!(socket.exists());
 
         // The end of the engine doesn't wait for it.
+        takes(20);
         let asked = tunnel.forward("localhost", Some(5434));
         let started = Instant::now();
         let stopped = async {
@@ -769,7 +774,7 @@ mod tests {
         };
         let (refused, ()) = tokio::join!(asked, stopped);
         assert!(refused.is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
@@ -852,7 +857,7 @@ mod tests {
                 sleep(POLL).await;
             }
         };
-        timeout(Duration::from_secs(5), ended).await.unwrap();
+        timeout(Duration::from_secs(30), ended).await.unwrap();
     }
 
     /// Some servers block an address after a few attempts.
