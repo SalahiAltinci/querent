@@ -100,6 +100,15 @@ function M.is_elsewhere(tab)
   return true
 end
 
+--- Whether the engine has ended since a result came. Says so: another one doesn't know these rows, and can
+--- give their number to others.
+function M.is_gone(tab)
+  if tab.gone then
+    util.warn('the engine has ended since, and with it what it knew about these rows. Run the statement again')
+  end
+  return tab.gone == true
+end
+
 --- Lets whoever types on without waiting mean the rows that come.
 local function hold(is_over, window)
   util.hold(function()
@@ -115,7 +124,7 @@ function M.follow()
     return
   end
   local tab, row, column = place.tab, place.row, place.column
-  if M.is_elsewhere(tab) then
+  if M.is_gone(tab) or M.is_elsewhere(tab) then
     return
   end
   local values = edit.unsaved_of(tab, row)

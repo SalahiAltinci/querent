@@ -180,6 +180,42 @@ local tests = {
     end,
   },
   {
+    'gd and a plan do nothing once the connection or the engine is another one',
+    function()
+      world.add_connection('changing')
+      local editor = result_of(ORDERS, { connection = 'changing' })
+      editor:sees('i change')
+      world.edit_connection('changing', 'production = true')
+      for _, keys in ipairs({ '<Tab>gd', ':Querent explain<CR>' }) do
+        editor:type(keys)
+        editor:sees('has been changed since')
+        editor:is_done()
+        equal(#tabs(editor), 1)
+        editor:lua([[require('querent.util').clear_message()]])
+        editor:sees_no('has been changed since')
+      end
+      world.edit_connection('changing')
+      -- The next engine gives the same number to the rows of another statement.
+      editor = world.with('shop', ORDERS .. ';\nselect * from customers;\n')
+      editor:type('<CR>')
+      gets(editor, '120 rows')
+      world.kill_engine()
+      editor:until_true("return require('querent.buffers').current_session().tabs[1].gone == true")
+      editor:type('2G<CR>')
+      gets(editor, '3 rows')
+      editor:type('<C-w>jH')
+      editor:sees('120 rows')
+      for _, keys in ipairs({ '<Tab>gd', ':Querent explain<CR>' }) do
+        editor:type(keys)
+        editor:sees('what it knew about these rows')
+        editor:is_done()
+        equal(#tabs(editor), 2)
+        editor:lua([[require('querent.util').clear_message()]])
+        editor:sees_no('what it knew about these rows')
+      end
+    end,
+  },
+  {
     'the way back leads to the same place on the screen',
     function()
       local editor = result_of(ORDERS)

@@ -237,7 +237,7 @@ function M.explain(how, lines)
     return
   end
   local follow = require('querent.follow')
-  if follow.is_elsewhere(tab) then
+  if follow.is_gone(tab) or follow.is_elsewhere(tab) then
     return
   end
   require('querent.record').close()
