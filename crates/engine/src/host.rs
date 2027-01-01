@@ -85,6 +85,19 @@ impl Host {
             .await
     }
 
+    /// The definition as it was the last time, if nothing has changed in the database since. Asks
+    /// the database nothing.
+    pub async fn kept_definition(&self, connection: &str, object: &ObjectPath) -> Option<String> {
+        let profile = self
+            .engine
+            .profile(self.role, connection, Need::Schema)
+            .await
+            .ok()?;
+        let purpose = self.role.purpose();
+        let catalogs = &self.engine.catalogs;
+        catalogs.kept_definition(connection, &profile, purpose, object)
+    }
+
     /// Tells when a catalog should be asked for again.
     pub fn changes(&self) -> broadcast::Receiver<Change> {
         self.engine.catalogs.changes()

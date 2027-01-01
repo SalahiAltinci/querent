@@ -200,3 +200,34 @@ async fn a_file_that_is_no_database_says_so() {
     let error = connect(&profile, Purpose::User).await.err().unwrap();
     assert_eq!(error.kind, ErrorKind::Profile);
 }
+
+#[tokio::test]
+async fn a_foreign_key_has_the_names_of_what_it_points_to() {
+    let file = File::new(
+        "create table Customers(ID integer primary key, Code text unique);
+         create table o1(
+             id integer primary key,
+             cust int references customers(id),
+             c2 int references CUSTOMERS,
+             code text references customers(CODE),
+             other int references nowhere(Id)
+         );",
+    );
+    let catalog = file.agent().await.catalog().await.unwrap();
+    let relations = &catalog.schemas[0].relations;
+    let orders = relations.iter().find(|it| it.name == "o1").unwrap();
+    let keys = orders.foreign_keys.iter().map(|key| {
+        let target = key.target_columns.join(", ");
+        format!("{}: {}.{target}", key.columns[0], key.target_relation)
+    });
+    assert_eq!(
+        keys.collect::<Vec<_>>(),
+        [
+            "cust: Customers.ID",
+            "c2: Customers.ID",
+            "code: Customers.Code",
+            // SQLite doesn't mind, and nobody knows better names.
+            "other: nowhere.Id",
+        ]
+    );
+}

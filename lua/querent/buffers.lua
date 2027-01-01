@@ -649,7 +649,7 @@ local function order_now(buffer, part)
     if not session then
       return
     end
-    run.run(session, what, { buffer = buffer, tick = tick, is_typing = is_typing })
+    run.run(session, what, { buffer = buffer, tick = tick, is_typing = is_typing, plan = part.plan })
     local state = M.state[buffer]
     local running = client.is_running() and client.get()
     if state and running and (state.problem or not vim.lsp.buf_is_attached(buffer, running.id)) then
@@ -667,10 +667,11 @@ local function order_now(buffer, part)
   end
 end
 
-function M.run_statement(buffer)
+--- With `how` not the statement at the cursor itself, but its plan, see `plan.lua`.
+function M.run_statement(buffer, how)
   -- The engine counts bytes, as Neovim does, because both can.
   local cursor = vim.api.nvim_win_get_cursor(0)
-  order_now(buffer, { position = { line = cursor[1] - 1, character = cursor[2] } })
+  order_now(buffer, { position = { line = cursor[1] - 1, character = cursor[2] }, plan = how })
 end
 
 --- Runs the statement at the cursor and stays in insert mode.
@@ -693,13 +694,14 @@ function M.run_file(buffer)
   order_now(buffer, {})
 end
 
---- Runs the statements in some lines, from 1.
-function M.run_lines(buffer, first, last)
+--- Runs the statements in some lines, from 1. With `how`, it shows the plan of the only one.
+function M.run_lines(buffer, first, last, how)
   order_now(buffer, {
     range = {
       start = { line = first - 1, character = 0 },
       ['end'] = { line = last, character = 0 },
     },
+    plan = how,
   })
 end
 
@@ -793,6 +795,8 @@ function M.go_to_table(buffer)
       else
         show()
       end
+    elseif found and found.reading then
+      util.say(('the tables of `%s` are still being read. Try again in a moment'):format(state.session.connection))
     else
       as_usual()
     end

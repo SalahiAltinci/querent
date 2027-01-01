@@ -245,6 +245,29 @@ async fn a_permission_that_is_taken_away_ends_the_sessions_of_agents() {
     }
 }
 
+/// A plan for the user begins and ends transactions in its session. What an agent runs stays in that
+/// of its driver, whatever the agent says about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_have_a_statement_run_as_a_plan() {
+    let engine = engine_with(watched(AgentAccess::Rows));
+    for how in [PlanKind::Shown, PlanKind::Measured] {
+        let asked = |session| RunParams {
+            plan: Some(how),
+            ..RunParams::new(session, "select rows(3)")
+        };
+        let agent = engine.client(ClientKind::Agent).await;
+        let session = open(&agent, "shop").await.unwrap();
+        let result = agent.request::<Run>(asked(session)).unwrap().await;
+        let result = result.unwrap();
+        assert_eq!((result.row_count, result.plan), (3, None));
+        let user = engine.client(ClientKind::Editor).await;
+        let session = open(&user, "shop").await.unwrap();
+        let result = user.request::<Run>(asked(session)).unwrap().await;
+        // For the user, it has to be the plan of something.
+        assert!(result.is_err() || result.unwrap().plan.is_some());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_share_a_small_number_of_sessions() {
     let engine = engine_with(watched(AgentAccess::Rows));

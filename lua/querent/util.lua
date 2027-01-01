@@ -317,6 +317,10 @@ end
 --- A key that nobody has. It ends the wait for the next one, see `stop_reading` in `keys.lua`.
 M.WAKE = vim.keycode('<F37>')
 
+--- Begins a command that Querent puts in front of the keys that are waiting. Nothing may ignore it: what
+--- follows it would then count as keys.
+M.OWN = vim.keycode('<Cmd>')
+
 --- Leaves the selection at once. Not with `nvim_feedkeys` and its `x`: that also runs all the keys
 --- that are waiting already, before whoever has called this has looked at the text.
 function M.leave_selection()
@@ -396,7 +400,7 @@ function M.swallow(explain, is_clear)
   }
   ignored = its
   vim.on_key(function(key, typed)
-    if are_own or key == M.WAKE or (key == '' and typed == '') then
+    if are_own or key == M.WAKE or typed == '' and (key == '' or key == M.OWN) then
       return
     end
     local is_clear_now = typed == vim.keycode('<Esc>')

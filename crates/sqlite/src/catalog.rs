@@ -157,7 +157,7 @@ fn schema(connection: &Connection, schema: &str) -> Result<Schema, Error> {
         }
         relations.push(relation);
     }
-    point_to_primary_keys(&mut relations);
+    point_to_names(&mut relations);
     relations.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Schema {
         name: schema.to_owned(),
@@ -364,20 +364,35 @@ fn foreign_keys(
     Ok(())
 }
 
-/// A key without target columns points to the primary key.
-fn point_to_primary_keys(relations: &mut [Relation]) {
-    let keys: HashMap<String, Vec<String>> = relations
+/// SQLite keeps what a key points to as it was written, in any case. Here it gets the names that the
+/// table and its columns have. A key without target columns points to the primary key.
+fn point_to_names(relations: &mut [Relation]) {
+    let targets: HashMap<String, (String, Vec<String>, Vec<String>)> = relations
         .iter()
-        .filter_map(|relation| {
-            let key = relation.primary_key.as_ref()?;
-            Some((relation.name.to_lowercase(), key.columns.clone()))
+        .map(|relation| {
+            let key = relation.primary_key.as_ref();
+            let key = key.map_or_else(Vec::new, |key| key.columns.clone());
+            let columns = relation.columns.iter().map(|column| column.name.clone());
+            (
+                relation.name.to_ascii_lowercase(),
+                (relation.name.clone(), key, columns.collect()),
+            )
         })
         .collect();
     for key in relations.iter_mut().flat_map(|r| &mut r.foreign_keys) {
-        if key.target_columns.is_empty()
-            && let Some(columns) = keys.get(&key.target_relation.to_lowercase())
-        {
-            key.target_columns.clone_from(columns);
+        // SQLite also takes a key to a table that isn't there.
+        let Some((name, primary, columns)) = targets.get(&key.target_relation.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        key.target_relation.clone_from(name);
+        if key.target_columns.is_empty() {
+            key.target_columns.clone_from(primary);
+        }
+        for target in &mut key.target_columns {
+            if let Some(column) = columns.iter().find(|it| it.eq_ignore_ascii_case(target)) {
+                target.clone_from(column);
+            }
         }
     }
 }

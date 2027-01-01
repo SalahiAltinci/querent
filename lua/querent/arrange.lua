@@ -136,7 +136,7 @@ end
 --- Whether to offer a filter. The engine knows better, and says why it doesn't work for a statement such
 --- as `explain`.
 function M.can_filter(tab)
-  return tab.class == 'read' and tab.database ~= 'redis'
+  return tab.class == 'read' and tab.database ~= 'redis' and not tab.plan
 end
 
 --- Whether there is a filter to take away, or there will be one in a moment.
@@ -152,7 +152,7 @@ end
 
 --- Whether to offer another order, which the engine makes by itself when it has all rows.
 function M.can_sort(tab)
-  return not tab.truncated or M.can_filter(tab)
+  return not tab.plan and (not tab.truncated or M.can_filter(tab))
 end
 
 --- Rows were added or deleted, and saved. How many there are by now is up to the database, which can
@@ -313,6 +313,14 @@ local function is_possible(tab)
     return false
   end
   return true
+end
+
+--- The steps of a plan mean something only in their order, and only together. Says so for one.
+local function is_plan(tab)
+  if tab.plan then
+    util.say('these are the steps of a plan. They stay together and in their order')
+  end
+  return tab.plan ~= nil
 end
 
 --- Whether the rows of a tab can be exchanged at this moment. Says so if not.
@@ -476,7 +484,7 @@ end)
 --- Sorts by a column: up, then down, then as the rows were. Nobody has to wait in between.
 function M.sort(tab, column)
   util.clear_message()
-  if not (tab.is_arranging == SORTING and is_possible(tab) or is_free(tab)) then
+  if is_plan(tab) or not (tab.is_arranging == SORTING and is_possible(tab) or is_free(tab)) then
     return
   end
   apply(tab, SORTING, function(its)
@@ -925,7 +933,7 @@ function M.filter_here()
     return
   end
   local tab = place.tab
-  if not is_possible(tab) then
+  if is_plan(tab) or not is_possible(tab) then
     util.swallow()
     return
   end
@@ -957,7 +965,7 @@ function M.all_rows()
   util.clear_message()
   local place = results().place(true)
   local tab = place and place.tab
-  if not tab or not is_possible(tab) then
+  if not tab or is_plan(tab) or not is_possible(tab) then
     return
   end
   local its = tab.is_arranging and tab.pending or tab.arranged or {}

@@ -39,6 +39,9 @@ M.places = {
   results = {
     title = 'Results',
     { 'open', 'Show the whole value under the cursor' },
+    { 'record', 'Show the whole row, with a line for each column' },
+    { 'follow', 'Go to the row that a foreign key points to. On a primary key, to those that point here' },
+    { 'back', 'Go back to the result from which you came' },
     { 'next_cell', 'Go to the next column' },
     { 'previous_cell', 'Go to the previous column' },
     { 'sort', 'Sort by this column: up, down, and as it was. So does a click on its name' },
@@ -61,6 +64,7 @@ M.places = {
     { 'undo', 'Undo a change that isn\'t saved' },
     { 'redo', 'Do it again' },
     { 'revert', 'Take back all changes of the row, or of the selected ones' },
+    { 'again', 'Repeat the last change here: the same value, null, or a deleted row' },
     { 'copy_cell', 'Copy the value under the cursor', 'copy cell' },
     { 'copy_row', 'Copy the row as CSV', 'copy row' },
     { 'copy_selection', 'In a selection: copy these rows as CSV, or the marked text of one value' },
@@ -81,6 +85,41 @@ M.places = {
       { '/', 'Search in the rows. In results of over 5,000 rows only in those you have seen' },
       { 'G, gg', 'Go to the last row, to the first' },
       { 'Ctrl-W k', 'Go up to the SQL. Ctrl-W h goes to the connections' },
+    },
+  },
+  --- The window with one row. Keys that do the same in the table are those of the table.
+  record = {
+    title = 'One row',
+    { 'next_row', 'Go to the next row' },
+    { 'previous_row', 'Go to the previous row' },
+    { 'search', 'Find a column by a part of its name' },
+    { 'open', 'Show the whole value' },
+    { 'edit', 'Change the value, at the letter under the cursor' },
+    { 'save', 'Show all changes as SQL, and save them after a yes. So does `:w`' },
+    { 'replace', 'Write a new value', most = 2 },
+    { 'append', 'Change it, behind that letter' },
+    { 'append_end', 'Change it, at its end' },
+    { 'paste', 'Put in what was copied' },
+    { 'null', 'Set it to null' },
+    { 'new_row', 'Add a row, and write its first value' },
+    { 'copy_to_new', 'Add a row like this one' },
+    { 'delete_row', 'Delete the row, or don\'t any more' },
+    { 'undo', 'Undo a change that isn\'t saved' },
+    { 'redo', 'Do it again' },
+    { 'revert', 'Take back all changes of the row' },
+    { 'again', 'Repeat the last change here' },
+    { 'copy_cell', 'Copy the value' },
+    { 'copy_row', 'Copy the row as CSV' },
+    { 'copy', 'Copy the row, or all of them, as CSV, JSON or insert' },
+    { 'copy_selection', 'In a selection: copy the marked text' },
+    { 'follow', 'Go to the row that a foreign key points to, or to those that point here' },
+    { 'next_cell', 'Go to the next column, and behind the last one to the next row' },
+    { 'previous_cell', 'Go to the previous one' },
+    { 'leave', 'Close this window' },
+    { 'help', 'Show these keys' },
+    extra = {
+      { 'j, k, gg, G', 'Go down, up, to the first column, to the last' },
+      { 'n, N', 'Go to the next column with what you have typed in its name, or back' },
     },
   },
   sidebar = {
@@ -113,6 +152,9 @@ M.places = {
 --- The keys for something, as a list.
 function M.of(place, name)
   local key = config.options.keys[place][name]
+  if key == nil and place == 'record' then
+    key = config.options.keys.results[name]
+  end
   if not key then
     return {}
   end
@@ -128,6 +170,8 @@ local NAMES = {
   ['<D-M-l>'] = 'Cmd-Alt-L',
   ['<S-Down>'] = 'Shift-Down',
   ['<S-Up>'] = 'Shift-Up',
+  ['<BS>'] = 'Backspace',
+  ['<Esc>'] = 'Esc',
 }
 
 function M.readable(key)
@@ -305,14 +349,20 @@ function M.unmap(buffer)
   end
 end
 
---- Opens the window with all keys of a place.
-function M.help(place)
+--- Opens the window with all keys of a place. `without` are names that are of no use there now, and
+--- `texts` say of others what they do there.
+function M.help(place, without, texts)
+  local function of_use(list)
+    return vim.iter(ipairs(list)):map(function(_, entry)
+      return not vim.list_contains(without or {}, entry[1]) and entry or nil
+    end):totable()
+  end
   local buffer = vim.api.nvim_get_current_buf()
   local entries = M.places[place]
   -- A file without a connection has none of these keys yet.
   local has_keys = place ~= 'sql' or vim.b[buffer].querent ~= nil
   local rows = {}
-  for _, entry in ipairs(entries) do
+  for _, entry in ipairs(of_use(entries)) do
     local keys = {}
     for index, key in ipairs(M.of(place, entry[1])) do
       if index > (entry.most or 99) then
@@ -330,9 +380,9 @@ function M.help(place)
       end
     end
     local command = entry[3] and ':Querent ' .. entry[3] or ''
-    table.insert(rows, { table.concat(keys, ', '), entry[2], command })
+    table.insert(rows, { table.concat(keys, ', '), (texts or {})[entry[1]] or entry[2], command })
   end
-  for _, entry in ipairs(entries.extra or {}) do
+  for _, entry in ipairs(of_use(entries.extra or {})) do
     table.insert(rows, { entry[1], entry[2], '' })
   end
   local util = require('querent.util')

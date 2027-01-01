@@ -5,6 +5,7 @@ mod arrange;
 pub mod caller;
 mod catalogs;
 mod client;
+mod explain;
 pub mod export;
 mod host;
 mod language;

@@ -203,6 +203,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 - `:id`, `?` and `$1` in a statement ask for their values before it runs.
 - `Ctrl-J` runs the statement while you type.
 - `gd` on a table shows it in the list of connections.
+- In the rows, `K` shows one row from top to bottom, and `gd` goes to the row that a foreign key points to. `Backspace` comes back.
+- `:Querent explain` shows how the database would run the statement, and `:Querent explain analyze` runs it and shows where the time goes.
 - The next day, `:Querent` and `Enter` bring your files back.
 
 `g=` formats the statement under the cursor or the selection, `:Querent format` the whole file, `gq` works too, and `querent format file.sql` does the same in a shell, see `:help querent-format`. It changes nothing but blanks, line breaks and, if you want, the case of keywords.

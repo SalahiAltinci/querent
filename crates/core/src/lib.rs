@@ -8,6 +8,7 @@ mod driver;
 mod error;
 mod load;
 pub mod paths;
+pub mod plan;
 mod profile;
 mod secret;
 mod statement;

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use querent_core::{AgentAccess, Cell, DatabaseKind, catalog::Catalog};
+use querent_core::{AgentAccess, Cell, DatabaseKind, catalog::Catalog, plan};
 use querent_protocol::{
     Client, ClientKind, Connector, Method,
     methods::{
@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     objects::{self, Details},
     output::{Answer, MAX_DATA, json, json_line, notices, shorten, table},
-    plan, problem,
+    problem,
 };
 
 const INSTRUCTIONS: &str = "Querent gives you read-only access to the databases of the user. Start \

@@ -75,10 +75,13 @@ M.commands = {
     end,
   },
   history = {
-    text = 'Show what has run before. `off`, `on` and `clear` are for one connection, or all',
+    text = 'Show what has run before, on all connections or one. `off`, `on` and `clear` are for one, or all',
     words = 2,
     complete = function(earlier)
-      return #earlier == 0 and { 'clear', 'off', 'on' } or names()
+      if #earlier > 0 then
+        return vim.list_contains({ 'clear', 'off', 'on' }, earlier[1]) and names() or {}
+      end
+      return vim.list_extend({ 'clear', 'off', 'on' }, require('querent.history').names(names()))
     end,
     run = function(what, name)
       local history = require('querent.history')
@@ -87,7 +90,7 @@ M.commands = {
       elseif what == 'off' or what == 'on' or what == 'clear' then
         async.go(history.change, what, name)
       else
-        util.warn(('`:Querent history %s` doesn\'t exist. There is off, on and clear'):format(what))
+        async.go(history.show_of, what)
       end
     end,
   },
@@ -99,6 +102,20 @@ M.commands = {
         buffers().run_lines(buffer, options.line1, options.line2)
       else
         buffers().run_statement(buffer)
+      end
+    end,
+  },
+  explain = {
+    text = 'Show how the database would run the statement under the cursor, or in a range. `analyze` runs it and measures each step',
+    complete = function()
+      return { 'analyze' }
+    end,
+    run = function(what, _, options)
+      if what and what ~= 'analyze' then
+        util.warn(('`:Querent explain %s` doesn\'t exist. There is only analyze'):format(what))
+      else
+        local lines = options.range > 0 and { options.line1, options.line2 } or nil
+        require('querent.plan').explain(what and 'measured' or 'shown', lines)
       end
     end,
   },
