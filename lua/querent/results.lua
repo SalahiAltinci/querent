@@ -197,6 +197,15 @@ local function way_here(tab)
   return is_last and 'Ctrl-W b' or 'Ctrl-W w'
 end
 
+--- The table to which the value under the cursor leads, for the hints.
+local function target_here(tab)
+  local at = tab.at.last
+  if not config.options.hints or tab.kind ~= 'rows' or not tab.origin or not at or way_here(tab) then
+    return nil
+  end
+  return record.target(tab, at.column)
+end
+
 local function info(tab)
   -- All windows of a result share this line, so it has to fit into the smallest.
   local all_room = vim.o.columns - 1
@@ -277,6 +286,7 @@ local function info(tab)
     { #name, #text, tab.kind == 'error' and 'QuerentError' or 'QuerentInfo' },
   }
   tab.hints = {}
+  tab.target = target_here(tab)
   if tab.is_saving then
     local cancel = keys.first('results', 'cancel')
     local start = #text
@@ -297,7 +307,7 @@ local function info(tab)
             }
           or tab.kind == 'rows' and {
             { 'back', 'back' },
-            { 'open', 'whole value' },
+            tab.target and { 'follow', 'goes to ' .. util.shorten(util.one_line(tab.target), 18) } or { 'open', 'whole value' },
             { 'record', 'whole row' },
             { 'edit', 'change' },
             { 'new_row', 'add a row' },
@@ -330,7 +340,7 @@ local function info(tab)
         end
         return sum - 2
       end
-      for _, name in ipairs({ 'next_cell', 'record', 'copy', 'open', 'edit', 'undo', 'back' }) do
+      for _, name in ipairs({ 'next_cell', 'record', 'copy', 'open', 'edit', 'follow', 'undo', 'back' }) do
         if needed() > room then
           shown = vim.tbl_filter(function(hint)
             return hint[2] ~= name
@@ -2556,6 +2566,7 @@ local function action_at_mouse(tab)
   local actions = {
     open = M.open_value,
     record = record.open,
+    follow = follow.follow,
     back = follow.back,
     next_cell = function()
       M.move_cell(1)
@@ -2719,6 +2730,9 @@ vim.api.nvim_create_autocmd('CursorMoved', {
     if place.row >= 1 and line_text(tab, place.row) ~= '' then
       tab.at[here] = { row = place.row, column = place.column, letters = place.letters }
       tab.at.last = tab.at[here]
+      if target_here(tab) ~= tab.target then
+        show_info(tab)
+      end
     end
     arrange(here, tab, true)
     bar.redraw()

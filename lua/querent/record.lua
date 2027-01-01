@@ -35,9 +35,8 @@ local function results()
   return require('querent.results')
 end
 
---- Where a foreign key with this column leads, as a text. Of a key of several columns only the table,
---- and one of this column alone says more than such a key.
-local function target_of(relation, source)
+--- The foreign key of a column. One of this column alone says more than one of several.
+local function key_of(relation, source)
   local found
   for _, key in ipairs(relation.foreignKeys or {}) do
     if vim.list_contains(key.columns, source.column) and (not found or #key.columns < #found.columns) then
@@ -45,9 +44,19 @@ local function target_of(relation, source)
     end
   end
   return found
-    and (found.targetSchema ~= source.schema and found.targetSchema .. '.' or '')
-      .. found.targetRelation
-      .. (#found.columns == 1 and '.' .. found.targetColumns[1] or '')
+end
+
+--- Where a foreign key leads, as a text. Of a key of several columns only the table.
+local function target_of(key, source)
+  return key
+    and (key.targetSchema ~= source.schema and key.targetSchema .. '.' or '')
+      .. key.targetRelation
+      .. (#key.columns == 1 and '.' .. key.targetColumns[1] or '')
+end
+
+--- What is known of the table from which a column is.
+local function relation_of(tab, source)
+  return source and tab.relations and tab.relations[source.schema .. '\0' .. source.relation] or nil
 end
 
 --- What is known of the tables from which the columns are, by column: whether it belongs to the primary
@@ -56,11 +65,11 @@ local function keys_of(tab)
   local found = {}
   for column, its in ipairs(tab.origin and tab.origin.columns or {}) do
     local source = its.source
-    local relation = source and tab.relations and tab.relations[source.schema .. '\0' .. source.relation]
+    local relation = relation_of(tab, source)
     if relation then
       found[column] = {
         is_key = relation.primaryKey ~= nil and vim.list_contains(relation.primaryKey.columns, source.column),
-        target = target_of(relation, source),
+        target = target_of(key_of(relation, source), source),
       }
     end
   end
@@ -88,7 +97,19 @@ local function learn(tab)
       end
     end
     M.update(tab)
+    if not tab.closed then
+      results().show_info(tab)
+    end
   end)
+end
+
+--- The table to which a foreign key of this column leads, or nothing as long as nobody knows.
+function M.target(tab, column)
+  learn(tab)
+  local its = tab.origin and tab.origin.columns[column]
+  local relation = its and relation_of(tab, its.source)
+  local key = relation and key_of(relation, its.source)
+  return key and key.targetRelation or nil
 end
 
 --- What stands behind a value.

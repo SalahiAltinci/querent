@@ -451,6 +451,9 @@ result next to this one. On a value of a primary key it opens the rows that
 point to it, for example all orders of a customer. When several tables do, or
 one table twice, it lists them, and `Enter` takes one.
 
+The line above the rows names the table when the value under the cursor has a
+foreign key: `gd goes to customers`. A click on it does the same.
+
 `Backspace` or `Ctrl-O` goes back to the result from which you came. Its tab is
 the one before this.
 
