@@ -83,7 +83,9 @@ the connection shows its tables, and `c` opens a file in which to write SQL
 for it. In that file, `Enter` runs the statement under the cursor, and the
 rows appear below.
 
-`g?` shows the keys of the window you are in.
+`g?` shows the keys of the window you are in. In a file with a connection it
+takes the place of |g?| and |g??|, with which Neovim replaces each letter by
+the one 13 places further.
 
 ==============================================================================
 3. CONNECTIONS                                         *querent-connections*
@@ -202,8 +204,9 @@ statements run one after the other and stop at the first error.
 
 The end of the statement says how many rows there are and how long it took.
 Where the line has no room for that, there is only a sign: `✓` for done, `✗`
-for failed or cancelled, `?` when nobody knows whether it worked. The line
-above the rows always says all of it. While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
+for failed or cancelled, `?` when nobody knows whether it worked. When the line
+ends right before the edge, in the last three columns, there isn't even that.
+The line above the rows always says all of it. While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
 can go on writing.
 
 An error appears at its place in the SQL, and below in full. `Enter` there
