@@ -85,39 +85,204 @@ return {
     end,
   },
   {
-    'the outcome is whole behind a long statement, and covers nothing while somebody types there',
+    'at no width is a letter of a statement hidden, and its outcome is whole or a sign',
     function()
-      local long = 'select 1 as n where 1 in (1, 2, 3, 4, 5, 6, 7, 8, 9)'
-      local wrapped = 'select 2 as n where 2 in (' .. ('1, '):rep(30) .. '2);'
-      local editor = with('shop', ('%s;\n%s\n'):format(long, wrapped), { width = 60 })
-      local function line(number)
-        return vim.trim(editor:lines()[number])
+      local lines = {}
+      for length = 34, 76, 4 do
+        local start = ("select %d as n where '日本' <> '"):format(length)
+        table.insert(lines, start .. ('x'):rep(length - vim.fn.strdisplaywidth(start) - 2) .. "';")
       end
-      editor:keys('<CR>')
-      editor:sees('1 row, ')
+      table.insert(lines, "select 1 as n where '" .. ('日本'):rep(9) .. "' <> '';")
+      table.insert(lines, "select 1 / 0 as nothing, 'a long one' as more, 'a longer one' as most;")
+      local editor = with('shop', table.concat(lines, '\n') .. '\n', { width = 150, height = 50 })
+      editor:type('VG<CR>')
+      editor:sees('division by zero')
       editor:is_done()
       vim.wait(300)
-      assert(line(2):find('^select 1 as n where .*  1 row, %d+ ms$'), line(2))
-      -- Typing at the end of the line: the text is there, and the outcome has what is left.
-      editor:keys('A')
-      editor:sees('6, 7, 8, 9);')
-      editor:keys('<Esc>')
-      editor:sees_no('8, 9);')
-      assert(line(2):find('  1 row, %d+ ms$'), line(2))
-      editor:keys('j0<CR>')
-      editor:sees('1 row, ')
+      editor:command('only')
+      editor:command('vnew')
+      editor:command('wincmd p')
+      editor:command('normal! gg0')
+      local found = {}
+      for _, options in ipairs({
+        'wrap',
+        'number signcolumn=yes:2',
+        'linebreak breakindent showbreak=>>',
+        'nolinebreak nobreakindent showbreak= list listchars=eol:$',
+        'nolist nonumber signcolumn=no nowrap',
+        'number',
+      }) do
+        editor:command('setlocal ' .. options)
+        local seen = editor:lua([[
+          local window, seen = vim.api.nvim_get_current_win(), {}
+          local wraps = vim.wo.wrap
+          for width = 40, 120 do
+            vim.api.nvim_win_set_width(window, width)
+            vim.cmd.redraw()
+            local info = vim.fn.getwininfo(window)[1]
+            for number, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+              local from = vim.fn.screenpos(window, number, 1).row
+              local cells = {}
+              local rows = vim.api.nvim_win_text_height(window, { start_row = number - 1, end_row = number - 1 }).all
+              for row = from, from + rows - 1 do
+                for column = info.textoff + 1, width do
+                  table.insert(cells, vim.fn.screenstring(row, info.wincol - 1 + column))
+                end
+              end
+              -- What the window adds at the ends of its rows.
+              local text, whole = table.concat(cells):gsub('[ >$]', ''), line:gsub('[ >]', '')
+              if text:sub(1, #whole) == whole then
+                local rest = text:sub(#whole + 1)
+                seen[rest] = (seen[rest] or 0) + 1
+              elseif wraps or not vim.startswith(whole, text) then
+                return ('%d columns: %s\n%s'):format(width, line, text)
+              end
+            end
+          end
+          return seen
+        ]])
+        assert(type(seen) == 'table', options .. ': ' .. tostring(seen))
+        for rest, count in pairs(seen) do
+          rest = rest:gsub('%d+ms$', 'ms')
+          assert(vim.list_contains({ '', '1row,ms', '1row', '✓', 'failed', '✗' }, rest), options .. ': ' .. rest)
+          found[rest] = (found[rest] or 0) + count
+        end
+      end
+      for _, form in ipairs({ '', '1row,ms', '1row', '✓', 'failed', '✗' }) do
+        assert(found[form], form .. ' was never there: ' .. vim.inspect(found))
+      end
+    end,
+  },
+  {
+    'the line above the rows has the whole outcome when the file has no room for it',
+    function()
+      world.fill()
+      local long = (' and 1 = 1'):rep(9) .. ';'
+      local editor = with(
+        'shop',
+        ('select 1 as n where true%s\ndelete from t where id > 999%s\nselect 1 / 0 where true%s\nselect pg_sleep(30) where true%s\n'):format(
+          long,
+          long,
+          long,
+          long
+        ),
+        { width = 118 }
+      )
+      for line, outcome in ipairs({ '1 row · %d+ ms', '0 rows changed · %d+ ms', 'failed' }) do
+        editor:type(line .. 'G<CR>')
+        editor:sees(line == 3 and 'division by zero' or line == 2 and '0 rows changed ·' or '1 row ·')
+        editor:is_done()
+        vim.wait(300)
+        assert(editor:screen():find('shop  ' .. outcome), editor:screen())
+        assert(editor:screen():find(long .. ' *\n') or editor:screen():find(long .. ' [✓✗]'), editor:screen())
+      end
+      editor:type('4G<CR>')
+      world.until_it_runs('select pg_sleep(30)')
+      editor:type('<C-c>')
+      editor:sees('shop  cancelled')
       editor:is_done()
       vim.wait(300)
-      assert(line(2):find('8, 9%);$'), line(2))
-      local text = editor:screen()
-      assert(text:find('1 row, %d+ ms\n') or text:find('1 row, %d+ ms%s'), text)
-      -- There is room when the window is wider.
-      editor:keys('gg<CR>')
-      editor:sees('1 row, ')
+      assert(editor:screen():find(long, 1, true), editor:screen())
+    end,
+  },
+  {
+    'what became of a statement never stands at another one, whatever happened to the text',
+    function()
+      world.fill()
+      local other = 'delete from t where id > 2 and id < 9 and id <> 4 and id <> 5 and id <> 6 and id <> 7 and id = 3;'
+      for _, its in ipairs({
+        { '<CR>', 'dd' },
+        { '<CR>', 'Oselect 1;<Esc>' },
+        { '<CR>', 'menu' },
+        -- The second one begins after the change.
+        { 'Vj<CR>', 'dd', 'select pg_sleep(2);\nselect pg_sleep(1);\n' },
+        { 'Vj<CR>', 'dd', 'select pg_sleep(2);\nselect nope;\n' },
+        -- Another program changes the text, so Neovim tells nobody.
+        { '<CR>', 'lua' },
+        { 'Vj<CR>', 'lua', 'select pg_sleep(2);\nselect pg_sleep(1);\n' },
+      }) do
+        local editor = with('shop', (its[3] or 'select pg_sleep(2);\n') .. other .. '\nselect 3;\n', { width = 100 })
+        editor:lua('_G.file = vim.api.nvim_get_current_buf()')
+        editor:type(its[1])
+        world.until_it_runs('select pg_sleep(2)')
+        if its[2] == 'lua' then
+          editor:command('Querent')
+          editor:sees('shop PostgreSQL')
+          -- Whoever goes back to the file finds no marks at all. So this stays in the other window.
+          editor:lua('vim.api.nvim_buf_set_lines(file, 0, 1, false, {})')
+        elseif its[2] == 'menu' then
+          -- While the menu of a completion is open, Neovim tells of changes in another way.
+          editor:type('A')
+          editor:lua("vim.schedule(function() vim.fn.complete(vim.fn.col('.'), { ' -- eleven', ' -- twelve' }) end)")
+          editor:sees(' -- twelve')
+        else
+          editor:type(its[2])
+        end
+        -- Twice, because it is gone for a moment between two statements.
+        for _ = 1, 2 do
+          editor:sees_no(' running ')
+          vim.wait(400)
+        end
+        equal(editor:lua('return #vim.diagnostic.get(file)'), 0, its[3])
+        local places = editor:lua([[
+          local names = vim.api.nvim_get_namespaces()
+          return vim.tbl_map(function(mark)
+            return mark[2]
+          end, vim.tbl_filter(function(mark)
+            return mark[4].virt_text ~= nil
+          end, vim.api.nvim_buf_get_extmarks(file, names['querent.run'], 0, -1, { details = true })))
+        ]])
+        -- The second of two has moved up, and is still the same.
+        equal(places, its[2] == 'lua' and its[3] and { 0 } or {}, vim.inspect(its) .. editor:screen())
+        world.close_all()
+      end
+    end,
+  },
+  {
+    'the outcome of a quick statement does not go to the one that runs right after it',
+    function()
+      local editor = with('shop', 'select 1;\nselect pg_sleep(4);\n')
+      -- The highlight stays for a moment, and here for a longer one.
+      editor:lua([[
+        local defer = vim.defer_fn
+        vim.defer_fn = function(work, wait)
+          return defer(work, wait <= 150 and debug.getinfo(2, 'S').source:find('run.lua') and 1200 or wait)
+        end
+      ]])
+      -- The first one also connects, which takes longer than that.
+      for _ = 1, 2 do
+        editor:type('<CR>')
+        editor:sees('1 row ·')
+        editor:is_done()
+      end
+      editor:type('dd<CR>')
+      world.until_it_runs('select pg_sleep(4)')
+      vim.wait(1400)
+      editor:sees('running')
+      equal(editor:screen():find(';   1 row, ', 1, true), nil)
+      editor:sees('select pg_sleep(4);   1 row, 4')
+    end,
+  },
+  {
+    'the outcome goes with its line when another program replaces that',
+    function()
+      local editor = with('shop', 'select 1 as n;\nselect 2;\n')
+      editor:type('<CR>')
+      editor:sees(';   1 row, ')
       editor:is_done()
-      editor:command('set nowrap')
       vim.wait(300)
-      assert(line(2):find('  1 row, %d+ ms$'), line(2))
+      editor:lua('_G.file = vim.api.nvim_get_current_buf()')
+      editor:type('<C-w>j')
+      editor:lua('vim.api.nvim_buf_set_lines(file, 0, 0, false, { "-- above" })')
+      editor:sees('select 1 as n;   1 row, ')
+      editor:lua('vim.api.nvim_buf_set_lines(file, 1, 2, false, { "delete from t;" })')
+      editor:sees('delete from t;')
+      editor:sees_no(';   1 row, ')
+      -- Nor does it come back with the next size of the window.
+      editor:command('Querent')
+      editor:sees('shop PostgreSQL')
+      vim.wait(300)
+      equal(editor:screen():find(';   1 row, ', 1, true), nil)
     end,
   },
   {

@@ -1162,7 +1162,8 @@ vim.api.nvim_create_autocmd('BufDelete', {
   end),
 })
 
-vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+-- The last one while the menu of the completion is open.
+vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'TextChangedP' }, {
   group = group,
   callback = function(event)
     if M.state[event.buf] and not consoles.is_only_saved(event.buf) then

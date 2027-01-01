@@ -201,7 +201,9 @@ what is selected, also in a block, and `g Enter` runs the whole file. Several
 statements run one after the other and stop at the first error.
 
 The end of the statement says how many rows there are and how long it took.
-While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
+Where the line has no room for that, there is only a sign: `✓` for done, `✗`
+for failed or cancelled, `?` when nobody knows whether it worked. The line
+above the rows always says all of it. While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
 can go on writing.
 
 An error appears at its place in the SQL, and below in full. `Enter` there
@@ -256,7 +258,7 @@ runs before you can have seen it.
 What runs is the finished statement. It is also what the question for a
 production database shows, what an error points into, and what the history
 keeps. The file stays as it is. The values stand behind the outcome in the
-file and in the name of the result. The rows for other values take the place of
+file, where there is room, and in the name of the result. The rows for other values take the place of
 the last ones, unless you keep those or they have changes. To keep them, before
 you run the next values: `Ctrl-W b` goes to the rows, `gp` keeps them, and
 `Ctrl-W k` goes back to the SQL.
