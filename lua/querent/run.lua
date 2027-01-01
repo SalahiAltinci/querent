@@ -563,6 +563,7 @@ function M.run(session, what, options)
     -- It isn't true any more.
     util.clear_message(order.complaint)
   end
+  local put_back = results.remember()
   if not ok then
     error(worked, 0)
   end
@@ -570,3 +571,6 @@ function M.run(session, what, options)
 end
 
 return M
+    if next(choices) then
+      put_back()
+    end

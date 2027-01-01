@@ -732,6 +732,85 @@ return {
     end,
   },
   {
+    'whoever stays at the question about the transaction sees the rows from before again',
+    function()
+      people()
+      local editor = world.with('shop', 'begin;\n' .. PEOPLE .. ';\nselect 77 as other;\n')
+      editor:keys('<CR>')
+      editor:sees('transaction open')
+      editor:keys('j<CR>')
+      editor:sees('row 1 ')
+      editor:is_done()
+      editor:keys('<C-w>j')
+      editor:sees('i change')
+      editor:keys('<Tab>AX<CR>')
+      editor:sees('*AdaX')
+      editor:keys('<C-w>kj<CR>')
+      editor:sees('other')
+      editor:is_done()
+      editor:sees_no('*AdaX')
+      for _, keys in ipairs({ ':qa<CR>', ':q<CR>', ':Querent close<CR>', ':Querent connect live<CR>' }) do
+        editor:keys(keys)
+        editor:sees('Throw them away')
+        editor:sees('*AdaX')
+        editor:answers('d')
+        editor:sees('has an open transaction')
+        editor:answers('<CR>')
+        editor:sees_no('has an open transaction')
+        editor:sees_no('*AdaX')
+        editor:sees('77')
+      end
+      -- Whoever stays because of the rows looks at them.
+      editor:keys(':Querent close<CR>')
+      editor:sees('Throw them away')
+      editor:answers('<CR>')
+      editor:sees_no('Throw them away')
+      editor:sees('*AdaX')
+      -- A window that wasn't there is gone again.
+      editor:keys('<C-w>jq')
+      editor:sees_no('*AdaX')
+      editor:keys(':Querent close<CR>')
+      editor:sees('Throw them away')
+      editor:answers('d')
+      editor:sees('has an open transaction')
+      editor:answers('<CR>')
+      editor:sees_no('has an open transaction')
+      editor:sees_no('*AdaX')
+      equal(editor:lua('return #vim.api.nvim_tabpage_list_wins(0)'), 1)
+    end,
+  },
+  {
+    'rolling back also gives up the rows that somebody wanted to save, and says so before',
+    function()
+      people()
+      for _, keys in ipairs({ ':Querent connect reports<CR>', ':qa<CR>' }) do
+        local editor = world.with('shop', 'begin;\n' .. PEOPLE .. ';\n')
+        editor:keys('<CR>')
+        editor:sees('transaction open')
+        editor:is_done()
+        editor:keys('j<CR>')
+        editor:sees('row 1 ')
+        editor:keys('<C-w>j')
+        editor:sees('i change')
+        editor:keys('<Tab>AX<CR>')
+        editor:sees('*AdaX')
+        editor:keys('<C-w>k' .. keys)
+        editor:sees('Throw them away')
+        editor:answers('s')
+        editor:sees('Roll back: undo them, and the rows aren\'t saved either')
+        editor:answers('r')
+        if keys == ':qa<CR>' then
+          assert(editor:has_ended())
+        else
+          editor:sees(' reports ')
+          editor:sees_no('*AdaX')
+          equal(editor:screen():find('Save on shop', 1, true), nil)
+        end
+        equal(rows(), BEFORE)
+      end
+    end,
+  },
+  {
     'nothing happens before the last question is answered',
     function()
       people()

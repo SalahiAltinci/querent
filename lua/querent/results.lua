@@ -1892,6 +1892,29 @@ function M.pick(place)
     return
   end
   local list = tab.session.tabs
+--- Remembers what is in front, before a question brings other rows there. Returns a function that
+--- puts it back, for a user who stays.
+function M.remember()
+  local window = M.window()
+  local tab = window and by_buffer[vim.api.nvim_win_get_buf(window)]
+  local before = vim.tbl_map(function(session)
+    return { session = session, current = session.current }
+  end, sessions.all)
+  return function()
+    for _, its in ipairs(before) do
+      if its.current and vim.list_contains(its.session.tabs, its.current) then
+        its.session.current = its.current
+      end
+    end
+    local now = M.window()
+    if now and tab and not tab.closed then
+      put(now, tab)
+    elseif now and not window and #vim.api.nvim_tabpage_list_wins(0) > 1 then
+      vim.api.nvim_win_close(now, false)
+    end
+  end
+end
+
   if place > 0 then
     if list[place] then
       put(window, list[place])

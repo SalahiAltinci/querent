@@ -495,6 +495,9 @@ brings them back. For a buffer without a name there is a question.
 A connection can be marked as production when you add or change it. The bar of
 its files is red then and says `PRODUCTION`. Each statement that may change
 something asks first, with the name of the connection and the whole statement.
+Rows that you save while a transaction is open belong to it. So rolling back
+gives them up too, and the question says so.
+
 `y` runs it, `Enter`, `Esc`, `n` and `q` don't. A key counts only after a
 moment without any, so what you were still typing answers nothing. For a whole
 file there is one question, which lists all such statements.
