@@ -7,7 +7,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    DEVELOPER, agent_as, as_user, connect, drop_user, fail, profile, run, run_with, value,
+    CANCELS, DEVELOPER, agent_as, as_user, connect, drop_user, fail, profile, run, run_with, value,
     with_agent, with_user,
 };
 use querent_core::{
@@ -362,10 +362,6 @@ async fn a_read_only_user_may_own_what_it_reads() {
     })
     .await;
 }
-
-/// A request that is cancelled right after it was sent can leave a cursor open on the server, and
-/// a session may usually have 300 of them. That isn't what these tests are about.
-const CANCELS: u32 = 200;
 
 /// Cancels a statement a little later each time, from its first request to after its last one. A
 /// server that listens for urgent bytes can cancel a request after having done all of it, which

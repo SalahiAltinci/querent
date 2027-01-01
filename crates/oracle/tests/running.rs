@@ -10,8 +10,8 @@ use std::{
 };
 
 use common::{
-    DEVELOPER, Proxy, SOON, admin, as_user, connect, fail, in_schema, run, run_with, until_running,
-    value, with_user,
+    CANCELS, DEVELOPER, Proxy, SOON, admin, as_user, connect, fail, in_schema, run, run_with,
+    until_running, value, with_user,
 };
 use querent_core::{
     Cell, ErrorKind, Limits, Output, Profile, Purpose, TransactionState, ValueKind,
@@ -987,44 +987,51 @@ async fn a_commit_that_fails_ends_the_transaction() {
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn what_is_cancelled_was_not_saved_and_everything_else_was() {
-    in_schema(async |session, _| {
-        run(session, "create table t (a number)").await;
-        let canceler = session.canceler();
+    with_user(DEVELOPER, "", async |_, login| {
+        let profile = as_user(login);
+        let mut session = connect(&profile, Purpose::User).await;
+        run(&mut *session, "create table t (a number)").await;
         for sql in [
             "insert into t values (1)",
             "insert into t select 1 from dual connect by level <= 3000",
             "begin insert into t values (1); end;",
         ] {
-            run(session, "truncate table t").await;
-            run(session, sql).await;
-            let rows: usize = value(session, "select count(*) from t")
+            run(&mut *session, "truncate table t").await;
+            run(&mut *session, sql).await;
+            let rows: usize = value(&mut *session, "select count(*) from t")
                 .await
                 .parse()
                 .unwrap();
-            run(session, "truncate table t").await;
+            run(&mut *session, "truncate table t").await;
             let mut done = 0;
             for step in 0..300 {
+                if step % CANCELS == 0 {
+                    session.close().await;
+                    session = connect(&profile, Purpose::User).await;
+                }
+                let canceler = session.canceler();
                 let cancel = async {
                     // Without a timer, which would only wake up once in a millisecond.
                     let started = std::time::Instant::now();
-                    while started.elapsed() < Duration::from_micros(step * 10) {
+                    while started.elapsed() < Duration::from_micros(u64::from(step) * 10) {
                         tokio::task::yield_now().await;
                     }
                     canceler.cancel().await.unwrap();
                 };
                 let limits = Limits::default();
-                let ((result, _), ()) = tokio::join!(run_with(session, sql, limits), cancel);
+                let ((result, _), ()) = tokio::join!(run_with(&mut *session, sql, limits), cancel);
                 match result {
                     Ok(_) => done += 1,
                     Err(error) => assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}"),
                 }
             }
-            let saved: usize = value(session, "select count(*) from t")
+            let saved: usize = value(&mut *session, "select count(*) from t")
                 .await
                 .parse()
                 .unwrap();
             assert_eq!(saved, done * rows, "{sql}");
         }
+        session.close().await;
     })
     .await;
 }
