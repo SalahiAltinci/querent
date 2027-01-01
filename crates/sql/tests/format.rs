@@ -226,12 +226,14 @@ fn parentheses_and_cases_up_to_the_limit_dont_use_up_the_stack() {
     }
 }
 
-/// How long the fastest of a few runs takes.
-fn time(text: &str, known: bool) -> Duration {
+/// How long it takes to format `text` so many times, in the fastest of a few goes.
+fn time(text: &str, known: bool, times: usize) -> Duration {
     (0..3)
         .map(|_| {
             let begin = Instant::now();
-            format(text, Dialect::Postgres, known, None, &Style::default());
+            for _ in 0..times {
+                format(text, Dialect::Postgres, known, None, &Style::default());
+            }
             begin.elapsed()
         })
         .min()
@@ -264,11 +266,13 @@ fn a_text_that_is_eight_times_as_long_takes_about_eight_times_as_long() {
     ] {
         let text = |count: usize| format!("{begin}{}{end};", part.repeat(count));
         for known in [true, false] {
-            let short = time(&text(500), known);
-            let long = time(&text(4000), known);
+            // Both are the same work, so that a busy machine slows both alike. What takes
+            // longer the longer the text is, takes eight times as long in the second.
+            let short = time(&text(500), known, 8);
+            let long = time(&text(4000), known, 1);
             assert!(
-                long < short * 30 + Duration::from_millis(100),
-                "{part:?}, known {known}: {short:?} and {long:?}"
+                long < short * 4 + Duration::from_millis(100),
+                "{part:?}, known {known}: eight times {short:?}, and {long:?}"
             );
         }
     }
