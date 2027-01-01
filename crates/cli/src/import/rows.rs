@@ -105,6 +105,19 @@ type Cells = Vec<Value>;
 /// The names and values of a JSON object.
 type Object = Vec<(String, Value)>;
 
+/// What stands above the names, as people write it into spreadsheets.
+fn is_title(line: u64, texts: usize, count: usize, skip: u64) -> Failure {
+    let what = match texts {
+        1 => "has only one name".to_owned(),
+        texts => format!("has names for only {texts} of {count} columns"),
+    };
+    format!(
+        "line {line} {what}, as if it was a title. --skip {skip} leaves out what stands in front \
+         of the names"
+    )
+    .into()
+}
+
 impl Rows {
     pub fn open(
         path: &Path,
@@ -294,19 +307,36 @@ impl Rows {
             });
             texts.count()
         };
-        // `Customers 2026;;;` above the names, which only the line below can tell from a file with
+        // `Customers 2026;;;` above the names, which only the lines below can tell from a file with
         // a separator at the end of each line.
-        if count > 1
-            && !self.form.has_maps
-            && has_text(&cells) == 1
-            && let Ok(Some((_, below))) = self.cells()
-            && has_text(&below) > 1
-        {
-            return Err(self.is_title(line));
+        let texts = has_text(&cells);
+        let is_mostly_empty = texts * 2 < count;
+        if count > 1 && !self.form.has_maps && (texts == 1 || is_mostly_empty) {
+            // What is above the names can have several lines.
+            let far = if is_mostly_empty { 10 } else { 1 };
+            let mut below = Vec::new();
+            while below.len() < far
+                && let Ok(Some((line, cells))) = self.cells()
+            {
+                below.push((line, has_text(&cells)));
+            }
+            let fuller = below
+                .iter()
+                .find(|(_, filled)| *filled > texts && filled * 2 > count)
+                .or_else(|| {
+                    below
+                        .first()
+                        .filter(|(_, filled)| texts == 1 && *filled > 1)
+                });
+            if let Some((names, _)) = fuller {
+                // The line with `sep=` isn't counted.
+                let skip = names - 1 - u64::from(said.is_some());
+                return Err(is_title(line, texts, count, skip));
+            }
         }
         let is_guess = self.form.separator.is_none() && said.is_none();
         if count == 1 && is_guess && !self.form.has_maps && self.is_wider_below()? {
-            return Err(self.is_title(line));
+            return Err(is_title(line, 1, 1, self.form.skip + 1));
         }
         for cell in cells {
             let name = match cell {
@@ -362,15 +392,6 @@ impl Rows {
             let first: usize = count(one, separator);
             first > 0 && first == count(two, separator)
         }))
-    }
-
-    fn is_title(&self, line: u64) -> Failure {
-        format!(
-            "line {line} has only one name, as if it was a title. --skip {} leaves out what stands \
-             in front of the names",
-            self.form.skip + 1
-        )
-        .into()
     }
 
     /// The only one of the usual separators that the first line has outside of quotes.
@@ -438,7 +459,7 @@ impl Rows {
                 }
                 // The names came from a line with a single text in front of a wider table.
                 if self.names.len() == 1 && self.count == 0 && self.form.has_header && !is_blank {
-                    return Err(self.is_title(line - 1));
+                    return Err(is_title(line - 1, 1, 1, self.form.skip + 1));
                 }
                 Err(if is_blank {
                     format!("line {line} is empty, and there are more rows behind it")
@@ -1082,6 +1103,44 @@ mod tests {
             let expected = rows(&[(0, "id|name|x"), (line, "1|a|b")]);
             assert_eq!(read(text, skip(count)).unwrap(), expected, "{text}");
         }
+        // Several lines above the names, and one of them has two texts.
+        let names = "id;name;x\n1;a;b\n";
+        for (above, count, said) in [
+            ("Customers 2026;;\n;;\n", 2, "line 1 has only one name,"),
+            (
+                "Customers 2026;;\n\nAll;;\n",
+                3,
+                "line 1 has only one name,",
+            ),
+            (
+                "sep=;\nCustomers;;\nAll;;\n",
+                2,
+                "line 2 has only one name,",
+            ),
+        ] {
+            let text = format!("{above}{names}");
+            let error = read(&text, form()).unwrap_err();
+            let skips = format!("--skip {count} leaves out");
+            assert!(
+                error.contains(said) && error.contains(&skips),
+                "{text}: {error}"
+            );
+            assert_eq!(
+                read(&text, skip(count)).unwrap()[0].1,
+                "id|name|x",
+                "{text}"
+            );
+        }
+        let error = read("Customers;2026;;;\na;b;c;d;e\n1;2;3;4;5\n", form()).unwrap_err();
+        assert!(
+            error.contains(
+                "line 1 has names for only 2 of 5 columns, as if it was a title. --skip 1 "
+            ),
+            "{error}"
+        );
+        // Nothing below is any fuller, so these are the names.
+        assert_eq!(read("id;;\n1;;\n", form()).unwrap().len(), 2);
+        assert_eq!(read("a;b;;;\n1;2;;;\n", form()).unwrap().len(), 2);
         // One column of texts is no title.
         let expected = rows(&[(0, "note"), (2, "a; b"), (3, "c; d")]);
         assert_eq!(

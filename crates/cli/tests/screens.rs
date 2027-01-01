@@ -72,7 +72,8 @@ fn every_screen_fits_into_its_terminal() {
         let start = |arguments: &[&str]| Terminal::sized(home.command(arguments), columns);
         let mut terminal = start(&["import", "shop", "customers", "g.csv"]);
         terminal.answer("--dates day-first? [Y/n]", "");
-        terminal.answer("PRODUCTION database? [y/N]", "");
+        // The word in front of it can be red.
+        terminal.answer("database? [y/N]", "");
         let seen = shown(&terminal.end().1, columns);
         assert!(seen.contains("PRODUCTION  shop"), "{seen}");
         assert!(seen.contains("Ayşe Yılmaz"), "{seen}");
@@ -87,7 +88,7 @@ fn every_screen_fits_into_its_terminal() {
         assert!(seen.contains("--decimal-comma helps all but"), "{seen}");
 
         let mut terminal = start(&["import", "shop", "new", "long.csv", "--create"]);
-        terminal.answer("PRODUCTION database? [y/N]", "");
+        terminal.answer("database? [y/N]", "");
         let seen = shown(&terminal.end().1, columns);
         assert!(seen.contains("create table main.new"), "{seen}");
     }
@@ -275,8 +276,11 @@ fn an_option_is_only_named_if_the_whole_column_fits_with_it() {
             "day",
             &["31.12.26"],
             &[],
-            &["--dates day-first --century-from YEAR\n"],
-            &["Read the file"],
+            &[
+                "→ --century-from 1950, so that 49 is 2049 and 50 is 1950. Another year is possible",
+                "--dates day-first --century-from 1950\n",
+            ],
+            &["YEAR"],
         ),
         (
             "day",
@@ -301,6 +305,110 @@ fn an_option_is_only_named_if_the_whole_column_fits_with_it() {
         ),
     ];
     advises(&home, "shop", "customers", cases);
+}
+
+#[test]
+fn the_century_is_part_of_the_question() {
+    let home = home("");
+    write(
+        &home,
+        "x.csv",
+        "id;full_name;day\n1;a;31.12.49\n2;b;01.02.50\n",
+    );
+    let mut terminal = home.terminal(&["import", "shop", "customers", "x.csv"]);
+    terminal.answer(
+        "Read the file again with --dates day-first --century-from 1950? [Y/n]",
+        "",
+    );
+    terminal.answer("Import 2 rows into", "y");
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    let days = sql(&home, "shop", "select day from customers order by id");
+    assert_eq!(days, "2049-12-31\n1950-02-01");
+}
+
+#[test]
+fn a_number_that_fits_but_can_mean_another_one_is_told() {
+    let home = home("");
+    sql(&home, "shop", "create table pair (a numeric, b numeric)");
+    let german = "- \"a\": `1.234` goes in as 1.234, and all of its numbers with a point look like \
+                  that. If 1234 is meant, add --decimal-comma.";
+    for (file, options, note) in [
+        (
+            "a;b\n7;x\n1.234;y\n12.500;z\n",
+            &["--create"][..],
+            Some(german),
+        ),
+        ("a;b\n7;2\n1.234;\n", &[], Some(german)),
+        // Nobody can read both of these with the option.
+        (
+            "a;b\n1.234;1.5\n",
+            &[],
+            Some(
+                "If 1234 is meant, the file needs --decimal-comma, but then `1.5` in \"b\" is no \
+                 number.",
+            ),
+        ),
+        ("a;b\n1.234;2\n0.500;3\n", &[], None),
+        ("a;b\n1.234;2\n", &["--decimal-comma"], None),
+        ("a;b\n1.234;2\n", &["--thousands-comma"], None),
+    ] {
+        write(&home, "n.csv", file);
+        let table = if options == ["--create"] {
+            "made"
+        } else {
+            "pair"
+        };
+        let import = ["import", "shop", table, "n.csv", "--yes"];
+        let said = good(&home.run(&[&import[..], options].concat()));
+        match note {
+            Some(note) => assert!(said.contains(note), "{file}: {said}"),
+            None => assert!(!said.contains("is meant"), "{file}: {said}"),
+        }
+    }
+}
+
+#[test]
+fn an_option_for_one_column_says_what_it_does_to_another() {
+    let home = home("");
+    sql(
+        &home,
+        "shop",
+        "create table pair (a numeric, b numeric, c numeric)",
+    );
+    write(&home, "n.csv", "a;b;c\n7;2;1\n1.234;1,5;2.345\n");
+    let mut terminal = home.terminal(&["import", "shop", "pair", "n.csv"]);
+    terminal.expect(
+        "→ with --decimal-comma, `1.234` in line 3 of \"a\" means 1234 and not 1.234. The same \
+         happens in 1 more column",
+    );
+    terminal.answer("Read the file again with --decimal-comma? [Y/n]", "");
+    terminal.answer("Import 2 rows into", "y");
+    let (status, seen) = terminal.end();
+    assert!(status.success(), "{seen}");
+    assert_eq!(
+        sql(&home, "shop", "select a, b, c from pair where a > 7"),
+        "1234\t1.5\t2345"
+    );
+    // Nothing changes here.
+    write(&home, "n.csv", "a;b;c\n7;2;1\n8;1,5;2\n");
+    let said = bad(&home.run(&["import", "shop", "pair", "n.csv"]));
+    assert!(said.contains("→ --decimal-comma\n"), "{said}");
+    assert!(!said.contains("and not"), "{said}");
+}
+
+#[test]
+fn a_word_cant_mean_both_true_and_false() {
+    let home = home("");
+    write(&home, "x.csv", "id,full_name,active\n1,a,no\n");
+    let import = ["import", "shop", "customers", "x.csv", "--yes"];
+    let both = ["--true", "ja", "--true", "No", "--false", "no "];
+    let said = bad(&home.run(&[&import[..], &both].concat()));
+    assert!(
+        said.contains("`no` can't mean both true and false"),
+        "{said}"
+    );
+    assert_eq!(sql(&home, "shop", "select count(*) from customers"), "0");
 }
 
 /// SQLite keeps all digits, whatever the type says.
@@ -350,6 +458,44 @@ fn postgresql_gets_a_number_that_can_be_two_only_after_a_choice() {
         ),
     ];
     advises(&home, "pg", &table, cases);
+    sql(&home, "pg", &format!("drop table {table}"));
+    // One of the two is too large for this one, which says nothing about what is meant.
+    let create = format!("create table {table} (id int, full_name text, amount numeric(5,2))");
+    sql(&home, "pg", &create);
+    let cases: &[Case] = &[
+        (
+            "amount",
+            &["1,505", "7"],
+            &[],
+            &[
+                "→ `1,505` in line 2 can be a rounded 1.51 (--decimal-comma --round), or 1505 \
+                 (--thousands-comma), which doesn't fit\n",
+                "a.csv --decimal-comma --round\n",
+            ],
+            &[],
+        ),
+        (
+            "amount",
+            &["1.505"],
+            &[],
+            &["can be a rounded 1.51 (--round), or 1505 (--decimal-comma), which doesn't fit\n"],
+            &[],
+        ),
+        // The second number can't be read with the other option.
+        (
+            "amount",
+            &["1,505", "2,5"],
+            &[],
+            &["→ --decimal-comma --round\n"],
+            &["--thousands-comma"],
+        ),
+    ];
+    advises(&home, "pg", &table, cases);
+    write(&home, "a.csv", "id;full_name;amount\n1;x;1,505\n");
+    let mut terminal = home.terminal(&["import", "pg", &table, "a.csv"]);
+    terminal.expect("Try again with:");
+    let (status, seen) = terminal.end();
+    assert!(!status.success() && !seen.contains("[Y/n]"), "{seen}");
     sql(&home, "pg", &format!("drop table {table}"));
 }
 
@@ -498,11 +644,14 @@ fn a_production_database_is_named_before_anything_else() {
         "{seen}"
     );
     assert!(
-        seen.contains("Import 1 row into main.customers on `shop`, a PRODUCTION database?"),
+        seen.contains(
+            "Import 1 row into main.customers on `shop`, a \x1b[1;31mPRODUCTION\x1b[0m database?"
+        ),
         "{seen}"
     );
     let seen = import("shop", false);
     assert!(seen.starts_with("PRODUCTION  shop\r\n"), "{seen}");
+    assert!(seen.contains("on `shop`, a PRODUCTION database?"), "{seen}");
     assert!(!import("shop-test", true).contains("PRODUCTION"));
     // Neither in a file.
     let said = bad(&home.run(&["import", "shop", "customers", "x.csv"]));

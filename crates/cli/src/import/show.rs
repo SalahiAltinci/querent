@@ -1,6 +1,6 @@
 //! What the user sees before the question. Everything fits into the width of the terminal.
 
-use querent_sql::fit::Reading;
+use querent_sql::fit::{Numbers, Reading};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
@@ -173,7 +173,45 @@ fn notes(rows: &Rows, plan: &Plan, look: &Look, open: &[String]) -> Vec<String> 
             note.words(&number(*count))
         ));
     }
+    // Otherwise the file is read again first, perhaps in another way.
+    if look.groups.is_empty() {
+        notes.extend(thousands(plan, look));
+    }
     notes.extend(open.iter().cloned());
+    notes
+}
+
+/// For numbers such as `1.234`, which are 1234 in a file from Germany or Turkey. They fit as they
+/// are, so nothing else would say it.
+fn thousands(plan: &Plan, look: &Look) -> Vec<String> {
+    let name = |at: usize| quoted(&plan.targets[at].given_name);
+    let clear = look.points.iter().enumerate();
+    let clear = clear.filter_map(|(at, points)| Some((at, points.clear.as_ref()?)));
+    let clear: Vec<(usize, &String)> = clear.collect();
+    let mut notes = Vec::new();
+    for (at, points) in look.points.iter().enumerate() {
+        let (Some(value), None) = (&points.double, &points.clear) else {
+            continue;
+        };
+        let (Some(small), Some(large)) = (
+            Numbers::Point.read(value),
+            Numbers::DecimalComma.read(value),
+        ) else {
+            continue;
+        };
+        let way = match clear.first() {
+            None => "add --decimal-comma".to_owned(),
+            Some((other, clear)) => format!(
+                "the file needs --decimal-comma, but then `{clear}` in {} is no number",
+                name(*other)
+            ),
+        };
+        notes.push(format!(
+            "{}: `{value}` goes in as {small}, and all of its numbers with a point look like that. \
+             If {large} is meant, {way}.",
+            name(at)
+        ));
+    }
     notes
 }
 

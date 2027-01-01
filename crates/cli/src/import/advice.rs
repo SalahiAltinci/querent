@@ -28,10 +28,15 @@ pub enum Change {
     False(String),
     NoHeader,
     Map(Map),
-    /// These need a value that only a person knows.
-    Zone,
+    /// The value is a guess that fits most files, and a person can know better.
     Century,
+    /// This needs a value that only a person knows.
+    Zone,
 }
+
+/// The first of the hundred years that two digits mean, if nobody has said it. So does `fit` for the
+/// types of a new table.
+pub const CENTURY: i64 = 1950;
 
 impl Change {
     /// As it is typed. Nothing for an option that has to go.
@@ -51,9 +56,11 @@ impl Change {
                 let column = map.column.as_deref().unwrap_or_default();
                 return vec!["--map".to_owned(), format!("{}={column}", map.name)];
             }
-            // No program takes these, so nobody can run them as they are by mistake.
+            Self::Century => {
+                return vec!["--century-from".to_owned(), CENTURY.to_string()];
+            }
+            // No program takes this, so nobody can run it as it is by mistake.
             Self::Zone => &["--time-zone", "ZONE"],
-            Self::Century => &["--century-from", "YEAR"],
         };
         words.iter().map(|word| (*word).to_owned()).collect()
     }
@@ -200,6 +207,8 @@ pub struct Advice {
     pub solves_all: bool,
     /// Some values fit with no option.
     pub leaves_some: bool,
+    /// What helps can be wrong, so somebody has to type it.
+    pub is_doubtful: bool,
 }
 
 impl Advice {
@@ -241,6 +250,14 @@ struct Way {
     first_bad: Option<(u64, String)>,
     /// Values that only fit when they lose something.
     cut: u64,
+    /// Values that are no numbers when they are read like this.
+    unread: u64,
+    /// The first number that doesn't fit, although it does in another way: its line, the value, what
+    /// it is worth, and what the others make of it.
+    beyond: Option<(u64, String, String, [Made; 3])>,
+    /// The first value that fits as it is read now, and is another one like this: its line, the
+    /// value, and what it means then and now.
+    turned: Option<(u64, String, String, String)>,
     /// Which of the ways make something else of some value.
     differs: [bool; 3],
     /// The first value that the way next to it doesn't take.
@@ -353,7 +370,7 @@ fn reading_for(like: Like, way: usize, reading: &Reading) -> Reading {
     let mut other = Reading {
         round: true,
         zone: reading.zone.or(Some(0)),
-        century_from: reading.century_from.or(Some(1950)),
+        century_from: reading.century_from.or(Some(CENTURY)),
         ..reading.clone()
     };
     match like {
@@ -412,7 +429,29 @@ impl Tally<'_> {
                 *differs |= text(at) != text(other);
             }
         }
+        if self.like == Like::Numbers {
+            for (way, numbers) in NUMBERS.into_iter().enumerate() {
+                match numbers.read(value) {
+                    None => self.ways[way].unread += 1,
+                    Some(number) if all[way].is_err() && all.iter().any(Result::is_ok) => {
+                        self.ways[way].beyond.get_or_insert_with(|| {
+                            (line, value.to_owned(), number, all.clone().map(Result::ok))
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         if now.is_ok() {
+            let current = current(self.like, reading);
+            for (at, way) in self.ways.iter_mut().enumerate() {
+                if let (Some(now), Some(then)) = (text(current), text(at))
+                    && now != then
+                    && way.turned.is_none()
+                {
+                    way.turned = Some((line, value.to_owned(), then.clone(), now.clone()));
+                }
+            }
             return;
         }
         let mut texts: Vec<&String> = all.iter().flatten().map(|(text, _)| text).collect();
@@ -432,7 +471,7 @@ impl Tally<'_> {
                 };
                 field.fit(given, &reading).err().map(|misfit| misfit.reason)
             };
-            self.needs_zone |= lacks(reading.zone, Some(1950)) == Some(Reason::Zone);
+            self.needs_zone |= lacks(reading.zone, Some(CENTURY)) == Some(Reason::Zone);
             self.needs_century |= lacks(Some(0), reading.century_from) == Some(Reason::Century);
         }
     }
@@ -516,7 +555,6 @@ pub fn advise(
             advice.help(*from, &[Change::Round], reading.numbers, "");
         }
     }
-    let is_open = |change: &Change| matches!(change, Change::Zone | Change::Century);
     advice.leaves_some = look.has_more_problems
         || !look.groups.keys().all(|(from, kind)| match kind {
             Kind::Changed => true,
@@ -526,7 +564,8 @@ pub fn advise(
     advice.solves_all = !advice.leaves_some
         && advice.either.is_empty()
         && !advice.changes.is_empty()
-        && !advice.changes.iter().any(is_open);
+        && !advice.is_doubtful
+        && !advice.changes.contains(&Change::Zone);
     Ok(advice)
 }
 
@@ -601,6 +640,10 @@ impl Advice {
         if !changes.is_empty() {
             self.line(from, format!("{}{more}", listed(changes, given)));
         }
+        self.add(changes);
+    }
+
+    fn add(&mut self, changes: &[Change]) {
         for change in changes {
             if !self.changes.contains(change) {
                 self.changes.push(change.clone());
@@ -621,6 +664,18 @@ impl Advice {
         let troubled = tallies.iter().filter(|tally| tally.now > 0);
         let round = |way: usize, tally: &Tally| {
             (tally.ways[way].cut > 0 && !reading.round).then_some(Change::Round)
+        };
+        // What the options do to the columns that don't need them stands below the first one that
+        // does.
+        let mut is_told = false;
+        let mut tell = |advice: &mut Self, from: usize, ways: &[usize]| {
+            if !std::mem::replace(&mut is_told, true) {
+                for way in ways.iter().filter(|way| **way != now) {
+                    if let Some(line) = turned(tallies, *way, now, reading.numbers, unit) {
+                        advice.line(from, line);
+                    }
+                }
+            }
         };
         for tally in troubled {
             let from = tally.target.from;
@@ -648,11 +703,22 @@ impl Advice {
                         }
                         _ => String::new(),
                     };
-                    self.help(from, &changes, reading.numbers, &more);
+                    match beyond(tallies, tally, *way, now, reading.numbers, unit) {
+                        Some(line) if !changes.is_empty() => {
+                            self.line(from, line);
+                            self.add(&changes);
+                            self.is_doubtful = true;
+                        }
+                        _ => self.help(from, &changes, reading.numbers, &more),
+                    }
+                    if used.differs[now] {
+                        tell(self, from, &[*way]);
+                    }
                     solved.insert(from, used.bad == 0);
                 }
                 Pick::Either(ways) => {
                     self.line(from, choice(tally, ways, now, reading.numbers, unit));
+                    tell(self, from, ways);
                     solved.insert(from, ways.iter().all(|way| tally.ways[*way].bad == 0));
                 }
                 Pick::Torn(one, other, way) => {
@@ -688,8 +754,14 @@ impl Advice {
                 }
             }
             if tally.needs_century {
-                let more = ", the first of the hundred years that two digits mean, such as 1950";
-                self.help(from, &[Change::Century], reading.numbers, more);
+                let more = format!(
+                    ", so that {} is {} and {} is {CENTURY}. Another year is possible, such as \
+                     1920 for birthdays",
+                    (CENTURY - 1) % 100,
+                    CENTURY + 99,
+                    CENTURY % 100
+                );
+                self.help(from, &[Change::Century], reading.numbers, &more);
             }
             if tally.needs_zone {
                 let more = ", the zone of all times that don't say it, such as +01:00";
@@ -763,6 +835,74 @@ fn choice(tally: &Tally, ways: &[usize], now: usize, given: Numbers, unit: &str)
         "`{value}` in {unit} {line} can be {}",
         meanings.join(" or ")
     )
+}
+
+/// with --decimal-comma, `1.234` in "price" means 1234 and not 1.234
+///
+/// The columns that the way helps aren't among them. They say so themselves.
+fn turned(
+    tallies: &[&Tally],
+    way: usize,
+    now: usize,
+    given: Numbers,
+    unit: &str,
+) -> Option<String> {
+    let mut found = tallies
+        .iter()
+        .filter(|tally| tally.ways[way].bad >= tally.now)
+        .filter_map(|tally| Some((tally, tally.ways[way].turned.as_ref()?)));
+    let (tally, (line, value, then, before)) = found.next()?;
+    // The time of a date stays the same.
+    let short = |text: &'_ String| match tally.like {
+        Like::Numbers => text.clone(),
+        Like::Dates => text.get(..10).unwrap_or(text).to_owned(),
+    };
+    let more = match found.count() {
+        0 => String::new(),
+        1 => ". The same happens in 1 more column".to_owned(),
+        count => format!(". The same happens in {count} more columns"),
+    };
+    Some(format!(
+        "{}, `{value}` in {unit} {line} of {} means {} and not {}{more}",
+        in_words(&options(tally.like, way, now), given),
+        tally.name(),
+        short(then),
+        short(before)
+    ))
+}
+
+/// `1,505` in line 2 can be a rounded 1.51 (--decimal-comma --round), or 1505 (--thousands-comma),
+/// which doesn't fit
+///
+/// Only if all numbers of the file can be meant in the other way too.
+fn beyond(
+    tallies: &[&Tally],
+    tally: &Tally,
+    way: usize,
+    now: usize,
+    given: Numbers,
+    unit: &str,
+) -> Option<String> {
+    (0..3).filter(|other| *other != way).find_map(|other| {
+        let (line, value, number, made) = tally.ways[other].beyond.as_ref()?;
+        let (text, is_cut) = made[way].as_ref()?;
+        let is_read = |tally: &&Tally| tally.ways[other].unread <= tally.ways[way].unread;
+        if !is_cut || !tallies.iter().all(is_read) {
+            return None;
+        }
+        let mut changes = options(tally.like, way, now);
+        changes.push(Change::Round);
+        let option = options(tally.like, other, now);
+        let option = match option.is_empty() {
+            true => "as it is read now".to_owned(),
+            false => listed(&option, given),
+        };
+        Some(format!(
+            "`{value}` in {unit} {line} can be a rounded {text} ({}), or {number} ({option}), \
+             which doesn't fit",
+            listed(&changes, given)
+        ))
+    })
 }
 
 /// Why the option that helps one column can't be named.

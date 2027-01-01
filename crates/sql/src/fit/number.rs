@@ -140,6 +140,15 @@ pub enum Numbers {
     ThousandsComma,
 }
 
+impl Numbers {
+    /// What a text is worth when it is read in this way, such as `1234` for `1.234`. `None` if it
+    /// is no number then.
+    pub fn read(self, value: &str) -> Option<String> {
+        let read = Number::read(&plain(value, self).ok()?)?;
+        Some(read.plain())
+    }
+}
+
 /// Currencies, and what else people write next to a number.
 const UNITS: [&str; 26] = [
     "€", "$", "£", "¥", "₺", "₽", "₹", "₩", "₴", "₪", "₫", "%", "EUR", "USD", "GBP", "TRY", "TL",
@@ -333,6 +342,14 @@ mod tests {
         ] {
             assert_eq!(plain(text, Numbers::Point).as_deref(), Ok(number), "{text}");
         }
+        for (numbers, number) in [
+            (Numbers::Point, Some("1.25")),
+            (Numbers::DecimalComma, Some("1250")),
+            (Numbers::ThousandsComma, Some("1.25")),
+        ] {
+            assert_eq!(numbers.read("1.250").as_deref(), number);
+        }
+        assert_eq!(Numbers::DecimalComma.read("1.25"), None);
         let error = plain("99,90 €", Numbers::DecimalComma).unwrap_err();
         assert_eq!(error.text, "`99,90 €` is no number, because of the `€`");
         for text in ["1.234,50", "1,234.5", "$5", "99,90 €", "12 %", "007"] {

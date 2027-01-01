@@ -33,7 +33,7 @@ use tokio::time::timeout;
 
 pub(crate) use self::advice::in_shell;
 use self::{
-    advice::Change,
+    advice::{CENTURY, Change},
     columns::Map,
     load::{Load, REACTS},
     open::Open as OpenValues,
@@ -233,8 +233,9 @@ impl Args {
             Change::False(word) => self.no_words.push(word.clone()),
             Change::NoHeader => self.no_header = true,
             Change::Map(map) => self.map.push(map.clone()),
+            Change::Century => self.century_from = Some(CENTURY),
             // Nobody has said the value.
-            Change::Zone | Change::Century => {}
+            Change::Zone => {}
         }
     }
 }
@@ -324,6 +325,14 @@ pub fn run(args: Args) -> Result<(), Failure> {
         if is_given && !fits {
             return Err(format!("{option} is only for {formats}").into());
         }
+    }
+    let reading = args.reading();
+    if let Some(word) = reading.yes.iter().find(|word| reading.no.contains(word)) {
+        return Err(format!(
+            "`{}` can't mean both true and false. Say it with --true or with --false",
+            printable(word)
+        )
+        .into());
     }
     // Before anything is connected: most mistakes are in the file.
     let rows = Rows::open(&args.file, format, args.encoding, args.form())?;

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use querent_sql::fit::{Fitted, Given, Note, Reading, Reason};
+use querent_sql::fit::{Fitted, Given, Like, Note, Numbers, Reading, Reason};
 
 use super::{
     Failure,
@@ -44,6 +44,31 @@ pub struct Group {
     pub examples: Vec<(u64, String)>,
 }
 
+/// The numbers of a column that have a point, which stands between thousands in some countries.
+#[derive(Debug, Default, Clone)]
+pub struct Points {
+    /// The first one that can be meant so, such as `1.234`.
+    pub double: Option<String>,
+    /// The first one that can't, such as `1.5`.
+    pub clear: Option<String>,
+}
+
+impl Points {
+    fn add(&mut self, value: &str) {
+        if self.clear.is_some() || !value.contains('.') {
+            return;
+        }
+        let first = if Numbers::DecimalComma.read(value).is_some() {
+            &mut self.double
+        } else if Numbers::Point.read(value).is_some() {
+            &mut self.clear
+        } else {
+            return;
+        };
+        first.get_or_insert_with(|| value.trim().to_owned());
+    }
+}
+
 /// What the first look at all rows has found.
 #[derive(Default)]
 pub struct Look {
@@ -57,6 +82,8 @@ pub struct Look {
     /// Nobody has looked at the rest.
     pub has_more_problems: bool,
     pub notes: BTreeMap<(usize, Note), u64>,
+    /// For each column. Empty if somebody has said how the numbers are written.
+    pub points: Vec<Points>,
     /// Rows without any value.
     pub blank: u64,
     pub mark: (u64, u64),
@@ -138,8 +165,17 @@ pub async fn look(
 ) -> Result<Look, Failure> {
     let mut look = Look {
         first: vec![None; plan.targets.len()],
+        points: vec![Points::default(); plan.targets.len()],
         ..Look::default()
     };
+    let of_numbers: Vec<(usize, usize)> = plan
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| target.field.like() == Some(Like::Numbers))
+        .filter(|_| reading.numbers == Numbers::Point)
+        .map(|(at, target)| (at, target.from))
+        .collect();
     let is_shown = io::stderr().is_terminal();
     let mut shown = Instant::now();
     rows.again()?;
@@ -152,6 +188,12 @@ pub async fn look(
         look.rows += 1;
         if record.values.iter().all(|value| *value == Value::Null) {
             look.blank += 1;
+        }
+        // In JSON, a program has written the numbers.
+        for (at, from) in of_numbers.iter().filter(|_| !record.is_json) {
+            if let Value::Text(value) = &record.values[*from] {
+                look.points[*at].add(value);
+            }
         }
         let mut problems = Vec::new();
         let mut open_values: Vec<Option<String>> = Vec::new();
