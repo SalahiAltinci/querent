@@ -164,6 +164,18 @@ function M.set_rules(rules)
   end
 end
 
+--- The names that a computer has had, as keys. `computer` tells it from others that share this folder.
+function M.names_of(computer)
+  return read('computers')[computer] or {}
+end
+
+function M.add_name(computer, name)
+  change('computers', function(all)
+    all[computer] = all[computer] or {}
+    all[computer][name] = true
+  end)
+end
+
 --- For which connections the user wants no history: `all`, or the names in `off`.
 function M.history()
   local found = read('history')

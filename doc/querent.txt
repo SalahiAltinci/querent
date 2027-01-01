@@ -181,7 +181,9 @@ After a crash, or when the window of the terminal was closed, a file can have
 text that wasn't saved, in Neovim's |swap-file|. Then a question offers to
 restore it. Until you decide, the file is in the list of `gb`, where it says
 `has unsaved text`. A swap file of another computer, as in a shared folder, is
-never deleted, because the file may still be open there. A message says so.
+never deleted, because the file may still be open there. A message says so. A
+Mac that gets another name from each network knows its own ones by the names
+that it has had since you use Querent.
 
 When you start `nvim orders.sql` after a crash, Neovim itself asks first, with
 a lot of text that begins with `E325: ATTENTION`. Press `R` to get the text

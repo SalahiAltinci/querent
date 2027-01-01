@@ -350,6 +350,44 @@ return {
     end,
   },
   {
+    'a Mac knows its swap files again when a network has given it another name',
+    function()
+      local is_mac = vim.uv.os_uname().sysname == 'Darwin'
+      local env, home = world.fresh_home()
+      local before = 'vim.o.directory = "' .. env.XDG_STATE_HOME .. '//"'
+      local first = world.editor({
+        env = env,
+        before = before .. " vim.uv.os_gethostname = function() return 'mac.home' end",
+      })
+      first:command('set swapfile')
+      open_files(first, 'moved', { 'shop', 'shop' })
+      first:type('ggOselect 777;<Esc>')
+      first:command('preserve')
+      first:sees('File preserved')
+      first:until_true('return #vim.fn.glob(vim.fn.stdpath("state") .. "/querent/open/*.json") > 0')
+      local paths = first:lua('return vim.fn.swapfilelist()')
+      vim.uv.kill(first:lua('return vim.uv.os_getpid()'), 'sigkill')
+      assert(first:has_ended())
+      for _, path in ipairs(paths) do
+        name_computer(path, 'mac.home')
+      end
+      local second = world.editor({ env = env, before = before })
+      second:command('Querent')
+      second:sees('Enter reopens moved1')
+      second:type('<CR>')
+      if is_mac then
+        second:sees('Its Neovim has ended without saving it.')
+        equal(second:screen():find('mac.home', 1, true), nil)
+        -- The name is one of this Mac only, whoever else uses the same folder.
+        local known = vim.json.decode(assert(io.open(home .. '/computers.json')):read('*a'))
+        equal(vim.tbl_count(known), 1)
+        equal(vim.tbl_count(select(2, next(known))) >= 1, true)
+      else
+        second:sees('the computer mac.home')
+      end
+    end,
+  },
+  {
     'a file that is open already keeps its text when it is reopened next to an old swap file',
     function()
       local env = world.fresh_home()
