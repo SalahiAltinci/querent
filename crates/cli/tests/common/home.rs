@@ -158,3 +158,10 @@ pub fn unique(name: &str) -> String {
         .unwrap();
     format!("querent_{name}_{:x}", now.as_nanos() % 0xff_ffff_ffff)
 }
+
+/// Whether `QUERENT_TEST_SKIP` doesn't leave this database out. Only the workflow on GitHub sets it,
+/// which has no Oracle.
+pub fn is_there(kind: &str) -> bool {
+    let skipped = std::env::var("QUERENT_TEST_SKIP").unwrap_or_default();
+    !skipped.split(',').any(|skipped| skipped == kind)
+}

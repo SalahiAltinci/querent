@@ -5,19 +5,13 @@ mod common;
 
 use std::{fs, io::Write, process::Command, process::Stdio};
 
+use common::home::is_there;
 use querent_core::{Cell, NewValue, Origin, Row, RowChange, Theirs, TransactionState, Unset};
 use querent_protocol::{Client, ClientError, ClientKind, RpcError, code, methods::*};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 
 const KINDS: [&str; 5] = ["postgres", "mysql", "mariadb", "sqlite", "oracle"];
-
-/// Whether `QUERENT_TEST_SKIP` doesn't leave this database out. Only the workflow on GitHub sets it,
-/// which has no Oracle.
-fn is_there(kind: &str) -> bool {
-    let skipped = std::env::var("QUERENT_TEST_SKIP").unwrap_or_default();
-    !skipped.split(',').any(|skipped| skipped == kind)
-}
 
 fn kinds() -> impl Iterator<Item = &'static str> {
     KINDS.into_iter().filter(|kind| is_there(kind))

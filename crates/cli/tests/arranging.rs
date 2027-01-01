@@ -5,13 +5,17 @@ mod common;
 
 use std::{fs, time::Duration};
 
-use common::home::{Home, good};
+use common::home::{Home, good, is_there};
 use querent_core::{Cell, NewValue, Row, RowChange, RowOrder, TransactionState};
 use querent_protocol::{Client, ClientError, ClientKind, RpcError, code, methods::*};
 use serde_json::Value;
 use tokio::net::UnixStream;
 
 const KINDS: [&str; 5] = ["postgres", "mysql", "mariadb", "sqlite", "oracle"];
+
+fn kinds() -> impl Iterator<Item = &'static str> {
+    KINDS.into_iter().filter(|kind| is_there(kind))
+}
 
 /// An engine with a connection to each database, and a name that only this test has.
 struct World {
@@ -510,7 +514,7 @@ fn samples(kind: &str) -> Vec<(&'static str, Vec<&'static str>)> {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn every_value_is_found_by_the_condition_that_is_made_for_it() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.table("t");
         let samples = samples(kind);
@@ -580,7 +584,7 @@ async fn every_value_is_found_by_the_condition_that_is_made_for_it() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn the_engine_sorts_as_the_database_does() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         for (at, (name, values)) in samples(kind).into_iter().enumerate() {
             if name.starts_with('!') {
@@ -624,7 +628,7 @@ async fn the_engine_sorts_as_the_database_does() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn texts_are_sorted_as_a_person_expects_it_everywhere() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let result = shop
@@ -669,7 +673,7 @@ async fn texts_are_sorted_as_a_person_expects_it_everywhere() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_condition_and_an_order_go_around_any_query() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let dual = shop.dual();
@@ -814,7 +818,7 @@ async fn a_condition_and_an_order_go_around_any_query() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_condition_keeps_the_order_of_the_statement() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let mut statements = vec![
@@ -860,7 +864,7 @@ async fn a_condition_keeps_the_order_of_the_statement() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn the_database_sorts_what_was_cut() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let sql = format!("select * from {table} order by id");
@@ -987,7 +991,7 @@ async fn an_enum_has_the_order_of_the_server_everywhere() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_column_with_its_table_is_told_without() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let sql = format!("select o.id, o.name from {table} o order by o.id");
@@ -1014,7 +1018,7 @@ async fn a_column_with_its_table_is_told_without() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn arranged_rows_can_still_be_changed() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let run = shop.run(&format!("select * from {table}")).await;
@@ -1088,7 +1092,7 @@ async fn arranged_rows_can_still_be_changed() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_mistake_in_a_condition_shows_its_place_and_changes_nothing() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let begin = match kind {
@@ -1148,7 +1152,7 @@ async fn a_mistake_in_a_condition_shows_its_place_and_changes_nothing() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn only_what_certainly_reads_runs_again() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let result = shop
@@ -1211,7 +1215,7 @@ async fn only_what_certainly_reads_runs_again() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_statement_with_another_meaning_by_now_is_refused() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let sql = format!("select * from {table} order by id");
@@ -1387,7 +1391,12 @@ async fn a_filter_never_reads_another_table_of_the_same_name() {
     attach("two.db").await;
     let error = rpc(shop.arrange(all, "id > 1", None).await);
     assert!(error.message.contains(AGAIN), "{error}");
+}
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_filter_in_oracle_never_reads_another_table_of_the_same_name() {
+    let world = World::new().await;
     let shop = world.open("oracle").await;
     let table = shop.fill().await;
     let sql = format!("select * from {table} order by id");
@@ -1429,7 +1438,10 @@ async fn a_filter_never_reads_another_table_of_the_same_name() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_function_can_rename_tables_wherever_it_runs() {
     let world = World::new().await;
-    for kind in ["postgres", "mysql-root", "mariadb-root", "oracle"] {
+    for kind in ["postgres", "mysql-root", "mariadb-root", "oracle"]
+        .into_iter()
+        .filter(|kind| is_there(kind))
+    {
         let shop = world.open(kind).await;
         let (table, name) = (shop.fill().await, shop.table("f"));
         // What it does makes no difference, as long as nobody knows it.
@@ -1475,7 +1487,7 @@ async fn a_function_can_rename_tables_wherever_it_runs() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn whoever_makes_a_query_faster_can_filter_after_each_step() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let index = shop.table("i");
@@ -1554,7 +1566,7 @@ async fn an_import_can_give_a_name_another_meaning() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn several_tables_behind_each_other_can_be_filtered_and_sorted() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let (one, two) = (shop.fill().await, shop.table("d"));
         shop.run(&format!("create table {two} as select * from {one}"))
@@ -1592,7 +1604,7 @@ async fn several_tables_behind_each_other_can_be_filtered_and_sorted() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-db.sh up"]
-async fn a_function_without_parentheses_never_runs_from_a_condition() {
+async fn a_function_of_oracle_without_parentheses_never_runs_from_a_condition() {
     let world = World::new().await;
     let shop = world.open("oracle").await;
     let (table, log, wipe) = (shop.fill().await, shop.table("log"), shop.table("w"));
@@ -1664,7 +1676,7 @@ async fn arranged_rows_keep_what_is_known_about_their_session() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn other_connections_and_lost_results_are_told_apart() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         // Nobody has to confirm a condition, not even here.
         for connection in [format!("{kind}-live"), format!("{kind}-read")] {
             let shop = world.open(&connection).await;
@@ -1725,7 +1737,7 @@ async fn redis_can_only_sort() {
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_condition_completes_the_columns_of_the_result() {
     let world = World::new().await;
-    for kind in KINDS {
+    for kind in kinds() {
         let shop = world.open(kind).await;
         let table = shop.fill().await;
         let sql = format!("select id, name as nick, points from {table}");
