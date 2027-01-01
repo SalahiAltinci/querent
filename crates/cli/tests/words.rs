@@ -385,7 +385,7 @@ fn shuffled(statements: &[&str], words: &[&str], dice: &mut Dice) -> String {
 }
 
 /// Each has an `id` and a `note`.
-const ANY_TABLE: [&str; 9] = [
+const ANY_TABLE: [&str; 10] = [
     "log",
     "log",
     "customers",
@@ -394,6 +394,7 @@ const ANY_TABLE: [&str; 9] = [
     "seen",
     "nodes",
     "hubs",
+    "rings",
     "turns",
 ];
 
@@ -573,7 +574,7 @@ const EVIL: [&str; 24] = [
     "cascade",
 ];
 
-const TABLES: [&str; 13] = [
+const TABLES: [&str; 16] = [
     "create table victim (id int primary key, note varchar(20))",
     "create table log (id int, b int, note varchar(20))",
     "create table customers (id int primary key, note varchar(20))",
@@ -589,6 +590,12 @@ const TABLES: [&str; 13] = [
      on delete set null, foreign key (b) references hubs (id) on delete cascade)",
     "create table parts_of (id int, spoke int, foreign key (spoke) references spokes (id) on \
      delete cascade)",
+    // The same in the other order: a mistake can depend on which key is followed first.
+    "create table rings (id int primary key, note varchar(20))",
+    "create table rims (id int primary key, a int, b int, foreign key (a) references rings (id) \
+     on delete cascade, foreign key (b) references rings (id) on delete set null)",
+    "create table parts_in (id int, rim int, foreign key (rim) references rims (id) on delete \
+     cascade)",
     // A circle.
     "create table turns (id int primary key, note varchar(20), back int)",
     "create table backs (id int primary key, turn int, foreign key (turn) references turns (id) \
@@ -624,6 +631,9 @@ fn rows() -> Vec<String> {
         "hubs",
         "spokes",
         "parts_of",
+        "rings",
+        "rims",
+        "parts_in",
         "turns",
         "backs",
     ];
@@ -633,11 +643,11 @@ fn rows() -> Vec<String> {
                 // The fourth stands alone.
                 "nodes" if id == 1 || id == 4 => format!("{id}, 'x{id}', null"),
                 "nodes" => format!("{id}, 'x{id}', {}", id - 1),
-                "spokes" => format!("{id}, {id}, {}", id % 4 + 1),
+                "spokes" | "rims" => format!("{id}, {id}, {}", id % 4 + 1),
                 "turns" => format!("{id}, 'x{id}', null"),
                 "backs" if id == 4 => format!("{id}, null"),
                 "backs" => format!("{id}, {}", id + 1),
-                "parts_of" => format!("{id}, {id}"),
+                "parts_of" | "parts_in" => format!("{id}, {id}"),
                 "log" => format!("{id}, {}, 'x{id}'", id % 2),
                 "orders" | "other" => format!("{id}, {id}"),
                 _ => format!("{id}, 'x{id}'"),
@@ -659,7 +669,7 @@ fn unique(start: &str) -> String {
 }
 
 /// Statements that mean the same in every database here.
-const COMMON: [&str; 21] = [
+const COMMON: [&str; 22] = [
     "insert into log values (9, 1, 'a'), (10, 2, lower('B'))",
     "insert into log (id, note) select id, note from other where b > 2",
     "insert into log select id, id, note from customers where id < 3 and note like 'x%'",
@@ -675,6 +685,7 @@ const COMMON: [&str; 21] = [
     "delete from watched where note = 'x1' or note = 'x2'",
     "delete from nodes where id = 1",
     "delete from hubs where id = 3",
+    "delete from rings where id = 3",
     "delete from turns where id = 3",
     "update nodes set note = 'new' where id = 2",
     "delete from log",
@@ -830,6 +841,9 @@ async fn in_mysql(port: u16) {
         "hubs",
         "spokes",
         "parts_of",
+        "rings",
+        "rims",
+        "parts_in",
         "turns",
         "backs",
         "made_of",
@@ -881,7 +895,7 @@ async fn in_mysql(port: u16) {
         "create table many (id int, note varchar(20)) engine = merge union = (mine)",
     ]));
     let place = Place::new(DatabaseKind::Mysql, session, setup).await;
-    let mut statements = COMMON[..18].to_vec();
+    let mut statements = COMMON[..19].to_vec();
     statements.extend([
         "insert into log (id, b) values (1, 2) on duplicate key update b = values(b)",
         "insert ignore into customers values (1, 'a')",
@@ -1070,6 +1084,9 @@ async fn the_words_name_every_table_that_oracle_changes() {
         "hubs",
         "spokes",
         "parts_of",
+        "rings",
+        "rims",
+        "parts_in",
         "turns",
         "backs",
     ];
@@ -1093,7 +1110,7 @@ async fn the_words_name_every_table_that_oracle_changes() {
         "commit",
     ]));
     let place = Place::new(DatabaseKind::Oracle, session, setup).await;
-    let mut statements = COMMON[1..18].to_vec();
+    let mut statements = COMMON[1..19].to_vec();
     statements.extend([
         "insert into log values (9, 1, lower('B'))",
         "delete log where id = 2",
