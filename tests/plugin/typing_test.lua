@@ -71,6 +71,61 @@ return {
     end,
   },
   {
+    'whoever runs something again over changed rows goes on as before, whatever the answer is',
+    function()
+      world.querent('run', 'shop', 'drop table if exists typed')
+      world.querent('run', 'shop', "create table typed as select 1 as id, 'Ada' as name")
+      world.querent('run', 'shop', 'alter table typed add primary key (id)')
+      local sql = 'select * from typed'
+      local editor = world.with('shop', sql .. ';\n', { env = world.fresh_home() })
+      local function change()
+        editor:keys('<C-w>j')
+        editor:sees('i change')
+        editor:keys('gg<Tab>AX<CR>')
+        editor:sees('1 changed')
+        editor:keys('<C-w>k')
+      end
+      local function begin(column, is_typing)
+        go(editor, math.min(column, #sql))
+        if is_typing then
+          editor:keys(column > #sql and 'a' or 'i')
+          vim.wait(60)
+        end
+      end
+      editor:keys('<CR>')
+      has_run(editor, sql)
+      for _, is_typing in ipairs({ true, false }) do
+        for _, column in ipairs({ 4, is_typing and #sql + 1 or #sql }) do
+          local before = { 1, column, is_typing and 'i' or 'n' }
+          change()
+          begin(column, is_typing)
+          local function answers(list)
+            editor:keys(is_typing and '<C-j>' or '<CR>')
+            for _, answer in ipairs(list) do
+              editor:sees(answer[1])
+              editor:answers(answer[2])
+              editor:sees_no(answer[1])
+            end
+            editor:is_done()
+            equal(place(editor), before, vim.inspect({ before, list }))
+          end
+          answers({ { 'Throw them away', '<CR>' } })
+          editor:sees('1 changed')
+          answers({ { 'Throw them away', 's' }, { 'Save on shop', '<CR>' } })
+          editor:sees('1 changed')
+          answers({ { 'Throw them away', 's' }, { 'Save on shop', 'y' } })
+          editor:sees_no('1 changed')
+          editor:keys('<Esc>')
+          change()
+          begin(column, is_typing)
+          answers({ { 'Throw them away', 'd' } })
+          editor:sees_no('1 changed')
+          editor:keys('<Esc>')
+        end
+      end
+    end,
+  },
+  {
     'an Enter that comes together with the key that closes a window runs no other statement',
     function()
       -- The letters have more than one byte.
@@ -89,6 +144,7 @@ return {
       local third = text:find('select :id', 1, true) - 1
       for _, column in ipairs({ third, third + 5, #text - 3 }) do
         for _, keys in ipairs({ '<Esc><CR>', '<C-c><CR>', '<CR><CR>' }) do
+          editor:is_done()
           go(editor, column)
           editor:lua('require("querent.buffers").current_session().current = nil')
           editor:keys('<CR>')

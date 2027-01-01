@@ -147,6 +147,8 @@ function M.shorten(text, limit)
   if M.width(text) <= limit then
     return text
   end
+  -- In a tiny window there can be no room at all, and nothing is shorter than an empty text.
+  limit = math.max(1, limit)
   local short = vim.fn.strcharpart(text, 0, limit - 1)
   while M.width(short) > limit - 1 do
     short = vim.fn.strcharpart(short, 0, vim.fn.strchars(short) - 1)
@@ -161,6 +163,8 @@ end
 
 --- Breaks a text into lines of a limited width, between words where possible.
 function M.wrap(text, width)
+  -- Each line has to take something away from the text.
+  width = math.max(1, width)
   local lines = {}
   for _, line in ipairs(vim.split(text, '\n')) do
     local rest = line

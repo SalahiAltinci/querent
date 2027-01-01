@@ -22,6 +22,7 @@ local function open(connection, before)
   if before then
     editor:keys('<CR>')
     editor:sees('transaction open')
+    editor:is_done()
     editor:keys('j')
   end
   editor:keys('<CR>')
@@ -998,6 +999,7 @@ return {
         local other = world.with('shop', "begin;\nupdate p set name = 'Other' where id = 3;\ncommit;\n")
         other:keys('<CR>')
         other:sees('transaction open')
+        other:is_done()
         other:keys('j<CR>')
         other:sees('1 row')
         other:is_done()
@@ -1013,6 +1015,47 @@ return {
         editor:sees(keys == '' and 'not saved: ' or 'Please select again')
         world.close_all()
       end
+    end,
+  },
+  {
+    'Neovim leaves with its terminal, whatever waits in it, and its transaction is undone',
+    function()
+      people()
+      local other = world.with('shop', "begin;\nupdate p set name = 'Other' where id = 1;\n")
+      other:keys('<CR>')
+      other:sees('transaction open')
+      other:keys('j<CR>')
+      other:sees('1 row')
+      other:is_done()
+      for what, keys in pairs({
+        ['a paste behind a key behind a save'] = 'jA\27[200~ und mehr\27[201~',
+        ['a key behind a save'] = 'jdd',
+        ['half of a key'] = 'g',
+        ['a question'] = ':w<CR>',
+        ['a value'] = 'snew text',
+        ['a command'] = ':echo 1',
+        ['a message of Neovim'] = ':echo "1\\n2\\n3"<CR>',
+      }) do
+        local editor = open()
+        editor:lua([[
+          local util = require('querent.util')
+          local hold = util.hold
+          util.hold = function(is_done) return hold(is_done, 60000) end
+        ]])
+        editor:keys('<Tab>AX<CR>')
+        editor:sees('*AdaX')
+        if what:find('save') then
+          save(editor)
+          editor:sees('saving…')
+        end
+        editor:keys(keys)
+        vim.wait(300)
+        assert(editor:loses_its_terminal(), 'Neovim goes on without its terminal: ' .. what)
+      end
+      assert(other:loses_its_terminal(), 'Neovim goes on without its terminal: a transaction')
+      -- This would wait for the lock of a transaction that is still open.
+      sql("update p set note = 'free' where id = 1")
+      equal(names(), 'Ada Eva Bo')
     end,
   },
 }

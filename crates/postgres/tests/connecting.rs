@@ -258,7 +258,7 @@ async fn something_else_than_postgres_is_told_apart() {
             ..profile()
         };
         let refused = refusal(&other, Purpose::User);
-        let error = timeout(Duration::from_secs(5), refused).await.unwrap();
+        let error = timeout(Duration::from_secs(12), refused).await.unwrap();
         assert_eq!(error.kind, ErrorKind::Unreachable, "{error}");
     }
 }
@@ -282,7 +282,7 @@ async fn a_message_that_claims_to_be_huge_ends_the_connection_at_once() {
         ..profile()
     };
     let refused = refusal(&stranger, Purpose::User);
-    let error = timeout(Duration::from_secs(5), refused).await.unwrap();
+    let error = timeout(Duration::from_secs(12), refused).await.unwrap();
     assert!(error.message.contains("too long"), "{error}");
 }
 

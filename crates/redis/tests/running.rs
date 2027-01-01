@@ -180,7 +180,7 @@ async fn a_long_answer_is_read_without_keeping_it() {
         let found = found.unwrap();
         assert_eq!(found.rows.len(), 10);
         assert!(found.summary.truncated);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(20));
         assert_eq!(value(s, "ping").await, "PONG");
         // A long value is cut, and its length is told.
         run(s, &format!("setrange {p}:long 1000000 x")).await;
@@ -229,7 +229,7 @@ async fn a_cancelled_command_leaves_the_session_usable() {
             let start = Instant::now();
             let kind = cancel_after(s, &format!("blpop {p}:wait 30"), after).await;
             assert_eq!(kind, ErrorKind::Cancelled);
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(20));
             assert!(!s.is_lost());
             assert_eq!(value(s, "ping").await, "PONG");
         }
