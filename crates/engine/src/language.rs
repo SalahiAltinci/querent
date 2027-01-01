@@ -667,14 +667,14 @@ impl Inner {
     /// The same, and whether it is still loading after that moment.
     async fn known_so_far(self: &Arc<Self>, connection: Option<&str>) -> (Known, bool) {
         let Some(connection) = connection else {
-            return Known::default();
+            return (Known::default(), false);
         };
         let known = self.state().connections.get(connection).cloned();
         let known = known.unwrap_or_default();
         if known.index.is_some() {
-            return known;
+            return (known, false);
         }
-        let _ = timeout(PATIENCE, self.load(connection)).await;
+        let is_over = timeout(PATIENCE, self.load(connection)).await.is_ok();
         let known = self.state().connections.get(connection).cloned();
         let known = known.unwrap_or_default();
         let is_loading = !is_over && known.index.is_none();
@@ -803,8 +803,13 @@ impl Inner {
         let mut text = found.text;
         if let (Some(object), Some(connection)) = (found.object, &snapshot.connection) {
             let is_relation = object.kind == ObjectKind::Relation;
-            let definition = self.host.definition(connection, object);
-            if let Ok(Ok(sql)) = timeout(DEFINITION, definition).await {
+            let definition = self.host.definition(connection, object.clone());
+            let sql = match timeout(DEFINITION, definition).await {
+                Ok(sql) => sql.ok(),
+                // It still arrives, and is there for the next time.
+                Err(_) => self.host.kept_definition(connection, &object).await,
+            };
+            if let Some(sql) = sql {
                 let sql = format!("```sql\n{}\n```", sql.trim_end());
                 // The definition of a function doesn't always repeat its comment.
                 text = if is_relation {

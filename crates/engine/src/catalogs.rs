@@ -2,7 +2,7 @@
 //! both work while the user's session is busy.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -35,6 +35,10 @@ pub const KEEP_REFUSAL: Duration = Duration::from_secs(10 * 60);
 /// Changes that somebody makes without Querent show only in a new catalog. An agent believes what
 /// it reads, and doesn't know the database as the user does.
 const OLDEST_FOR_AGENTS: Duration = Duration::from_secs(5 * 60);
+
+/// How many definitions are kept for each connection, and how many bytes they may have together.
+const KEPT_DEFINITIONS: usize = 50;
+const KEPT_BYTES: usize = 4 << 20;
 
 /// Something that makes a client's idea of the databases outdated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +86,36 @@ struct Cached {
     changed: Option<Instant>,
     /// The last attempt, if it failed.
     failure: Option<Failure>,
+    /// The last ones, the newest at the end. For hover, which doesn't wait for a slow database.
+    definitions: VecDeque<Definition>,
+}
+
+struct Definition {
+    profile: Version,
+    asked: Instant,
+    object: ObjectPath,
+    sql: String,
+}
+
+impl Cached {
+    fn keep(&mut self, new: Definition) {
+        self.definitions.retain(|old| old.object != new.object);
+        self.definitions.push_back(new);
+        let bytes = |all: &VecDeque<Definition>| all.iter().map(|one| one.sql.len()).sum::<usize>();
+        while self.definitions.len() > KEPT_DEFINITIONS || bytes(&self.definitions) > KEPT_BYTES {
+            self.definitions.pop_front();
+        }
+    }
+
+    /// One that was asked for after the last change and the last look at the catalog: whoever reads
+    /// that again wants to see what others have changed.
+    fn definition(&self, profile: Version, object: &ObjectPath) -> Option<&str> {
+        let found = self.definitions.iter().find(|one| one.object == *object)?;
+        let is_current = found.profile == profile
+            && Some(found.asked) > self.changed
+            && Some(found.asked) >= self.loaded;
+        is_current.then_some(found.sql.as_str())
+    }
 }
 
 struct Failure {
@@ -209,6 +243,20 @@ impl Catalogs {
         // The passwords and the values of the options are missing in what is printed.
         let printed = format!("{profile:?}");
         ProfileVersion(self.key.hash_one((printed, passwords, &profile.options)))
+    }
+
+    /// What [`Engine::definition`] has found before, unless it can have changed since.
+    pub fn kept_definition(
+        &self,
+        connection: &str,
+        profile: &Profile,
+        purpose: Purpose,
+        object: &ObjectPath,
+    ) -> Option<String> {
+        let version = self.version(profile);
+        let entry = self.entry(connection, purpose);
+        let cached = entry.cached();
+        cached.definition(version, object).map(str::to_owned)
     }
 
     fn entry(&self, connection: &str, purpose: Purpose) -> Arc<Entry> {
@@ -340,6 +388,7 @@ impl Engine {
         let connection = connection.to_owned();
         // On its own, so that the session survives when the client loses patience.
         let load = tokio::spawn(async move {
+            let asked = Instant::now();
             let sql = loop {
                 let mut database = engine
                     .take_open(&connection, &entry, &mut open, &profile, purpose)
@@ -351,6 +400,14 @@ impl Engine {
                 }
             };
             drop(open);
+            if let Ok(sql) = &sql {
+                entry.cached().keep(Definition {
+                    profile: version,
+                    asked,
+                    object,
+                    sql: sql.clone(),
+                });
+            }
             engine.close_later(&entry);
             sql
         });
@@ -438,7 +495,7 @@ fn put_back(open: &mut Option<Open>, database: Open, failed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use querent_core::{DatabaseKind, Login};
+    use querent_core::{DatabaseKind, Login, catalog::ObjectKind};
 
     use super::*;
 
@@ -457,6 +514,61 @@ mod tests {
         assert!(known(Purpose::Agent) && known(Purpose::User));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(!known(Purpose::Agent) && known(Purpose::User));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_definition_is_kept_until_the_catalog_changes() {
+        let catalogs = Catalogs::default();
+        let profile = Profile::new(DatabaseKind::Demo);
+        let object = |name: &str| ObjectPath {
+            kind: ObjectKind::Relation,
+            schema: "shop".to_owned(),
+            name: name.to_owned(),
+            relation: None,
+            signature: None,
+        };
+        let keep = |name: &str, sql: String| {
+            let entry = catalogs.entry("demo", Purpose::User);
+            entry.cached().keep(Definition {
+                profile: catalogs.version(&profile),
+                asked: Instant::now(),
+                object: object(name),
+                sql,
+            });
+        };
+        let kept = |name: &str, profile: &Profile, purpose| {
+            catalogs.kept_definition("demo", profile, purpose, &object(name))
+        };
+        keep("a", "old".to_owned());
+        keep("a", "new".to_owned());
+        assert_eq!(kept("a", &profile, Purpose::User).as_deref(), Some("new"));
+        // An agent can see less, and another database has another table.
+        assert_eq!(kept("a", &profile, Purpose::Agent), None);
+        let mut other = profile.clone();
+        other.database = Some("other".to_owned());
+        assert_eq!(kept("a", &other, Purpose::User), None);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        catalogs.mark_changed("demo");
+        assert_eq!(kept("a", &profile, Purpose::User), None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        keep("a", "changed".to_owned());
+        assert!(kept("a", &profile, Purpose::User).is_some());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let entry = catalogs.entry("demo", Purpose::User);
+        entry.cached().loaded = Some(Instant::now());
+        assert_eq!(kept("a", &profile, Purpose::User), None);
+
+        for number in 0..=KEPT_DEFINITIONS {
+            keep(&number.to_string(), "x".to_owned());
+        }
+        assert_eq!(kept("0", &profile, Purpose::User), None);
+        assert!(kept("1", &profile, Purpose::User).is_some());
+        keep("large", "x".repeat(KEPT_BYTES));
+        assert!(kept("large", &profile, Purpose::User).is_some());
+        assert_eq!(kept("1", &profile, Purpose::User), None);
+        keep("too large", "x".repeat(KEPT_BYTES + 1));
+        assert_eq!(kept("too large", &profile, Purpose::User), None);
     }
 
     #[test]

@@ -870,3 +870,33 @@ async fn nobody_says_that_there_is_no_table_while_the_tables_are_being_read() {
     let found = timeout(Duration::from_secs(30), read).await.unwrap();
     assert_eq!(found["result"]["name"], "orders");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_that_comes_too_late_is_there_the_next_time() {
+    let gate = Arc::new(Semaphore::new(0));
+    let recorder = Recorder {
+        definitions: Some(Arc::clone(&gate)),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(usual_store(), recorder, Duration::from_secs(60));
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("other").await;
+    editor.open("select * from orders;").await;
+    let text = |hover: Value| hover["contents"]["value"].as_str().unwrap().to_owned();
+    let first = text(editor.at("textDocument/hover", 0, 16).await);
+    assert!(!first.contains("CREATE TABLE"), "{first}");
+    gate.add_permits(1);
+    engine.recorder.wait_for("definition").await;
+    // The database is as slow as before.
+    let second = text(editor.at("textDocument/hover", 0, 16).await);
+    assert!(
+        second.starts_with("```sql\nCREATE TABLE shop.orders"),
+        "{second}"
+    );
+    // Something has changed, so what was kept counts no more.
+    let client = engine.client(ClientKind::Cli).await;
+    let session = open(&client, "other").await.unwrap();
+    let _ = run(&client, session, "create table ordrs (id int)").await;
+    let third = text(editor.at("textDocument/hover", 0, 16).await);
+    assert!(!third.contains("CREATE TABLE"), "{third}");
+}
