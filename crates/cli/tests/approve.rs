@@ -503,6 +503,29 @@ fn a_trigger_while_the_window_is_open(home: &Home, table: &str, trigger: &str) {
 }
 
 #[test]
+fn the_window_says_when_an_earlier_statement_hides_what_a_later_one_changes() {
+    let home = with_sqlite("options = { foreign-keys = \"true\" }\n");
+    run(&home, "shop", "create table people (id int primary key)");
+    run(
+        &home,
+        "shop",
+        "create table notes (by int references people (id) on update cascade)",
+    );
+    run(&home, "shop", "insert into people values (1)");
+    run(&home, "shop", "insert into notes values (1)");
+    let mut terminal = approve(&home);
+    // The database was asked about the key before it had the new name.
+    let sql = "alter table people rename column id to nr; update people set nr = 50 where nr = 1";
+    let agent = request(&home, "shop", sql);
+    terminal.expect("a statement before it can change what this one does");
+    let window = agree(&home, &mut terminal);
+    assert!(window.contains("MAYBE MORE"), "{window}");
+    assert!(answer(agent).0);
+    leave(terminal);
+    assert_eq!(value(&home, "shop", "select by from notes"), "50");
+}
+
+#[test]
 fn a_trigger_that_comes_while_the_window_is_open_stops_the_change() {
     let home = with_sqlite("");
     run(&home, "shop", "create table log (id int)");

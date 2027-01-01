@@ -598,9 +598,12 @@ impl<'a> World<'a> {
             What::Insert { .. } | What::Update { .. } | What::Delete(_) | What::Truncate { .. } => {
                 true
             }
-            What::CreateTable { if_missing, .. } => {
-                *if_missing && self.is_there(first) || self.is_new(first)
-            }
+            // With a query, some servers put its rows into a table that is there.
+            What::CreateTable {
+                columns,
+                if_missing,
+                ..
+            } => *if_missing && columns.is_some() && self.is_there(first) || self.is_new(first),
             What::CreateIndex(_) | What::Comment => true,
             // An `enum` runs nothing, and a sequence is only asked for numbers.
             What::Named(name) => self.is_new(name),

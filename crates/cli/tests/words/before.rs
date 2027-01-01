@@ -57,7 +57,7 @@ fn small_rows() -> Vec<String> {
 }
 
 /// What changes something for the statements behind it, or looks as if it did.
-const FRONT: [&str; 22] = [
+const FRONT: [&str; 23] = [
     "alter table moved rename column id to nr",
     "alter table orders rename column note to text_of",
     "alter table orders drop column note",
@@ -82,6 +82,7 @@ const FRONT: [&str; 22] = [
     "delete from items where id = 1",
     "delete from solo where id = 3",
     "create table if not exists solo (id int)",
+    "create table if not exists spare as select * from orders",
     "create table if not exists fresh (id int primary key, note varchar(20))",
 ];
 
