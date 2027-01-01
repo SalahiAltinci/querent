@@ -532,8 +532,12 @@ M.stayed = 0
 --- Ends all Neovims, but `kept`.
 function M.close_all(kept)
   for _, editor in ipairs(open) do
-    if editor ~= kept and not editor:loses_its_terminal() then
-      M.stayed = M.stayed + 1
+    if editor ~= kept then
+      if not editor:loses_its_terminal() then
+        M.stayed = M.stayed + 1
+      end
+      -- Its name has the number of the process, and on a busy computer these numbers come round again.
+      vim.api.nvim_buf_delete(editor.buffer, { force = true })
     end
   end
   open = { kept }
