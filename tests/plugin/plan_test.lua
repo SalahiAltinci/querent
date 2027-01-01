@@ -566,7 +566,7 @@ for _, name in ipairs({ 'mysql', 'mariadb', 'oracle' }) do
           explain(editor, 'analyze')
           editor:sees('It changes no row, but the functions in it run:')
           editor:answers('y')
-          editor:sees("MySQL can't measure this statement, so it did not run.")
+          editor:sees("MySQL can't measure this statement. It changed no row itself,")
           editor:sees('plan: update')
           editor:is_done()
           equal(editor:screen():find('measured: update', 1, true), nil)

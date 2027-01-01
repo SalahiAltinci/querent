@@ -116,7 +116,8 @@ pub fn ran(kind: DatabaseKind, text: &str, rows: &[Row]) -> &'static str {
     let mut cells = rows.iter().flatten().filter_map(Cell::as_str);
     let first = cells.next().map_or("", str::trim);
     if did_not_run(kind, text, rows) {
-        "MySQL can only measure queries and changes of several tables. The statement did not run."
+        "MySQL can only measure queries and changes of several tables. The statement itself did \
+         not run, but functions in it may have."
     } else if is_change(sql, first) {
         "MySQL changes no row when it measures a change. Functions that the statement calls may \
          have run."

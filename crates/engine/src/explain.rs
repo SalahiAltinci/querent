@@ -339,8 +339,9 @@ async fn step(
 /// The error for a statement that the database should measure and didn't run.
 pub fn not_measured(kind: DatabaseKind, sql: &str, rows: &[Row]) -> Option<Error> {
     plan::did_not_run(kind, sql, rows).then(|| {
-        let message = "MySQL can't measure this statement, so it did not run. `:Querent explain` \
-                       shows its plan";
+        // It runs queries in the statement while it plans, with the functions in them.
+        let message = "MySQL can't measure this statement. It changed no row itself, but functions \
+                       in it may have run. `:Querent explain` shows its plan";
         Error::new(ErrorKind::Unsupported, message)
     })
 }
