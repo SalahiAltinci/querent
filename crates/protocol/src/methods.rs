@@ -899,7 +899,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (5, "2a7bfa80dd78e175"),
+            (7, "2a7bfa80dd78e175"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"
