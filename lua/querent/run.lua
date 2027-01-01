@@ -28,9 +28,14 @@ end
 --- Grows for a buffer whenever its marks are cleared.
 local ages = {}
 
+--- What became of the statements of a buffer, by their marks: the `text`, the values behind it, `more`,
+--- and the `group`.
+local outcomes = {}
+
 --- Takes away what earlier statements have left in the text.
 function M.clear(buffer)
   ages[buffer] = (ages[buffer] or 0) + 1
+  outcomes[buffer] = nil
   vim.api.nvim_buf_clear_namespace(buffer, marks, 0, -1)
   problems.set(buffer, nil)
 end
@@ -116,8 +121,75 @@ local function place(statement, position)
   return start.line + breaks, #before:match('[^\n]*$')
 end
 
---- Marks the lines of a statement while it runs, and says at its end what became of it.
-local function mark(buffer, statement, text, group)
+--- Where an outcome of `width` columns goes in a line from 0 that has no room for it behind its text:
+--- over the end of its last row on the screen, so that it is whole. Returns the byte in the line and how
+--- Neovim calls this kind of place. Returns nothing when there is room, or when somebody is typing just
+--- there.
+local function without_room(window, buffer, line, width)
+  local info = vim.fn.getwininfo(window)[1]
+  local room = info.width - info.textoff
+  local all = vim.fn.virtcol({ line + 1, '$' }, false, window) - 1
+  local wraps = vim.wo[window].wrap
+  local used = wraps and all > 0 and (all - 1) % room + 1 or all
+  if used + width <= room or width >= room then
+    return nil
+  end
+  local byte = wraps and vim.fn.virtcol2col(window, line + 1, all - used + room - width + 1) - 1 or 0
+  if vim.api.nvim_get_mode().mode:find('^[iR]') and vim.api.nvim_win_get_buf(window) == buffer then
+    local cursor = vim.api.nvim_win_get_cursor(window)
+    if cursor[1] == line + 1 and (not wraps or cursor[2] >= byte) then
+      return nil
+    end
+  end
+  return math.max(0, byte), wraps and 'overlay' or 'right_align'
+end
+
+--- Shows the outcomes of a buffer as its window has room for them.
+local function place_outcomes(buffer)
+  local window = vim.fn.bufwinid(buffer)
+  for id, its in pairs(outcomes[buffer] or {}) do
+    local at = vim.api.nvim_buf_get_extmark_by_id(buffer, marks, id, {})
+    if at[1] then
+      local chunks, column, how = { { '  ' .. its.text .. its.more, its.group } }, 0, 'eol'
+      if window ~= -1 and its.text ~= '' and without_room(window, buffer, at[1], util.width(chunks[1][1])) then
+        -- The values are in the title of the rows too.
+        chunks[1][1] = '  ' .. its.text
+        local byte, place = without_room(window, buffer, at[1], util.width(chunks[1][1]))
+        column, how = byte or 0, place or 'eol'
+      end
+      vim.api.nvim_buf_set_extmark(buffer, marks, at[1], column, {
+        id = id,
+        virt_text = chunks,
+        virt_text_pos = how,
+        hl_mode = how == 'eol' and 'combine' or 'replace',
+        strict = false,
+      })
+    end
+  end
+end
+
+vim.api.nvim_create_autocmd(
+  { 'WinResized', 'BufWinEnter', 'TextChanged', 'TextChangedI', 'CursorMovedI', 'InsertEnter', 'InsertLeave' },
+  {
+    group = vim.api.nvim_create_augroup('querent.run', {}),
+    callback = function(event)
+      for buffer in pairs(event.event == 'WinResized' and outcomes or { [event.buf] = true }) do
+        if outcomes[buffer] and vim.api.nvim_buf_is_loaded(buffer) then
+          -- Once the mode is the new one.
+          vim.schedule(function()
+            if vim.api.nvim_buf_is_loaded(buffer) then
+              place_outcomes(buffer)
+            end
+          end)
+        end
+      end
+    end,
+  }
+)
+
+--- Marks the lines of a statement while it runs, and says at its end what became of it, with `more`
+--- behind that where there is room.
+local function mark(buffer, statement, text, group, more)
   if not (buffer and vim.api.nvim_buf_is_loaded(buffer)) then
     return
   end
@@ -139,10 +211,10 @@ local function mark(buffer, statement, text, group)
     -- Its own mark, because this belongs behind the last line.
     statement.outcome = vim.api.nvim_buf_set_extmark(buffer, marks, options.end_row, 0, {
       id = statement.outcome,
-      virt_text = { { '  ' .. text, group } },
-      virt_text_pos = 'eol',
-      hl_mode = 'combine',
     })
+    outcomes[buffer] = outcomes[buffer] or {}
+    outcomes[buffer][statement.outcome] = { text = text, more = more or '', group = group }
+    place_outcomes(buffer)
   end
 end
 
@@ -156,24 +228,24 @@ local SHORTEST = 150
 
 --- Says at the end of a statement what became of it, when its highlight was there long enough.
 --- Nothing waits for that, and nothing comes if something else has begun in the buffer meanwhile.
-local function mark_end(buffer, statement, text, group)
+local function mark_end(buffer, statement, text, group, more)
   if not buffer then
     return
   end
   local rest = SHORTEST - (vim.uv.hrtime() - statement.began) / 1000000
   if rest <= 0 or statement.is_one_of_many then
-    mark(buffer, statement, text, group)
+    mark(buffer, statement, text, group, more)
     return
   end
   local age = ages[buffer]
   vim.defer_fn(function()
     if ages[buffer] == age then
-      mark(buffer, statement, text, group)
+      mark(buffer, statement, text, group, more)
     end
   end, math.ceil(rest))
 end
 
-local function outcome(answer, statement)
+local function outcome(answer)
   local parts = {}
   if answer.columns then
     table.insert(parts, (answer.truncated and 'first ' or '') .. util.many(answer.rowCount, 'row'))
@@ -183,7 +255,7 @@ local function outcome(answer, statement)
     table.insert(parts, 'done')
   end
   table.insert(parts, util.duration(answer.elapsedMs))
-  return table.concat(parts, ', ') .. with_values(statement)
+  return table.concat(parts, ', ')
 end
 
 --- Errors about the way to the database, which say nothing about the statement.
@@ -209,9 +281,9 @@ local function show_error(order, statement, err, options)
       local line, column = place(statement, data.position)
       err.line, err.column = line, column
       problems.set(buffer, { line = line, column = column, message = util.one_line(err.message) })
-      mark_end(buffer, statement, with_values(statement), 'QuerentError')
+      mark_end(buffer, statement, '', 'QuerentError', with_values(statement))
     else
-      mark_end(buffer, statement, became .. with_values(statement), 'QuerentError')
+      mark_end(buffer, statement, became, 'QuerentError', with_values(statement))
     end
   end
   results.add_error(order, statement, err, options)
@@ -408,7 +480,7 @@ local function run_all(order, statements, agreed, options)
       show_error(order, statement, err, about)
       return false
     end
-    mark_end(buffer, statement, outcome(answer, statement), 'QuerentOutcome')
+    mark_end(buffer, statement, outcome(answer), 'QuerentOutcome', with_values(statement))
     local lost = before == 'open' and order.session.lost
     totals.affected = totals.affected + (answer.affected or 0)
     totals.elapsed = totals.elapsed + answer.elapsedMs
@@ -491,6 +563,7 @@ local function carry_out(order, what, options)
     end
   end
   local choices = {}
+  local put_back = results.remember()
   if options.is_automatic and (options.instead.unsaved > 0 or options.instead.closed) then
     return false
   end
@@ -508,6 +581,9 @@ local function carry_out(order, what, options)
   end
   local go_on, agreed = prepare(order, statements)
   if not go_on then
+    if next(choices) then
+      put_back()
+    end
     util.say(agreed)
     return false
   end
@@ -563,7 +639,6 @@ function M.run(session, what, options)
     -- It isn't true any more.
     util.clear_message(order.complaint)
   end
-  local put_back = results.remember()
   if not ok then
     error(worked, 0)
   end
@@ -571,6 +646,3 @@ function M.run(session, what, options)
 end
 
 return M
-    if next(choices) then
-      put_back()
-    end

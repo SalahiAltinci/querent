@@ -85,6 +85,42 @@ return {
     end,
   },
   {
+    'the outcome is whole behind a long statement, and covers nothing while somebody types there',
+    function()
+      local long = 'select 1 as n where 1 in (1, 2, 3, 4, 5, 6, 7, 8, 9)'
+      local wrapped = 'select 2 as n where 2 in (' .. ('1, '):rep(30) .. '2);'
+      local editor = with('shop', ('%s;\n%s\n'):format(long, wrapped), { width = 60 })
+      local function line(number)
+        return vim.trim(editor:lines()[number])
+      end
+      editor:keys('<CR>')
+      editor:sees('1 row, ')
+      editor:is_done()
+      vim.wait(300)
+      assert(line(2):find('^select 1 as n where .*  1 row, %d+ ms$'), line(2))
+      -- Typing at the end of the line: the text is there, and the outcome has what is left.
+      editor:keys('A')
+      editor:sees('6, 7, 8, 9);')
+      editor:keys('<Esc>')
+      editor:sees_no('8, 9);')
+      assert(line(2):find('  1 row, %d+ ms$'), line(2))
+      editor:keys('j0<CR>')
+      editor:sees('1 row, ')
+      editor:is_done()
+      vim.wait(300)
+      assert(line(2):find('8, 9%);$'), line(2))
+      local text = editor:screen()
+      assert(text:find('1 row, %d+ ms\n') or text:find('1 row, %d+ ms%s'), text)
+      -- There is room when the window is wider.
+      editor:keys('gg<CR>')
+      editor:sees('1 row, ')
+      editor:is_done()
+      editor:command('set nowrap')
+      vim.wait(300)
+      assert(line(2):find('  1 row, %d+ ms$'), line(2))
+    end,
+  },
+  {
     'leaving with an open transaction asks and enter stays',
     function()
       local editor = with('shop', 'begin;\nupdate customers set name = \'Eve\' where id = 1;\n')
