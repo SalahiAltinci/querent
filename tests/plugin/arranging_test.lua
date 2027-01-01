@@ -67,6 +67,20 @@ local function first_line(editor)
   ]])
 end
 
+--- Goes to the tab with rows, from one without that has come since.
+local function goes_to_rows(editor)
+  editor:until_true([[return require('querent.buffers').current_session().current.kind == 'text']])
+  editor:is_done()
+  editor:goes_to_results()
+  editor:lua([[
+    for index, tab in ipairs(require('querent.buffers').current_session().tabs) do
+      if tab.kind == 'rows' then
+        require('querent.results').pick(index)
+      end
+    end
+  ]])
+end
+
 --- Waits for the list of names.
 local function sees_list(editor)
   editor:until_true('return vim.fn.pumvisible() == 1')
@@ -587,6 +601,8 @@ local tests = {
       editor:sees(' 2 of 120 rows · where id = 4 or id = 5')
       editor:keys('<Tab>')
       editor:sees('· customer_id')
+      -- The hints move when it is known where this column leads.
+      editor:sees('gd goes to customers')
       editor:click('S sort')
       editor:sees('sorted by customer_id ↑')
       shows(editor, 1, { '4', '5' })
@@ -636,6 +652,12 @@ local tests = {
       editor:keys('<Esc>')
       editor:sees_no('where')
       opens_line(editor)
+      editor:sees(' where id < 4 ')
+      editor:sees('Down has the value here')
+      editor:keys('<Down>')
+      editor:sees(' where id = 1 ')
+      editor:sees_no('Down has')
+      editor:keys('<Up>')
       editor:sees(' where id < 4 ')
       editor:keys('<CR>')
       editor:sees(' 3 of 120 rows · where id < 4')
@@ -809,6 +831,73 @@ local tests = {
     end,
   },
   {
+    'a long condition leaves room for the key that takes it away',
+    function()
+      for _, case in ipairs({
+        { width = 80, max_rows = 5, condition = 'customer_id > 0 and id > 99' },
+        { width = 90, max_rows = 5000, condition = 'price > 0 and customer_id in (1, 2, 3, 4) and id > 1', sorts = true },
+      }) do
+        local editor = rows_of('select * from orders;', {
+          width = case.width,
+          setup = { max_rows = case.max_rows },
+          waits_for = 'f filter',
+        })
+        if case.sorts then
+          editor:keys('<Tab>S')
+          editor:sees('by customer_id ↑')
+          editor:is_done()
+        end
+        filters(editor, case.condition)
+        editor:sees('F all rows')
+        editor:is_done()
+        local line = first_line(editor)
+        for _, part in ipairs({ ' where ' .. case.condition:sub(1, 11), 'F all rows', 'g? keys' }) do
+          assert(line:find(part, 1, true), line)
+        end
+        assert(vim.fn.strdisplaywidth(line) < case.width, line)
+        world.close_all()
+      end
+    end,
+  },
+  {
+    'an index between two looks is no reason to run the statement again, and a refusal says what is',
+    function()
+      world.querent('run', 'shop', 'drop table if exists p')
+      world.querent('run', 'shop', 'create table p as select g as id from generate_series(1, 20) g')
+      -- With two tables, the rows don't tell which ones they are from.
+      local editor = rows_of(
+        'select a.id from p a join p b on b.id = a.id order by 1;\ncreate index on p (id);\ncreate temp table q (id int);',
+        { setup = { max_rows = 5 }, width = 130, waits_for = 'S sort' }
+      )
+      editor:keys('<C-w>k')
+      editor:keys('j')
+      editor:keys('<CR>')
+      goes_to_rows(editor)
+      editor:sees('S sort')
+      filters(editor, 'id > 18')
+      editor:sees(' 2 rows · where id > 18')
+      editor:is_done()
+      editor:keys('F')
+      editor:sees('first 5 rows')
+      editor:is_done()
+      editor:keys('<C-w>k')
+      editor:keys('j')
+      editor:keys('<CR>')
+      goes_to_rows(editor)
+      editor:sees('there are more')
+      editor:keys('M')
+      editor:sees('can\'t get more rows: `create temp table q (id int)` has run in this')
+      editor:sees('there are more')
+      editor:is_done()
+      filters(editor, 'id > 18')
+      editor:sees('`create temp table q (id int)` has run')
+      editor:sees('Run the statement again')
+      vim.wait(400)
+      editor:keys('<Esc>')
+      editor:sees('first 5 rows')
+    end,
+  },
+  {
     'the name of a table in front of a column is explained',
     function()
       local editor = rows_of(
@@ -947,6 +1036,28 @@ for _, kind in ipairs(KINDS) do
 end
 
 table.insert(tests, {
+  'the steps of a plan in mysql stay together and in their order',
+  function()
+    world.add_lines('steps', KINDS[1].lines)
+    local editor = world.with('steps', 'select 1 as one union select 2;\n', { width = 130 })
+    editor:command('Querent explain')
+    editor:sees('planned, not run')
+    editor:is_done()
+    editor:goes_to_results()
+    -- What is typed right behind a refused `f` was meant for its line, so it comes last.
+    for _, key in ipairs({ 'S', 'F', 'f' }) do
+      editor:lua([[require('querent.util').clear_message()]])
+      editor:sees_no('the steps of a plan')
+      editor:keys(key)
+      editor:sees('these are the steps of a plan')
+    end
+    local line = first_line(editor)
+    assert(not line:find('S sort', 1, true) and not line:find('f filter', 1, true), line)
+    world.querent('connection', 'remove', 'steps', '--yes')
+  end,
+})
+
+table.insert(tests, {
   'after another database is used in mysql the rows of before are not filtered with its tables',
   function()
     world.add_lines('root', {
@@ -978,16 +1089,7 @@ table.insert(tests, {
       editor:is_done()
       editor:keys('j')
       editor:keys('<CR>')
-      editor:until_true([[return require('querent.buffers').current_session().current.kind == 'text']])
-      editor:is_done()
-      editor:goes_to_results()
-      editor:lua([[
-        for index, tab in ipairs(require('querent.buffers').current_session().tabs) do
-          if tab.kind == 'rows' then
-            require('querent.results').pick(index)
-          end
-        end
-      ]])
+      goes_to_rows(editor)
       editor:sees('i change')
       shows(editor, 2, { b, b })
       -- The same statement would read the other table by now.

@@ -308,22 +308,30 @@ local function info(tab, is_short)
       or help and ('    %s keys'):format(help)
       or ''
   end
-  if is_short then
-    local is_worth_it = busy ~= '' or tab.unsaved > 0 and not way
-    arranging.fit(parts, all_room - util.width(name .. ' ' .. (is_worth_it and least or '')))
-  end
-  local text = name .. ' ' .. table.concat(parts, ' · ')
-  while is_short and busy ~= '' and #parts > 1 and util.width(text .. busy) > all_room do
-    -- How to cancel is worth more than what the rows are.
-    table.remove(parts)
-    text = name .. ' ' .. table.concat(parts, ' · ')
-  end
   -- So is how to get fewer rows, or all of them again, compared to the long words.
   local wanted = ''
   if least ~= '' and busy == '' and not way and tab.unsaved == 0 and tab.kind == 'rows' and arranging.can_filter(tab) then
     local is_filtered = arranging.is_filtered(tab)
     local key = keys.first('results', is_filtered and 'all_rows' or 'filter')
     wanted = key and ('  %s %s'):format(key, is_filtered and 'all rows' or 'filter') or ''
+  end
+  if is_short then
+    -- The end of a condition goes for what the keys do, but not most of it.
+    local rests = busy ~= '' and { busy } or way and { '' } or { least .. wanted, least, '' }
+    local whole = parts
+    for _, rest in ipairs(rests) do
+      local does_fit
+      parts, does_fit = arranging.fit(whole, all_room - util.width(name .. ' ' .. rest))
+      if does_fit then
+        break
+      end
+    end
+  end
+  local text = name .. ' ' .. table.concat(parts, ' · ')
+  while is_short and busy ~= '' and #parts > 1 and util.width(text .. busy) > all_room do
+    -- How to cancel is worth more than what the rows are.
+    table.remove(parts)
+    text = name .. ' ' .. table.concat(parts, ' · ')
   end
   if not is_short and util.width(text .. least .. wanted) > all_room then
     return info(tab, true)
@@ -404,15 +412,14 @@ local function info(tab, is_short)
         end
       end
     end
-    text = text .. (shown[1] and '    ' or '')
-    for _, hint in ipairs(shown) do
+    for index, hint in ipairs(shown) do
+      text = text .. (index > 1 and '  ' or '    ')
       local start = #text
       text = text .. hint[1]
       table.insert(tab.info, { start, #text, 'QuerentDim' })
       if hint[2] then
         table.insert(tab.hints, { util.width(text:sub(1, start)), util.width(text), hint[2] })
       end
-      text = text .. '  '
     end
   end
   return text

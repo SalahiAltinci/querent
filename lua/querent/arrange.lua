@@ -99,9 +99,10 @@ function M.parts(tab, is_short)
   return parts
 end
 
---- Makes the parts of a short line fit into its `room`, as far as that is possible: without the order,
---- which the header shows too, and with less of the condition.
+--- The parts of a short line as they fit into its `room`, as far as that is possible: without the order,
+--- which the header shows too, and with less of the condition. Also returns whether they do fit.
 function M.fit(parts, room)
+  parts = vim.list_slice(parts)
   local where, by
   for index, part in ipairs(parts) do
     where = where or vim.startswith(part, WHERE) and index or nil
@@ -116,6 +117,7 @@ function M.fit(parts, room)
   if where and missing() > 0 then
     parts[where] = util.shorten(parts[where], math.max(LEAST, util.width(parts[where]) - missing()))
   end
+  return parts, missing() <= 0
 end
 
 --- Where the condition is in the line, for a click on it: the columns of the screen and the key that
@@ -463,7 +465,7 @@ function M.more(tab)
     return its
   end, function(_, err)
     if err then
-      util.warn('there are no more rows: ' .. client.describe(err))
+      util.warn('can\'t get more rows: ' .. client.describe(err))
     end
   end)
 end
@@ -540,12 +542,15 @@ vim.paste = function(lines, phase)
 end
 
 --- What the keys do, from the longest to the shortest. The line shows the first one that fits.
-local function hints_of(has_filter, has_earlier)
+--- `has_later`: Down brings the value under the cursor, because something else stands in the line.
+local function hints_of(has_filter, has_earlier, has_later)
   local all = has_filter and 'Ctrl-U Enter shows all rows, ' or ''
   local up = has_earlier and 'Up has earlier ones, ' or ''
+  local down = has_later and 'Down has the value here, ' or ''
   return {
-    'Enter filters, ' .. all .. up .. 'Esc leaves ',
-    'Enter filters, ' .. up .. 'Esc leaves ',
+    'Enter filters, ' .. all .. up .. down .. 'Esc leaves ',
+    'Enter filters, ' .. up .. down .. 'Esc leaves ',
+    'Enter filters, ' .. (has_later and down or up) .. 'Esc leaves ',
     'Enter filters, Esc leaves ',
   }
 end
@@ -670,7 +675,7 @@ local function open_line(tab, window, how, left, done)
     end
     local room = width - util.width(' ' .. WHERE) - util.width(now) - 3
     local hint = has_dropped and 'What you typed came too early and isn\'t taken '
-      or config.options.hints and vim.iter(hints_of(how.has_filter, #how.earlier > 0)):find(function(its)
+      or config.options.hints and vim.iter(hints_of(how.has_filter, entry > 1, #how.later > 0 and entry == #how.earlier + 1)):find(function(its)
         return util.width(its) <= room
       end)
     if hint then
@@ -900,7 +905,9 @@ function ask(tab, window, others, is_by_itself)
     earlier = vim.tbl_filter(function(other)
       return other ~= text
     end, asked.conditions),
-    later = others,
+    later = vim.tbl_filter(function(other)
+      return other ~= text
+    end, others),
     has_filter = its.filter ~= nil,
   }
   open_line(tab, window, how, function(typed)

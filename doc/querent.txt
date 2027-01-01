@@ -468,8 +468,8 @@ stays as it is, and when you run the statement again from there, it begins with
 all rows.
 
 What you type isn't lost. After Esc, a click somewhere else, an error or
-`Ctrl-C`, the next `f` has it again. While a filter runs, you can write the next
-one, which takes its place.
+`Ctrl-C`, the next `f` has it again, and Down has the value under the cursor.
+While a filter runs, you can write the next one, which takes its place.
 
 The condition is SQL of this database, about the columns of the result: with
 `price * 2 as total`, it is `total > 10`, and with `select o.id from orders o`,
@@ -493,10 +493,12 @@ Only what certainly reads runs again. The rows of `show` or of an `update` with
 the same with Redis. A function in a condition has to be one that Querent
 knows, because others could change something.
 
-A name can mean another table by now: after `use`, after `set search_path`, with
-a temporary table, or in a new session when the connection was lost. Then the
-rows aren't read again, unless Querent can tell that they come from the same
-table. Run the statement again first.
+A name can mean another table by now: after `use`, after `set search_path`,
+with a temporary table, or in a new session when the connection was lost. Then
+the rows aren't read again, unless Querent can tell that they come from the
+same table. It names the statement that has run in between. Run the one with
+the rows again first. An index, `analyze`, or a setting of the planner such as
+`enable_seqscan` is no reason for that.
 
 There are limits:
 
@@ -513,6 +515,8 @@ There are limits:
   haven't written.
 - If a trigger changes the current schema or makes a temporary table, Querent
   doesn't notice that.
+- If somebody else gives two tables each other's name meanwhile, Querent
+  doesn't notice that either.
 
                                                               *querent-record*
 `K` shows the whole row under the cursor, with a line for each column: >
