@@ -717,11 +717,12 @@ async fn the_server_keeps_its_plans_for_the_catalog() {
             let started = value(&mut *admin, now).await;
             session.catalog().await.unwrap();
             // Only plans that somebody has used since then. The server is shared, and can still have
-            // those of an engine that did it right.
+            // those of an engine that did it right. It notes the time late, and a load can take less
+            // than a second, so a few seconds more.
             let plans = format!(
                 "from v$sql where parsing_schema_name = 'SYS' \
                  and sql_text like 'select /*+ %sys.all\\_%' escape '\\' \
-                 and last_active_time >= to_date('{started}', 'yyyymmddhh24miss')"
+                 and last_active_time >= to_date('{started}', 'yyyymmddhh24miss') - 5 / 86400"
             );
             // Only to see that this finds them. How many there are says nothing, because other tests
             // push plans out of the server's memory: the large ones had left 5 of 20.
