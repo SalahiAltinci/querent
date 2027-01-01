@@ -123,6 +123,18 @@ async fn the_catalog_describes_the_database() {
     assert_eq!(error.kind, ErrorKind::NotFound);
 }
 
+#[tokio::test]
+async fn a_trigger_belongs_to_its_table_in_whatever_capitals() {
+    let file = File::new(
+        "create table Orders (id integer);
+         create trigger t after insert on orders begin select 1; end;",
+    );
+    let catalog = file.user().await.catalog().await.unwrap();
+    let orders = &catalog.schemas[0].relations[0];
+    assert_eq!(orders.name, "Orders");
+    assert_eq!(orders.triggers.len(), 1);
+}
+
 /// A view that takes the name of the table function of a pragma must not answer for it.
 #[tokio::test]
 async fn a_planted_view_does_not_answer_for_a_pragma() {

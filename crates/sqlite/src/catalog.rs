@@ -88,9 +88,11 @@ fn schema(connection: &Connection, schema: &str) -> Result<Schema, Error> {
         .iter()
         .map(|object| ((object.kind.as_str(), object.name.as_str()), object))
         .collect();
-    let mut triggers: HashMap<&str, Vec<Trigger>> = HashMap::new();
+    // The name of the table is as the trigger writes it, which can be in other capitals.
+    let mut triggers: HashMap<String, Vec<Trigger>> = HashMap::new();
     for object in objects.iter().filter(|object| object.kind == "trigger") {
-        triggers.entry(&object.table).or_default().push(Trigger {
+        let table = object.table.to_ascii_lowercase();
+        triggers.entry(table).or_default().push(Trigger {
             name: object.name.clone(),
             action: ddl::trigger(&object.sql),
         });
@@ -124,7 +126,9 @@ fn schema(connection: &Connection, schema: &str) -> Result<Schema, Error> {
                 RelationKind::Table
             },
             row_estimate: estimates.get(&name).copied(),
-            triggers: triggers.remove(name.as_str()).unwrap_or_default(),
+            triggers: triggers
+                .remove(&name.to_ascii_lowercase())
+                .unwrap_or_default(),
             ..Relation::default()
         };
         if kind == "virtual" {
