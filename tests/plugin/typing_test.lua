@@ -205,6 +205,31 @@ return {
     end,
   },
   {
+    'a list that closes does not scroll a long line to the side',
+    function()
+      local editor = world.with('shop', ('select %s;\n'):format(('1234567890, '):rep(30) .. '1'), {
+        env = world.fresh_home(),
+        before = 'vim.o.wrap = false',
+      })
+      local shown = '{ vim.fn.winsaveview().leftcol, vim.fn.virtcol("."), vim.api.nvim_get_mode().mode }'
+      for _, column in ipairs({ 99, 100, 149 }) do
+        editor:command(('call winrestview({"leftcol": %d}) | call cursor(1, %d)'):format(column - 99, column + 1))
+        editor:until_true(('return vim.fn.col(".") == %d'):format(column + 1))
+        local before = editor:lua('return ' .. shown)
+        for keys, title in pairs({ gh = 'History', gs = 'Connection for' }) do
+          for _, leaves in ipairs({ '<Esc>', '<C-c>' }) do
+            editor:type(keys)
+            editor:sees(title)
+            editor:answers(leaves)
+            editor:sees_no(title)
+            editor:until_true('return vim.api.nvim_get_mode().mode == "n"')
+            editor:until_true(('return vim.deep_equal(%s, ...)'):format(shown), before)
+          end
+        end
+      end
+    end,
+  },
+  {
     'the cursor stays when a program has asked something in a terminal, and when a table was searched',
     function()
       local editor = world.with('shop', TEXT, { env = world.fresh_home() })
