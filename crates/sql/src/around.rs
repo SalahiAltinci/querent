@@ -159,7 +159,7 @@ fn unsupported(message: impl Into<String>) -> Error {
 }
 
 /// The text that reads the same as `statement`, with a condition and an order around it. The
-/// columns are those of its result.
+/// columns are those of its result. Without both it is the statement alone.
 pub fn around(
     statement: &str,
     columns: &[Column],
@@ -170,6 +170,12 @@ pub fn around(
         check(condition, dialect)?;
     }
     let (query, tokens) = query(statement, dialect)?;
+    if wanted.condition.is_none() && wanted.order.is_none() {
+        return Ok(Around {
+            text: query.to_owned(),
+            condition: 0..0,
+        });
+    }
     let list = written_names(columns, dialect).join(", ");
     let name = match dialect {
         // Nothing in the statement can see it there.
@@ -789,6 +795,17 @@ mod tests {
              select * from result where (\nid > 1 -- or so\n) order by 2 desc fetch first 5001 \
              rows only"
         );
+    }
+
+    #[test]
+    fn without_a_condition_and_an_order_nothing_is_around() {
+        let wanted = Arrangement {
+            rows: Some(10),
+            ..Arrangement::default()
+        };
+        let statement = "select * from t order by id -- all\n;";
+        let found = around(statement, &columns(&["id"]), wanted, Dialect::Mysql);
+        assert_eq!(found.unwrap().text, "select * from t order by id -- all\n");
     }
 
     #[test]

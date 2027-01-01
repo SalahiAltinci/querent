@@ -88,13 +88,15 @@ fn check(
             format!("{name} can't sort, and the engine can only when it has all rows")
         }));
     };
-    // Such as `show tables`.
-    around(
-        &result.statement,
-        &result.columns,
-        Arrangement::default(),
-        dialect,
-    )?;
+    // Such as `show tables`. What the order is makes no difference.
+    let any = Arrangement {
+        order: Some(RowOrder {
+            column: 0,
+            descending: false,
+        }),
+        ..Arrangement::default()
+    };
+    around(&result.statement, &result.columns, any, dialect)?;
     if classify(&result.statement, kind) != StatementClass::Read {
         return Err(unsupported(
             "the statement would have to run once more, and it may change something",

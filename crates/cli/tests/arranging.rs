@@ -811,9 +811,13 @@ async fn a_condition_keeps_the_order_of_the_statement() {
                 ["4", "3", "2", "1"],
             ),
         ] {
-            let result = shop.run(&sql).await.result.unwrap();
-            let found = shop.firsts(result, "id < 5", None).await;
-            assert_eq!(found, expected, "{kind}: {sql}");
+            let run = shop.run(&sql).await;
+            let result = run.result.unwrap();
+            let filtered = shop.arrange(result, "id < 5", None).await.unwrap();
+            assert_eq!(firsts(&filtered.rows), expected, "{kind}: {sql}");
+            // Without the condition it is the statement again.
+            let all = shop.firsts(filtered.result.unwrap(), "", None).await;
+            assert_eq!(all, firsts(&run.rows), "{kind}: {sql}");
         }
         shop.drop(&table).await;
     }
