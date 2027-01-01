@@ -653,7 +653,7 @@ The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because 
 - An SQL file without a connection has a bar that says so and the one key that chooses one, unless the user has turned the hints off or has a bar of their own.
 - Each buffer has a session of its own, so `begin`, temporary tables and `set` last. First rows from the list of connections use another session, because the one of the buffer can have a transaction open.
 - `stdpath('state')/querent/files.json` remembers the connection of each file by its path. The file itself never changes.
-- A console is an ordinary file, `stdpath('data')/querent/consoles/<connection>.sql`, that saves itself. Only the user can read it, because a statement can hold a password. It stays when the connection is deleted.
+- A console is an ordinary file, `stdpath('data')/querent/consoles/<connection>.sql`, that saves itself. Only the user can read it, because a statement can hold a password. It gets these rights before its text, because Neovim reads a file again when they change later. It stays when the connection is deleted.
 - A lost session is opened again without a word only for a statement that certainly reads, outside of a transaction. The result says so.
 - `:Querent commit` and `rollback` go through `querent/endTransaction`, because not every database knows these words.
 - What the plugin says about data is certain, or it says that nobody knows. A wrong "nobody knows" costs a look, a wrong "undone" makes somebody do everything twice, and a wrong "kept" loses data. `session.lua` decides it in one place:

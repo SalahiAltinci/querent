@@ -541,6 +541,25 @@ return {
     end,
   },
   {
+    'the outcome of the first statement in a new console stays when Neovim looks at its files',
+    function()
+      world.add_connection('fresh')
+      local editor = world.editor({ env = world.fresh_home() })
+      editor:command('Querent console fresh')
+      editor:until_true('return vim.b.querent == "fresh"')
+      editor:type('iselect 5;<Esc><CR>')
+      editor:sees('1 row,')
+      editor:is_done()
+      equal(editor:lua([[
+        local before = { vim.b.changedtick, vim.bo.modified }
+        -- It does so by itself when a file has changed, and when one comes back to its window.
+        vim.cmd.checktime()
+        return { vim.b.changedtick - before[1], before[2], vim.uv.fs_stat(vim.api.nvim_buf_get_name(0)).mode % 512 }
+      ]]), { 0, false, tonumber('600', 8) })
+      editor:sees('1 row,')
+    end,
+  },
+  {
     'a new name of a connection that differs only in its letters loses nothing',
     function()
       world.add_connection('mixed')
