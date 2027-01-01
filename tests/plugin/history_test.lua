@@ -427,6 +427,8 @@ return {
       end
       assert(vim.list_contains(completes('Querent history '), 'off'))
       equal(completes('Querent history li'), { 'live' })
+      equal(completes('Que history li'), { 'live' })
+      equal(completes('1,3Que history li'), { 'live' })
       equal(completes('Querent history off li'), { 'live' })
       equal(completes('Querent history live li'), {})
       -- One that is gone still has its history.

@@ -15,9 +15,20 @@ end, {
   range = true,
   desc = 'Databases: connections, SQL and results',
   complete = function(typed, line)
-    return require('querent.command').complete(typed, line:gsub('^.-Querent', 'Querent'))
+    -- Neovim also takes `:Que`, and hands it over as it was typed.
+    return require('querent.command').complete(typed, (line:gsub('^.-Q%a*', 'Querent', 1)))
   end,
 })
+
+-- Neovim wants a capital letter for the command of a plugin. `:que` is quicker to type, and it has no
+-- command of this name itself.
+if vim.fn.maparg('que', 'c', true) == '' then
+  vim.keymap.set('ca', 'que', function()
+    -- Only as the command itself, maybe with a range before it.
+    local is_command = vim.fn.getcmdtype() == ':' and vim.fn.getcmdline():find("^[-+%d.,;$%%'<> ]*que$")
+    return is_command and 'Querent' or 'que'
+  end, { expr = true, desc = 'Querent: Short for `:Querent`' })
+end
 
 local group = vim.api.nvim_create_augroup('querent', {})
 

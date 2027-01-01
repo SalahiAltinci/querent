@@ -43,6 +43,27 @@ end
 
 return {
   {
+    '`:que` is short for `:Querent`, and means nothing elsewhere',
+    function()
+      local editor = world.with('shop', 'select 1;\n-- que\n')
+      editor:keys('/que <BS><CR>')
+      editor:until_true([[return vim.fn.histget('search', -1) == 'que']])
+      editor:keys(':que<CR>')
+      editor:sees('shop PostgreSQL')
+      editor:keys(':que keys<CR>')
+      editor:until_true('return vim.fn.histget("cmd", -1) == "Querent keys"')
+      editor:keys('<Esc>:echo "que x"<CR>')
+      editor:until_true([[return vim.fn.histget('cmd', -1) == 'echo "que x"']])
+      -- Somebody who has one of their own keeps it.
+      editor:lua([[
+        vim.cmd('cunabbrev que | cabbrev que echo')
+        vim.g.loaded_querent = nil
+        vim.cmd('silent! source ' .. vim.fn.fnameescape(...))
+      ]], world.root .. '/plugin/querent.lua')
+      equal(editor:lua('return vim.fn.maparg("que", "c", true)'), 'echo')
+    end,
+  },
+  {
     'the cursor stays where somebody has gone while the connections are read again',
     function()
       local editor = world.with('shop', 'select 1;\n')

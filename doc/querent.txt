@@ -81,11 +81,11 @@ There is nothing to set up. `:checkhealth querent` says what is missing.
 ==============================================================================
 2. FIRST STEPS                                         *querent-first-steps*
 
-`:Querent` shows all connections at the left. Press `a` to add one: a small
-terminal window asks for the host, the user and the password. Then `Enter` on
-the connection shows its tables, and `c` opens a file in which to write SQL
-for it. In that file, `Enter` runs the statement under the cursor, and the
-rows appear below.
+`:Querent`, or `:que` for short, shows all connections at the left. Press `a`
+to add one: a small terminal window asks for the host, the user and the
+password. Then `Enter` on the connection shows its tables, and `c` opens a
+file in which to write SQL for it. In that file, `Enter` runs the statement
+under the cursor, and the rows appear below.
 
 `g?` shows the keys of the window you are in. In a file with a connection it
 takes the place of |g?| and |g??|, with which Neovim replaces each letter by
@@ -777,6 +777,11 @@ ends, for all Neovims, shells and agents.
 
 `:Querent` alone shows or hides the connections. `Tab` completes what may
 follow.
+
+                                                                        *:que*
+`:que` is short for it: with the blank or `Enter` behind it, it becomes
+`:Querent`. So `:que build` is `:Querent build`. If you have an abbreviation
+of this name yourself, yours stays.
 
   Connections ~
     :Querent add [name]              add one

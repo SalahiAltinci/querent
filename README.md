@@ -197,7 +197,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 [Install](#install) it first. With a copy of the repository instead of `vim.pack`, use `vim.opt.runtimepath:prepend('/path/to/querent')`. Then `vim.pack` doesn't make the index of the help: `:Querent install` and `:Querent build` do, or run `:helptags /path/to/querent/doc`.
 
-`:Querent` shows your connections. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `S` sorts by a column, as a click on its name does, `f` opens a line for a condition, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything, also what is different from DataGrip.
+`:Querent` shows your connections, and `:que` is short for it: `:que build` is `:Querent build`. `a` adds one, `Enter` opens it, and `c` opens a file in which to write SQL for it. There, `Enter` runs the statement under the cursor and the rows appear below. In the rows, `S` sorts by a column, as a click on its name does, `f` opens a line for a condition, `i` changes a value, `s` writes a new one, `o` adds a row, `dd` deletes one, and `Ctrl-S` or `:w` shows the SQL for it and saves after a yes. `g?` shows the keys of each window, and `:help querent` explains everything, also what is different from DataGrip.
 
 - `gh` lists what has run before and puts it back into the file.
 - `:id`, `?` and `$1` in a statement ask for their values before it runs.
