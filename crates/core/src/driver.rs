@@ -7,7 +7,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::{Column, DatabaseKind, Error, Profile, Row, catalog::Catalog, catalog::ObjectPath};
+use crate::{
+    Column, DatabaseKind, Error, Profile, Row,
+    catalog::{Catalog, ObjectPath},
+    facts::{Facts, ObjectName, Question},
+};
 
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -73,6 +77,24 @@ pub trait Session: Send {
     /// no other way to tell its key.
     fn last_row(&self) -> Option<String> {
         None
+    }
+
+    /// Whether the server itself refuses every change in this session, also one that a function
+    /// makes in a transaction of its own. Rows are counted only then.
+    fn refuses_writes(&self) -> bool {
+        false
+    }
+
+    /// What these names stand for right now, see [`Facts`]. It runs nothing that somebody has
+    /// defined, and works within a transaction that is open.
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        Ok(Facts::unknown(question))
+    }
+
+    /// Keeps others from giving these tables a trigger, a rule or the like until the transaction
+    /// ends, for a database that can do that.
+    async fn hold(&mut self, _tables: &[ObjectName]) -> Result<(), Error> {
+        Ok(())
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error>;

@@ -21,11 +21,6 @@ pub struct Catalog {
     /// catalog has nothing of these kinds, although there may be some.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
-    /// What people have defined so that their own functions run without being named: the signs of
-    /// operators, such as `=`, and `cast`. Without those of extensions in C, which only an
-    /// administrator can install. Only PostgreSQL has them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub hidden_calls: Vec<String>,
     pub schemas: Vec<Schema>,
 }
 
@@ -77,18 +72,6 @@ pub struct Relation {
     pub checks: Vec<Check>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<Trigger>,
-    /// What the server does instead of a statement on this table, or besides it. Only PostgreSQL
-    /// has rules. That of a view is its definition and isn't here.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub rules: Vec<Rule>,
-    /// Functions of people that run when rows change, besides those of triggers and rules: in
-    /// defaults, checks, policies and indexes. Only where the server tells it, as PostgreSQL does.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub functions: Vec<String>,
-    /// Something else keeps the rows, and has triggers and rules of its own that aren't here: a
-    /// synonym, a virtual table, or a table whose children share its rows.
-    #[serde(skip_serializing_if = "is_false")]
-    pub indirect: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -193,14 +176,6 @@ pub struct Trigger {
     pub name: String,
     /// When it runs and what it does, in the words of SQL, for example
     /// `BEFORE INSERT OR UPDATE FOR EACH ROW EXECUTE FUNCTION touch()`.
-    pub action: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Rule {
-    pub name: String,
-    /// What it stands for and what it does, for example `ON INSERT DO ALSO delete from a`.
     pub action: String,
 }
 

@@ -21,6 +21,7 @@ use querent_core::{
     Access, Cancel, Error, ErrorKind, Limits, Notice, Output, Purpose, Session, Summary,
     TransactionState,
     catalog::{Catalog, ObjectPath},
+    facts::{Facts, ObjectName, Question},
 };
 use tokio::{
     runtime::Handle,
@@ -33,7 +34,7 @@ use crate::{
     connect::Canceler,
     definition,
     error::{INTERRUPTED, TOO_LONG, cancelled, not_run},
-    grants,
+    facts, grants,
     statement::{self, Ran},
     wire::{IN_READ_ONLY_TRANSACTION, IN_TRANSACTION, INIT_DB, PING, RESET_CONNECTION, Wire},
     words::{first_word, only_reads},
@@ -642,6 +643,10 @@ impl Session for MysqlSession {
         self.wire.mariadb
     }
 
+    fn refuses_writes(&self) -> bool {
+        self.mode != Mode::ReadWrite
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.settle().await?;
         self.busy = true;
@@ -657,6 +662,34 @@ impl Session for MysqlSession {
         if result.is_err() {
             self.refresh_status().await;
         }
+        self.busy = false;
+        result.map_err(|error| self.by_us(error))
+    }
+
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        let result = match self.set_for_own_queries().await {
+            Ok(back) => {
+                let result = facts::load(&mut self.wire, question).await;
+                self.set_back(&back).await;
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.refresh_status().await;
+        }
+        self.busy = false;
+        result.map_err(|error| self.by_us(error))
+    }
+
+    async fn hold(&mut self, tables: &[ObjectName]) -> Result<(), Error> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        let result = facts::hold(&mut self.wire, tables).await;
         self.busy = false;
         result.map_err(|error| self.by_us(error))
     }

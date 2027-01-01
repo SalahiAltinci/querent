@@ -76,6 +76,18 @@ select pg_catalog.current_setting('server_version'), pg_catalog.current_setting(
 
 pub const SET_PATH: &str = "select pg_catalog.set_config('search_path', $1, true)";
 
+/// The numbers of tables and sequences whose names, with quotes, are in a list of JSON.
+pub const TABLE_IDS: &str = "\
+select pg_catalog.to_regclass(n.name)::pg_catalog.oid
+from pg_catalog.json_array_elements_text($1::pg_catalog.json) with ordinality n (name, number)
+order by n.number";
+
+/// The same for types.
+pub const TYPE_IDS: &str = "\
+select pg_catalog.to_regtype(n.name)::pg_catalog.oid
+from pg_catalog.json_array_elements_text($1::pg_catalog.json) with ordinality n (name, number)
+order by n.number";
+
 /// Returns `on` if the transaction is read-only. That it is a query matters too: after it, the
 /// transaction can't become read-write any more.
 pub const LOCK_READ_ONLY: &str = "select pg_catalog.current_setting('transaction_read_only')";
@@ -250,6 +262,8 @@ mod tests {
             TYPES,
             SOURCES,
             RESULTS,
+            TABLE_IDS,
+            TYPE_IDS,
             SESSION,
             SET_PATH,
             LOCK_READ_ONLY,
@@ -264,6 +278,7 @@ mod tests {
             }
             for (start, _) in rest.match_indices('(') {
                 let word = rest[..start].rsplit([' ', '\n', '(', ',']).next().unwrap();
+                // `n (name, number)` names columns.
                 let safe = word.is_empty() || word.starts_with("pg_catalog.") || word == "any";
                 assert!(safe, "{word}( in {sql}");
             }

@@ -1,37 +1,36 @@
-//! What the names of a request stand for: the catalog, and what the statements before have changed
-//! in it. A statement does what its words say only when each name is what it was taken for. A name
-//! that isn't a column can call a function, a table can be a view or have triggers, and rows of
-//! other tables can follow.
+//! What the names of a request stand for: what the database says about them, and what the
+//! statements before have changed. A statement does what its words say only when each name is what
+//! it was taken for and each table is simple. A name that isn't a column can call a function, a
+//! table can be a view or have a rule, and rows of other tables can follow.
 
 use std::collections::{HashMap, HashSet};
 
-use querent_core::catalog::{Catalog, ForeignKey, IndexPart, Relation, RelationKind, TypeKind};
+use querent_core::facts::{Change, FollowUp, TableFacts};
 
 use crate::{
     Dialect,
-    strict::{Conflict, Ident, Name, Part, Strict, What},
-    token::{Kind, Lexer},
+    action::quoted,
+    lookup::{Lookup, object_name},
+    strict::{Conflict, Ident, Name, Part, Strict, What, is_innodb},
 };
 
-/// Schema and name, as the database compares them.
+/// Schema and name, as the database has them.
 type Key = (String, String);
-
-/// Kinds of changes that a trigger or a rule can wait for.
-type Kinds = &'static [&'static str];
 
 #[derive(Clone)]
 struct Known<'a> {
     /// `None` when nobody can say them.
     columns: Option<Vec<String>>,
-    /// What the catalog has about it. A table that the request creates has nothing there.
-    relation: Option<&'a Relation>,
-    /// Its rows are its own, and it belongs to people.
-    is_ordinary: bool,
+    /// A table that the request creates has nothing here.
+    facts: Option<&'a TableFacts>,
+    /// Why it isn't simple.
+    doubt: Option<&'static str>,
 }
 
 pub struct World<'a> {
     dialect: Dialect,
-    catalog: Option<&'a Catalog>,
+    /// `None` when nobody has asked the database.
+    lookup: Option<&'a Lookup>,
     /// Whether the server follows the keys of tables that refer to others.
     follows_keys: bool,
     /// Created, changed or dropped by the request. `None` when it is gone.
@@ -51,26 +50,27 @@ pub struct World<'a> {
 /// What the names of one statement turned out to be.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Found {
-    /// Something isn't what it was taken for, or nobody can tell.
-    pub maybe_more: bool,
+    /// Why it can do more than it says. Empty when everything is known and simple.
+    pub doubts: Vec<String>,
     /// Functions of people that it calls, also without naming them.
     pub functions: Vec<Vec<String>>,
     pub fires_triggers: bool,
-    pub fires_rules: bool,
     /// Tables whose rows follow.
     pub followers: Vec<Vec<String>>,
     /// Its condition can be tried without running anything of other people, and means now what it
     /// will mean then.
     pub can_count: bool,
+    /// A rollback may leave something of it.
+    pub may_stay: bool,
     follower_keys: Vec<Key>,
 }
 
 impl<'a> World<'a> {
     /// `follows_keys` is false when the connection has foreign keys switched off.
-    pub fn new(dialect: Dialect, catalog: Option<&'a Catalog>, follows_keys: bool) -> Self {
+    pub fn new(dialect: Dialect, lookup: Option<&'a Lookup>, follows_keys: bool) -> Self {
         Self {
             dialect,
-            catalog,
+            lookup,
             follows_keys,
             changed: HashMap::new(),
             routines: HashSet::new(),
@@ -83,126 +83,80 @@ impl<'a> World<'a> {
         }
     }
 
-    fn relations(&self) -> impl Iterator<Item = (Key, bool, &'a Relation)> {
-        let schemas = self
-            .catalog
-            .into_iter()
-            .flat_map(|catalog| &catalog.schemas);
-        let dialect = self.dialect;
-        schemas.flat_map(move |schema| {
-            let name = dialect.catalog_key(&schema.name);
-            schema.relations.iter().map(move |relation| {
-                let key = (name.clone(), dialect.catalog_key(&relation.name));
-                (key, schema.system, relation)
-            })
-        })
-    }
-
-    fn default_schemas(&self) -> Vec<String> {
-        let schemas = self.catalog.map(|catalog| &catalog.default_schemas);
-        let schemas = schemas.into_iter().flatten();
-        schemas.map(|name| self.dialect.catalog_key(name)).collect()
-    }
-
-    fn known(&self, key: &Key) -> Option<Known<'a>> {
-        if let Some(changed) = self.changed.get(key) {
-            return changed.clone();
+    fn known(&self, facts: &'a TableFacts) -> Option<(Key, Known<'a>)> {
+        let key = (facts.schema.clone(), facts.name.clone());
+        if let Some(changed) = self.changed.get(&key) {
+            return changed.clone().map(|known| (key, known));
         }
-        let (_, is_system, relation) = self.relations().find(|(other, ..)| other == key)?;
-        let columns = relation.columns.iter();
-        let columns = columns.map(|column| self.dialect.catalog_key(&column.name));
-        let is_table = matches!(
-            relation.kind,
-            RelationKind::Table | RelationKind::PartitionedTable
-        );
-        Some(Known {
+        let columns = facts.columns.iter();
+        let columns = columns.map(|column| self.dialect.catalog_key(column));
+        let known = Known {
             columns: Some(columns.collect()),
-            relation: Some(relation),
-            is_ordinary: is_table && !is_system && !relation.indirect,
-        })
+            facts: Some(facts),
+            doubt: facts.doubt,
+        };
+        Some((key, known))
     }
 
     fn find(&self, name: &Name) -> Option<(Key, Known<'a>)> {
-        let keys = match &name[..] {
-            [table] => {
-                let schemas = self.default_schemas().into_iter();
-                schemas.map(|schema| (schema, table.key.clone())).collect()
-            }
-            [schema, table] => vec![(schema.key.clone(), table.key.clone())],
-            _ => Vec::new(),
-        };
-        let mut found = keys.into_iter().filter_map(|key| {
-            let known = self.known(&key)?;
-            Some((key, known))
-        });
-        found.next()
+        let new = self.new_key(name);
+        if let Some(Some(known)) = self.changed.get(&new)
+            && known.facts.is_none()
+        {
+            return Some((new, known.clone()));
+        }
+        let facts = self.lookup?.table(&object_name(name, self.dialect));
+        match facts {
+            Some(facts) => self.known(facts),
+            // It can have this name only since a statement before.
+            None => self.changed.get(&new)?.clone().map(|known| (new, known)),
+        }
     }
 
     /// Where a new object goes.
-    fn new_key(&self, name: &Name) -> Option<Key> {
-        match &name[..] {
-            [table] => {
-                let schema = self.default_schemas().into_iter();
-                // The first one is that of the server.
-                let mut schema = schema.filter(|name| name != "pg_catalog");
-                Some((schema.next().unwrap_or_default(), table.key.clone()))
-            }
-            [schema, table] => Some((schema.key.clone(), table.key.clone())),
-            _ => None,
-        }
+    fn new_key(&self, name: &Name) -> Key {
+        let facts = self.lookup.and_then(Lookup::facts);
+        let name = object_name(name, self.dialect);
+        let case = |text: String| match facts {
+            Some(facts) if facts.ignores_case => text.to_lowercase(),
+            _ => text,
+        };
+        let schema = name.schema.map(case);
+        let new = || facts.map_or(String::new(), |facts| facts.new_schema.clone());
+        (schema.unwrap_or_else(new), case(name.name))
     }
 
     fn is_routine(&self, name: &str) -> bool {
-        let mut schemas = self
-            .catalog
-            .into_iter()
-            .flat_map(|catalog| &catalog.schemas);
+        let facts = self.lookup.and_then(Lookup::facts);
         self.routines.contains(name)
-            || schemas.any(|schema| {
-                let mut routines = schema.routines.iter();
-                !schema.system && routines.any(|one| self.dialect.catalog_key(&one.name) == name)
-            })
+            || facts.is_some_and(|facts| facts.routines.iter().any(|one| one == name))
     }
 
-    fn is_enum(&self, name: &Name) -> bool {
-        let Some(last) = name.last() else {
-            return false;
-        };
-        let mut schemas = self
-            .catalog
-            .into_iter()
-            .flat_map(|catalog| &catalog.schemas);
-        let mut types = schemas.by_ref().flat_map(|schema| &schema.types);
-        // Each of this name, because the search path decides which one it is.
-        let same: Vec<TypeKind> = types
-            .by_ref()
-            .filter(|one| self.dialect.catalog_key(&one.name) == last.key)
-            .map(|one| one.kind)
-            .collect();
-        match same.is_empty() {
-            true => self.types.contains(&last.key),
-            false => same.iter().all(|kind| *kind == TypeKind::Enum),
+    fn confirm_types(&self, strict: &Strict, found: &mut Found) {
+        for name in &strict.types {
+            let Some(last) = name.last() else {
+                continue;
+            };
+            let doubt = match self.lookup {
+                // Made by a statement before, as an enum.
+                _ if self.types.contains(&last.key) => None,
+                Some(lookup) => lookup.type_doubt(&object_name(name, self.dialect)),
+                None => None,
+            };
+            if let Some(doubt) = doubt {
+                found.doubt(format!("{} {doubt}", quoted(&[&last.shown])));
+            }
         }
-    }
-
-    fn is_sequence(&self, name: &Name) -> bool {
-        let Some(last) = name.last() else {
-            return false;
-        };
-        let mut schemas = self
-            .catalog
-            .into_iter()
-            .flat_map(|catalog| &catalog.schemas);
-        self.sequences.contains(&last.key)
-            || schemas.any(|schema| {
-                let mut sequences = schema.sequences.iter();
-                // A package can have a function `nextval`.
-                sequences.any(|one| self.dialect.catalog_key(&one.name) == last.key)
-                    && !schema.routines.iter().any(|one| {
-                        let package = one.package.as_deref().unwrap_or_default();
-                        self.dialect.catalog_key(package) == last.key
-                    })
-            })
+        for name in &strict.sequences {
+            let is_known = name.last().is_some_and(|last| {
+                let name = object_name(name, self.dialect);
+                self.sequences.contains(&last.key)
+                    || self.lookup.is_some_and(|lookup| lookup.is_sequence(&name))
+            });
+            if !is_known {
+                found.doubt(format!("{} isn't a sequence", shown(name)));
+            }
+        }
     }
 
     /// Compares what was read with what there is.
@@ -216,36 +170,60 @@ impl<'a> World<'a> {
                 found.call(vec![name.clone()]);
             }
         }
-        let names_nothing = matches!(
+        let facts = self.lookup.and_then(Lookup::facts);
+        if facts.is_none() {
+            found.doubt("nobody has asked the database what its names stand for");
+        }
+        let changes_rows = matches!(
             strict.what,
-            What::Drop { .. } | What::Code { .. } | What::Named(_) | What::Said(_) | What::Plain
+            What::Insert { .. } | What::Update { .. } | What::Delete(_) | What::Truncate { .. }
         );
+        let is_definition = match strict.what {
+            What::Truncate { .. } => self.dialect == Dialect::Oracle,
+            What::Care => false,
+            _ => !changes_rows,
+        };
+        if is_definition && let Some(doubt) = facts.and_then(|facts| facts.definition_doubt) {
+            found.doubt(format!("this database {doubt}"));
+        }
         if let What::Drop { object, names, .. } = &strict.what
             && object == "table"
-            && self.dialect == Dialect::Sqlite
         {
-            // SQLite deletes the rows first, and what refers to them follows.
-            found.maybe_more |= self.catalog.is_none() && self.follows_keys;
             for name in names {
-                if let Some((key, _)) = self.find(name) {
+                // One that isn't there makes the statement fail, or do nothing.
+                let Some((key, known)) = self.find(name) else {
+                    continue;
+                };
+                if let Some(doubt) = known.doubt {
+                    found.doubt(format!("{} {doubt}", shown(name)));
+                }
+                if self.dialect == Dialect::Sqlite {
+                    // It deletes the rows first, and what refers to them follows.
                     self.follow(&key, None, &mut found);
                 }
             }
         }
-        if names_nothing {
+        if matches!(
+            strict.what,
+            What::Drop { .. } | What::Code { .. } | What::Named(_) | What::Said(_) | What::Plain
+        ) {
             return found;
         }
-        found.maybe_more |= self.is_in_doubt || self.catalog.is_none();
-        let hidden = self.catalog.map(|catalog| &catalog.hidden_calls);
-        let is_hidden = |sign: &str| {
-            let mut hidden = hidden.into_iter().flatten();
-            hidden.any(|one| one == sign)
-        };
-        found.maybe_more |= strict.operators.iter().any(|sign| is_hidden(sign));
-        found.maybe_more |= strict.types.iter().any(|name| !self.is_enum(name));
-        found.maybe_more |= strict.sequences.iter().any(|name| !self.is_sequence(name));
+        if let Some(doubt) = facts.and_then(|facts| facts.doubt) {
+            found.doubt(format!("this database {doubt}"));
+        }
+        if self.is_in_doubt {
+            found.doubt("a statement before it can change what this one does");
+        }
+        self.confirm_types(strict, &mut found);
+        self.confirm_names(strict, &mut found);
+        self.confirm_change(strict, &mut found);
+        found
+    }
 
-        // What each table is. The first one of `create table` isn't there yet.
+    /// What each table and each column is.
+    fn confirm_names(&self, strict: &Strict, found: &mut Found) {
+        // The first one of `create table` isn't there yet.
         let new_columns = match &strict.what {
             What::CreateTable { columns, .. } => Some(columns.as_ref().map(|columns| {
                 let keys = columns.iter().map(|column| column.key.clone());
@@ -269,21 +247,22 @@ impl<'a> World<'a> {
                 continue;
             }
             let Some((_, known)) = self.find(&table.name) else {
-                found.maybe_more = true;
+                let name = shown(&table.name);
+                found.doubt(format!("{name} isn't a table that this login can see"));
                 tables.push(None);
                 continue;
             };
-            found.maybe_more |= !known.is_ordinary;
-            let relation = known.relation;
-            for name in relation
-                .into_iter()
-                .flat_map(|relation| &relation.functions)
-            {
-                found.call(vec![name.clone()]);
+            if let Some(doubt) = known.doubt {
+                found.doubt(format!("{} {doubt}", shown(&table.name)));
             }
+            found.may_stay |= known.facts.is_some_and(|facts| facts.keeps_changes);
             tables.push(known.columns);
         }
         if let (What::Alter(parts), Some(Some(columns))) = (&strict.what, tables.first_mut()) {
+            let is_other = |part: &Part| matches!(part, Part::Engine(name) if !is_innodb(name));
+            if parts.iter().any(is_other) {
+                found.doubt("this engine can keep the rows elsewhere, or lose them");
+            }
             // One part can use what another one adds.
             columns.extend(parts.iter().filter_map(|part| match part {
                 Part::AddColumn(name) | Part::RenameColumn(_, name) => Some(name.key.clone()),
@@ -296,82 +275,54 @@ impl<'a> World<'a> {
                 continue;
             }
             // Oracle calls it without brackets, and PostgreSQL with a table in front.
+            let name = &column.name.shown;
             match self.is_routine(&column.name.key) {
-                true => found.call(vec![column.name.shown.clone()]),
-                false => found.maybe_more = true,
+                true => found.call(vec![name.clone()]),
+                false => found.doubt(format!("{} isn't a column of its table", quoted(&[name]))),
             }
         }
-        self.confirm_change(strict, is_hidden("cast"), &mut found);
-        found
     }
 
     /// What happens besides, when rows change.
-    fn confirm_change(&self, strict: &Strict, has_casts: bool, found: &mut Found) {
-        let (kinds, updated, deletes): (Kinds, &[Ident], bool) = match &strict.what {
+    fn confirm_change(&self, strict: &Strict, found: &mut Found) {
+        use Change::{Delete, Insert, Truncate, Update};
+        let (kinds, updated, deletes): (&[Change], &[Ident], bool) = match &strict.what {
             What::Insert {
                 conflict, updated, ..
             } => match conflict {
-                Conflict::None => (&["insert"], &[], false),
-                Conflict::Update => (&["insert", "update"], updated, false),
-                Conflict::Replace => (&["insert", "delete"], &[], true),
+                Conflict::None => (&[Insert], &[], false),
+                Conflict::Update => (&[Insert, Update], updated, false),
+                Conflict::Replace => (&[Insert, Delete], &[], true),
             },
-            What::Update { columns, .. } => (&["update"], columns, false),
-            What::Delete(_) => (&["delete"], &[], true),
-            What::Truncate { .. } => (&["truncate"], &[], false),
-            // The server computes the values of an index and of a changed column again.
-            What::Alter(_) | What::CreateIndex(_) => (&[], &[], false),
+            What::Update { columns, .. } => (&[Update], columns, false),
+            What::Delete(_) => (&[Delete], &[], true),
+            What::Truncate { .. } => (&[Truncate], &[], false),
             _ => return,
         };
-        let first = strict.tables.first();
-        let Some((key, known)) = first.and_then(|table| self.find(&table.name)) else {
-            return;
+        if self.has_new_followers {
+            found.doubt("rows can follow along a key that a statement before it creates");
+        }
+        let tables = match strict.what {
+            What::Truncate { .. } => &strict.tables[..],
+            _ => strict.tables.get(..1).unwrap_or_default(),
         };
-        if let Some(relation) = known.relation {
-            if self.dialect == Dialect::Oracle {
-                for call in hidden_in(relation, self.dialect) {
-                    found.call(call);
-                }
+        for table in tables {
+            let Some((key, known)) = self.find(&table.name) else {
+                continue;
+            };
+            if let Some(facts) = known.facts {
+                found.fires(facts, kinds);
             }
-            self.fires(&key, relation, kinds, found);
-        }
-        if kinds.is_empty() {
-            return;
-        }
-        const NEEDED: [&str; 6] = [
-            "schemas",
-            "tables",
-            "triggers",
-            "rules",
-            "constraints",
-            "functions behind tables",
-        ];
-        let missing = self.catalog.map(|catalog| &catalog.missing);
-        let mut missing = missing.into_iter().flatten();
-        found.maybe_more |= missing.any(|one| NEEDED.contains(&&**one));
-        found.maybe_more |= has_casts || self.has_new_followers;
-        // Oracle shows the triggers of other users only to an administrator.
-        let is_own = self.default_schemas().first() == Some(&key.0);
-        found.maybe_more |= self.dialect == Dialect::Oracle && !is_own;
-        if let What::Truncate { cascade } = strict.what {
-            for table in &strict.tables {
-                if let Some((key, known)) = self.find(&table.name) {
-                    if let Some(relation) = known.relation {
-                        self.fires(&key, relation, kinds, found);
-                    }
-                    if cascade {
-                        self.follow_truncate(&key, found);
-                    }
-                }
+            if let What::Truncate { cascade: true } = strict.what {
+                self.follow_truncate(&key, found);
+            } else if deletes {
+                self.follow(&key, None, found);
+            } else if !updated.is_empty() {
+                self.follow(&key, Some(updated), found);
             }
-        } else if deletes {
-            self.follow(&key, None, found);
-        } else if !updated.is_empty() {
-            self.follow(&key, Some(updated), found);
         }
-        found.can_count = !found.maybe_more
+        found.can_count = found.doubts.is_empty()
             && found.functions.is_empty()
-            // The database then reports what the rule has changed instead.
-            && !found.fires_rules
             && !self.is_all_touched
             && strict.tables.iter().all(|table| {
                 let found = self.find(&table.name);
@@ -379,47 +330,48 @@ impl<'a> World<'a> {
             });
     }
 
-    /// Triggers and rules of a table and of its partitions.
-    fn fires(&self, key: &Key, relation: &Relation, kinds: Kinds, found: &mut Found) {
-        for trigger in &relation.triggers {
-            found.fires_triggers |= waits_for(&trigger.action, kinds);
+    fn shown(&self, schema: &str, name: &str) -> Vec<String> {
+        let facts = self.lookup.and_then(Lookup::facts);
+        let is_usual = facts.is_some_and(|facts| facts.new_schema == schema);
+        let schema = (!is_usual && !schema.is_empty()).then(|| schema.to_owned());
+        schema.into_iter().chain([name.to_owned()]).collect()
+    }
+
+    /// Notes a table whose rows follow, and returns what is known about it.
+    fn follower(
+        &self,
+        (schema, name): (&str, &str),
+        start: &Key,
+        kind: Change,
+        found: &mut Found,
+    ) -> Option<Key> {
+        let key = (schema.to_owned(), name.to_owned());
+        if matches!(self.changed.get(&key), Some(None)) {
+            return None;
         }
-        for rule in &relation.rules {
-            found.fires_rules |= waits_for(&rule.action, kinds);
+        let shown = self.shown(schema, name);
+        if key != *start && !found.follower_keys.contains(&key) {
+            found.followers.push(shown.clone());
+            found.follower_keys.push(key.clone());
         }
-        if relation.kind != RelationKind::PartitionedTable {
-            return;
-        }
-        for (other, _, part) in self.relations() {
-            let parent = part.partition_of.as_ref().map(|(schema, name)| {
-                let key = |name: &String| self.dialect.catalog_key(name);
-                (key(schema), key(name))
-            });
-            if parent.as_ref() == Some(key) {
-                found.maybe_more |= part.kind == RelationKind::ForeignTable;
-                self.fires(&other, part, kinds, found);
+        match self.lookup.and_then(|lookup| lookup.exact(schema, name)) {
+            Some(facts) => {
+                if let Some(doubt) = facts.doubt {
+                    found.doubt(format!("{} {doubt}", quoted(&shown)));
+                }
+                found.may_stay |= facts.keeps_changes;
+                found.fires(facts, &[kind]);
             }
+            None => found.doubt(format!(
+                "nobody knows what hangs on the rows of {}",
+                quoted(&shown)
+            )),
         }
+        Some(key)
     }
 
-    /// Tables that refer to this one.
-    fn referring(&self, target: &Key) -> Vec<(Key, &'a Relation, &'a ForeignKey)> {
-        let key = |name: &str| self.dialect.catalog_key(name);
-        let relations = self.relations();
-        let relations = relations.filter(|(key, ..)| !matches!(self.changed.get(key), Some(None)));
-        let all = relations.flat_map(|(other, _, relation)| {
-            let keys = relation.foreign_keys.iter();
-            keys.map(move |foreign| (other.clone(), relation, foreign))
-        });
-        all.filter(|(.., foreign)| {
-            (key(&foreign.target_schema), key(&foreign.target_relation)) == *target
-        })
-        .collect()
-    }
-
-    fn shown(&self, key: &Key, relation: &Relation) -> Vec<String> {
-        let schema = (!self.default_schemas().contains(&key.0)).then(|| key.0.clone());
-        schema.into_iter().chain([relation.name.clone()]).collect()
+    fn facts_of(&self, key: &Key) -> Option<&'a TableFacts> {
+        self.lookup?.exact(&key.0, &key.1)
     }
 
     /// Rows that go or change together with those of this table. `updated` are the columns that
@@ -429,46 +381,33 @@ impl<'a> World<'a> {
             return;
         }
         let key = |name: &String| self.dialect.catalog_key(name);
-        let mut open = vec![(
-            start.clone(),
-            updated.map(|columns| {
-                columns
-                    .iter()
-                    .map(|one| one.key.clone())
-                    .collect::<Vec<_>>()
-            }),
-        )];
+        let keys = |columns: &[Ident]| columns.iter().map(|one| one.key.clone()).collect();
+        let mut open: Vec<(Key, Option<Vec<String>>)> = vec![(start.clone(), updated.map(keys))];
         let mut seen: HashSet<Key> = HashSet::new();
         while let Some((target, updated)) = open.pop() {
-            for (other, relation, foreign) in self.referring(&target) {
+            let references = self.facts_of(&target).map(|facts| &facts.referred_by);
+            for reference in references.into_iter().flatten() {
                 let action = match &updated {
-                    None => &foreign.on_delete,
+                    None => reference.on_delete,
                     Some(columns) => {
-                        let mut targets = foreign.target_columns.iter().map(key);
+                        let mut targets = reference.target_columns.iter().map(key);
                         match targets.any(|target| columns.contains(&target)) {
-                            true => &foreign.on_update,
-                            false => &None,
+                            true => reference.on_update,
+                            false => FollowUp::Nothing,
                         }
                     }
                 };
-                let Some(action) = action.as_deref() else {
+                if action == FollowUp::Nothing {
+                    continue;
+                }
+                let goes = action == FollowUp::Cascade && updated.is_none();
+                let kind = if goes { Change::Delete } else { Change::Update };
+                let name = (&*reference.schema, &*reference.name);
+                let Some(other) = self.follower(name, start, kind, found) else {
                     continue;
                 };
-                let goes = action == "CASCADE" && updated.is_none();
-                if !goes && !matches!(action, "CASCADE" | "SET NULL" | "SET DEFAULT") {
-                    continue;
-                }
-                let kinds: Kinds = if goes { &["delete"] } else { &["update"] };
-                self.fires(&other, relation, kinds, found);
-                for name in &relation.functions {
-                    found.call(vec![name.clone()]);
-                }
-                if other != *start && !found.follower_keys.contains(&other) {
-                    found.followers.push(self.shown(&other, relation));
-                    found.follower_keys.push(other.clone());
-                }
                 if seen.insert(other.clone()) {
-                    let changed = foreign.columns.iter().map(key).collect();
+                    let changed = reference.columns.iter().map(key).collect();
                     open.push((other, (!goes).then_some(changed)));
                 }
             }
@@ -478,12 +417,14 @@ impl<'a> World<'a> {
     /// `truncate … cascade` empties every table that refers to one, whatever its key says.
     fn follow_truncate(&self, start: &Key, found: &mut Found) {
         let mut open = vec![start.clone()];
+        let mut seen = HashSet::from([start.clone()]);
         while let Some(target) = open.pop() {
-            for (other, relation, _) in self.referring(&target) {
-                if other != *start && !found.follower_keys.contains(&other) {
-                    self.fires(&other, relation, &["truncate"], found);
-                    found.followers.push(self.shown(&other, relation));
-                    found.follower_keys.push(other.clone());
+            let references = self.facts_of(&target).map(|facts| &facts.referred_by);
+            for reference in references.into_iter().flatten() {
+                let name = (&*reference.schema, &*reference.name);
+                if let Some(other) = self.follower(name, start, Change::Truncate, found)
+                    && seen.insert(other.clone())
+                {
                     open.push(other);
                 }
             }
@@ -493,19 +434,15 @@ impl<'a> World<'a> {
     /// The statement comes before the next one.
     pub(crate) fn apply(&mut self, strict: &Strict, found: &Found) {
         self.has_new_followers |= strict.has_followers;
-        let is_unclear = found.maybe_more
-            || found.fires_triggers
-            || found.fires_rules
-            || !found.functions.is_empty();
+        let is_unclear =
+            !found.doubts.is_empty() || found.fires_triggers || !found.functions.is_empty();
         let first = strict.tables.first().map(|table| table.name.clone());
         let first = first.unwrap_or_default();
         match &strict.what {
             What::Insert { .. } | What::Update { .. } | What::Delete(_) | What::Truncate { .. } => {
                 self.is_all_touched |= is_unclear;
-                let keys = strict
-                    .tables
-                    .iter()
-                    .filter_map(|table| self.find(&table.name));
+                let tables = strict.tables.iter();
+                let keys = tables.filter_map(|table| self.find(&table.name));
                 let keys: Vec<Key> = keys.map(|(key, _)| key).collect();
                 self.touched.extend(keys);
                 self.touched.extend(found.follower_keys.iter().cloned());
@@ -522,9 +459,11 @@ impl<'a> World<'a> {
                 let columns = columns.as_ref();
                 let columns =
                     columns.map(|columns| columns.iter().map(|one| one.key.clone()).collect());
-                self.create(&first, columns, true);
+                // What is wrong with its columns is wrong with every later change too.
+                let doubt = (!found.doubts.is_empty()).then_some("isn't simple");
+                self.create(&first, columns, doubt);
             }
-            What::CreateIndex(_) => self.is_all_touched |= is_unclear,
+            What::CreateIndex(_) | What::Care => self.is_all_touched |= is_unclear,
             What::Alter(parts) => self.alter(&first, parts, is_unclear),
             What::Drop { object, names, .. } => {
                 if object != "table" {
@@ -538,7 +477,7 @@ impl<'a> World<'a> {
                 }
             }
             What::Code { object, name, .. } => match &**object {
-                "view" | "synonym" => self.create(name, None, false),
+                "view" | "synonym" => self.create(name, None, Some("is no table")),
                 "trigger" | "rule" | "policy" => self.is_in_doubt = true,
                 _ => {
                     self.routines.extend(name.last().map(|one| one.key.clone()));
@@ -561,16 +500,13 @@ impl<'a> World<'a> {
         self.is_in_doubt |= matches!(first_word, "create" | "alter" | "drop");
     }
 
-    fn create(&mut self, name: &Name, columns: Option<Vec<String>>, is_ordinary: bool) {
-        let Some(key) = self.new_key(name) else {
-            self.is_in_doubt = true;
-            return;
-        };
+    fn create(&mut self, name: &Name, columns: Option<Vec<String>>, doubt: Option<&'static str>) {
+        let key = self.new_key(name);
         self.touched.insert(key.clone());
         let known = Known {
             columns,
-            relation: None,
-            is_ordinary,
+            facts: None,
+            doubt,
         };
         self.changed.insert(key, Some(known));
     }
@@ -581,6 +517,9 @@ impl<'a> World<'a> {
             self.is_in_doubt = true;
             return;
         };
+        if is_unclear {
+            known.doubt = known.doubt.or(Some("isn't simple"));
+        }
         self.touched.insert(key.clone());
         for part in parts {
             let columns = known.columns.iter_mut();
@@ -588,7 +527,7 @@ impl<'a> World<'a> {
                 Part::AddColumn(column) => {
                     columns.for_each(|all| all.push(column.key.clone()));
                 }
-                Part::DropColumn(column) => {
+                Part::DropColumn(column, _) => {
                     columns.for_each(|all| all.retain(|one| *one != column.key));
                 }
                 Part::RenameColumn(old, new) => {
@@ -599,7 +538,7 @@ impl<'a> World<'a> {
                 }
                 Part::Rename(new) => {
                     self.changed.insert(key.clone(), None);
-                    key.1.clone_from(&new.key);
+                    key.1.clone_from(&self.new_key(&vec![new.clone()]).1);
                     self.touched.insert(key.clone());
                 }
                 Part::Triggers(_) | Part::RowSecurity(_) => self.is_in_doubt = true,
@@ -610,56 +549,27 @@ impl<'a> World<'a> {
     }
 }
 
+fn shown(name: &Name) -> String {
+    let parts: Vec<&str> = name.iter().map(|part| &*part.shown).collect();
+    quoted(&parts)
+}
+
 impl Found {
     fn call(&mut self, name: Vec<String>) {
         if !self.functions.contains(&name) {
             self.functions.push(name);
         }
     }
-}
 
-/// Whether a trigger or rule waits for one of these. What it waits for stands at the beginning.
-fn waits_for(action: &str, kinds: Kinds) -> bool {
-    let words = action
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase);
-    let mut has_known = false;
-    for word in words {
-        if kinds.contains(&&*word) {
-            return true;
-        }
-        if matches!(
-            &*word,
-            "for" | "when" | "execute" | "begin" | "do" | "where"
-        ) {
-            return !has_known;
-        }
-        has_known |= matches!(&*word, "insert" | "update" | "delete" | "truncate");
-    }
-    !has_known
-}
-
-/// Functions in what Oracle computes when a row changes: virtual columns and parts of indexes.
-fn hidden_in(relation: &Relation, dialect: Dialect) -> Vec<Vec<String>> {
-    let columns = relation.columns.iter();
-    let columns = columns.filter_map(|column| column.generated.as_ref());
-    let indexes = relation.indexes.iter().flat_map(|index| &index.parts);
-    let indexes = indexes.filter_map(|part| match part {
-        IndexPart::Expression(text) => Some(text),
-        IndexPart::Column(_) => None,
-    });
-    let mut found = Vec::new();
-    for text in columns.chain(indexes) {
-        let mut lexer = Lexer::new(text, 0, dialect);
-        let tokens: Vec<_> = std::iter::from_fn(|| lexer.next()).collect();
-        for pair in tokens.windows(2) {
-            let is_name = matches!(pair[0].kind, Kind::Word | Kind::Quoted);
-            let name = text[pair[0].start..pair[0].end].trim_matches('"');
-            if is_name && pair[1].is(b'(') && !dialect.only_computes(&name.to_lowercase()) {
-                found.push(vec![name.to_owned()]);
-            }
+    fn doubt(&mut self, why: impl Into<String>) {
+        let why = why.into();
+        if !self.doubts.contains(&why) {
+            self.doubts.push(why);
         }
     }
-    found
+
+    fn fires(&mut self, facts: &TableFacts, kinds: &[Change]) {
+        let mut triggers = facts.triggers.iter();
+        self.fires_triggers |= triggers.any(|one| kinds.contains(one));
+    }
 }

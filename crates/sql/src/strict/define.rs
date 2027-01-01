@@ -7,7 +7,8 @@ use crate::{Dialect, token::Kind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Part {
     AddColumn(Ident),
-    DropColumn(Ident),
+    /// Whether everything that needs it goes too.
+    DropColumn(Ident, bool),
     RenameColumn(Ident, Ident),
     /// The table itself.
     Rename(Ident),
@@ -20,13 +21,15 @@ pub(crate) enum Part {
     SetDefault(Ident),
     AddConstraint,
     AddIndex,
-    DropConstraint(Option<Ident>),
+    DropConstraint(Option<Ident>, bool),
     DropIndex(Option<Ident>),
     EmptyPartition(Ident),
     DropPartition(Ident),
     RowSecurity(bool),
     Triggers(bool),
     Owner,
+    /// How MySQL keeps the rows.
+    Engine(String),
     /// Without an effect on rows or rights.
     Other(&'static str),
 }
@@ -44,6 +47,12 @@ pub(crate) const CODE: [&str; 9] = [
     "aggregate",
     "synonym",
 ];
+
+/// Other engines can keep the rows somewhere else, show those of another table, or forget them, as
+/// `blackhole` does.
+pub(crate) fn is_innodb(engine: &str) -> bool {
+    engine.eq_ignore_ascii_case("innodb")
+}
 
 impl Parser<'_> {
     pub(super) fn definition(&mut self, first: &str) -> Option<What> {
@@ -235,7 +244,13 @@ impl Parser<'_> {
                     if !is_known {
                         return Some(());
                     }
+                    let is_engine = self.word_at(self.at - 1) == "engine";
                     self.eat_sign(b'=');
+                    if is_engine {
+                        is_innodb(&self.engine()?).then_some(())?;
+                        self.eat_sign(b',');
+                        continue;
+                    }
                     matches!(
                         self.kind()?,
                         Kind::Word | Kind::String | Kind::Number | Kind::Quoted
@@ -266,6 +281,14 @@ impl Parser<'_> {
                 }
             }
         }
+    }
+
+    fn engine(&mut self) -> Option<String> {
+        let token = *self.tokens.get(self.at)?;
+        let is_name = matches!(token.kind, Kind::Word | Kind::String | Kind::Quoted);
+        let name = self.text[token.start..token.end].trim_matches(['\'', '`']);
+        self.at += 1;
+        is_name.then(|| name.to_owned())
     }
 
     fn reference(&mut self) -> Option<()> {
@@ -556,8 +579,7 @@ impl Parser<'_> {
             }
             "engine" if self.dialect == Dialect::Mysql => {
                 self.eat_sign(b'=');
-                self.ident()?;
-                Part::Other("change how its rows are stored")
+                Part::Engine(self.engine()?)
             }
             _ => return None,
         };
@@ -616,35 +638,52 @@ impl Parser<'_> {
         let if_exists = |parser: &mut Self| parser.eat_all(&["if", "exists"]);
         let part = if self.eat("constraint") {
             if_exists(self);
-            Part::DropConstraint(Some(self.ident()?))
+            let name = self.ident()?;
+            Part::DropConstraint(Some(name), self.with_what_needs_it())
         } else if self.eat_all(&["primary", "key"]) {
-            Part::DropConstraint(None)
+            Part::DropConstraint(None, self.with_what_needs_it())
         } else if self.eat_all(&["foreign", "key"]) {
-            Part::DropConstraint(Some(self.ident()?))
+            Part::DropConstraint(Some(self.ident()?), false)
         } else if self.dialect == Dialect::Mysql && self.eat_one(&["index", "key"]) {
             Part::DropIndex(Some(self.ident()?))
         } else if self.eat("partition") {
             Part::DropPartition(self.ident()?)
         } else if self.dialect == Dialect::Oracle && self.eat_sign(b'(') {
+            let mut columns = Vec::new();
             loop {
                 let column = self.ident()?;
                 self.own(&column);
-                parts.push(Part::DropColumn(column));
+                columns.push(column);
                 if !self.eat_sign(b',') {
                     break;
                 }
             }
-            return self.need_sign(b')');
+            self.need_sign(b')')?;
+            let cascade = self.with_what_needs_it();
+            let columns = columns.into_iter();
+            parts.extend(columns.map(|column| Part::DropColumn(column, cascade)));
+            return Some(());
         } else {
             self.eat("column");
             if_exists(self);
             let column = self.ident()?;
             self.own(&column);
-            Part::DropColumn(column)
+            Part::DropColumn(column, self.with_what_needs_it())
         };
-        self.eat_one(&["cascade", "restrict"]);
         parts.push(part);
         Some(())
+    }
+
+    /// `cascade`, which drops views, keys and the like of other tables.
+    fn with_what_needs_it(&mut self) -> bool {
+        if !self.eat("cascade") {
+            self.eat("restrict");
+            return false;
+        }
+        if self.dialect == Dialect::Oracle {
+            self.eat("constraints");
+        }
+        true
     }
 
     fn rename_part(&mut self) -> Option<Part> {
@@ -672,7 +711,6 @@ impl Parser<'_> {
         self.own(&column);
         if self.eat("type") || self.eat_all(&["set", "data", "type"]) {
             self.type_name()?;
-            self.operators.push("cast".to_owned());
             if self.eat("collate") {
                 self.name()?;
             }
@@ -946,10 +984,14 @@ impl Parser<'_> {
     fn care(&mut self) -> Option<What> {
         self.eat("table");
         self.eat_one(&["verbose", "full"]);
+        self.scopes.push(Vec::new());
         if !self.is_end() {
-            self.list(|parser| parser.name().map(drop))?;
+            self.list(|parser| parser.table(false).map(drop))?;
+        } else if self.dialect == Dialect::Postgres {
+            // Every table of the database, which nobody has looked at.
+            return None;
         }
-        Some(What::Plain)
+        Some(What::Care)
     }
 
     fn pragma(&mut self) -> Option<What> {

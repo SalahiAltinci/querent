@@ -1,5 +1,5 @@
 # What Querent says about statements, before it counts rows. The letter names the database: p for
-# PostgreSQL, m for MySQL, o for Oracle, s for SQLite, r for Redis. The tables are in `catalog()`.
+# PostgreSQL, m for MySQL, o for Oracle, s for SQLite, r for Redis. The tables are in `answer()`.
 p insert into log (id, b) values (1, lower('x')), (2, now())
     insert 2 rows into “log”
 p insert into log (id, b) values (wipe(), lower('x'))
@@ -69,7 +69,7 @@ p alter table log alter column note type int using wipe()
 p alter table customers alter column email type text using ''
     change the VALUES of column “email” of “customers”
 p alter table customers add column x int, add y text not null default '', drop column email, drop name cascade, rename to y
-    drop column “email”, “name” of “customers” + rename table “customers” to “y” + add column “x”, “y” to “customers”
+    drop column “email” of “customers” + drop column “name” of “customers” with everything that needs it + rename table “customers” to “y” + add column “x”, “y” to “customers”
 p alter table customers disable row level security
     switch row-level security of “customers” OFF
 p alter table customers owner to x
@@ -115,7 +115,7 @@ p create role x superuser
 p alter type mood add value 'x'
     alter type “mood”
 p vacuum a
-    run vacuum
+    run vacuum on “a”
 m update a join b on a.id = b.id set a.b = 1
     update rows of several tables that Querent can't name, MAYBE MORE
 m delete from a where note = 'x' order by id limit 5
@@ -123,7 +123,7 @@ m delete from a where note = 'x' order by id limit 5
 m insert into log (id, b) values (1, 2) on duplicate key update b = values(b)
     insert or update 1 row of “log” (b)
 m replace into customers values (1)
-    insert or replace 1 row of “customers” and what refers to them in “orders”
+    insert or replace 1 row of “customers” and delete the rows that it collides with and what refers to them in “orders”
 m alter table a modify column b varchar(20) not null after c, add index i (b(10)), add column z int unsigned default 0
     change the type of column “b” of “a” + add column “z” to “a” + add an index to “a”
 m create table t (id int unsigned not null auto_increment primary key, n varchar(255) character set utf8mb4 collate utf8mb4_bin, key k (n)) engine=InnoDB default charset=utf8mb4
@@ -155,7 +155,7 @@ o alter table customers truncate partition p1
 o create index i on log(wipe)
     call the function “wipe” + create index “i” on “log”
 s insert or replace into customers values (1, 'a')
-    insert or replace 1 row of “customers” and what refers to them in “orders”
+    insert or replace 1 row of “customers” and delete the rows that it collides with and what refers to them in “orders”
 s drop table customers
     drop table “customers” and what refers to it in “orders”
 s create table t (id integer primary key autoincrement, n, m text not null default 'x') without rowid
@@ -251,10 +251,86 @@ o delete from a where user = 'QUERENT'
 r flushall
     delete EVERY KEY
 r del a b c
-    run DEL on “a” and 2 more keys
+    run DEL on “a”, “b”, “c”
 r set a 1
     run SET on “a”
 r eval 'x' 0
     run something that Querent can't read
 r "del" a
     run something that Querent can't read
+p alter table customers drop column email cascade
+    drop column “email” of “customers” with everything that needs it
+p alter table customers drop column email, drop constraint k cascade
+    drop column “email” of “customers” + drop constraint “k” of “customers” with everything that needs it
+p drop schema s
+    drop schema “s”
+p drop schema s cascade
+    drop schema “s” with everything in it
+p analyze a, parts
+    run analyze on “a”, “parts”, MAYBE MORE
+p analyze
+    run analyze, MAYBE MORE
+p delete from parts where id = 1
+    delete rows of “parts”, MAYBE ALL, MAYBE MORE
+p insert into a (b) values ('x'::mood)
+    insert 1 row into “a”
+p insert into a (b) values ('x'::other)
+    insert 1 row into “a”, MAYBE MORE
+p update a set b = 1, c = 2 where v.id = 1
+    update rows of “a” (b, c), MAYBE ALL, MAYBE MORE
+m alter table a engine = blackhole
+    change the engine of “a” to “blackhole”, MAYBE MORE
+m alter table a engine = InnoDB
+    change the engine of “a” to “InnoDB”
+m create table n (id int) engine = 'FEDERATED'
+    create table “n”, MAYBE MORE
+m drop schema s
+    drop schema “s” with everything in it
+m drop database s
+    drop database “s” with everything in it
+m replace into a (id) values (1), (2)
+    insert or replace 2 rows of “a” and delete the rows that it collides with
+m delete from parts where id = 1
+    delete rows of “parts”, MAYBE ALL, MAYBE MORE
+o alter table a drop primary key cascade
+    drop the primary key of “a” with everything that needs it
+o alter table a drop (b, c) cascade constraints
+    drop column “b”, “c” of “a” with everything that needs it
+o alter table a drop column b
+    drop column “b” of “a”
+o drop user x cascade
+    drop user “x” with everything in it
+s replace into a values (1)
+    insert or replace 1 row of “a” and delete the rows that it collides with
+r mset a 1 b 2
+    run MSET on “a”, “b”
+r mset a 1 b 2 a 3
+    run MSET on “a”, “b”
+r rename a b
+    run RENAME on “a”, “b”
+r copy a b replace
+    run COPY on “a”, “b”
+r copy a b db 1 replace
+    run COPY, MAYBE MORE
+r georadius a 1 2 3 km store b
+    run GEORADIUS on “b”
+r georadius a 1 2 3 km
+    run GEORADIUS
+r bitop and a b c
+    run BITOP on “a”
+r smove a b x
+    run SMOVE on “a”, “b”
+r lmove a b left right
+    run LMOVE on “a”, “b”
+r blpop a b 0
+    run BLPOP on “a”, “b”
+r sinterstore a b c
+    run SINTERSTORE on “a”
+r xgroup create a b $
+    run XGROUP, MAYBE MORE
+r publish a b
+    run PUBLISH, MAYBE MORE
+r del "a b" 'c'
+    run DEL on “a?b”, “c”
+r del a b c d
+    run DEL on “a”, “b”, “c”, 1 more

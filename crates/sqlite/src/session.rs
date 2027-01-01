@@ -19,6 +19,7 @@ use querent_core::{
     Access, Cancel, Error, ErrorKind, Limits, Output, Profile, Purpose, Session, Summary,
     TransactionState,
     catalog::{Catalog, ObjectPath},
+    facts::{Facts, Question},
 };
 use rusqlite::{Connection, InterruptHandle, hooks::AuthAction};
 use tokio::{
@@ -30,7 +31,7 @@ use crate::{
     catalog,
     connect::{self, Files},
     error::{from_sqlite, internal},
-    run,
+    facts, run,
 };
 
 /// The stack of the thread that runs SQLite, which calls itself once per level of what it
@@ -304,11 +305,13 @@ pub struct SqliteSession {
     control: Arc<Control>,
     transaction: TransactionState,
     lost: bool,
+    refuses_writes: bool,
 }
 
 impl SqliteSession {
     pub async fn open(profile: &Profile, purpose: Purpose) -> Result<Self, Error> {
         let files: Files = connect::files(profile)?;
+        let refuses_writes = purpose == Purpose::Agent || profile.access == Access::ReadOnly;
         let profile = profile.clone();
         let control = Arc::new(Control::default());
         let shared = Arc::clone(&control);
@@ -361,6 +364,7 @@ impl SqliteSession {
             control,
             transaction: TransactionState::Idle,
             lost: false,
+            refuses_writes,
         })
     }
 
@@ -434,6 +438,20 @@ impl Session for SqliteSession {
 
     fn keeps_failed_schema_changes(&self) -> bool {
         false
+    }
+
+    fn refuses_writes(&self) -> bool {
+        self.refuses_writes
+    }
+
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        let question = question.clone();
+        self.call(move |worker| {
+            worker.limited(Some(CATALOG), |worker| {
+                facts::load(&worker.connection, &worker.attached, &question)
+            })
+        })
+        .await
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {

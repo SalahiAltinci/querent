@@ -25,6 +25,25 @@ pub struct Grant {
     pub object: String,
 }
 
+impl Grant {
+    /// The database and the table that it is for, without quotes. `None` instead of a name stands
+    /// for `*`. Nothing for a grant on something else, such as a procedure.
+    pub fn names(&self) -> Option<(Option<String>, Option<String>)> {
+        fn part(text: &str) -> Option<(Option<String>, &str)> {
+            if let Some(rest) = text.strip_prefix('*') {
+                return Some((None, rest));
+            }
+            let rest = name(text)?;
+            let quoted = &text[1..text.len() - rest.len() - 1];
+            Some((Some(quoted.replace("``", "`")), rest))
+        }
+        let object = self.object.strip_prefix("TABLE ").unwrap_or(&self.object);
+        let (schema, rest) = part(object)?;
+        let (table, rest) = part(rest.strip_prefix('.')?)?;
+        rest.is_empty().then_some((schema, table))
+    }
+}
+
 /// The privileges of the signed-in user, as lines of `show grants`. With `all_roles` those of all
 /// roles that it can switch on are among them, and afterwards they are on with MySQL. The lines
 /// can hold hashes of passwords, so they never go into a message.

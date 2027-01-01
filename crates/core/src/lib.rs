@@ -6,6 +6,7 @@ mod change;
 pub mod demo;
 mod driver;
 mod error;
+pub mod facts;
 pub mod paths;
 mod profile;
 mod secret;

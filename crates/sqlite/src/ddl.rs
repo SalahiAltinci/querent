@@ -223,6 +223,17 @@ pub fn trigger(sql: &str) -> String {
     text.between(at, text.tokens.len())
 }
 
+/// Which change runs a trigger, from what follows its name.
+pub fn change(action: &str) -> Option<String> {
+    let text = Text::new(action);
+    let kinds = ["insert", "update", "delete"];
+    let mut words = (0..text.tokens.len()).filter_map(|at| {
+        let kind = kinds.into_iter().find(|kind| text.is(at, kind))?;
+        Some(kind.to_owned())
+    });
+    words.next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +281,8 @@ mod tests {
             "CREATE TRIGGER IF NOT EXISTS main.\"my t\" AFTER INSERT ON a BEGIN select 1; END",
         );
         assert_eq!(action, "AFTER INSERT ON a BEGIN select 1; END");
+        assert_eq!(change(&action).as_deref(), Some("insert"));
+        let odd = trigger("create trigger \"delete\" before /* insert */ update on a begin end");
+        assert_eq!(change(&odd).as_deref(), Some("update"));
     }
 }

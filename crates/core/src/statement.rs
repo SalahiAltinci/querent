@@ -58,9 +58,13 @@ pub struct Effect {
     pub of: String,
     /// 0 for what destroys most. Whoever has room for a few only shows these first.
     pub rank: u8,
-    /// Querent hasn't understood all of the statement, so it may do more than this.
+    /// It may do more than this: Querent hasn't understood all of the statement, or a table isn't
+    /// simple.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maybe_more: bool,
+    /// Why, each in a few words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

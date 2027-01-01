@@ -49,6 +49,103 @@ const OTHERS: &str = "
     BGREWRITEAOF BGSAVE DISCARD EVAL EVALSHA EVAL_RO EXEC FCALL FUNCTION LASTSAVE MULTI SCRIPT
     SHUTDOWN SORT TOUCH UNWATCH WAIT WATCH PFCOUNT";
 
+/// Which of its words are the keys that a command writes.
+#[derive(Clone, Copy)]
+enum Keys {
+    First,
+    FirstTwo,
+    All,
+    /// With a value behind each of them.
+    EverySecond,
+    /// The last one is a time.
+    AllButLast,
+    /// Behind the word `store` or `storedist`.
+    Stored,
+    /// Behind the name of an operation.
+    Second,
+}
+
+const KEYS: [(Keys, &str); 7] = [
+    (
+        Keys::First,
+        "APPEND BITFIELD DECR DECRBY EXPIRE EXPIREAT GEOADD GEOSEARCHSTORE GETDEL GETEX GETSET HDEL
+        HEXPIRE HINCRBY HINCRBYFLOAT HMSET HPERSIST HSET HSETNX INCR INCRBY INCRBYFLOAT LINSERT LPOP
+        LPUSH LPUSHX LREM LSET LTRIM PERSIST PEXPIRE PEXPIREAT PFADD PFMERGE PSETEX RESTORE RPOP
+        RPUSH RPUSHX SADD SDIFFSTORE SET SETBIT SETEX SETNX SETRANGE SINTERSTORE SPOP SREM
+        SUNIONSTORE XACK XADD XAUTOCLAIM XCLAIM XDEL XSETID XTRIM ZADD ZDIFFSTORE ZINCRBY
+        ZINTERSTORE ZPOPMAX ZPOPMIN ZRANGESTORE ZREM ZREMRANGEBYLEX ZREMRANGEBYRANK
+        ZREMRANGEBYSCORE ZUNIONSTORE",
+    ),
+    (
+        Keys::FirstTwo,
+        "BLMOVE BRPOPLPUSH COPY LMOVE RENAME RENAMENX RPOPLPUSH SMOVE",
+    ),
+    (Keys::All, "DEL UNLINK"),
+    (Keys::EverySecond, "MSET MSETNX"),
+    (Keys::AllButLast, "BLPOP BRPOP BZPOPMAX BZPOPMIN"),
+    (Keys::Stored, "GEORADIUS GEORADIUSBYMEMBER"),
+    (Keys::Second, "BITOP"),
+];
+
+/// The words of a command, as the driver reads them. What stands behind a backslash stays as it is
+/// written.
+fn words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut characters = line.chars();
+    while let Some(c) = characters.next() {
+        match quote {
+            None if c.is_ascii_whitespace() => words.extend(word.take()),
+            None if matches!(c, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            Some(open) if c == open => quote = None,
+            _ => {
+                let word = word.get_or_insert_default();
+                word.push(c);
+                if quote.is_some() && c == '\\' {
+                    word.push(characters.next()?);
+                }
+            }
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
+}
+
+/// Every key that a command writes, also one that it empties. `None` when that isn't known.
+pub(crate) fn written_keys(statement: &str) -> Option<Vec<String>> {
+    let words = words(statement.trim())?;
+    let (name, arguments) = words.split_first()?;
+    let name = plain(name)?;
+    let (keys, _) = KEYS.iter().find(|(_, names)| listed(names, &name))?;
+    let is = |word: &String, wanted: &str| word.eq_ignore_ascii_case(wanted);
+    let found: Vec<&String> = match keys {
+        // Into another database, which has keys of the same names.
+        Keys::FirstTwo if arguments.iter().skip(2).any(|word| is(word, "db")) => return None,
+        Keys::First => arguments.iter().take(1).collect(),
+        Keys::FirstTwo => arguments.iter().take(2).collect(),
+        Keys::All => arguments.iter().collect(),
+        Keys::EverySecond => arguments.iter().step_by(2).collect(),
+        Keys::AllButLast => arguments.iter().rev().skip(1).rev().collect(),
+        Keys::Stored => {
+            let pairs = arguments.windows(2);
+            let stored = pairs.filter(|pair| is(&pair[0], "store") || is(&pair[0], "storedist"));
+            stored.map(|pair| &pair[1]).collect()
+        }
+        Keys::Second => arguments.iter().skip(1).take(1).collect(),
+    };
+    let mut all: Vec<String> = Vec::new();
+    for key in found {
+        if !all.contains(key) {
+            all.push(key.clone());
+        }
+    }
+    Some(all)
+}
+
 fn listed(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|known| known == name)
 }

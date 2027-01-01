@@ -14,6 +14,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    approval::words::Words,
     results::Collector,
     session::{self, Ended},
 };
@@ -39,10 +40,11 @@ fn is_alone(statements: &[RequestedStatement]) -> bool {
 }
 
 /// What is undone when one of these statements fails. The user is told before they agree.
-pub fn undo(statements: &[RequestedStatement], kind: DatabaseKind) -> Undo {
+/// `may_stay` says that one of the tables has no transactions.
+pub fn undo(statements: &[RequestedStatement], kind: DatabaseKind, may_stay: bool) -> Undo {
     if kind == DatabaseKind::Redis || is_alone(statements) {
         Undo::Nothing
-    } else if statements.iter().any(|one| is_loose(one, kind)) {
+    } else if may_stay || statements.iter().any(|one| is_loose(one, kind)) {
         Undo::Partly
     } else {
         Undo::All
@@ -76,7 +78,9 @@ fn begin(kind: DatabaseKind) -> &'static str {
         DatabaseKind::Mysql => "start transaction",
         DatabaseKind::Oracle => "set transaction read write",
         DatabaseKind::Redis => "multi",
-        DatabaseKind::Postgres | DatabaseKind::Sqlite | DatabaseKind::Demo => "begin",
+        // Nobody else can write from here on, so the words stay true until the end.
+        DatabaseKind::Sqlite => "begin immediate",
+        DatabaseKind::Postgres | DatabaseKind::Demo => "begin",
     }
 }
 
@@ -90,6 +94,8 @@ struct Failure {
 
 struct Runner<'a> {
     database: &'a mut dyn Session,
+    /// `None` for Redis, whose commands have no names to look up.
+    words: Option<&'a Words>,
     kind: DatabaseKind,
     statements: &'a [RequestedStatement],
     stops: Stops<'a>,
@@ -102,12 +108,14 @@ struct Runner<'a> {
 /// Runs the statements once. The flag says that the connection can only be dropped.
 pub async fn execute(
     database: &mut dyn Session,
+    words: Option<&Words>,
     kind: DatabaseKind,
     statements: &[RequestedStatement],
     stops: Stops<'_>,
 ) -> (ChangeResult, bool) {
     let mut runner = Runner {
         database,
+        words,
         kind,
         statements,
         stops,
@@ -211,8 +219,31 @@ impl Runner<'_> {
         })
     }
 
+    /// Whether the words still hold, in the session that runs the statements and right before the
+    /// first one. Otherwise nothing runs.
+    async fn check_words(&mut self) -> Result<(), Box<ChangeResult>> {
+        let Some(words) = self.words else {
+            return Ok(());
+        };
+        let checked = words.check(self.database, self.statements);
+        let why = match self.stops.any.run_until_cancelled(checked).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(why)) => result(ChangeOutcome::Ended, why),
+            None => ChangeResult {
+                error: Some(Error::new(ErrorKind::Cancelled, "stopped before it began")),
+                ..result(ChangeOutcome::Ended, "Nothing was run.")
+            },
+        };
+        // Nothing has changed, and a question may still be open.
+        self.is_given_up = true;
+        Err(Box::new(why))
+    }
+
     /// One statement that can't be in a transaction.
     async fn run_alone(&mut self) -> ChangeResult {
+        if let Err(ended) = self.check_words().await {
+            return *ended;
+        }
         match self.one(&self.statements[0].text, self.stops.any).await {
             Ok(affected) => {
                 self.affected.push(affected);
@@ -253,11 +284,20 @@ impl Runner<'_> {
         let statements = self.statements;
         for (number, statement) in statements.iter().enumerate() {
             let is_loose = is_loose(statement, self.kind);
+            let begun = match self.is_idle() && !stop.is_cancelled() {
+                true => self.one(begin(self.kind), stop).await.map(|_| ()),
+                false => Ok(()),
+            };
+            if number == 0
+                && begun.is_ok()
+                && !stop.is_cancelled()
+                && let Err(ended) = self.check_words().await
+            {
+                return *ended;
+            }
             let ran = if stop.is_cancelled() {
                 Err((Failure::stopped(), false))
-            } else if self.is_idle()
-                && let Err(failure) = self.one(begin(self.kind), stop).await
-            {
+            } else if let Err(failure) = begun {
                 Err((failure, false))
             } else {
                 match self.one(&statement.text, stop).await {
@@ -736,7 +776,7 @@ mod tests {
             impatient: &never,
         };
         let statements = statements(texts, kind);
-        let (result, is_given_up) = execute(&mut database, kind, &statements, stops).await;
+        let (result, is_given_up) = execute(&mut database, None, kind, &statements, stops).await;
         assert!(
             database.steps.is_empty() && !is_given_up,
             "{:?}",
@@ -1016,7 +1056,7 @@ mod tests {
                 impatient: &impatient,
             };
             let statements = statements(texts, kind);
-            let work = execute(&mut database, kind, &statements, stops);
+            let work = execute(&mut database, None, kind, &statements, stops);
             let mut work = std::pin::pin!(work);
             let hour = Duration::from_secs(3600);
             assert!(timeout(hour, &mut work).await.is_err(), "it may take long");
@@ -1060,6 +1100,7 @@ mod tests {
                 rows: Some(ChangedRows::Some(2)),
                 of: "of “t”".to_owned(),
                 rank: 3,
+                why: Vec::new(),
                 maybe_more: false,
             }];
             let end = match expected {
@@ -1077,7 +1118,7 @@ mod tests {
                 impatient: &never,
             };
             let kind = DatabaseKind::Postgres;
-            let (result, _) = execute(&mut database, kind, &statements, stops).await;
+            let (result, _) = execute(&mut database, None, kind, &statements, stops).await;
             assert_eq!(result.outcome, expected, "{result:?}");
             assert!(database.steps.is_empty());
             if let Some(error) = result.error {

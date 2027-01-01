@@ -41,10 +41,13 @@ pub struct Asked {
     pub setting: bool,
     /// How to find the number of rows, if that is safe.
     pub count: Option<Count>,
+    /// A rollback may leave something of it, because a table has no transactions.
+    pub may_stay: bool,
 }
 
 /// The statements of a request, or why it can't be asked for: a sentence without its end, or a few
-/// of them. What the effects say comes from the text alone, so `explain` has to follow.
+/// of them. It has no effects yet: `Lookup` says what to ask the database, and then `explain` finds
+/// them.
 pub fn read_request(sql: &str, kind: DatabaseKind) -> Result<Vec<Asked>, String> {
     let dialect = Dialect::of(kind);
     if sql.contains('\0') {
@@ -144,6 +147,7 @@ pub fn explain(asked: &mut [Asked], kind: DatabaseKind, mut world: World) -> Res
                 cut.effect
             ));
         }
+        one.may_stay = described.may_stay;
         one.set(described.actions, described.count);
     }
     let statements: Vec<Statement> = asked.iter().map(Asked::shown).collect();
@@ -236,6 +240,7 @@ fn read(text: &str, kind: DatabaseKind) -> Result<Asked, String> {
         alone: place == StatementPlace::Alone,
         setting: place == StatementPlace::Setting,
         count: None,
+        may_stay: false,
     })
 }
 
@@ -768,13 +773,13 @@ mod tests {
     use querent_core::DatabaseKind::{Mysql, Oracle, Postgres, Redis, Sqlite};
 
     use super::*;
-    use crate::action::tests::catalog;
+    use crate::action::tests::looked_up;
 
     /// Without the checks of a whole request.
     fn described(texts: &[&str], kind: DatabaseKind) -> Vec<Asked> {
-        let catalog = catalog(kind);
+        let lookup = looked_up(texts, kind);
         let dialect = Dialect::of(kind).unwrap_or(Dialect::Postgres);
-        let mut world = World::new(dialect, Some(&catalog), true);
+        let mut world = World::new(dialect, lookup.as_ref(), true);
         let one = |text: &&str| {
             let mut one = Asked {
                 text: (*text).to_owned(),
@@ -784,6 +789,7 @@ mod tests {
                 alone: false,
                 setting: false,
                 count: None,
+                may_stay: false,
             };
             let found = action::describe(text, kind, &mut world);
             one.set(found.actions, found.count);
@@ -1036,7 +1042,7 @@ mod tests {
              table “orders”, grant ALL on “customers” to “PUBLIC”, create index “i” on “a”, and \
              5 more that only add or set something. The agent wrote: create table a (b int)"
         );
-        assert!(asks(&["vacuum"], Postgres).contains("run vacuum. This can't be undone."));
+        assert!(asks(&["vacuum a"], Postgres).contains("run vacuum on “a”. This can't be undone."));
         assert!(asks(&["call p()"], Postgres).contains("agent: run something that Querent can't"));
         let long = format!(
             "update a set note = '{}', id = 0 where id > 0",
@@ -1065,9 +1071,10 @@ mod tests {
     /// What the engine does with a request before it counts.
     fn explained(sql: &str, kind: DatabaseKind) -> Result<String, String> {
         let mut asked = read_request(sql, kind)?;
-        let catalog = catalog(kind);
+        let texts: Vec<&str> = asked.iter().map(|one| &*one.text).collect();
+        let lookup = looked_up(&texts, kind);
         let dialect = Dialect::of(kind).unwrap();
-        explain(&mut asked, kind, World::new(dialect, Some(&catalog), true))?;
+        explain(&mut asked, kind, World::new(dialect, lookup.as_ref(), true))?;
         let shown: Vec<Statement> = asked.iter().map(Asked::shown).collect();
         let question = question("shop", false, kind, &shown);
         let begin = "change the database “shop” for an AI agent: ";

@@ -41,8 +41,10 @@ use crate::{
 /// while an agent works.
 ///
 /// Approve only what you would run yourself after reading the whole statement in the terminal: the
-/// window names what Querent recognizes, but triggers, rules and functions can do more, and your
-/// proof runs it with your full login.
+/// window names what Querent recognizes, but triggers and functions can do more, and your proof runs
+/// it with your full login. MAYBE MORE in it means that Querent can't tell everything, and the
+/// terminal says why. What your login has no right to see, or what somebody else changes in the
+/// database in the very last moment, isn't named.
 #[derive(clap::Args)]
 pub struct Args {
     /// Show once what the question for Touch ID or your password looks like. Nothing runs
@@ -644,6 +646,17 @@ fn show(request: &ChangeRequest) -> String {
         lines.push(String::new());
         let does: Vec<String> = statement.does.iter().map(ToString::to_string).collect();
         lines.push(format!("{what}: {}", printable(&does.join(" and "))));
+        let why: Vec<&str> = statement
+            .does
+            .iter()
+            .flat_map(|effect| effect.why.iter().map(String::as_str))
+            .collect();
+        if !why.is_empty() {
+            lines.push(format!(
+                "MAYBE MORE, because {}.",
+                printable(&why.join(", and "))
+            ));
+        }
         for (number, line) in statement.text.split('\n').enumerate() {
             let line = with_visible_ends(line);
             let shown = exact(&line);
@@ -662,8 +675,8 @@ fn show(request: &ChangeRequest) -> String {
     let effects = || request.statements.iter().flat_map(|one| &one.does);
     if effects().any(|effect| effect.maybe_more) {
         lines.push(
-            "MAYBE MORE means that Querent can't tell from the text and the database everything \
-             that this changes. Read the statement as if nobody had explained it."
+            "MAYBE MORE means that this can change more than Querent can tell. Read the statement \
+             as if nobody had explained it."
                 .to_owned(),
         );
     }
@@ -681,7 +694,11 @@ fn show(request: &ChangeRequest) -> String {
         );
     }
     lines.push(undo(request, count).to_owned());
-    lines.push("Triggers and functions can do more than the text of a statement says.".to_owned());
+    lines.push(
+        "Triggers and functions that are named here can do anything. What this login has no right \
+         to see in the database, such as an audit or a key in a table of somebody else, isn't named."
+            .to_owned(),
+    );
     lines.push(String::new());
     lines.join("\n")
 }
@@ -723,12 +740,13 @@ fn undo(request: &ChangeRequest, count: usize) -> &'static str {
              without one. When it fails or is stopped, a part of it can stay."
         }
         (Undo::Partly, _) => {
-            "CAN'T BE UNDONE COMPLETELY: a statement of this kind saves by itself, together with \
-             everything before it, also when a later one fails."
+            "CAN'T BE UNDONE COMPLETELY: a statement here saves by itself, together with \
+             everything before it, or changes a table without transactions. That stays when \
+             something fails."
         }
         (Undo::All, DatabaseKind::Mysql) => {
-            "It runs in one transaction. When something fails, all of it is undone, except in \
-             tables without transactions, such as those of MyISAM."
+            "It runs in one transaction. When something fails, all of it is undone, except what \
+             a trigger or function does to tables without transactions, such as those of MyISAM."
         }
         (Undo::All, _) => "It runs in one transaction. When something fails, all of it is undone.",
     }
@@ -871,6 +889,7 @@ mod tests {
             rows,
             rank: 4,
             maybe_more: false,
+            why: Vec::new(),
         }
     }
 

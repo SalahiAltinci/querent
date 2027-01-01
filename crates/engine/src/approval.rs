@@ -46,6 +46,7 @@ use crate::{
 use ErrorKind::Cancelled;
 use execute::{Stops, result};
 use requests::{By, Entry, REFUSALS, REST, Requests, Stop, WAIT};
+use words::Words;
 
 /// How often it is made sure that the connection is still the same.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
@@ -478,7 +479,7 @@ impl Engine {
         self: &Arc<Self>,
         asker: Asker,
         params: RequestChangeParams,
-    ) -> Result<(ChangeRequest, Option<Vec<Asked>>, OwnedSemaphorePermit), RpcError> {
+    ) -> Result<(ChangeRequest, Vec<Asked>, OwnedSemaphorePermit), RpcError> {
         let RequestChangeParams {
             connection,
             sql,
@@ -549,7 +550,8 @@ impl Engine {
             ))
         })?;
         let found = self.find_words(&connection, &profile, asked).await?;
-        let (asked, is_known) = found.map_err(refusal)?;
+        let asked = found.map_err(refusal)?;
+        let may_stay = asked.iter().any(|one| one.may_stay);
         let seen: Vec<_> = asked.iter().map(Asked::shown).collect();
         let statements: Vec<RequestedStatement> = asked.iter().map(statement).collect();
         let shown = ChangeRequest {
@@ -560,7 +562,7 @@ impl Engine {
             agent: asker.who,
             folder: asker.folder,
             reason,
-            undo: execute::undo(&statements, kind),
+            undo: execute::undo(&statements, kind, may_stay),
             question: question(&connection, profile.production, kind, &seen),
             statements,
             connection,
@@ -572,7 +574,7 @@ impl Engine {
             asked: 1,
             refused: 0,
         };
-        Ok((shown, is_known.then_some(asked), place))
+        Ok((shown, asked, place))
     }
 
     /// The profile, if it is still the one that the request was made for.
@@ -610,6 +612,13 @@ impl Engine {
         }
         // Without it, the request goes on waiting.
         let window = approvals.window()?;
+        // It could be about to change what the words of this one say.
+        if approvals.requests().is_busy(&params.connection) {
+            return Err(refusal(
+                "another change is running on this connection. Wait for its end. Nothing was run \
+                 for this request, and it still waits",
+            ));
+        }
         // Nothing changes an entry, so this is the one from above, or none.
         let entry = approvals
             .requests()
@@ -675,7 +684,7 @@ impl Engine {
             ..
         } = entry;
         let underway = Underway(&self.approvals, shown.request);
-        let work = self.prove_and_run(&shown, asked.as_deref(), window, (&stop, &begun), &underway);
+        let work = self.prove_and_run(&shown, asked, window, (&stop, &begun), &underway);
         let mut result = work.await;
         let is_stopped = result.error.as_ref().map(|error| error.kind) == Some(Cancelled);
         if let Some(by) = stop.by.get().filter(|_| is_stopped) {
@@ -711,7 +720,7 @@ impl Engine {
     async fn prove_and_run(
         self: &Arc<Self>,
         shown: &ChangeRequest,
-        asked: Option<&[Asked]>,
+        asked: Vec<Asked>,
         mut window: OwnedMutexGuard<Window>,
         (stop, begun): (&Stop, &CancellationToken),
         underway: &Underway<'_>,
@@ -724,22 +733,6 @@ impl Engine {
         let Some(profile) = self.unchanged(connection, shown.version).await else {
             return has_changed(connection);
         };
-        // A request that was approved meanwhile can have given the table a trigger.
-        let are_true = async {
-            match asked {
-                Some(asked) => {
-                    self.are_words_true(connection, &profile, asked, &shown.statements)
-                        .await
-                }
-                // They say themselves that there can be more.
-                None => Ok(()),
-            }
-        };
-        match stop.any.run_until_cancelled(are_true).await {
-            None => return stopped("Nothing was run."),
-            Some(Err(why)) => return result(ChangeOutcome::Ended, why),
-            Some(Ok(())) => {}
-        }
         // Before the question, so that nobody types a password for a server that is down. The user
         // has pressed a key for this connection, and nothing of the agent goes there yet.
         let signed_in = self.try_login(&profile, Purpose::User);
@@ -758,6 +751,20 @@ impl Engine {
             Some(Ok(database)) => database,
         };
         let _counted = Counted::new(&self.sessions);
+        // Somebody can have given the table a trigger since then. Nobody should prove anything for
+        // words that are wrong already.
+        let mut words = Words::new(asked, &profile);
+        let looked = async {
+            match &mut words {
+                Some(words) => words.look(&mut *database, &shown.statements).await,
+                None => Ok(()),
+            }
+        };
+        match stop.any.run_until_cancelled(looked).await {
+            None => return stopped("Nothing was run."),
+            Some(Err(why)) => return result(ChangeOutcome::Ended, why),
+            Some(Ok(())) => {}
+        }
         // The last moment before the window at which something can be taken back without a trace.
         let ended = if stop.any.is_cancelled() {
             Some(stopped("Nothing was run."))
@@ -789,18 +796,28 @@ impl Engine {
                 },
             }
         };
-        drop(window);
         let (result, is_given_up) = match ended {
-            Some(ended) => (ended, false),
+            Some(ended) => {
+                drop(window);
+                (ended, false)
+            }
             None => {
                 info!(request = shown.request, connection, "change runs");
                 underway.is(ChangeState::Running);
+                drop(window);
                 begun.cancel();
                 let stops = Stops {
                     any: &stop.any,
                     impatient: &stop.impatient,
                 };
-                execute::execute(&mut *database, profile.kind, &shown.statements, stops).await
+                execute::execute(
+                    &mut *database,
+                    words.as_ref(),
+                    profile.kind,
+                    &shown.statements,
+                    stops,
+                )
+                .await
             }
         };
         if is_given_up || database.is_lost() {

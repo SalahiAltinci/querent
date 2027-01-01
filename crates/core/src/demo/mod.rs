@@ -45,6 +45,7 @@ use crate::{
     Notice, Output, Profile, ProfileStore, Purpose, Row, Secret, Session, StoreError, Summary,
     TransactionState, ValueKind,
     catalog::{Catalog, ObjectPath},
+    facts::{Facts, Question},
 };
 
 pub const NAME: &str = "demo";
@@ -224,6 +225,14 @@ impl Session for DemoSession {
 
     fn keeps_failed_schema_changes(&self) -> bool {
         false
+    }
+
+    fn refuses_writes(&self) -> bool {
+        self.read_only
+    }
+
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        Ok(shop::facts(question))
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {

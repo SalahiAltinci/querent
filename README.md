@@ -236,7 +236,7 @@ When the agent wants to change something, this shows the database, what each sta
 - `delete 2 rows of “customers”`: Querent has counted them. If the statement then changes more, everything is undone.
 - `delete EVERY ROW of “customers”`: none is left, also when there is a condition.
 - `MAYBE ALL`: Querent couldn't count the rows, so it can be every one.
-- `MAYBE MORE`: Querent hasn't understood all of the statement. Read it as if nobody had explained it.
+- `MAYBE MORE`: this can change more than Querent can tell. The terminal says why, for example that the table has rules. Read the statement as if nobody had explained it.
 - `with its triggers`, or `call the function “x”`: something runs that Querent names but doesn't know.
 
 If that isn't what you want, cancel. Then all statements run once, in one transaction where the database can do that, with your own login, and the agent hears how many rows they changed.
@@ -247,7 +247,7 @@ If that isn't what you want, cancel. Then all statements run once, in one transa
 - Two windows, or one that vanishes while you type, mean that something is wrong. Stop typing, and change your password.
 - Don't run `querent approve` in a `tmux` or in a terminal of Neovim that the agent can reach. It could press the keys there.
 
-This doesn't protect you when you agree without reading. MySQL, MariaDB and Oracle save by themselves at statements such as `create table`, Redis can't undo anything, and `vacuum` or `create index concurrently` in PostgreSQL run without a transaction; `querent approve` tells you before.
+This doesn't protect you when you agree without reading. Querent also can't tell what your own login has no right to see, such as a key in somebody else's table that leads to yours, or what somebody else changes in the database in the very last moment. MySQL, MariaDB and Oracle save by themselves at statements such as `create table`, Redis can't undo anything, and `vacuum` or `create index concurrently` in PostgreSQL run without a transaction; `querent approve` tells you before.
 
 ### What the rules for agents don't stop
 

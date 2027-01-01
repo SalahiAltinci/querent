@@ -3,8 +3,8 @@
 //! its place. Whatever isn't explained makes the whole statement unread, and then the user reads
 //! `MAYBE MORE`. So a case that nobody has thought of costs a warning, and never a wrong promise.
 //!
-//! What the names mean isn't known here. `world.rs` compares them with the catalog, because a name
-//! that isn't a column can be a call of a function: `values (wipe, 1)` in Oracle.
+//! What the names mean isn't known here. `world.rs` compares them with what the database says,
+//! because a name that isn't a column can be a call of a function: `values (wipe, 1)` in Oracle.
 
 mod define;
 
@@ -15,7 +15,7 @@ use crate::{
     token::{Kind, Lexer, Token},
 };
 
-pub(crate) use define::Part;
+pub(crate) use define::{Part, is_innodb};
 
 /// A part of a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +104,8 @@ pub(crate) enum What {
     Named(Name),
     /// All of it in words.
     Said(String),
+    /// `analyze` and the like, which compute what indexes compute.
+    Care,
     /// What `action.rs` says about it is all.
     Plain,
 }
@@ -120,7 +122,6 @@ pub(crate) struct Strict {
     /// The built-in ones. A function of a user with the same name and other arguments can take
     /// their place.
     pub built_in: Vec<String>,
-    pub operators: Vec<String>,
     /// Without those that every database of this kind has.
     pub types: Vec<Name>,
     pub sequences: Vec<Name>,
@@ -138,7 +139,6 @@ pub(crate) fn read(statement: &str, dialect: Dialect) -> Option<Strict> {
         columns: parser.columns,
         functions: parser.functions,
         built_in: parser.built_in,
-        operators: parser.operators,
         types: parser.types,
         sequences: parser.sequences,
         has_followers: parser.has_followers,
@@ -287,7 +287,7 @@ const UNITS: &[&str] = &[
 ];
 
 /// Signs that mean the same operator everywhere, and never call a function that isn't built in.
-/// In PostgreSQL somebody can define one of them for other types, which the catalog tells.
+/// In PostgreSQL somebody can define one of them for other types, which the driver looks for.
 fn is_operator(signs: &str, dialect: Dialect) -> bool {
     const EVERYWHERE: [&str; 12] = [
         "=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "||",
@@ -320,7 +320,6 @@ pub(super) struct Parser<'a> {
     columns: Vec<ColumnUse>,
     functions: Vec<Name>,
     built_in: Vec<String>,
-    operators: Vec<String>,
     types: Vec<Name>,
     sequences: Vec<Name>,
     has_followers: bool,
@@ -353,7 +352,6 @@ impl<'a> Parser<'a> {
             columns: Vec::new(),
             functions: Vec::new(),
             built_in: Vec::new(),
-            operators: Vec::new(),
             types: Vec::new(),
             sequences: Vec::new(),
             has_followers: false,
@@ -1023,7 +1021,6 @@ impl<'a> Parser<'a> {
             if self.is_sign(b':') && self.is_sign_at(self.at + 1, b':') {
                 self.at += 2;
                 self.type_name()?;
-                self.operators.push("cast".to_owned());
                 return Some(true);
             }
             if self.eat_sign(b'[') {
@@ -1041,14 +1038,12 @@ impl<'a> Parser<'a> {
         }
         if self.word() == "in" || self.word() == "not" && self.word_at(self.at + 1) == "in" {
             self.at += 1 + usize::from(self.word() == "not");
-            self.operators.push("=".to_owned());
             self.query_or_list()?;
             return Some(true);
         }
         if self.eat("is") {
             self.eat("not");
             if self.eat_all(&["distinct", "from"]) {
-                self.operators.push("=".to_owned());
                 self.operand()?;
                 return Some(true);
             }
@@ -1096,13 +1091,6 @@ impl<'a> Parser<'a> {
                 _ if is_like(&word) => 1,
                 _ => 0,
             };
-            if count > 0 && !matches!(&*word, "and" | "or" | "escape") {
-                // `between` stands for these two, and the others have signs of their own.
-                self.operators.push(match &*word {
-                    "between" => "<=".to_owned(),
-                    _ => "~~".to_owned(),
-                });
-            }
             self.at += count;
             return Some(count > 0);
         }
@@ -1131,10 +1119,6 @@ impl<'a> Parser<'a> {
             signs.pop();
         }
         self.at += signs.len();
-        self.operators.push(match &*signs {
-            "!=" => "<>".to_owned(),
-            _ => signs,
-        });
         Some(true)
     }
 
@@ -1161,7 +1145,6 @@ impl<'a> Parser<'a> {
                 self.expression()?;
                 self.need("as")?;
                 self.type_name()?;
-                self.operators.push("cast".to_owned());
                 return self.need_sign(b')');
             }
             "convert" if next_is(b'(') && self.dialect == Dialect::Mysql => {
@@ -1449,6 +1432,12 @@ fn is_common_type(word: &str, dialect: Dialect) -> bool {
         "regclass",
         "smallserial",
         "decimal",
+        "integer",
+        "smallint",
+        "numeric",
+        "real",
+        "fixed",
+        "longblob",
         "double",
         "national",
         "nchar",

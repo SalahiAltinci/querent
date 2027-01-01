@@ -17,6 +17,7 @@ use querent_core::{
     Access, Cancel, Cell, Error, ErrorKind, Limits, Output, Purpose, Session, Summary,
     TransactionState,
     catalog::{Catalog, ObjectPath},
+    facts::{Facts, Question},
 };
 use tokio::{
     runtime::Handle,
@@ -30,7 +31,7 @@ use crate::{
     connect::Connected,
     definition,
     error::{CANCELLED, CHANGED_JUST_NOW, line_start, not_run, notice},
-    rights,
+    facts, rights,
     server::{Server, Whose},
     statement::{self, Ran},
     wire::Canceler,
@@ -620,6 +621,22 @@ impl Session for OracleSession {
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.busy = true;
         let result = catalog::load(&mut self.server).await;
+        self.busy = false;
+        result
+    }
+
+    /// Once the facts were asked for, it is known whether the server can do that. A transaction that
+    /// only reads isn't enough: a function can begin one of its own.
+    fn refuses_writes(&self) -> bool {
+        self.mode != Mode::ReadWrite && self.has_read_only == Some(true)
+    }
+
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        self.busy = true;
+        let mut result = facts::load(&mut self.server, question).await;
+        if result.is_ok() && self.mode != Mode::ReadWrite {
+            result = self.make_read_only().await.and(result);
+        }
         self.busy = false;
         result
     }

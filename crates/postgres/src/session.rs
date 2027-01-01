@@ -20,6 +20,7 @@ use querent_core::{
     Access, Cancel, Error, ErrorKind, Limits, Notice, Output, Purpose, Session, Summary,
     TransactionState,
     catalog::{Catalog, ObjectPath},
+    facts::{Facts, ObjectName, Question},
 };
 use tokio::{
     runtime::Handle,
@@ -32,6 +33,7 @@ use crate::{
     connect::Canceler,
     definition,
     error::{CANCELLED, not_run},
+    facts,
     names::{LOCK_READ_ONLY, POWERS},
     statement::{self, Ending},
     wire::{TextRow, Wire, notice},
@@ -337,6 +339,14 @@ impl PostgresSession {
         }
     }
 
+    /// Like the catalog, but without repeating: the user looks at the answer next.
+    async fn describe_names(&mut self, question: &Question) -> Result<Facts, Error> {
+        let describing = self.begin_describing().await?;
+        let result = facts::load(&mut self.wire, question).await;
+        self.end_describing(describing).await;
+        result
+    }
+
     async fn describe_one(&mut self, object: &ObjectPath) -> Result<String, Error> {
         let describing = self.begin_describing().await?;
         let result = definition::load(&mut self.wire, object).await;
@@ -519,6 +529,24 @@ impl Session for PostgresSession {
     fn keeps_failed_schema_changes(&self) -> bool {
         // Every one of them is a part of the transaction.
         false
+    }
+
+    fn refuses_writes(&self) -> bool {
+        self.mode != Mode::ReadWrite
+    }
+
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        self.busy = true;
+        let result = self.describe_names(question).await;
+        self.busy = false;
+        result
+    }
+
+    async fn hold(&mut self, tables: &[ObjectName]) -> Result<(), Error> {
+        self.busy = true;
+        let result = facts::hold(&mut self.wire, tables).await;
+        self.busy = false;
+        result
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {

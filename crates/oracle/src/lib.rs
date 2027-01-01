@@ -12,6 +12,7 @@ mod column;
 mod connect;
 mod definition;
 mod error;
+mod facts;
 mod login;
 mod names;
 mod object;
@@ -25,6 +26,9 @@ mod words;
 
 use async_trait::async_trait;
 use querent_core::{DatabaseKind, Driver, Error, Profile, Purpose, Session};
+
+#[doc(hidden)]
+pub use facts::KNOWN_COLUMNS;
 
 pub struct OracleDriver;
 

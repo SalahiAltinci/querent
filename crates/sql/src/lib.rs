@@ -15,6 +15,7 @@ mod literal;
 #[allow(clippy::unwrap_used)]
 #[path = "../tests/common/live.rs"]
 mod live;
+mod lookup;
 mod marks;
 mod number;
 mod origin;
@@ -42,6 +43,7 @@ pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
 pub use hover::{Hover, hover, table_at};
 pub use index::Index;
+pub use lookup::Lookup;
 pub use marks::{Mark, MarkKind, check, touched};
 pub use number::canonical_number;
 pub use origin::origin;

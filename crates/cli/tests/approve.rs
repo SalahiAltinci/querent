@@ -480,6 +480,74 @@ fn a_trigger_that_comes_while_the_user_reads_ends_the_request() {
     leave(terminal);
 }
 
+/// The proof is for words that were true when the window opened.
+fn a_trigger_while_the_window_is_open(home: &Home, table: &str, trigger: &str) {
+    let mut terminal = approve(home);
+    let insert = format!("insert into {table} values (1)");
+    let agent = request(home, "shop", &insert);
+    terminal.expect(&format!("The statement: insert 1 row into “{table}”"));
+    terminal.expect(READY);
+    terminal.press_until(b"a", "It has to say this");
+    let question = home.path("state/presence.question");
+    while !question.exists() {
+        sleep(Duration::from_millis(10));
+    }
+    run(home, "shop", trigger);
+    fs::write(home.path("state/presence.answer"), "yes").unwrap();
+    terminal.expect("The database has changed since the request was made");
+    let (worked, said) = answer(agent);
+    assert!(!worked && said.contains("Nothing was run"), "{said}");
+    leave(terminal);
+    let count = format!("select count(*) from {table}");
+    assert_eq!(value(home, "shop", &count), "0");
+}
+
+#[test]
+fn a_trigger_that_comes_while_the_window_is_open_stops_the_change() {
+    let home = with_sqlite("");
+    run(&home, "shop", "create table log (id int)");
+    let trigger = "create trigger t after insert on log begin delete from orders; end";
+    a_trigger_while_the_window_is_open(&home, "log", trigger);
+    assert_eq!(value(&home, "shop", "select count(*) from orders"), "3");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_trigger_that_comes_while_the_window_is_open_stops_the_change_on_servers_too() {
+    for (kind, port) in [("postgres", 54329), ("mysql", 33069), ("oracle", 15219)] {
+        let home = Home::new("");
+        // With its binary log, MySQL lets only an administrator create a trigger.
+        let user = if kind == "mysql" { "root" } else { "querent" };
+        let login = server(kind, port).replace("user = \"querent\"", &format!("user = \"{user}\""));
+        good(&home.add("shop", &login));
+        // Short enough to be shown completely.
+        let name = unique("askt");
+        let _end = AtTheEnd {
+            home: &home,
+            connection: "shop",
+            statements: vec![
+                format!("drop table {name}"),
+                format!("drop function if exists {name}_f"),
+            ],
+        };
+        run(&home, "shop", &format!("create table {name} (id int)"));
+        if kind == "postgres" {
+            let function = format!(
+                "create function {name}_f() returns trigger language plpgsql as $$ begin return \
+                 null; end $$"
+            );
+            run(&home, "shop", &function);
+        }
+        let head = format!("create trigger {name}_t after insert on {name}");
+        let trigger = match kind {
+            "postgres" => format!("{head} execute function {name}_f()"),
+            "mysql" => format!("{head} for each row set @x = 1"),
+            _ => format!("{head} begin null; end;"),
+        };
+        a_trigger_while_the_window_is_open(&home, &name, &trigger);
+    }
+}
+
 #[test]
 fn the_user_can_allow_again_what_they_have_refused() {
     let home = with_sqlite("");
@@ -795,6 +863,9 @@ fn what_a_rollback_cannot_undo_leaves_doubt() {
     let mut terminal = approve(&home);
     let sql = format!("insert into {name} values (1); insert into {name}_nowhere values (1)");
     let agent = request(&home, "shop", &sql);
+    terminal.expect("MAYBE MORE, because");
+    terminal.expect("has an engine that can't undo a change");
+    terminal.expect("CAN'T BE UNDONE COMPLETELY");
     agree(&home, &mut terminal);
     terminal.expect("Nobody knows how much is saved.");
     assert!(!answer(agent).0);

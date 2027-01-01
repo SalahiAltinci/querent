@@ -161,7 +161,6 @@ pub async fn load(
         connection.ask(&["SELECT", &current.to_string()]).await?;
     }
     Ok(Catalog {
-        hidden_calls: Vec::new(),
         exact_names: None,
         server: format!("Redis {}", connection.version)
             .trim_end()

@@ -222,7 +222,7 @@ async fn an_approved_change_runs_once_in_a_transaction_of_the_user() {
     assert_eq!(user.outcome, ChangeOutcome::Done, "{user:?}");
     assert_eq!(user, agent);
     assert_eq!(agent.affected.len(), 2);
-    assert_eq!(scene.ran(), ["begin", DELETE, texts[1], "commit"]);
+    assert_eq!(scene.ran(), ["begin immediate", DELETE, texts[1], "commit"]);
     let events = scene.engine.recorder.events();
     assert!(events.contains(&"connect User".to_owned()));
     assert!(events.contains(&"close Idle".to_owned()), "{events:?}");
@@ -413,7 +413,7 @@ async fn there_is_one_window_at_a_time_and_one_decision_for_each_request() {
     // The other one still waits, and has its own proof.
     let approved = approve(&another_user, &other);
     assert!(scene.window().await.contains("drop table a"));
-    assert_eq!(scene.ran(), ["begin", DELETE, "commit"]);
+    assert_eq!(scene.ran(), ["begin immediate", DELETE, "commit"]);
     scene.answer_window("yes").await;
     assert_eq!(approved.await.unwrap().outcome, ChangeOutcome::Done);
     assert_eq!(second.await.unwrap().outcome, ChangeOutcome::Done);
@@ -581,23 +581,87 @@ async fn a_login_that_fails_says_so_before_there_is_a_window() {
 
 /// Of a large database it can come too late for the request and be there for the approval.
 #[tokio::test(flavor = "multi_thread")]
-async fn words_that_say_they_know_nothing_stay_true_when_the_catalog_comes_later() {
+async fn nobody_is_asked_when_the_database_cannot_say_what_the_names_are() {
     let scene = Scene::new(asking()).await;
     let refuses = &scene.engine.recorder.refuses;
     refuses.store(true, Ordering::SeqCst);
-    let (agent, shown) = scene.asked(DELETE).await;
-    assert!(shown.statements[0].does[0].maybe_more, "{shown:?}");
+    let error = rpc(scene.ask(DELETE).await);
+    assert_eq!(error.code, code::REFUSED);
+    assert!(error.message.contains("couldn't be asked"), "{error}");
+    assert!(!error.message.contains("password"), "{error}");
+    assert_eq!(scene.list().await, []);
     refuses.store(false, Ordering::SeqCst);
-    let params = CatalogParams {
-        connection: "shop".to_owned(),
-        refresh: true,
-    };
-    let catalog = scene.user.request::<GetCatalog>(params).unwrap();
-    catalog.await.unwrap();
+    let (_agent, shown) = scene.asked(DELETE).await;
+    assert!(!shown.statements[0].does[0].maybe_more, "{shown:?}");
+}
+
+/// Somebody else gives the table a rule after the agent has asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_runs_when_the_words_have_become_wrong() {
+    // Before the window opens: then it stays closed.
+    let scene = Scene::new(asking()).await;
+    let (agent, shown) = scene.asked(DELETE).await;
+    let has_rules = &scene.engine.recorder.has_rules;
+    has_rules.store(true, Ordering::SeqCst);
+    let user = scene.approve(&shown).await.unwrap();
+    assert_eq!(user.outcome, ChangeOutcome::Ended);
+    assert!(user.message.contains("has changed since"), "{user:?}");
+    assert_eq!(agent.await.unwrap().outcome, ChangeOutcome::Ended);
+    assert!(!scene.has_window());
+    assert_eq!(scene.ran(), [""; 0]);
+
+    // While it is open.
+    let scene = Scene::new(asking()).await;
+    let (agent, shown) = scene.asked(DELETE).await;
+    let user = scene.approve(&shown);
+    scene.window().await;
+    let has_rules = &scene.engine.recorder.has_rules;
+    has_rules.store(true, Ordering::SeqCst);
+    scene.answer_window("yes").await;
+    let user = user.await.unwrap();
+    assert_eq!(user.outcome, ChangeOutcome::Ended);
+    assert!(user.message.contains("has changed since"), "{user:?}");
+    assert_eq!(agent.await.unwrap().outcome, ChangeOutcome::Ended);
+    assert_eq!(scene.ran(), ["begin immediate"]);
+
+    // Asked again, the words are new, and hold.
+    let (_agent, shown) = scene.asked(DELETE).await;
+    let does = &shown.statements[0].does[0];
+    assert!(
+        does.maybe_more && does.why[0].contains("has rules"),
+        "{does:?}"
+    );
     let user = scene.approve(&shown);
     scene.answer_window("yes").await;
     assert_eq!(user.await.unwrap().outcome, ChangeOutcome::Done);
-    assert_eq!(agent.await.unwrap().outcome, ChangeOutcome::Done);
+}
+
+/// The one that runs could give the table of the other one a trigger.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_window_opens_while_another_change_runs_on_the_connection() {
+    let scene = Scene::new(asking()).await;
+    let (_first, shown) = scene
+        .asked("delete from orders where id = 2; select sleep(1)")
+        .await;
+    let _second = scene.ask(DELETE);
+    let other = scene
+        .until("the other", |found| found.get(1).cloned())
+        .await;
+    let first = scene.approve(&shown);
+    scene.answer_window("yes").await;
+    scene.engine.recorder.wait_for("run select sleep(1)").await;
+    let error = rpc(scene.approve(&other).await);
+    assert_eq!(error.code, code::REFUSED);
+    assert!(
+        error.message.contains("another change is running"),
+        "{error}"
+    );
+    assert!(!scene.has_window());
+    assert_eq!(first.await.unwrap().outcome, ChangeOutcome::Done);
+    // It still waits, and comes now.
+    let second = scene.approve(&other);
+    scene.answer_window("yes").await;
+    assert_eq!(second.await.unwrap().outcome, ChangeOutcome::Done);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -615,10 +679,9 @@ async fn a_new_table_is_in_the_catalog_right_after_the_change() {
     };
     assert_eq!(loads().await, 1);
     for (sql, expected) in [
-        // Each request looks at the database once more, because the words come from there.
-        ("delete from orders where id = 1", 2),
-        // And whoever asks after the change gets the new one.
-        ("create table b (c int)", 4),
+        ("delete from orders where id = 1", 1),
+        // Whoever asks after this change gets the new one.
+        ("create table b (c int)", 2),
     ] {
         let (_agent, shown) = scene.asked(sql).await;
         let user = scene.approve(&shown);
@@ -641,7 +704,11 @@ async fn a_server_that_goes_away_in_the_middle_leaves_nothing_behind() {
     assert_eq!(agent.error.unwrap().kind, ErrorKind::Lost);
     assert_eq!(
         scene.ran(),
-        ["begin", "delete from orders", "select disconnect()"]
+        [
+            "begin immediate",
+            "delete from orders",
+            "select disconnect()"
+        ]
     );
 }
 

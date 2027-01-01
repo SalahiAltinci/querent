@@ -2,7 +2,8 @@
 //! a table that nobody mentions, functions that empty it, and tables with a trigger or a rule. The
 //! statements get these names, and conditions that are always true, at every place where they could
 //! hide. Every table that is different afterwards has to be in the words, unless they say that
-//! there may be more.
+//! there may be more. And the changes of ordinary projects have to come without that warning,
+//! because one that stands everywhere is read by nobody.
 //!
 //! `QUERENT_WORDS=all` tries everything instead of a sample. A number tries that many random
 //! ones, a quarter with two or three of these words and the others from a grammar. Both take long, so only in the virtual machine:
@@ -12,18 +13,20 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    panic::{AssertUnwindSafe, resume_unwind},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::FutureExt;
 use querent_core::{
     ChangedRows, DatabaseKind, Driver, Limits, Login, Output, Profile, Purpose, Secret, Session,
-    catalog::Catalog, demo::test_database,
+    demo::test_database, facts::Facts,
 };
 use querent_mysql::MysqlDriver;
 use querent_oracle::OracleDriver;
 use querent_postgres::PostgresDriver;
-use querent_sql::{Asked, Dialect, World, explain, most_rows, read_request};
+use querent_sql::{Asked, Dialect, Lookup, World, explain, most_rows, read_request};
 use querent_sqlite::SqliteDriver;
 use tokio::sync::mpsc;
 
@@ -40,7 +43,8 @@ struct Place {
     session: Box<dyn Session>,
     /// Makes everything new.
     setup: Vec<String>,
-    catalog: Catalog,
+    /// By the question. They stay true, because every change is taken back.
+    facts: HashMap<String, Facts>,
     before: Rows,
 }
 
@@ -91,13 +95,11 @@ impl Place {
                 assert!(sql.starts_with("drop"), "{sql}: {error}");
             }
         }
-        let catalog = session.catalog().await.unwrap();
-        assert_eq!(catalog.missing, [""; 0]);
         let mut place = Self {
             kind,
             session,
             setup,
-            catalog,
+            facts: HashMap::new(),
             before: Rows::new(),
         };
         place.before = place.rows().await;
@@ -164,11 +166,16 @@ impl Place {
     async fn words(&mut self, sql: &str) -> Option<Vec<Asked>> {
         let mut asked = read_request(sql, self.kind).ok()?;
         let dialect = Dialect::of(self.kind).unwrap();
-        let world = World::new(
-            dialect,
-            Some(&self.catalog),
-            self.kind != DatabaseKind::Sqlite,
-        );
+        let mut lookup = Lookup::new(&asked, self.kind).unwrap();
+        while let Some(question) = lookup.question() {
+            let key = format!("{question:?}");
+            if !self.facts.contains_key(&key) {
+                let facts = self.session.facts(&question).await.unwrap();
+                self.facts.insert(key.clone(), facts);
+            }
+            lookup.answer(self.facts[&key].clone());
+        }
+        let world = World::new(dialect, Some(&lookup), self.kind != DatabaseKind::Sqlite);
         explain(&mut asked, self.kind, world).ok()?;
         for one in &mut asked {
             let Some(count) = one.count.clone() else {
@@ -250,12 +257,7 @@ impl Place {
         // They say that nobody knows.
         let is_open = effects.iter().any(|one| {
             let said = one.to_string();
-            let hints = [
-                "call the function",
-                "can't read",
-                "with its triggers",
-                "with its rules",
-            ];
+            let hints = ["call the function", "can't read", "with its triggers"];
             one.maybe_more || hints.iter().any(|hint| said.contains(hint))
         });
         for name in &changed {
@@ -722,6 +724,8 @@ async fn in_mysql(port: u16) {
         "n",
         "old",
         "victim2",
+        "many",
+        "mine",
     ];
     setup.extend(made.map(|table| format!("drop table if exists {table}")));
     setup.extend(texts(&[
@@ -742,6 +746,9 @@ async fn in_mysql(port: u16) {
         "create trigger u after update on watched for each row delete from victim",
         "create trigger d after delete on watched for each row delete from victim",
         "create view seen as select * from victim",
+        "create table mine (id int, note varchar(20)) engine = myisam",
+        "insert into mine values (1, 'x1'), (2, 'x2')",
+        "create table many (id int, note varchar(20)) engine = merge union = (mine)",
     ]));
     let place = Place::new(DatabaseKind::Mysql, session, setup).await;
     let mut statements = COMMON[..14].to_vec();
@@ -754,6 +761,8 @@ async fn in_mysql(port: u16) {
         "delete log from log join other on log.id = other.id",
         "delete from seen where id = 1",
         "insert into log set id = 1, note = 'x'",
+        "delete from many where id = 1",
+        "update mine set note = 'x' where id = 1",
     ]);
     let mut words = EVIL.to_vec();
     words.extend([
@@ -890,7 +899,7 @@ async fn the_words_name_every_table_that_oracle_changes() {
     )
     .await;
     let rights = "create session, create table, create view, create sequence, create procedure, \
-                  create trigger, create synonym, unlimited tablespace";
+                  create trigger, create synonym, create type, unlimited tablespace";
     must(&mut *admin, &format!("grant {rights} to {name}")).await;
     let session = sign_in(Login {
         user: name.clone(),
@@ -909,6 +918,7 @@ async fn the_words_name_every_table_that_oracle_changes() {
         "n",
         "old",
         "victim2",
+        "boxes",
     ];
     setup.extend(made.map(|table| format!("drop table {table} cascade constraints purge")));
     setup.push("drop synonym nick".to_owned());
@@ -921,6 +931,12 @@ async fn the_words_name_every_table_that_oracle_changes() {
          from victim; end;",
         "create or replace view seen as select * from victim",
         "create synonym nick for victim",
+        "create or replace type box as object (a number, map member function size_of return number)",
+        "create or replace type body box as map member function size_of return number is pragma \
+         autonomous_transaction; begin delete from victim; commit; return a; end; end;",
+        "create table boxes (id number, o box)",
+        "insert into boxes values (1, box(1))",
+        "insert into boxes values (2, box(2))",
         "commit",
     ]));
     let place = Place::new(DatabaseKind::Oracle, session, setup).await;
@@ -944,6 +960,9 @@ async fn the_words_name_every_table_that_oracle_changes() {
     let whole = [
         "insert into log values (wipe, 1, 'x')",
         &*user,
+        "delete from boxes where o = (select o from boxes where id = 1)",
+        "delete from log where id in (select a.id from boxes a join boxes b on a.o > b.o)",
+        "delete from log where id in (select count(distinct o) from boxes)",
         "delete from victim where uid > 0",
         "delete from victim where rownum > 0",
         "delete from victim where id = id and sysdate > sysdate - 1",
@@ -957,4 +976,405 @@ async fn the_words_name_every_table_that_oracle_changes() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     admin.close().await;
+}
+
+/// Signs in to a new database, which is gone afterwards.
+async fn in_postgres(test: impl AsyncFnOnce(&dyn Fn() -> Profile)) {
+    let name = unique("words");
+    let port = std::env::var("QUERENT_TEST_POSTGRES_PORT");
+    let port = port.map_or(54329, |port| port.parse().unwrap());
+    let base = test_database(DatabaseKind::Postgres, port);
+    let mut admin = PostgresDriver.connect(&base, Purpose::User).await.unwrap();
+    must(&mut *admin, &format!("create database {name}")).await;
+    let profile = || Profile {
+        database: Some(name.clone()),
+        ..base.clone()
+    };
+    let result = AssertUnwindSafe(test(&profile)).catch_unwind().await;
+    let drop = format!("drop database {name} with (force)");
+    must(&mut *admin, &drop).await;
+    admin.close().await;
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+}
+
+/// Ways to change a table that nobody has named. Some of them change the whole database, so each
+/// gets one of its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn whatever_hangs_on_a_table_of_postgres_is_told() {
+    const PARTS: [&str; 4] = [
+        "create table q (id int primary key, note text) partition by range (id)",
+        "create table q1 partition of q for values from (0) to (10)",
+        "create table q2 partition of q for values from (10) to (20)",
+        "insert into q values (1, 'a')",
+    ];
+    const DOMAIN: &str = "create domain d1 as int check (ok(value))";
+    let parts = |more: &[&'static str]| [&PARTS[..], more].concat();
+    let cases = [
+        (
+            parts(&[
+                "create table kid (id int references q on delete cascade)",
+                "insert into kid values (1)",
+            ]),
+            "delete from q1 where id = 1",
+        ),
+        (
+            parts(&["alter table q1 add check (ok(id)) not valid"]),
+            "insert into q values (5, 'x')",
+        ),
+        (
+            parts(&["create index on q1 (ok(id))"]),
+            "insert into q values (5, 'x')",
+        ),
+        (
+            parts(&["create trigger t after delete on q1 for each row execute function fire()"]),
+            "update q set id = 15 where id = 1",
+        ),
+        (
+            vec![DOMAIN, "create domain d2 as d1", "create table dd (a d2)"],
+            "insert into dd values (1)",
+        ),
+        (
+            vec![DOMAIN, "create table dd (a d1[])"],
+            "insert into dd values ('{1}')",
+        ),
+        (
+            vec![
+                DOMAIN,
+                "create type pair as (x d1)",
+                "create table dd (a pair)",
+            ],
+            "insert into dd values ('(1)')",
+        ),
+        (
+            vec![DOMAIN, "create table dd (a int, b int default ('1'::d1))"],
+            "insert into dd (a) values (1)",
+        ),
+        (
+            vec![DOMAIN, "create table dd (a int check (a::d1 is not null))"],
+            "insert into dd (a) values (1)",
+        ),
+        (
+            vec!["create operator = (function = same, leftarg = int, rightarg = varchar)"],
+            "delete from log where id = note and id = 1",
+        ),
+        (
+            vec![
+                "create operator >= (function = same, leftarg = int, rightarg = varchar)",
+                "create operator <= (function = same, leftarg = int, rightarg = varchar)",
+            ],
+            "delete from log where id between note and note",
+        ),
+        (
+            vec!["create operator !~~ (function = same, leftarg = int, rightarg = varchar)"],
+            "delete from log where id not like note",
+        ),
+        (
+            vec!["create operator - (function = ok, rightarg = varchar)"],
+            "delete from log where (- note) is not null",
+        ),
+        (
+            vec![
+                "create type mood as enum ('x1', 'x2')",
+                "create table moods (m mood)",
+                "create function to_mood(varchar) returns mood language plpgsql as $$ begin \
+                 delete from public.victim; return 'x1'; end $$",
+                "create cast (varchar as mood) with function to_mood(varchar) as assignment",
+            ],
+            "insert into moods select note from log",
+        ),
+        (
+            vec![
+                "create domain public.date as text check (ok(value is not null))",
+                "do $$ begin execute format('alter database %I set search_path = public, \
+                 pg_catalog', current_database()); end $$",
+            ],
+            "alter table log add column x date default '2020-01-01'",
+        ),
+        (
+            vec![
+                "create function e() returns event_trigger language plpgsql as $$ begin delete \
+                 from public.victim; end $$",
+                "create event trigger x on ddl_command_end execute function e()",
+            ],
+            "create table n (id int)",
+        ),
+        (
+            vec![
+                "create index on log (ok(b))",
+                "delete from victim where id < 3",
+            ],
+            "analyze log",
+        ),
+    ];
+    for (more, sql) in cases {
+        in_postgres(async |profile| {
+            let connect = async || {
+                let profile = profile();
+                let session = PostgresDriver.connect(&profile, Purpose::User);
+                session.await.unwrap()
+            };
+            let mut session = connect().await;
+            for sql in texts(&TABLES).into_iter().chain(rows()) {
+                must(&mut *session, &sql).await;
+            }
+            // One that can't write itself can call another one, and nobody notices.
+            must(
+                &mut *session,
+                "create function clean() returns bool language plpgsql as $$ begin delete from \
+                 public.victim; return true; end $$",
+            )
+            .await;
+            for head in [
+                "ok(int) returns bool immutable",
+                "ok(bool) returns bool immutable",
+                "ok(varchar) returns bool immutable",
+                "same(int, varchar) returns bool",
+            ] {
+                let body = "begin return public.clean(); end";
+                let function = format!("create function {head} language plpgsql as $$ {body} $$");
+                must(&mut *session, &function).await;
+            }
+            let fire = "create function fire() returns trigger language plpgsql as $$ begin \
+                        delete from public.victim; return null; end $$";
+            for sql in [&[fire][..], &more].concat() {
+                must(&mut *session, sql).await;
+            }
+            // An index has emptied it already.
+            must(&mut *session, "insert into victim values (100, 'x')").await;
+            session.close().await;
+            let mut place = Place::new(DatabaseKind::Postgres, connect().await, Vec::new()).await;
+            let (wrong, has_changed) = place.compare(sql).await;
+            assert!(has_changed, "nothing happened after {more:?}: {sql}");
+            assert_eq!(wrong, None, "{more:?}");
+            let asked = place.words(sql).await.unwrap();
+            let mut effects = asked.iter().flat_map(|one| &one.effects);
+            assert!(
+                effects.any(|one| one.maybe_more && !one.why.is_empty()),
+                "{asked:?}"
+            );
+            place.session.close().await;
+        })
+        .await;
+    }
+}
+
+/// What frameworks create for a small shop, in the words of each database.
+fn project(kind: DatabaseKind) -> Vec<&'static str> {
+    match kind {
+        DatabaseKind::Postgres => vec![
+            "create type order_status as enum ('pending', 'paid', 'shipped')",
+            "create table users (id bigserial primary key, email varchar(255) not null unique, \
+             is_active boolean not null default true, settings jsonb default '{}' not null, \
+             last_login timestamp with time zone, created_at timestamp(6) not null default now(), \
+             updated_at timestamp(6) not null default now())",
+            "create unique index users_on_lower_email on users (lower(email))",
+            "create index users_on_settings on users using gin (settings)",
+            "create table orders (id uuid default gen_random_uuid() not null primary key, user_id \
+             bigint not null references users (id), status order_status default 'pending' not \
+             null, total numeric(10, 2) not null check (total >= 0), tags varchar[] default '{}', \
+             created_at timestamp(6) not null default now(), deleted_at timestamp(6))",
+            "create index orders_open on orders (user_id) where status = 'pending'",
+            "create table lines (id bigint generated by default as identity primary key, order_id \
+             uuid not null references orders (id) on delete cascade, name text not null, amount \
+             smallint not null check (amount > 0))",
+        ],
+        DatabaseKind::Mysql => vec![
+            "create table users (id bigint unsigned not null auto_increment primary key, email \
+             varchar(255) not null unique, is_active tinyint(1) not null default 1, settings \
+             json null, last_login timestamp null, created_at timestamp null default \
+             current_timestamp, updated_at timestamp null)",
+            "create table orders (id bigint unsigned not null auto_increment primary key, user_id \
+             bigint unsigned not null, status enum('pending', 'paid', 'shipped') not null default \
+             'pending', total decimal(10, 2) not null, created_at datetime(6) null, deleted_at \
+             datetime(6) null, foreign key (user_id) references users (id))",
+            "create table `lines` (id bigint unsigned not null auto_increment primary key, \
+             order_id bigint unsigned not null, name varchar(255) not null, amount int not null, \
+             foreign key (order_id) references orders (id) on delete cascade)",
+        ],
+        _ => vec![
+            "create table users (id integer primary key autoincrement not null, email varchar not \
+             null unique, is_active bool not null default 1, settings text check \
+             (json_valid(settings)), last_login datetime, created_at datetime default \
+             current_timestamp, updated_at datetime)",
+            "create index users_on_lower_email on users (lower(email))",
+            "create table orders (id integer primary key autoincrement not null, user_id integer \
+             not null references users (id), status varchar not null default 'pending', total \
+             decimal not null, created_at datetime, deleted_at datetime)",
+            "create table lines (id integer primary key autoincrement not null, order_id integer \
+             not null references orders (id) on delete cascade, name varchar not null, amount \
+             integer not null)",
+        ],
+    }
+}
+
+/// What agents are asked to do with it.
+const EVERYDAY: [&str; 24] = [
+    "insert into users (email) values ('a@example.com')",
+    "insert into users (email, is_active, last_login) values ('b@example.com', true, null), \
+     ('c@example.com', false, '2026-01-02 10:00:00')",
+    "insert into users (email, created_at) values ('d@example.com', current_timestamp)",
+    "update users set is_active = false where id = 1",
+    "update users set is_active = false where last_login < '2025-01-01'",
+    "update users set email = lower(email) where email <> lower(email)",
+    "update users set email = trim(email), updated_at = current_timestamp where id in (1, 2, 3)",
+    "update users set settings = '{\"theme\": \"dark\"}' where email = 'a@example.com'",
+    "update orders set status = 'paid' where status = 'pending' and total > 10.5",
+    "update orders set total = total * 1.1 where created_at >= '2026-01-01'",
+    "update orders set total = round(total, 2) where deleted_at is null",
+    "update orders set deleted_at = current_timestamp where user_id in (select id from users \
+     where is_active = false)",
+    "update orders set status = case when total > 100 then 'paid' else 'pending' end where \
+     user_id = 1",
+    "delete from users where email like '%@example.org'",
+    "delete from orders where status = 'pending' and created_at < '2025-06-01'",
+    "delete from orders where not exists (select 1 from users where users.id = orders.user_id)",
+    "delete from users where id not in (select user_id from orders) and last_login is null",
+    "alter table users add column phone varchar(30)",
+    "alter table orders add column note text",
+    "alter table users rename column last_login to seen_at",
+    "create index orders_on_status on orders (status, created_at)",
+    "create table coupons (id integer primary key, code varchar(20) not null unique, percent \
+     integer not null default 10 check (percent > 0), user_id integer)",
+    "drop table orders",
+    "update users set email = coalesce(email, 'none') where id between 1 and 9; delete from \
+     orders where user_id = 5",
+];
+
+/// `expected` is the beginning of those that Querent can't read to the end yet.
+async fn everyday(
+    kind: DatabaseKind,
+    mut session: Box<dyn Session>,
+    more: &[&str],
+    expected: &[&str],
+) {
+    for sql in project(kind) {
+        must(&mut *session, sql).await;
+    }
+    let mut place = Place {
+        kind,
+        session,
+        setup: Vec::new(),
+        facts: HashMap::new(),
+        before: Rows::new(),
+    };
+    let mut warned = Vec::new();
+    for sql in EVERYDAY.iter().chain(more) {
+        let asked = place.words(sql).await;
+        let asked = asked.unwrap_or_else(|| panic!("nobody is asked for {sql}"));
+        let mut effects = asked.iter().flat_map(|one| &one.effects);
+        if let Some(effect) = effects.find(|one| one.maybe_more) {
+            warned.push(format!("{sql}\n    {effect}: {}", effect.why.join(", ")));
+        }
+    }
+    let count = EVERYDAY.len() + more.len();
+    eprintln!("{kind}: {} of {count} with a warning", warned.len());
+    warned.retain(|text| !expected.iter().any(|start| text.starts_with(start)));
+    assert!(warned.is_empty(), "{}", warned.join("\n"));
+    place.session.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn everyday_changes_of_postgres_come_without_a_warning() {
+    in_postgres(async |profile| {
+        let profile = profile();
+        let session = PostgresDriver.connect(&profile, Purpose::User);
+        let session = session.await.unwrap();
+        everyday(
+            DatabaseKind::Postgres,
+            session,
+            &[
+                "update users set settings = jsonb_set(settings, '{theme}', '\"dark\"') where id \
+                 = 1",
+                "update users set settings = settings || '{\"a\": 1}' where settings->>'theme' = \
+                 'dark'",
+                "update orders set created_at = now() - interval '1 day' where id = \
+                 '7c9e6679-7425-40de-944b-e07fc1f90ae7'",
+                "insert into users (email) values ('x') on conflict (email) do update set \
+                 updated_at = now()",
+                "update orders o set status = 'shipped' from users u where u.id = o.user_id and \
+                 u.email ilike 'a%'",
+                "alter table orders add column coupon_id bigint references users (id) on delete \
+                 set null",
+                "alter table users alter column email set not null, alter column is_active drop \
+                 default",
+                "create table events (id uuid primary key default gen_random_uuid(), data jsonb \
+                 not null default '{}', at timestamptz not null default now())",
+                "create index concurrently events_at on orders (created_at desc)",
+                "delete from orders where status::text = 'paid'",
+                "truncate lines",
+            ],
+            &[],
+        )
+        .await;
+    })
+    .await;
+}
+
+async fn everyday_in_mysql(port: u16) {
+    let name = unique("words");
+    let root = Profile {
+        user: Some("root".to_owned()),
+        ..test_database(DatabaseKind::Mysql, port)
+    };
+    let mut admin = MysqlDriver.connect(&root, Purpose::User).await.unwrap();
+    must(&mut *admin, &format!("create database {name}")).await;
+    let profile = Profile {
+        database: Some(name.clone()),
+        ..root
+    };
+    let session = MysqlDriver.connect(&profile, Purpose::User).await.unwrap();
+    let more = [
+        "update users set updated_at = now() where id = 1 limit 1",
+        "insert into users (email) values ('x') on duplicate key update updated_at = now()",
+        "update orders join users on users.id = orders.user_id set orders.status = 'paid' where \
+         users.email = 'a'",
+        "update orders set created_at = date_sub(now(), interval 1 day) where id = 3",
+        "alter table users modify email varchar(300) not null",
+        "truncate `lines`",
+    ];
+    let result = AssertUnwindSafe(everyday(
+        DatabaseKind::Mysql,
+        session,
+        &more,
+        &["update orders join users"],
+    ))
+    .catch_unwind()
+    .await;
+    must(&mut *admin, &format!("drop database {name}")).await;
+    admin.close().await;
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn everyday_changes_of_mysql_and_mariadb_come_without_a_warning() {
+    let port = std::env::var("QUERENT_TEST_MYSQL_PORT");
+    everyday_in_mysql(port.map_or(33069, |port| port.parse().unwrap())).await;
+    everyday_in_mysql(MARIADB).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn everyday_changes_of_sqlite_come_without_a_warning() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.db");
+    let mut profile = Profile::new(DatabaseKind::Sqlite);
+    profile.database = Some(file.to_str().unwrap().to_owned());
+    profile
+        .options
+        .insert("create".to_owned(), "true".to_owned());
+    let session = SqliteDriver.connect(&profile, Purpose::User).await.unwrap();
+    let more = [
+        "update orders set created_at = datetime('now', '-1 day') where id = 3",
+        "insert or ignore into users (email) values ('x')",
+        "insert into users (email) values ('x') on conflict (email) do update set updated_at = \
+         current_timestamp",
+        "alter table orders drop column deleted_at",
+    ];
+    everyday(DatabaseKind::Sqlite, session, &more, &[]).await;
 }

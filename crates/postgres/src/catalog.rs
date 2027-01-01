@@ -14,8 +14,8 @@ use querent_core::{
     Error, ErrorKind,
     catalog::{
         Argument, ArgumentMode, Catalog, Check, ForeignKey, Identity, Index, IndexPart, Key,
-        Relation, RelationColumn, RelationKind, Routine, RoutineKind, Rule, Schema, Sequence,
-        Trigger, Type, TypeKind,
+        Relation, RelationColumn, RelationKind, Routine, RoutineKind, Schema, Sequence, Trigger,
+        Type, TypeKind,
     },
 };
 
@@ -39,9 +39,7 @@ select c.oid, c.relnamespace, c.relname, c.relkind, d.description, pn.nspname, p
         when c.reltuples = 0 and c.relpages = 0
             and pg_catalog.current_setting('server_version_num')::int < 140000 then null
         else c.reltuples::bigint
-    end,
-    -- Rows of tables that inherit from it are rows of this one too.
-    c.relkind = 'r' and c.relhassubclass
+    end
 from pg_catalog.pg_class c
 left join pg_catalog.pg_description d
     on d.objoid = c.oid and d.classoid = 'pg_catalog.pg_class'::regclass and d.objsubid = 0
@@ -112,54 +110,6 @@ join pg_catalog.pg_class c on c.oid = t.tgrelid
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 where not t.tgisinternal
 order by t.tgrelid, t.tgname";
-
-/// Those behind views are their definitions.
-const RULES: &str = "\
-select r.ev_class, r.rulename, pg_catalog.pg_get_ruledef(r.oid)
-from pg_catalog.pg_rewrite r
-where r.rulename <> '_RETURN' and r.ev_enabled <> 'D'
-order by r.ev_class, r.rulename";
-
-/// Functions of people that run when rows of a table change: in defaults, generated columns,
-/// checks, also those of domains, policies and indexes, with or without an operator in front.
-/// Objects of people have numbers from 16384. Only an administrator can install one in C.
-const FUNCTIONS: &str = "\
-select distinct x.id, p.proname
-from (
-    select a.adrelid as id, 'pg_catalog.pg_attrdef'::regclass as class, a.oid as object
-        from pg_catalog.pg_attrdef a
-    union all select c.conrelid, 'pg_catalog.pg_constraint'::regclass, c.oid
-        from pg_catalog.pg_constraint c where c.conrelid <> 0
-    union all select a.attrelid, 'pg_catalog.pg_constraint'::regclass, c.oid
-        from pg_catalog.pg_constraint c
-        join pg_catalog.pg_attribute a on a.atttypid = c.contypid where c.contypid <> 0
-    union all select y.polrelid, 'pg_catalog.pg_policy'::regclass, y.oid
-        from pg_catalog.pg_policy y
-    union all select i.indrelid, 'pg_catalog.pg_class'::regclass, i.indexrelid
-        from pg_catalog.pg_index i
-) x
-join pg_catalog.pg_depend d on d.classid = x.class and d.objid = x.object
-left join pg_catalog.pg_operator o
-    on d.refclassid = 'pg_catalog.pg_operator'::regclass and o.oid = d.refobjid
-join pg_catalog.pg_proc p on p.oid = case
-    when d.refclassid = 'pg_catalog.pg_proc'::regclass then d.refobjid else o.oprcode end
-join pg_catalog.pg_language l on l.oid = p.prolang
-where p.oid >= 16384 and l.lanname not in ('internal', 'c')
-order by p.proname";
-
-/// See `Catalog::hidden_calls`.
-const HIDDEN_CALLS: &str = "\
-select o.oprname::text
-from pg_catalog.pg_operator o
-join pg_catalog.pg_proc p on p.oid = o.oprcode
-join pg_catalog.pg_language l on l.oid = p.prolang
-where p.oid >= 16384 and l.lanname not in ('internal', 'c')
-union select 'cast'
-from pg_catalog.pg_cast c
-join pg_catalog.pg_proc p on p.oid = c.castfunc
-join pg_catalog.pg_language l on l.oid = p.prolang
-where p.oid >= 16384 and l.lanname not in ('internal', 'c')
-order by 1";
 
 /// Tells routines of the same name apart: the types of the arguments that a call passes. It
 /// doesn't depend on the search path. For `pg_proc p`.
@@ -265,12 +215,6 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
     let constraint_rows = part(wire, lost, "constraints", CONSTRAINTS).await?;
     let index_rows = part(wire, lost, "indexes", INDEXES).await?;
     let trigger_rows = part(wire, lost, "triggers", TRIGGERS).await?;
-    let rule_rows = part(wire, lost, "rules", RULES).await?;
-    let function_rows = part(wire, lost, "functions behind tables", FUNCTIONS).await?;
-    for row in part(wire, lost, "functions behind tables", HIDDEN_CALLS).await? {
-        let [call] = row_of(row)?;
-        catalog.hidden_calls.push(text(call));
-    }
     let routine_rows = part(wire, lost, "routines", &routines()).await?;
     let type_rows = part(wire, lost, "types", TYPES).await?;
     let sequence_rows = part(wire, lost, "sequences", SEQUENCES).await?;
@@ -344,17 +288,7 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
     let mut order = Vec::new();
     let mut relations: HashMap<String, Relation> = HashMap::new();
     for row in relation_rows {
-        let [
-            id,
-            schema,
-            name,
-            kind,
-            comment,
-            parent_schema,
-            parent,
-            rows,
-            has_children,
-        ] = row_of(row)?;
+        let [id, schema, name, kind, comment, parent_schema, parent, rows] = row_of(row)?;
         let id = text(id);
         order.push((id.clone(), text(schema)));
         let relation = Relation {
@@ -369,7 +303,6 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
             comment,
             row_estimate: rows.and_then(|rows| rows.parse().ok()),
             partition_of: parent_schema.zip(parent),
-            indirect: flag(has_children),
             ..Relation::default()
         };
         relations.insert(id, relation);
@@ -489,23 +422,6 @@ pub async fn load(wire: &mut Wire) -> Result<Catalog, Error> {
                 action: trigger_action(&text(definition), &text(quoted), &text(table)),
                 ..Trigger::default()
             });
-        }
-    }
-
-    for row in rule_rows {
-        let [relation, name, definition] = row_of(row)?;
-        if let Some(relation) = relations.get_mut(&text(relation)) {
-            relation.rules.push(Rule {
-                name: text(name),
-                action: rule_action(&text(definition)),
-                ..Rule::default()
-            });
-        }
-    }
-    for row in function_rows {
-        let [relation, name] = row_of(row)?;
-        if let Some(relation) = relations.get_mut(&text(relation)) {
-            relation.functions.push(text(name));
         }
     }
 
@@ -650,15 +566,6 @@ fn trigger_action(definition: &str, name: &str, table: &str) -> String {
         .replacen(&format!(" ON {table}"), "", 1)
         .trim()
         .to_owned()
-}
-
-/// The server writes the name on a line of its own.
-fn rule_action(definition: &str) -> String {
-    let action = definition
-        .split_once('\n')
-        .map_or(definition, |(_, rest)| rest);
-    let words = action.trim_end_matches(';').split_whitespace();
-    words.collect::<Vec<_>>().join(" ")
 }
 
 fn action(letter: Option<String>) -> Option<String> {

@@ -130,7 +130,6 @@ pub async fn load(wire: &mut Wire, agent: bool) -> Result<Catalog, Error> {
     }
     let server = if wire.mariadb { "MariaDB" } else { "MySQL" };
     Ok(Catalog {
-        hidden_calls: Vec::new(),
         server: format!("{server} {}", wire.version),
         exact_names,
         default_schemas: current.into_iter().collect(),

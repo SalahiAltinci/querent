@@ -31,9 +31,8 @@ const TEXTS: usize = 50;
 /// A request that waits for the user.
 pub struct Entry {
     pub shown: ChangeRequest,
-    /// What the words were made from. `None` when the catalog was missing, so that the words
-    /// already say that nobody knows.
-    pub asked: Option<Vec<Asked>>,
+    /// What the words were made from.
+    pub asked: Vec<Asked>,
     /// Which kind of agent it is from, see `Asker::kind`.
     pub kind: String,
     pub since: Instant,
@@ -175,6 +174,12 @@ impl Requests {
         };
         self.underway.insert(request, underway);
         Some(entry)
+    }
+
+    /// Whether a change runs on this connection right now.
+    pub fn is_busy(&self, connection: &str) -> bool {
+        let mut underway = self.underway.values();
+        underway.any(|one| one.shown.connection == connection)
     }
 
     pub fn set_state(&mut self, request: u64, state: ChangeState) {

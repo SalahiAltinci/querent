@@ -1592,7 +1592,6 @@ fn outline(catalog: &Catalog, wanted: Option<&str>) -> Catalog {
         })
         .collect();
     Catalog {
-        hidden_calls: Vec::new(),
         exact_names: catalog.exact_names,
         server: catalog.server.clone(),
         default_schemas: catalog.default_schemas.clone(),

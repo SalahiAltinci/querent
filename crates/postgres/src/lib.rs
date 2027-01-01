@@ -4,6 +4,7 @@ mod catalog;
 mod connect;
 mod definition;
 mod error;
+mod facts;
 mod names;
 mod session;
 mod statement;
@@ -14,6 +15,9 @@ use async_trait::async_trait;
 use querent_core::{DatabaseKind, Driver, Error, Profile, Purpose, Session};
 
 use crate::session::PostgresSession;
+
+#[doc(hidden)]
+pub use facts::KNOWN_COLUMNS;
 
 pub struct PostgresDriver;
 

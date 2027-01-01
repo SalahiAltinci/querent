@@ -21,6 +21,7 @@ use querent_core::{
     Purpose, Secret, Session, StoreError, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
     demo::{self, DemoDriver},
+    facts::{Facts, Question},
 };
 use querent_engine::{Options, Outcome, StartError};
 use querent_protocol::{
@@ -121,6 +122,8 @@ pub struct Recorder {
     pub catalogs: Option<Arc<Semaphore>>,
     /// The server takes its time to say that the password is wrong.
     pub refuses: AtomicBool,
+    /// Somebody has given every table a rule.
+    pub has_rules: Arc<AtomicBool>,
     /// How long it takes to notice that the database `unreachable` is that.
     pub silence: Duration,
     /// How long the statement `stubborn` ignores that it is cancelled.
@@ -152,6 +155,7 @@ struct Recorded {
     inner: Box<dyn Session>,
     events: Arc<Mutex<Vec<String>>>,
     catalogs: Option<Arc<Semaphore>>,
+    has_rules: Arc<AtomicBool>,
 }
 
 struct RecordedCancel(Arc<dyn Cancel>, Arc<Mutex<Vec<String>>>);
@@ -191,6 +195,7 @@ impl Driver for Recorder {
             inner: DemoDriver.connect(profile, purpose).await?,
             events: Arc::clone(&self.events),
             catalogs: self.catalogs.clone(),
+            has_rules: Arc::clone(&self.has_rules),
         }))
     }
 }
@@ -253,6 +258,21 @@ impl Session for Recorded {
 
     fn keeps_failed_schema_changes(&self) -> bool {
         self.inner.keeps_failed_schema_changes()
+    }
+
+    fn refuses_writes(&self) -> bool {
+        self.inner.refuses_writes()
+    }
+
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        self.events.lock().unwrap().push("facts".to_owned());
+        let mut facts = self.inner.facts(question).await?;
+        if self.has_rules.load(Ordering::SeqCst) {
+            for table in facts.tables.iter_mut().flatten() {
+                table.doubt = Some("has rules");
+            }
+        }
+        Ok(facts)
     }
 
     async fn catalog(&mut self) -> Result<Catalog, Error> {
