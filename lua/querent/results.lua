@@ -144,8 +144,11 @@ end
 --- As `util.set_lines`. A buffer counts as changed only while it has changes that aren't saved, so
 --- that Neovim asks about these and nothing else.
 local function set_lines(tab, first, last, lines)
-  util.set_lines(tab.buffer, first, last, lines)
-  vim.bo[tab.buffer].modified = tab.unsaved > 0
+  -- While the user deletes the buffer, an answer can still arrive. Writing would bring it back.
+  if vim.api.nvim_buf_is_loaded(tab.buffer) then
+    util.set_lines(tab.buffer, first, last, lines)
+    vim.bo[tab.buffer].modified = tab.unsaved > 0
+  end
 end
 
 --- How many rows there are to see, with those that aren't in the database yet.
@@ -1851,7 +1854,8 @@ function M.follow(session)
     end
     return
   end
-  if not nothing or not vim.api.nvim_buf_is_valid(nothing) then
+  -- `:bdelete` leaves a buffer without the keys.
+  if not nothing or not vim.api.nvim_buf_is_loaded(nothing) then
     nothing = util.scratch('querent://result/nothing', 'querent-results')
     keys.map(nothing, 'results', {
       hide = M.hide,
@@ -2839,8 +2843,8 @@ events.on('sessions', function()
       end
       show_info(tab)
     end
-    if tab.advice and session.transaction == 'idle' and vim.api.nvim_buf_is_valid(tab.buffer) then
-      util.set_lines(tab.buffer, tab.advice, tab.advice + 1, {
+    if tab.advice and session.transaction == 'idle' then
+      set_lines(tab, tab.advice, tab.advice + 1, {
         ENDED[session.ended] or ' The transaction has ended.',
       })
       tab.advice = nil
@@ -2848,7 +2852,7 @@ events.on('sessions', function()
       show_info(tab)
     elseif tab.advice and session.transaction == 'open' and session.mixed and not tab.is_mixed then
       tab.is_mixed = true
-      util.set_lines(tab.buffer, tab.advice, tab.advice + 1, { OPEN_MIXED })
+      set_lines(tab, tab.advice, tab.advice + 1, { OPEN_MIXED })
     end
   end
 end)

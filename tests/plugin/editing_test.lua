@@ -1612,11 +1612,26 @@ return {
             local tab = results.tab_of(vim.api.nvim_win_get_buf(window))
             if tab and vim.api.nvim_win_get_config(window).relative == '' then
               local row = vim.api.nvim_win_get_cursor(window)[1] - 2
-              table.insert(found, results.cells(tab, row)[1])
+              table.insert(found, (results.cells(tab, row) or {})[1] or 'not read yet')
             end
           end
           return found
         ]])
+      end
+      --- The windows go back to their rows a moment after these have come. `false` means any row.
+      local function shows(editor, wanted)
+        vim.wait(20000, function()
+          local found = rows_shown(editor)
+          return #found == #wanted
+            and vim.iter(ipairs(wanted)):all(function(index, row)
+              return not row or found[index] == row
+            end)
+        end, 50)
+        local found = rows_shown(editor)
+        for index, row in ipairs(wanted) do
+          wanted[index] = row or found[index]
+        end
+        equal(found, wanted)
       end
       people()
       local editor = rows_of('select p.*, 1 as one from p order by name', { height = 44, width = 110 })
@@ -1625,7 +1640,7 @@ return {
       editor:sees('row 4 · ')
       editor:keys('<C-w>j2G')
       editor:sees('row 2 · ')
-      equal(rows_shown(editor), { '2', '3' })
+      shows(editor, { '2', '3' })
       -- Bo goes to the end, and the statement runs again by itself.
       editor:keys('<Tab>sZoe<CR>:w<CR>')
       editor:sees('Save on shop')
@@ -1634,7 +1649,7 @@ return {
       editor:is_done()
       editor:until_true([[return require('querent.results').cells(require('querent.buffers').current_session().current, 4)[2] == 'Zoe'
         and #vim.fn.win_findbuf(vim.api.nvim_get_current_buf()) == 2]])
-      equal(rows_shown(editor), { '2', '3' })
+      shows(editor, { '2', '3' })
       editor:keys('dd')
       editor:sees('1 deleted')
       editor:keys(':w<CR>')
@@ -1648,14 +1663,14 @@ return {
       editor:answers('y')
       editor:sees('1 row saved')
       editor:is_done()
-      equal(rows_shown(editor)[2], '3')
+      shows(editor, { false, '3' })
       -- The statement runs again from the file.
       sql("insert into p values (0, 'Aaa', null)")
       editor:lua([[vim.api.nvim_set_current_win(vim.fn.bufwinid(require('querent.buffers').tabs()[1]))]])
       editor:keys('<CR>')
       editor:sees('Aaa')
       editor:is_done()
-      equal(rows_shown(editor)[2], '3')
+      shows(editor, { false, '3' })
       -- And all changes are taken back.
       editor:lua([[
         local wins = vim.fn.win_findbuf(require('querent.buffers').current_session().current.buffer)
@@ -1668,7 +1683,7 @@ return {
       editor:sees('Take back')
       editor:answers('y')
       editor:sees_no('not saved')
-      equal(rows_shown(editor), before)
+      shows(editor, before)
       world.close_all()
 
       -- More rows.
@@ -1681,12 +1696,12 @@ return {
       editor:keys('M')
       editor:sees('6,000 rows')
       editor:is_done()
-      equal(rows_shown(editor), { '300', '20' })
+      shows(editor, { '300', '20' })
       editor:keys('5900G')
       editor:sees('row 5,900 · ')
       -- These rows are read only now.
       editor:sees(' 5900 │')
-      equal(rows_shown(editor), { '300', '5900' })
+      shows(editor, { '300', '5900' })
     end,
   },
 }

@@ -683,7 +683,7 @@ The repository is the plugin: `lua`, `plugin` and `doc` are at its top, because 
 - The list of connections is at the left, results are below the SQL, one window each per tab page. Everything else is a floating window that goes away. Querent never touches `tabline`, `statusline` of the user's windows, or any split that it hasn't made.
 - `:Querent` is the only command, with subcommands. Keys exist only in Querent's own windows, where they win, and in SQL buffers with a connection, where a mapping of the user wins, also a global one. Other files have neither keys nor a bar.
 - Colors come from the color scheme. `colors.lua` measures the contrast on each background and makes a color lighter or darker that couldn't be read. The exception is the red of a production database: many schemes have a pale color for errors, and nobody should overlook this one.
-- Passphrases, passwords and everything about connection files go through `querent` in a small terminal window, never through functions of Neovim.
+- Passphrases, passwords and everything about connection files go through `querent` in a small terminal window, never through functions of Neovim. Every letter typed there reaches the program, also after a click, the wheel or `Ctrl-\ Ctrl-N`: as commands, the letters behind a `:` would get into Neovim's history, and from there into a file.
 
 **SQL buffers**
 

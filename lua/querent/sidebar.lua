@@ -486,9 +486,14 @@ function M.window()
   end
 end
 
+--- Whether the list has its buffer. `:bdelete` leaves one without the keys, so then it needs another.
+local function is_there()
+  return buffer ~= nil and vim.api.nvim_buf_is_loaded(buffer)
+end
+
 --- Draws everything again. The cursor stays on its node, also when that has moved.
 function M.draw()
-  if not buffer or not vim.api.nvim_buf_is_valid(buffer) then
+  if not is_there() then
     return
   end
   local cursors = {}
@@ -1137,6 +1142,9 @@ end
 
 --- Puts the list back into the window, after a file has got into it.
 function M.restore(window)
+  if not is_there() then
+    set_up()
+  end
   vim.api.nvim_win_set_buf(window, buffer)
   dress(window)
   M.draw()
@@ -1149,7 +1157,7 @@ function M.show()
     vim.api.nvim_set_current_win(window)
     return
   end
-  if not buffer or not vim.api.nvim_buf_is_valid(buffer) then
+  if not is_there() then
     set_up()
   end
   local width = math.max(28, math.min(44, math.floor(vim.o.columns * 0.3)))
