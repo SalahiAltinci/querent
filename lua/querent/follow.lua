@@ -100,6 +100,14 @@ function M.is_elsewhere(tab)
   return true
 end
 
+--- Lets whoever types on without waiting mean the rows that come.
+local function hold(is_over, window)
+  util.hold(function()
+    local now = vim.api.nvim_get_current_win()
+    return is_over() or now ~= window and util.is_float(now)
+  end)
+end
+
 --- Goes to the row that the value under the cursor points to, or to those that point to it.
 function M.follow()
   local place = results().place()
@@ -137,17 +145,22 @@ function M.follow()
         nothing = 'No table has this name.',
       }, function(item)
         if item and not tab.closed then
-          async.go(open, tab, item.its)
+          local has_come = false
+          async.go(function()
+            open(tab, item.its)
+            has_come = true
+          end)
+          hold(function()
+            return has_come
+          end, vim.api.nvim_get_current_win())
         end
       end)
     end
     is_over = true
   end)
-  -- Whoever types on without waiting means the rows that come.
-  util.hold(function()
-    local now = vim.api.nvim_get_current_win()
-    return is_over or now ~= window and util.is_float(now)
-  end)
+  hold(function()
+    return is_over
+  end, window)
 end
 
 --- Goes back to the result from which somebody has come here.

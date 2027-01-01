@@ -4,6 +4,7 @@
 --- then that is the window behind. With two statements on a line, the next Enter would run the other
 --- one. So every window with typing remembers the place before it opens and goes back through here.
 local async = require('querent.async')
+local util = require('querent.util')
 
 local M = {}
 
@@ -55,12 +56,25 @@ local function find(place)
   return { at[1] + 1, at[2] }
 end
 
+--- What has to happen before the next key that somebody has typed counts.
+local waiting = {}
+
+--- For the key that `M.back` puts in front of the others. Whatever has run already does nothing.
+function M.go_on()
+  local list = waiting
+  waiting = {}
+  for _, work in ipairs(list) do
+    work()
+  end
+end
+
 --- Goes back to a place, once the window with typing is closed. Whoever was typing there goes on with
 --- that, unless `is_over`. Calls `done` when the mode is right.
 ---
---- The cursor is right before that, for the keys that are waiting already: they come before anything
---- that is scheduled. So it goes one letter to the right first, and the step to the left that Neovim
---- makes when insert mode ends leads to the right place.
+--- Keys that are waiting already come before anything that is scheduled. So the cursor is right at
+--- once: it goes one letter to the right first, and the step to the left that Neovim makes when insert
+--- mode ends leads to the right place. And `done` runs in front of these keys, as a key of its own:
+--- what somebody types behind `Enter` in a list is meant for what they have chosen there.
 function M.back(place, done, is_over)
   if vim.api.nvim_win_is_valid(place.window) then
     vim.api.nvim_set_current_win(place.window)
@@ -86,13 +100,17 @@ function M.back(place, done, is_over)
       type_on()
     end
   end
+  local ends_now = is_inserting() and not goes_on
   if not goes_on then
     -- Also when it hasn't begun yet.
     vim.cmd.stopinsert()
   end
   local latest = vim.uv.hrtime() + 1e9
+  local has_gone_on = false
   local function go_on()
-    if not goes_on and is_inserting() then
+    if has_gone_on then
+      return
+    elseif not goes_on and is_inserting() then
       vim.defer_fn(go_on, 5)
       return
     elseif type_on and not is_inserting() and vim.uv.hrtime() < latest then
@@ -113,10 +131,16 @@ function M.back(place, done, is_over)
         end
       end)
     end
+    has_gone_on = true
     if done then
       done()
     end
   end
+  if ends_now then
+    table.insert(waiting, go_on)
+    vim.api.nvim_feedkeys(util.OWN .. 'lua require("querent.typing").go_on()' .. vim.keycode('<CR>'), 'ni', false)
+  end
+  -- Also then: an error of something else can throw away the keys that are waiting.
   vim.schedule(go_on)
 end
 

@@ -30,6 +30,11 @@ end
 
 local PEOPLE = 'select * from r order by id'
 
+--- Has Neovim stand still for a while, so that all keys that come now wait for each other.
+local function is_busy(editor)
+  editor:lua([[vim.schedule(function() vim.uv.sleep(400) end)]])
+end
+
 --- Which value the cursor is on, in the table and in this window.
 local function places(editor)
   return editor:lua([[
@@ -124,6 +129,33 @@ return {
       for _, line in ipairs(editor:lines()) do
         assert(vim.api.nvim_strwidth(line) <= 80, line)
       end
+    end,
+  },
+  {
+    'what is typed behind a search is for the column that it finds',
+    function()
+      people()
+      local editor = row_of(PEOPLE, { height = 34 })
+      editor:sees('i change')
+      is_busy(editor)
+      editor:keys('/note<CR>sone<CR>')
+      editor:sees('│ note   │*one')
+      editor:sees('│ id     │ 1 ')
+      for _, its in ipairs({
+        { '/amo<CR>gg/name<CR>stwo<CR>', '│ name   │*two' },
+        { 'gg/note<CR><Tab>s4<CR>', '│ amount │*4' },
+        { 'gg/amount<CR>Js5<CR>', '│ amount │*5' },
+      }) do
+        editor:is_done()
+        is_busy(editor)
+        editor:keys(its[1])
+        editor:sees(its[2])
+      end
+      editor:sees('╭ Row 2 of 3')
+      editor:type('K')
+      editor:sees('╭ Row 1 of 3')
+      editor:sees('│ id     │ 1 ')
+      editor:sees('2 changed')
     end,
   },
   {
