@@ -31,7 +31,8 @@ mod words;
 mod write;
 
 pub use around::{
-    Around, Arrangement, around, complete_condition, condition, doubt, forgets_order, written_names,
+    Around, Arrangement, OTHER_COLUMNS, around, complete_condition, condition, doubt,
+    forgets_order, written_names,
 };
 pub use change::{After, Given, GivenKind, Plan, Rounded, Step, plan, rounded};
 pub use classify::{classify, possible_call};

@@ -22,6 +22,9 @@ const NAME: &str = "result";
 /// Keeps an order in MariaDB and leaves out no row.
 const ALL_ROWS: &str = "limit 18446744073709551615";
 const INCOMPLETE: &str = "something is missing at the end";
+/// Why the statement can't run again: somebody has changed a table since.
+pub const OTHER_COLUMNS: &str =
+    "the statement has other columns by now than when these rows were read. Run it again first";
 /// Longer values don't become a part of a condition as a whole, because nobody could go on writing
 /// behind them.
 const LONGEST_VALUE: usize = 60;
@@ -410,6 +413,19 @@ impl Around {
     /// Makes an error of the database one about the condition: its place counts there, and it
     /// doesn't talk about what stands behind it.
     pub fn explain(&self, mut error: Error) -> Error {
+        // Each server counts the names that the columns get here.
+        let counts = match error.code.as_deref() {
+            // MySQL, MariaDB and Oracle
+            Some("1353" | "4002" | "ORA-32038") => true,
+            Some("42P10") => error.message.ends_with("columns specified"),
+            Some("SQLITE_ERROR") => {
+                error.message.starts_with("table result") && error.message.contains(" values for ")
+            }
+            _ => false,
+        };
+        if counts {
+            return Error::new(ErrorKind::Statement, OTHER_COLUMNS);
+        }
         let typed = &self.text[self.condition.clone()];
         let before = self.text[..self.condition.start].chars().count();
         let length = typed.chars().count();
@@ -998,6 +1014,20 @@ mod tests {
         assert_eq!(explained.position, None);
         let explained = found.explain(error(Some("42883"), "sort", Some(found.text.len())));
         assert_eq!(explained.position, None);
+
+        for (code, message) in [
+            (
+                "42P10",
+                "table \"result\" has 1 columns available but 2 columns specified",
+            ),
+            ("SQLITE_ERROR", "table result has 3 values for 2 columns"),
+        ] {
+            let explained = found.explain(error(Some(code), message, Some(0)));
+            assert_eq!(
+                (explained.message.as_str(), explained.position),
+                (OTHER_COLUMNS, None)
+            );
+        }
 
         for (dialect, code, message) in [
             (Dialect::Postgres, "42601", "syntax error at or near \")\""),

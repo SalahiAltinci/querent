@@ -1,6 +1,7 @@
 //! Serves one client: reads its messages, starts the work and sends the answers.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ops::ControlFlow,
     panic::AssertUnwindSafe,
@@ -23,13 +24,14 @@ use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
-        CellResult, ChangeStatement, Changes, ChangesResult, Close, ConnectionInfo, Connections,
-        ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction, ExactResult,
-        ExactValue, Export, Fill, FillResult, GetCatalog, GetCell, GetExact, GetOrigin,
-        GetRelation, InitializationOptions, Open, OpenResult, Outline, ProfileVersion, ReadKey,
-        ReadKeyResult, RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown,
-        SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status,
-        StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
+        Arrange, ArrangeParams, CellResult, ChangeStatement, Changes, ChangesResult, Close,
+        CompleteCondition, ConditionResult, ConnectionInfo, Connections, ConnectionsResult,
+        Definition, DefinitionResult, Empty, EndTransaction, ExactResult, ExactValue, Export, Fill,
+        FillResult, GetCatalog, GetCell, GetCondition, GetExact, GetOrigin, GetRelation,
+        InitializationOptions, Open, OpenResult, Outline, ProfileVersion, ReadKey, ReadKeyResult,
+        RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown, Sort,
+        SortResult, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
+        StatementsResult, Status, StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
 use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, rounded, select_all};
@@ -53,6 +55,7 @@ use tracing::{info, warn};
 
 use crate::{
     Engine, Look,
+    arrange::{self, Arranged},
     caller::Sign,
     catalogs::Change,
     export::export,
@@ -60,7 +63,7 @@ use crate::{
     internal,
     language::{Answer, Language, filled, statements},
     policy::{self, Need, Role},
-    results::StoredResult,
+    results::{FIRST_ROWS, StoredResult},
     room::{Room, Taken},
     save::Order,
     session::{MAY_HIDE, Session, limits},
@@ -403,7 +406,8 @@ impl Client {
             Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
             Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
-        let waits_for_database = [Run::NAME, EndTransaction::NAME, Save::NAME].contains(&method);
+        let waits_for_database =
+            [Run::NAME, EndTransaction::NAME, Save::NAME, Arrange::NAME].contains(&method);
         let ends_engine = method == Shutdown::NAME;
         let client = Arc::clone(self);
         self.tasks.spawn(async move {
@@ -556,7 +560,7 @@ impl Client {
                     })
                 })
             }
-            Run::NAME => client.run(role, read::<Run>(params)?, cancel)?,
+            Run::NAME => client.run(role, read::<Run>(params)?, None, cancel)?,
             EndTransaction::NAME => {
                 let params = read::<EndTransaction>(params)?;
                 let kind = lock(&self.sessions)
@@ -567,7 +571,7 @@ impl Client {
                     confirmed: true,
                     ..RunParams::new(params.session, ending(kind, params.how))
                 };
-                client.run(role, run, cancel)?
+                client.run(role, run, None, cancel)?
             }
             ReadKey::NAME => {
                 let params = read::<ReadKey>(params)?;
@@ -696,6 +700,56 @@ impl Client {
                     .then(|| ready(&Empty {}))
                     .ok_or_else(|| no_result(params.result))?
             }
+            Sort::NAME => {
+                let params = read::<Sort>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let kind = session.rules.kind;
+                Box::pin(async move {
+                    let sort = move || arrange::sort(&result, params.order, kind);
+                    let sorted = tokio::task::spawn_blocking(sort).await;
+                    let sorted = match sorted.unwrap_or_else(|_| Err(crashed())) {
+                        Ok(sorted) => Arc::new(sorted),
+                        Err(error) => return Err(error).into(),
+                    };
+                    let id = client.engine.next_id();
+                    session.results().add(id, Arc::clone(&sorted));
+                    let page = sorted.page(0, FIRST_ROWS);
+                    let room = client.room.take(page.size).await;
+                    let mut sorted = SortResult {
+                        result: id,
+                        rows: page.rows.into_iter().map(Cow::into_owned).collect(),
+                        row_count: sorted.len(),
+                    };
+                    let answer = raw(&sorted).and_then(|json| {
+                        if json.get().len() <= MAX_ANSWER {
+                            return Ok(json);
+                        }
+                        // It can still ask for the rows on their own.
+                        sorted.rows.clear();
+                        raw(&sorted)
+                    });
+                    Reply { answer, room }
+                })
+            }
+            Arrange::NAME => client.arrange(role, read::<Arrange>(params)?, cancel)?,
+            GetCondition::NAME => {
+                let params = read::<GetCondition>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let kind = session.rules.kind;
+                let text = arrange::condition(&result, params.row, params.column, kind)?;
+                ready(&ConditionResult { text })
+            }
+            CompleteCondition::NAME => {
+                let params = read::<CompleteCondition>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let kind = session.rules.kind;
+                ready(&arrange::complete(
+                    &result,
+                    &params.text,
+                    params.position,
+                    kind,
+                )?)
+            }
             GetCatalog::NAME => {
                 let params = read::<GetCatalog>(params)?;
                 let host = self.host()?;
@@ -788,6 +842,7 @@ impl Client {
         self: &Arc<Self>,
         role: Role,
         params: RunParams,
+        arranged: Option<Arranged>,
         cancel: &CancellationToken,
     ) -> Result<Work, RpcError> {
         let client = Arc::clone(self);
@@ -814,7 +869,7 @@ impl Client {
                 .check_again(role, params.session, &session, user_too)
                 .boxed()
         };
-        let answer = session.run(params, limits, cancel, room, check);
+        let answer = session.run(params, arranged, limits, cancel, room, check);
         Ok(Box::pin(async move {
             let (result, room) = answer.await;
             let answer = result.and_then(|mut result| {
@@ -828,6 +883,63 @@ impl Client {
                 raw(&result)
             });
             Reply { answer, room }
+        }))
+    }
+
+    /// Runs the statement of a result once more, with a condition and an order around it.
+    fn arrange(
+        self: &Arc<Self>,
+        role: Role,
+        params: ArrangeParams,
+        cancel: &CancellationToken,
+    ) -> Result<Work, RpcError> {
+        let client = Arc::clone(self);
+        let session = lock(&self.sessions)
+            .get(&params.session)
+            .cloned()
+            .ok_or_else(|| no_session(params.session))?;
+        // Not `NOT_FOUND`, which would mean that the session has lost its connection.
+        let (_, owner, result) = self.result(params.result).map_err(|_| {
+            RpcError::new(
+                code::OUTDATED,
+                "the engine doesn't have these rows any more, so nothing was run",
+            )
+        })?;
+        for session in [&session, &owner] {
+            check_session(session, (params.connection.as_ref(), params.version))?;
+        }
+        let kind = session.rules.kind;
+        let (filter, order) = (params.filter, params.order);
+        let depends = arrange::depends_on_server(&result, filter.as_deref(), order, kind);
+        let cancel = cancel.clone();
+        let stop = cancel.clone();
+        let start = move |is_mariadb: bool| {
+            let rows = params.max_rows.unwrap_or(Limits::default().rows);
+            let needs_escapes = result.needs_escapes;
+            let filter = filter.as_deref();
+            let arranged = Arranged::new(result, filter, order, rows, kind, is_mariadb)?;
+            let run = RunParams {
+                max_rows: Some(rows),
+                max_cell: params.max_cell,
+                show_cell: params.show_cell,
+                connection: params.connection,
+                version: params.version,
+                needs_escapes,
+                ..RunParams::new(params.session, arranged.text())
+            };
+            client.run(role, run, Some(arranged), &cancel)
+        };
+        if !depends {
+            return start(false);
+        }
+        Ok(Box::pin(async move {
+            let version = session.ask("select version()".to_owned());
+            let version = stop.run_until_cancelled(version).await.flatten();
+            let version = version.as_ref().and_then(|row| row.first()?.as_str());
+            match start(version.is_some_and(|version| version.contains("MariaDB"))) {
+                Ok(work) => work.await,
+                Err(error) => Err(error).into(),
+            }
         }))
     }
 

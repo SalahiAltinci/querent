@@ -1,6 +1,7 @@
 //! The engine: the one process that holds connections and passwords. Editors, agents and the
 //! shell are clients of its socket. See "Engine lifecycle" and "Protocol" in `docs/design.md`.
 
+mod arrange;
 pub mod caller;
 mod catalogs;
 mod client;
@@ -8,6 +9,7 @@ mod export;
 mod host;
 mod language;
 mod log;
+mod order;
 mod origin;
 mod policy;
 mod process;

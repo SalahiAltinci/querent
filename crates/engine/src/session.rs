@@ -32,6 +32,7 @@ use tracing::info;
 
 use crate::{
     Engine,
+    arrange::Arranged,
     catalogs::{Change, Version},
     language::Unseen,
     policy,
@@ -72,6 +73,8 @@ pub type Check = BoxFuture<'static, Result<(), RpcError>>;
 enum Job {
     Run {
         params: Box<RunParams>,
+        /// The result whose statement this is, with something around it.
+        arranged: Option<Box<Arranged>>,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
@@ -141,6 +144,7 @@ impl Session {
     pub fn run(
         &self,
         params: RunParams,
+        arranged: Option<Arranged>,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
@@ -150,6 +154,7 @@ impl Session {
         let lost = lost(&self.connection);
         let sent = self.jobs.send(Job::Run {
             params: Box::new(params),
+            arranged: arranged.map(Box::new),
             limits,
             cancel,
             room,
@@ -260,7 +265,7 @@ impl Worker {
         // How often a statement can have changed the settings of the session.
         let mut settings = 0;
         while let Some(job) = jobs.recv().await {
-            let (params, limits, cancel, room, check, answer) = match job {
+            let (params, arranged, limits, cancel, room, check, answer) = match job {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
@@ -316,12 +321,13 @@ impl Worker {
                 }
                 Job::Run {
                     params,
+                    arranged,
                     limits,
                     cancel,
                     room,
                     check,
                     answer,
-                } => (params, limits, cancel, room, check, answer),
+                } => (params, arranged, limits, cancel, room, check, answer),
             };
             let checked = cancel.run_until_cancelled(check).await;
             let refused = if cancel.is_cancelled() {
@@ -356,7 +362,8 @@ impl Worker {
             let sets = can_change_settings(&params.sql, self.rules.kind, settings > 0);
             settings += u64::from(sets);
             let seen = (may_hide, settings);
-            let executed = self.execute(&mut *database, &params, limits, &cancel, &room, seen);
+            let what = (&*params, arranged);
+            let executed = self.execute(&mut *database, what, limits, &cancel, &room, seen);
             let result;
             (result, usable) = AssertUnwindSafe(executed)
                 .catch_unwind()
@@ -477,7 +484,7 @@ impl Worker {
     async fn execute(
         &self,
         database: &mut dyn Database,
-        params: &RunParams,
+        (params, arranged): (&RunParams, Option<Box<Arranged>>),
         limits: Limits,
         cancel: &CancellationToken,
         room: &Room,
@@ -486,7 +493,19 @@ impl Worker {
         let started = Instant::now();
         let mut collector = Collector::default();
         let schema = database.current_schema();
+        // In PostgreSQL, a mistake ends the open transaction with all that it has changed. Nobody
+        // expects that of a filter.
+        let is_guarded = arranged.is_some()
+            && self.rules.kind == DatabaseKind::Postgres
+            && database.transaction() == TransactionState::Open
+            && ask(database, "savepoint querent_rows").await.1;
         let ended = run(database, &params.sql, limits, cancel, &mut collector).await;
+        if is_guarded && !matches!(ended, Ended::GivenUp) {
+            if database.transaction() == TransactionState::Failed {
+                ask(database, "rollback to savepoint querent_rows").await;
+            }
+            ask(database, "release savepoint querent_rows").await;
+        }
         // A function in the statement can have changed it, and then nobody knows when.
         let schema = schema.filter(|before| database.current_schema().as_ref() == Some(before));
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -501,7 +520,7 @@ impl Worker {
         let error = match ended {
             Ended::Normally(Ok(summary)) => {
                 info!(session = self.session, elapsed_ms, rows, "statement done");
-                let columns = collector.columns.clone();
+                let has_rows = collector.columns.is_some();
                 let notices_size = collector.notices_size;
                 let notices = collector.take_notices();
                 let truncated = summary.truncated || collector.full;
@@ -509,8 +528,18 @@ impl Worker {
                     collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
                 stored.may_hide = may_hide;
                 stored.settings = settings;
+                stored.needs_escapes = params.needs_escapes;
+                stored.truncated = truncated;
+                if let Some(arranged) = arranged {
+                    stored = match arranged.finish(stored).await {
+                        Ok(stored) => stored,
+                        Err(error) => {
+                            return ((Err(failure(error, transaction, &notices)), None), usable);
+                        }
+                    };
+                }
                 let stored = Arc::new(stored);
-                let result = columns.is_some().then(|| {
+                let result = has_rows.then(|| {
                     let id = self.engine.next_id();
                     lock(&self.results).add(id, Arc::clone(&stored));
                     id
@@ -519,8 +548,11 @@ impl Worker {
                 // The next statement has to wait too. Otherwise a client that doesn't read
                 // could pile up any number of answers.
                 let taken = room.take(page.size + notices_size).await;
+                let columns = has_rows.then(|| stored.columns.clone());
                 let table = Dialect::of(self.rules.kind)
-                    .and_then(|dialect| single_table(columns.as_deref()?, &params.sql, dialect))
+                    .and_then(|dialect| {
+                        single_table(columns.as_deref()?, &stored.statement, dialect)
+                    })
                     .map(|source| TableName {
                         schema: source.schema.clone(),
                         name: source.relation.clone(),
@@ -554,6 +586,10 @@ impl Worker {
             code = error.code,
             "statement failed"
         );
+        let error = match &arranged {
+            Some(arranged) => arranged.explain(error),
+            None => error,
+        };
         let taken = room.take(collector.notices_size).await;
         let error = failure(error, transaction, &collector.take_notices());
         ((Err(error), taken), usable)

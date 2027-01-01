@@ -201,6 +201,10 @@ Requests, all with camelCase fields:
 | `querent/endTransaction` | `session`, `how` (`commit` or `rollback`) | As `querent/run`. The engine sends the statement that the database has for it: Redis knows `exec` and `discard`. |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
 | `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
+| `querent/sort` | `result`, `order?` (`column` from 0, `descending`) | A new `result` with the same rows in this order, without the database, and its first `rows` and the `rowCount`. Without `order`, the one that the database had sent. `-32003` when only the database can do it, see "Sorting and filtering". Only for the user, as the next three. |
+| `querent/arrange` | `session`, `result`, `filter?`, `order?`, `connection?`, `version?`, and the limits of `querent/run` | Runs the statement of the result again with this condition and this order around it, and answers as `querent/run` does. An error counts its position in `filter`. `-32006` when the engine doesn't have the result any more. |
+| `querent/condition` | `result`, `row`, `column` | `text`: a condition that finds this value, for the user to go on writing |
+| `querent/completeCondition` | `result`, `text`, `position` in characters | `items` with `label`, `kind`, `detail`, `insert` and `wantsArguments`, where the word begins that they replace (`start`), and whether Enter means the first one (`chosen`) |
 | `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. `insert` needs a `table`, see below. At most 16 MB, more is an error. |
 | `querent/release` | `result` | |
 | `querent/origin` | `result`, `hold?` | Which table the rows are from and what of them can be changed, see "Changing rows": `table`, `key`, `columns`, each with its `source`, or a `problem`. With `hold`, newer results don't push this one out. Only for the user, as the next two. |
@@ -513,6 +517,40 @@ An editor changes rows of a result as text, and the engine turns that into state
 **Copies.** A new row that is a copy gets what the user sees, so what the screen rounds would be stored rounded. Only MySQL and MariaDB do that, with `float`. `querent/exact` reads these values as double numbers, which have all digits. If the row has changed since or can't be found, the new row says that the value is rounded.
 
 **What remains.** Triggers and foreign keys change other rows when the database is told so; for `cascade` and `set null` the question says it. A deferred trigger runs with the `commit`, after the rows were read again. If a table lost its key since the catalog was read and has two rows that are equal in all columns that count, reading finds two and refuses.
+
+## Sorting and filtering
+
+Somebody looks at a result and wants its rows in another order, or only some of them. `order.rs` and `arrange.rs` in the engine and `around.rs` in `querent-sql` do that. It is only for the user: agents write another statement.
+
+**Sorting in the engine.** If all rows are there, the engine sorts them and asks nobody. That also works for the rows of a statement that must not run twice. The result is a new one and the old one stays as it is, because changes that aren't saved know their rows by number. Rows with the same value keep the order that they had.
+
+- Numbers go by all their digits, times by time with their zone, intervals with 30 days for a month as in PostgreSQL, addresses by their bytes, and arrays and ranges by their parts. Null stands where that database has it: last in PostgreSQL and Oracle, first elsewhere, and the other way around when the order is descending.
+- Texts go as a person expects it: capitals and accents count only between texts that are otherwise the same. So their order is the same for all databases, and not always the one of the database, which depends on the collation of each column. An `enum` goes by its letters too.
+- In Redis, where everything is a text, what looks like a number is one.
+- Times that PostgreSQL writes in another form than ISO (`datestyle`, `intervalstyle`) are left to the database, because `02/03/2024` means two days.
+
+**Sorting in the database.** If the result was cut, the first 5,000 of the sorted rows aren't the sorted first 5,000. Then the statement runs again. If all rows fit this time, for example with a condition, the engine puts them into its own order afterwards, so that the order doesn't depend on how many there are.
+
+**Filtering** is always for the database. The condition is the user's SQL, which the engine doesn't understand and doesn't try to.
+
+**Around the statement.** The statement stays as it is, on lines of its own, inside of another query that gives names to its columns:
+
+| Database | Form |
+|---|---|
+| PostgreSQL | `select * from (...) as result (a, b) where (...) order by 2 desc limit 5001`. Not a `with`, because versions before 12 would read everything in it. |
+| MySQL, MariaDB, SQLite | `with result (a, b) as (...) select * from result where ...` |
+| Oracle | The same with `fetch first`. If the statement begins with a `with` of its own, `result` is the last one in that list: a query that uses itself can't be inside of another `with`. |
+
+- So two columns can have the same name, and one can have none. The second `id` is `id_2` in a condition, and the fourth column without a name `column_4`. The order names a column by its place.
+- The name `result` is another one when the statement or the condition has this word already, where the statement could see it.
+- One row more than wanted is asked for, which tells whether there are others.
+- The order of the statement holds as long as nobody wants another. SQL doesn't promise that for a query inside of another one, but all servers do it, except MariaDB. There the statement gets `limit 18446744073709551615`, which keeps it, and only when it has an order and no limit.
+- The condition is in parentheses. It is refused before anything runs if it could end these, or if it has something that isn't a part of any condition: a `;`, a quote or a comment without an end, a parameter, `order by`.
+- All of it, with the condition inside, has to be a `read` for the engine, as in "Rules for agents". A function that it doesn't know isn't allowed, and the error names it. What isn't a query, such as `show` and `explain`, or may change something, doesn't run again.
+- The new result takes its statement and its columns from the old one. So where its values are from, whether they can be changed, and how rows are copied stays the same. If the database now names other tables or another number of columns for the same statement, somebody has changed the schema in between, and the answer is an error.
+- In PostgreSQL a mistake ends an open transaction with everything in it. So there is a savepoint around the run.
+
+**The condition for a value** (`querent/condition`) is written as `change.rs` writes values, and has to find the row that it is from. Long texts, those with several lines and those that were cut become `like 'The beginning%'`. Where no comparison is certain, such as for a shape in MySQL, there is only the name of the column.
 
 ## Language server
 

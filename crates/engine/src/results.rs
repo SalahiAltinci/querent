@@ -95,13 +95,12 @@ impl Collector {
         StoredResult {
             statement: statement.to_owned(),
             schema,
-            may_hide: false,
-            settings: 0,
             columns: self.columns.unwrap_or_default(),
             rows: self.rows,
             size: self.size,
             cell,
             show_cell,
+            ..StoredResult::default()
         }
     }
 }
@@ -115,8 +114,17 @@ pub struct StoredResult {
     pub may_hide: bool,
     /// How often the settings of its session can have changed before.
     pub settings: u64,
+    /// As in `RunParams`, for when the statement runs again.
+    pub needs_escapes: bool,
+    /// The statement had more rows.
+    pub truncated: bool,
+    /// The database has put the rows in another order than that of the statement, because somebody
+    /// wanted it.
+    pub is_sorted: bool,
     pub columns: Vec<Column>,
     rows: Vec<Row>,
+    /// Where each row was before the engine has sorted them, if it has.
+    places: Option<Vec<usize>>,
     size: usize,
     /// How many characters of a cell are here.
     pub cell: usize,
@@ -191,18 +199,45 @@ impl StoredResult {
         let kept = rows
             .filter(|(at, _)| !deleted.contains(at))
             .map(|(at, row)| changed.remove(&at).unwrap_or_else(|| row.clone()));
-        let rows: Vec<Row> = kept.chain(new).collect();
+        let places = self.places.as_ref().map(|places| {
+            let behind = places.iter().max().map_or(0, |last| last + 1);
+            let kept = places.iter().enumerate();
+            let kept = kept.filter(|(at, _)| !deleted.contains(at));
+            let kept = kept.map(|(_, place)| *place);
+            kept.chain(behind..behind + new.len()).collect()
+        });
+        self.with_rows(kept.chain(new).collect(), places)
+    }
+
+    fn with_rows(&self, rows: Vec<Row>, places: Option<Vec<usize>>) -> Self {
         Self {
             statement: self.statement.clone(),
             schema: self.schema.clone(),
             may_hide: self.may_hide,
             settings: self.settings,
+            needs_escapes: self.needs_escapes,
+            truncated: self.truncated,
+            is_sorted: self.is_sorted,
             columns: self.columns.clone(),
             size: rows.iter().map(memory).sum(),
             rows,
+            places,
             cell: self.cell,
             show_cell: self.show_cell,
         }
+    }
+
+    /// The same result with its rows in another order. `keeps_places`: one can still go back to
+    /// the one from before.
+    pub fn in_order(&self, order: &[usize], keeps_places: bool) -> Self {
+        let rows = order.iter().map(|at| self.rows[*at].clone()).collect();
+        let places = || order.iter().map(|at| self.place(*at)).collect();
+        self.with_rows(rows, keeps_places.then(places))
+    }
+
+    /// Where a row was before the engine has sorted them.
+    pub fn place(&self, row: usize) -> usize {
+        self.places.as_ref().map_or(row, |places| places[row])
     }
 
     fn shown<'a>(&self, row: &'a Row) -> Cow<'a, Row> {
@@ -426,8 +461,15 @@ mod tests {
         };
         assert!(result.is_unique(&[0]) && !result.is_unique(&[1]));
         assert!(!result.has_twins(&[0, 1], &[0]) && result.has_twins(&[0], &[1]));
+        let sorted = result.in_order(&[2, 0, 1], true);
         let changed = HashMap::from([(2, row("C"))]);
         let result = result.with(changed, &HashSet::from([0]), vec![row("d")]);
         assert_eq!(result.rows(0, 9), [row("b"), row("C"), row("d")]);
+
+        let changed = HashMap::from([(0, row("C"))]);
+        let sorted = sorted.with(changed, &HashSet::from([1]), vec![row("d"), row("e")]);
+        assert_eq!(sorted.rows(0, 9), [row("C"), row("b"), row("d"), row("e")]);
+        let places: Vec<usize> = (0..4).map(|at| sorted.place(at)).collect();
+        assert_eq!(places, [2, 1, 3, 4]);
     }
 }
