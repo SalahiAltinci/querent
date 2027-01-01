@@ -95,16 +95,18 @@ pub trait Session: Send {
     }
 
     /// Everything about the columns of a table that has a say in what becomes of a value, as a text
-    /// that is only good for comparing. It is empty when nobody can tell. With `lock`, nobody can change the table from here to the
-    /// end of the transaction.
+    /// that is only good for comparing. It is empty when nobody can tell. With `lock`, nobody can
+    /// change the table from here to the end of the transaction, and the text is from after that.
     async fn structure(&mut self, target: &LoadTarget, lock: bool) -> Result<String, Error> {
         let _ = (target, lock);
         Ok(String::new())
     }
 
-    /// Lets the database convert values to the types of their columns, after `for_files`. Nothing
-    /// of it stays. `exists` tells whether the table is there already. An empty place is a value
-    /// that nobody asked for or that this database can't tell.
+    /// Lets the database convert values to the types of their columns, after `for_files` and outside
+    /// of a transaction. Nobody has agreed to a change yet, so nothing in the database may become
+    /// another one, whatever the types run. Rows with nothing but nulls ask whether it works at
+    /// all. `exists` tells whether the table is there already. An empty place is a value that
+    /// nobody asked for or that this database can't tell.
     async fn convert(
         &mut self,
         target: &LoadTarget,

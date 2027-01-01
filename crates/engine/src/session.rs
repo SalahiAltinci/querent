@@ -69,9 +69,23 @@ pub type SaveAnswer = (Result<SaveResult, RpcError>, Option<Taken>);
 /// Whether the client may still do this. Comes last of all, when it is the turn of the statement.
 pub type Check = BoxFuture<'static, Result<(), RpcError>>;
 
-/// Something that has the connection for itself until it is over. It tells whether the connection
-/// can be used after it.
-pub type Work = Box<dyn for<'a> FnOnce(&'a mut dyn Database) -> BoxFuture<'a, bool> + Send>;
+/// Something that has the connection for itself until it is over.
+pub type Work = Box<dyn for<'a> FnOnce(&'a mut dyn Database) -> BoxFuture<'a, After> + Send>;
+
+/// What becomes of the session after such work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    GoesOn,
+    /// The connection is fine, but nobody should use it any more.
+    Ends,
+    Lost,
+}
+
+impl After {
+    pub fn usable(is_usable: bool) -> Self {
+        if is_usable { Self::GoesOn } else { Self::Lost }
+    }
+}
 
 enum Job {
     Run {
@@ -232,7 +246,9 @@ fn lock(results: &Mutex<Results>) -> MutexGuard<'_, Results> {
 fn lost(connection: &str) -> RpcError {
     RpcError::new(
         code::NOT_FOUND,
-        format!("this session of `{connection}` has lost its connection. Open a new one"),
+        format!(
+            "this session of `{connection}` is over or has lost its connection. Open a new one"
+        ),
     )
 }
 
@@ -280,12 +296,15 @@ impl Worker {
                     let done = AssertUnwindSafe(work(&mut *database)).catch_unwind().await;
                     // It has set how values are written, for files.
                     settings += 1;
-                    usable = done.unwrap_or(false);
-                    if !usable {
-                        info!(session = self.session, "session lost its connection");
-                        break;
+                    match done.unwrap_or(After::Lost) {
+                        After::GoesOn => continue,
+                        After::Ends => break,
+                        After::Lost => {
+                            usable = false;
+                            info!(session = self.session, "session lost its connection");
+                            break;
+                        }
                     }
-                    continue;
                 }
                 Job::Ask { sql, answer } => {
                     let mut collector = Collector::default();

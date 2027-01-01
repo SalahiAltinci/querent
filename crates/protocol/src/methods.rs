@@ -82,7 +82,9 @@ methods! {
     /// Tells that the command of `querent/sshLogin` has worked. The engine takes over from there.
     SshLoginDone = "querent/sshLoginDone", SshLoginDoneParams => Empty;
     /// Runs a statement that only reads, for a file: nothing is kept in the engine, so there can be
-    /// any number of rows. The session gets settings for that, and should have no other use.
+    /// any number of rows. The session ends with the statement, however that ends, because it
+    /// has settings that would surprise everybody else: in Oracle it can only read. A request that
+    /// comes later gets `NOT_FOUND`. Only an open transaction leaves it as it was.
     Read = "querent/read", ReadParams => ReadResult;
     /// The next rows of a statement of `querent/read`. The database waits until somebody asks.
     More = "querent/more", MoreParams => MoreResult;
@@ -90,9 +92,11 @@ methods! {
     /// `querent/import`, which refuses when it isn't the same any more.
     GetStructure = "querent/structure", StructureParams => StructureResult;
     /// What the database makes of values, for the types that nobody else understands completely.
-    /// Nothing of it stays.
+    /// Nothing in the database changes, so it can be asked before the user has agreed. A type that
+    /// wants to write can't be compared.
     Convert = "querent/convert", ConvertParams => ConvertResult;
-    /// Begins to write rows of a file into a table, in a transaction of its own.
+    /// Begins to write rows of a file into a table, in a transaction of its own. The answer comes
+    /// when nobody else can change the table any more, so it can take as long as others use it.
     Import = "querent/import", ImportParams => ImportResult;
     ImportRows = "querent/importRows", ImportRowsParams => ImportRowsResult;
     /// Keeps the rows. Without this request, none of them is kept, however the import ends.
@@ -759,7 +763,7 @@ pub struct ConvertParams {
     /// The table is there already.
     pub exists: bool,
     pub columns: Vec<ImportColumn>,
-    /// As in `querent/importRows`.
+    /// As in `querent/importRows`. Each has as many values as there are columns.
     pub rows: Vec<Vec<Option<String>>>,
 }
 
@@ -770,7 +774,7 @@ pub struct ConvertResult {
     /// that this database can't tell.
     pub rows: Vec<Vec<Option<Converted>>>,
     /// The first row that the database refuses, or why it can't tell anything
-    /// (`ErrorKind::Unsupported`).
+    /// (`ErrorKind::Unsupported`). That says nothing about the values: they can all be good.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<ConvertFailure>,
 }

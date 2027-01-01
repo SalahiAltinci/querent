@@ -17,7 +17,11 @@ pub enum Kept {
     Same,
     /// The same value, written in another way.
     Respelled,
+    /// Only digits are gone that no floating point number holds.
+    Digits,
     Lost,
+    /// A cast cuts it, but the database doesn't take it for the table.
+    Refused,
     /// It looks different, and nobody can say here whether that means something.
     Unclear,
 }
@@ -35,9 +39,27 @@ impl Field {
         }
         if self.shape == Shape::Json {
             return match (Json::read(given), Json::read(stored)) {
-                (Some(given), Some(stored)) if given.is_kept_in(&stored) => Kept::Respelled,
+                (Some(given), Some(stored)) if given.is_kept_in(&stored, same) => Kept::Respelled,
+                (Some(given), Some(stored)) if given.is_kept_in(&stored, same_fraction) => {
+                    Kept::Digits
+                }
                 (Some(_), Some(_)) => Kept::Lost,
                 _ => Kept::Unclear,
+            };
+        }
+        if self.has_length() {
+            let bare = |text: &str| text.replace([' ', '"', '\\'], "").to_ascii_lowercase();
+            return if bare(given) == bare(stored) {
+                Kept::Respelled
+            } else {
+                Kept::Refused
+            };
+        }
+        if self.shape == Shape::Money || self.type_name == "money[]" {
+            return if amounts(given) == amounts(stored) {
+                Kept::Respelled
+            } else {
+                Kept::Lost
             };
         }
         if matches!(self.shape, Shape::Words { .. }) {
@@ -52,14 +74,7 @@ impl Field {
                 Kept::Lost
             };
         }
-        // `1,234.50` has only one number.
-        let is_money = self.shape == Shape::Money;
-        let bare = |text: &str| text.replace(['$', ','], "");
-        let (one, other) = if is_money {
-            (tokens(&bare(given)), tokens(&bare(stored)))
-        } else {
-            (tokens(given), tokens(stored))
-        };
+        let (one, other) = (tokens(given), tokens(stored));
         if one == other {
             return Kept::Respelled;
         }
@@ -68,12 +83,18 @@ impl Field {
         {
             return if is_same { Kept::Respelled } else { Kept::Lost };
         }
-        if (is_money || self.holds_only_numbers(given))
+        if self.holds_only_numbers(given)
             && let (Some(one), Some(other)) = (numbers(&one), numbers(&other))
             && one.len() == other.len()
         {
+            let mut pairs = one.iter().zip(&other);
             return if one == other {
                 Kept::Unclear
+            } else if self
+                .floats()
+                .is_some_and(|is_single| pairs.all(|(one, other)| is_near(one, other, is_single)))
+            {
+                Kept::Digits
             } else {
                 Kept::Lost
             };
@@ -91,13 +112,36 @@ impl Field {
             .as_deref()
             .is_some_and(|unlimited| Some(tokens(unlimited)) != limited);
         // Also without limits, no server keeps more of a second.
-        let is_interval =
-            self.type_name.starts_with("interval") && self.dialect == Dialect::Postgres;
+        let is_interval = self.first_word() == "interval" && self.dialect == Dialect::Postgres;
         differs
             || is_interval
                 && tokens(given)
                     .iter()
                     .any(|token| matches!(token, Token::Number(number) if number.fraction() > 6))
+    }
+
+    /// PostgreSQL puts the schema in front of types that only have the name of one of its own.
+    fn first_word(&self) -> &str {
+        let word = self.type_name.split([' ', '(', '[']).next();
+        word.unwrap_or_default()
+    }
+
+    /// Whether these are texts or bits of PostgreSQL with a length, which are refused when they are
+    /// longer.
+    fn has_length(&self) -> bool {
+        self.dialect == Dialect::Postgres
+            && ["character", "bit"].contains(&self.first_word())
+            && self.type_name.contains('(')
+    }
+
+    /// Whether these are floating point numbers, and then whether they are the short ones.
+    fn floats(&self) -> Option<bool> {
+        match self.type_name.trim_end_matches("[]") {
+            _ if self.dialect != Dialect::Postgres => None,
+            "double precision" | "point" => Some(false),
+            "real" => Some(true),
+            _ => (self.first_word() == "vector").then_some(true),
+        }
     }
 
     /// A list or a range of numbers, or what is written with numbers at fixed places. In a range of
@@ -117,7 +161,6 @@ impl Field {
                     "numeric",
                     "real",
                     "double precision",
-                    "money",
                     "smallint",
                     "integer",
                     "bigint",
@@ -175,6 +218,72 @@ fn tokens(text: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+/// Amounts of money, one or a list of them. Each country has its own separators and signs around
+/// them.
+fn amounts(text: &str) -> Vec<Option<Number>> {
+    let Some(list) = text
+        .trim()
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return vec![amount(text)];
+    };
+    let mut is_quoted = false;
+    let items = list.split(|c: char| {
+        is_quoted ^= c == '"';
+        c == ',' && !is_quoted
+    });
+    items.map(amount).collect()
+}
+
+fn amount(text: &str) -> Option<Number> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let end = text.rfind(|c: char| c.is_ascii_digit())?;
+    let is_part = |c: &char| c.is_ascii_digit() || matches!(c, '.' | ',');
+    let digits: String = text[start..=end].chars().filter(is_part).collect();
+    let point = digits.rfind(['.', ',']).filter(|at| {
+        let separator = &digits[*at..=*at];
+        let is_alone = digits.matches(['.', ',']).count() == 1;
+        // `1,234` is a thousand and more, as in everything else that is read here.
+        digits.matches(separator).count() == 1
+            && !(is_alone && separator == "," && digits.len() - at == 4)
+    });
+    let bare = |text: &str| text.replace(['.', ','], "");
+    let plain = match point {
+        Some(at) => format!("{}.{}", bare(&digits[..at]), bare(&digits[at..])),
+        None => bare(&digits),
+    };
+    let number = Number::read(&plain)?;
+    Some(Number {
+        negative: text.contains(['-', '(']) && !number.digits.is_empty(),
+        ..number
+    })
+}
+
+fn same(one: &Number, other: &Number) -> bool {
+    one == other
+}
+
+/// A whole number that loses digits can be a key, and then it is another one.
+fn same_fraction(one: &Number, other: &Number) -> bool {
+    one == other || one.fraction() > 0 && one.whole() <= 15 && is_near(one, other, false)
+}
+
+/// Whether both are the same as floating point numbers.
+fn is_near(one: &Number, other: &Number, is_single: bool) -> bool {
+    let text = |number: &Number| {
+        let sign = if number.negative { "-" } else { "" };
+        format!("{sign}{}e{}", number.digits, number.exponent)
+    };
+    let (one, other) = (text(one), text(other));
+    if is_single {
+        let read = |text: &str| text.parse::<f32>().ok().filter(|number| number.is_finite());
+        return read(&one).is_some_and(|one| Some(one) == read(&other));
+    }
+    let read = |text: &str| text.parse::<f64>().ok().filter(|number| number.is_finite());
+    read(&one).is_some_and(|one| Some(one) == read(&other))
 }
 
 /// With their signs. `None` when there are words too.
@@ -298,23 +407,24 @@ impl Json {
     }
 
     /// Whether another one has all of this. The names of an object can be in another order there.
-    fn is_kept_in(&self, stored: &Self) -> bool {
+    fn is_kept_in(&self, stored: &Self, same: fn(&Number, &Number) -> bool) -> bool {
         match (self, stored) {
             (Self::List(given), Self::List(stored)) => {
                 given.len() == stored.len()
                     && given
                         .iter()
                         .zip(stored)
-                        .all(|(one, other)| one.is_kept_in(other))
+                        .all(|(one, other)| one.is_kept_in(other, same))
             }
             (Self::Object(given), Self::Object(stored)) => {
                 // With another number of names, one that came twice is gone.
                 given.len() == stored.len()
                     && given.iter().all(|(name, value)| {
-                        let mut same = stored.iter().filter(|(other, _)| other == name);
-                        same.any(|(_, other)| value.is_kept_in(other))
+                        let mut named = stored.iter().filter(|(other, _)| other == name);
+                        named.any(|(_, other)| value.is_kept_in(other, same))
                     })
             }
+            (Self::Number(given), Self::Number(stored)) => same(given, stored),
             _ => self == stored,
         }
     }
@@ -329,7 +439,7 @@ mod tests {
     #[test]
     fn a_change_is_told_from_another_spelling() {
         use Dialect::{Mysql, Oracle, Postgres, Sqlite};
-        use Kept::{Lost, Respelled, Same, Unclear};
+        use Kept::{Digits, Lost, Refused, Respelled, Same, Unclear};
         for (dialect, type_name, given, stored, unlimited, kept) in [
             (
                 Postgres,
@@ -353,7 +463,7 @@ mod tests {
                 "{16777217}",
                 "{1.6777216e+07}",
                 None,
-                Lost,
+                Digits,
             ),
             (
                 Postgres,
@@ -363,9 +473,58 @@ mod tests {
                 None,
                 Respelled,
             ),
-            (Postgres, "money", "1239.5", "$1,239.50", None, Respelled),
-            (Postgres, "money", "$1,234.567", "$1,234.57", None, Lost),
-            (Postgres, "money", "-5", "-$5.00", None, Respelled),
+            (
+                Postgres,
+                "double precision[]",
+                "{0.10000000000000001,null}",
+                "{0.1,NULL}",
+                None,
+                Digits,
+            ),
+            (Postgres, "double precision[]", "{0.5}", "{0.6}", None, Lost),
+            (
+                Mysql,
+                "json",
+                "[0.10000000000000001]",
+                "[0.1]",
+                None,
+                Digits,
+            ),
+            (Postgres, "money", "1239.5", "1239.50", None, Respelled),
+            (Postgres, "money", "$1,234.567", "1234.57", None, Lost),
+            (Postgres, "money", "-5", "-5.00", None, Respelled),
+            (Postgres, "money", "($1,234)", "-1234.00", None, Respelled),
+            // A server in Germany, and one in the United States.
+            (Postgres, "money", "1.234,50 €", "1234.50", None, Respelled),
+            (Postgres, "money", "1234.50", "123450.00", None, Lost),
+            (Postgres, "money", "1,50", "150.00", None, Lost),
+            (
+                Postgres,
+                "money[]",
+                "{\"$1,234.50\",null,5}",
+                "{1234.50,NULL,5.00}",
+                None,
+                Respelled,
+            ),
+            (Postgres, "money[]", "{1.239}", "{1.24}", None, Lost),
+            (Postgres, "bit varying(3)", "1011", "101", None, Refused),
+            (Postgres, "bit(5)[]", "{000}", "{00000}", None, Refused),
+            (
+                Postgres,
+                "character(3)[]",
+                "{ab, null}",
+                "{\"ab \",NULL}",
+                None,
+                Respelled,
+            ),
+            (
+                Postgres,
+                "character varying(3)[]",
+                "{\"abcd\"}",
+                "{abc}",
+                None,
+                Refused,
+            ),
             (Postgres, "\"char\"", "abc", "a", None, Lost),
             (Postgres, "uuid", "A0EE-11", "a0ee-11", None, Respelled),
             (

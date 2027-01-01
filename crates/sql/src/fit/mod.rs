@@ -523,27 +523,12 @@ impl Field {
                 Given::Text(text) if is_json(text) => Ok(whole(Cow::Borrowed(text))),
                 Given::Text(text) => Err(format!("`{}` is not valid JSON", shortened(text)).into()),
             },
-            Shape::Money => {
-                let behind = value.rsplit_once(',').map(|(_, behind)| behind);
-                let is_clear = behind.is_none_or(|behind| {
-                    let digits = behind.bytes().take_while(u8::is_ascii_digit).count();
-                    digits == 3
-                });
-                if is_clear {
-                    Ok(whole(Cow::Borrowed(value)))
-                } else {
-                    Err(format!(
-                        "the comma of `{}` can mean two things. Write the amount as 1234.50",
-                        shortened(value)
-                    )
-                    .into())
-                }
-            }
             Shape::Moments { has_zone, is_clock } => {
                 self.moments(value, *has_zone, *is_clock)?;
                 Ok(whole(Cow::Borrowed(value)))
             }
-            Shape::Any => Ok(whole(Cow::Borrowed(value))),
+            // What a comma means there depends on the server.
+            Shape::Any | Shape::Money => Ok(whole(Cow::Borrowed(value))),
         }
     }
 

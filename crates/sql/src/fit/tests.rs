@@ -140,7 +140,7 @@ fn postgresql_gets_only_what_it_keeps_as_it_is() {
             ("json", "{\"a\": 1}", Some("{\"a\": 1}")),
             ("json", "{a: 1}", None),
             ("money", "$1,234.50", Some("$1,234.50")),
-            ("money", "1,50", None),
+            ("money", "1,50", Some("1,50")),
             ("integer[]", "{1,2}", Some("{1,2}")),
             ("date[]", "{2024-01-31,NULL}", Some("{2024-01-31,NULL}")),
             ("date[]", "{01/02/03}", None),

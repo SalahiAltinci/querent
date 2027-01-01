@@ -211,11 +211,10 @@ fn postgresql_changes_no_value_without_a_word() {
         &home,
         "pg",
         &[
-            ("real[]", "{16777217}", "{1.6777216e+07}"),
             ("numeric(5,1)[]", "{1.25}", "{1.3}"),
             ("interval year", "1 year 11 mons", "1 year"),
             ("\"char\"", "abc", "a"),
-            ("money", "1.239", "$1.24"),
+            ("money", "1.239", "1.24"),
             ("jsonb", "\"{\"\"a\"\":1,\"\"a\"\":2}\"", "{\"a\": 2}"),
         ],
     );
@@ -226,6 +225,43 @@ fn postgresql_changes_no_value_without_a_word() {
         let (is_taken, said, rows) = into(&home, "pg", type_name, value, &[]);
         assert!(is_taken, "{type_name}: {said}");
         assert_eq!(rows, stored);
+    }
+    // A plain column of this type takes them too.
+    for (type_name, value, stored) in [
+        ("real[]", "{16777217}", "{1.6777216e+07}"),
+        ("double precision[]", "{0.10000000000000001}", "{0.1}"),
+    ] {
+        let (is_taken, said, rows) = into(&home, "pg", type_name, value, &[]);
+        assert!(
+            is_taken && said.contains("will lose digits that a floating point number can't hold"),
+            "{type_name}: {said}"
+        );
+        assert_eq!(rows, stored);
+    }
+    // `--round` doesn't help here, so nobody says so.
+    for (type_name, value) in [
+        ("bit varying(3)", "1011"),
+        ("character varying(3)[]", "{abcd}"),
+    ] {
+        for options in [&[][..], &["--round"]] {
+            let (is_taken, said, _) = into(&home, "pg", type_name, value, options);
+            let reason = format!("the database refuses `{value}`, because it doesn't fit into");
+            assert!(!is_taken && said.contains(&reason), "{type_name}: {said}");
+            assert!(!said.contains("--round"), "{type_name}: {said}");
+        }
+    }
+}
+
+/// Looking for each one takes a while, so it ends after some of them and says so.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn a_list_of_refused_values_that_has_an_end_says_that_there_can_be_more() {
+    let home = home("");
+    add_server(&home, "pg", "postgres", 54329);
+    for (count, said_of) in [(3, "\"v\", 3 values:"), (30, "\"v\", at least 10 values:")] {
+        let values = vec!["nowhere"; count].join("\n");
+        let (is_taken, said, _) = into(&home, "pg", "inet", &values, &[]);
+        assert!(!is_taken && said.contains(said_of), "{said}");
     }
 }
 
@@ -241,9 +277,20 @@ fn mysql_and_mariadb_change_no_value_without_a_word() {
         "my",
         &[
             ("json", "\"{\"\"a\"\":1,\"\"a\"\":2}\"", "{\"a\": 2}"),
-            ("json", "0.1234567890123456789", "0.12345678901234568"),
+            ("json", "12345678901234567890123", "1.2345678901234568e22"),
         ],
     );
+    let (is_taken, said, rows) = into(&home, "my", "json", "0.10000000000000001", &[]);
+    assert!(
+        is_taken && said.contains("will lose digits that a floating point number can't hold"),
+        "{said}"
+    );
+    assert_eq!(rows, "0.1");
+    // More than the server has for sorting.
+    let long = format!("\"[\"\"{}\"\"]\"", "x".repeat(1_000_000));
+    let (is_taken, said, rows) = into(&home, "my", "json", &long, &[]);
+    assert!(is_taken && !said.contains("compared"), "{said}");
+    assert_eq!(rows.len(), 1_000_004);
     for (name, _) in MYSQL {
         for (type_name, value, reason) in [
             ("decimal(20,0)", "1.2E+11", "has an exponent"),

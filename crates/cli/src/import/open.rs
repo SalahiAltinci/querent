@@ -59,6 +59,7 @@ pub struct Open<'a> {
     rows: Vec<Row>,
     size: usize,
     respelled: BTreeMap<usize, Count>,
+    shortened: BTreeMap<usize, Count>,
     unclear: BTreeMap<usize, Count>,
     changed: BTreeMap<usize, Count>,
     not_compared: BTreeMap<usize, u64>,
@@ -78,6 +79,7 @@ impl<'a> Open<'a> {
             rows: Vec::new(),
             size: 0,
             respelled: BTreeMap::new(),
+            shortened: BTreeMap::new(),
             unclear: BTreeMap::new(),
             changed: BTreeMap::new(),
             not_compared: BTreeMap::new(),
@@ -202,6 +204,16 @@ impl<'a> Open<'a> {
         let counts = match target.field.compare(given, &converted) {
             Kept::Same => return,
             Kept::Respelled => &mut self.respelled,
+            Kept::Digits => &mut self.shortened,
+            Kept::Refused => {
+                let text = format!(
+                    "the database refuses `{}`, because it doesn't fit into `{}`",
+                    shortened(given),
+                    printable(&target.column.type_name)
+                );
+                look.problem(target.from, Kind::Refused, row.line, text);
+                return;
+            }
             Kept::Unclear => &mut self.unclear,
             Kept::Lost if self.may_change => &mut self.changed,
             Kept::Lost => {
@@ -228,6 +240,11 @@ impl<'a> Open<'a> {
         let name = |at: usize| quoted(&self.plan.targets[at].given_name);
         for (counts, what, behind) in [
             (&self.changed, "will be changed by the database", ""),
+            (
+                &self.shortened,
+                "will lose digits that a floating point number can't hold",
+                "",
+            ),
             (
                 &self.respelled,
                 "will be written in another way by the database",
@@ -259,9 +276,10 @@ impl<'a> Open<'a> {
             let reason = self.reason.as_ref();
             let reason = reason.map_or(String::new(), |reason| format!(" ({})", printable(reason)));
             notes.push(format!(
-                "{}: {} could not be compared with what the database makes of them{reason}.",
+                "{}: {} could not be compared with what the database makes of {}{reason}.",
                 name(*at),
-                count_values(*count)
+                count_values(*count),
+                if *count == 1 { "it" } else { "them" }
             ));
         }
         notes

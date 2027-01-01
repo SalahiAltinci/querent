@@ -20,15 +20,13 @@ const NO_NOTICES: &str = "set local client_min_messages = 'error'";
 
 /// The result of `run` and of `copy` depend on these settings, which anybody can set for a
 /// database or a user.
-pub const FOR_FILES: [&str; 6] = [
+pub const FOR_FILES: [&str; 5] = [
     "set datestyle = 'ISO, YMD'",
     "set intervalstyle = 'postgres'",
     "set bytea_output = 'hex'",
     // Before version 12 this many are needed to get the same number back.
     "set extra_float_digits = 3",
     "set xmloption = 'content'",
-    // Without a word, a file would lack the rows that a policy hides.
-    "set row_security = off",
 ];
 
 pub async fn load(
@@ -187,17 +185,42 @@ async fn describe(wire: &mut Wire, target: &LoadTarget) -> Result<String, Error>
     Ok(text)
 }
 
-/// See `Session::convert`.
+/// See `Session::convert`. A cast runs whatever somebody has written for the type, such as the
+/// check of a domain. Nothing can leave a transaction that only reads once a query runs in it.
 pub async fn convert(
+    wire: &mut Wire,
+    target: &LoadTarget,
+    rows: &[LoadRow],
+) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+    wire.simple(&["begin isolation level read committed read only"])
+        .await?;
+    let converted = casts(wire, target, rows).await;
+    let undone = wire.simple(&["rollback"]).await;
+    let converted = converted?;
+    undone?;
+    Ok(converted)
+}
+
+async fn casts(
     wire: &mut Wire,
     target: &LoadTarget,
     rows: &[LoadRow],
 ) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
     let (mut shown, mut from, mut names) = (Vec::new(), Vec::new(), Vec::new());
     let mut lists = Vec::new();
+    // Once more without its limits, for each column that has some.
+    let mut has_limits = Vec::new();
     for (at, column) in target.columns.iter().enumerate() {
-        shown.push(format!("v.c{at}::{}", column.type_name));
-        shown.push(format!("v.c{at}::{}", unlimited(&column.type_name)));
+        let type_name = &column.type_name;
+        // The server writes it as its country does. As a number it can be compared.
+        let number = match builtin(type_name) {
+            ("money", rest) => format!("::pg_catalog.numeric{rest}"),
+            _ => String::new(),
+        };
+        shown.push(format!("v.c{at}::{type_name}{number}"));
+        let unlimited = unlimited(type_name);
+        has_limits.push(unlimited.is_some());
+        shown.extend(unlimited.map(|type_name| format!("v.c{at}::{type_name}")));
         from.push(format!("pg_catalog.unnest(${}::pg_catalog.text[])", at + 1));
         names.push(format!("c{at}"));
         lists.push(list(rows.iter().map(|row| row[at].as_deref())));
@@ -220,7 +243,9 @@ pub async fn convert(
         let Some(place) = at.and_then(|at| converted.get_mut(at)) else {
             continue;
         };
-        while let (Some(stored), Some(unlimited)) = (values.next(), values.next()) {
+        for has_limits in &has_limits {
+            let stored = values.next().flatten();
+            let unlimited = has_limits.then(|| values.next().flatten()).flatten();
             place.push(Some(Converted { stored, unlimited }));
         }
     }
@@ -235,23 +260,30 @@ pub async fn convert(
     Ok(converted)
 }
 
-/// `numeric[]` for `numeric(5,2)[]`, and `interval` for `interval year to month`. Texts and bits
-/// without a length would have the length 1, so they keep theirs.
-fn unlimited(type_name: &str) -> String {
-    let is = |start: &str| type_name.starts_with(start);
-    if is("interval") {
-        let list = if type_name.ends_with("[]") { "[]" } else { "" };
-        return format!("interval{list}");
-    }
-    if !is("numeric") && !is("time") {
-        return type_name.to_owned();
-    }
-    match (type_name.find('('), type_name.find(')')) {
-        (Some(start), Some(end)) if start < end => {
-            format!("{}{}", &type_name[..start], &type_name[end + 1..])
+/// The first word of a type of the server itself, and the rest. The server puts the schema in front
+/// of a type of the same name that is another one, or writes it in quotes.
+fn builtin(type_name: &str) -> (&str, &str) {
+    let end = type_name.find([' ', '(', '[']);
+    type_name.split_at(end.unwrap_or(type_name.len()))
+}
+
+/// `numeric[]` for `numeric(5,2)[]`, and `interval` for `interval year to month`. Nothing for a
+/// type without limits. Texts and bits without a length would have the length 1, so they don't
+/// count.
+fn unlimited(type_name: &str) -> Option<String> {
+    let without = match builtin(type_name) {
+        ("interval", rest) => {
+            let list = if rest.ends_with("[]") { "[]" } else { "" };
+            format!("interval{list}")
         }
-        _ => type_name.to_owned(),
-    }
+        ("numeric" | "time" | "timestamp", _) => {
+            let (start, rest) = type_name.split_once('(')?;
+            let (_, end) = rest.split_once(')')?;
+            format!("{start}{end}")
+        }
+        _ => return None,
+    };
+    (without != type_name).then_some(without)
 }
 
 /// A list of texts as PostgreSQL reads it.
@@ -325,18 +357,26 @@ mod tests {
     #[test]
     fn a_type_loses_only_the_limits_that_round() {
         for (name, without) in [
-            ("numeric(5,2)[]", "numeric[]"),
+            ("numeric(5,2)[]", Some("numeric[]")),
             (
                 "timestamp(0) with time zone[]",
-                "timestamp with time zone[]",
+                Some("timestamp with time zone[]"),
             ),
-            ("interval year to month", "interval"),
-            ("interval(0)", "interval"),
-            ("character(5)[]", "character(5)[]"),
-            ("jsonb", "jsonb"),
+            ("interval year to month", Some("interval")),
+            ("interval(0)[]", Some("interval[]")),
+            ("interval", None),
+            ("character(5)[]", None),
+            ("jsonb", None),
+            // Of somebody else.
+            ("interval_x.j", None),
+            ("intervals(3)", None),
+            ("time_x(3)", None),
+            ("shop.\"interval\"", None),
         ] {
-            assert_eq!(unlimited(name), without);
+            assert_eq!(unlimited(name).as_deref(), without, "{name}");
         }
+        assert_eq!(builtin("money[]"), ("money", "[]"));
+        assert_eq!(builtin("shop.money"), ("shop.money", ""));
         assert_eq!(
             list([Some("a\"\\"), None].into_iter()),
             "{\"a\\\"\\\\\",NULL}"

@@ -811,7 +811,13 @@ impl Client {
                 let params = read::<Convert>(params)?;
                 let session = self.session(params.session)?;
                 let cancel = cancel.clone();
-                work(async move { transfer::convert(&session, params, &cancel).await })
+                work(async move {
+                    let converted = transfer::convert(&session, params, &cancel).await?;
+                    if raw(&converted)?.get().len() > MAX_ANSWER {
+                        return Ok(transfer::too_long_to_compare());
+                    }
+                    Ok(converted)
+                })
             }
             Import::NAME => self.import(read::<Import>(params)?, cancel)?,
             ImportRows::NAME => {

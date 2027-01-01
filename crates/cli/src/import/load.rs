@@ -15,7 +15,7 @@ use querent_protocol::{
     },
 };
 use querent_sql::{Dialect, fit::Reading};
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{Instant as Moment, MissedTickBehavior, interval, interval_at};
 
 use super::{
     Failure,
@@ -34,6 +34,8 @@ const MOST_ROWS: usize = 5_000;
 const ENOUGH: usize = 1024 * 1024;
 /// Requests on their way, so that the database doesn't wait for the file.
 const AHEAD: usize = 2;
+/// A table that is free is locked long before.
+const QUIET: Duration = Duration::from_secs(1);
 const CANCELLED: &str = "cancelled. Nothing was imported.";
 
 /// The rows on their way into the database.
@@ -67,13 +69,20 @@ impl Load<'_> {
     ) -> Result<(), Failure> {
         let begun = self.client.request::<Import>(params);
         let mut begun = begun.map_err(|error| not_kept(error, self.plan))?;
-        let begun = tokio::select! {
-            begun = &mut begun => begun,
-            () = stop.wait() => {
-                begun.cancel();
-                // It can have been faster, and must not go on all the same.
-                begun.await?;
-                return Err(CANCELLED.into());
+        let mut ticks = interval_at(Moment::now() + QUIET, Duration::from_millis(100));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let begun = loop {
+            tokio::select! {
+                begun = &mut begun => break begun,
+                () = stop.wait() => {
+                    begun.cancel();
+                    // It can have been faster, and must not go on all the same.
+                    return Err(match begun.await {
+                        Err(error) if !is_cancelled(&error) => self.not_begun(error),
+                        _ => CANCELLED.into(),
+                    });
+                }
+                _ = ticks.tick(), if self.is_shown => self.show_waiting(),
             }
         };
         let import = begun
@@ -250,6 +259,15 @@ impl Load<'_> {
         }
     }
 
+    fn show_waiting(&self) {
+        let what = match self.plan.create {
+            None => "Waiting for the table, which somebody else is using",
+            Some(_) => "Making the table",
+        };
+        let waited = seconds(self.started.elapsed());
+        progress_line(&format!("{what}, {waited}. Ctrl-C leaves."));
+    }
+
     fn show(&self, taken: u64) {
         let all = self.look.rows;
         progress_line(&format!(
@@ -291,6 +309,10 @@ impl Load<'_> {
             None => left,
         };
         let unit = self.unit;
+        // It is Querent that has given up.
+        if failure.error.kind == ErrorKind::Timeout && failure.error.code.is_none() {
+            return format!("{}. {left}", failure.error.message).into();
+        }
         let Some((line, row)) = place else {
             return format!("the database refuses the rows:\n{said}\n{left}").into();
         };
@@ -332,6 +354,15 @@ impl Load<'_> {
         };
         format!("the database refuses {place}\n{said}\n{left}").into()
     }
+}
+
+/// Whether nothing is left of it. Otherwise a hint says what is.
+fn is_cancelled(error: &ClientError) -> bool {
+    let ClientError::Rpc(error) = error else {
+        return false;
+    };
+    let said = error.database_error();
+    said.is_some_and(|error| error.kind == ErrorKind::Cancelled && error.hint.is_none())
 }
 
 /// The way on when a row with the same key is there already.

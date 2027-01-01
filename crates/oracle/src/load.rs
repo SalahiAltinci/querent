@@ -286,6 +286,12 @@ pub async fn convert(
         };
         // Longer texts can't be a value of a question. Nobody can compare them then.
         let short = |row: &LoadRow| row[at].clone().filter(|value| value.len() <= LONGEST_SHORT);
+        // Without any value, the question is whether the statement works at all.
+        if rows.iter().flatten().all(Option::is_none) {
+            let text = format!("select {} from sys.dual", form.replace('?', "null"));
+            server.ask(&text, &[]).await?;
+            continue;
+        }
         let values: Vec<(usize, String)> = rows
             .iter()
             .enumerate()

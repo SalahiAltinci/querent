@@ -173,7 +173,8 @@ pub async fn convert(
         .map(|(at, column)| format!("c{at} {} null", column.type_name))
         .collect();
     let make = format!(
-        "create temporary table {table} (n int, {}) default character set utf8mb4",
+        // Some servers insist on a key.
+        "create temporary table {table} (n int primary key, {}) default character set utf8mb4",
         types.join(", ")
     );
     wire.execute(&make).await.map_err(|error| {
@@ -221,9 +222,10 @@ async fn through(
             ..error
         }
     })?;
-    let stored = wire
-        .query(&format!("select * from {table} order by n"))
-        .await?;
+    // The server would need memory for sorting, and has too little of it for long values.
+    let mut stored = wire.query(&format!("select * from {table}")).await?;
+    let number = |row: &Vec<Option<String>>| row.first()?.as_deref()?.parse::<usize>().ok();
+    stored.sort_by_key(number);
     let converted = rows.iter().zip(stored).map(|(row, stored)| {
         let values = row.iter().zip(stored.into_iter().skip(1));
         values
