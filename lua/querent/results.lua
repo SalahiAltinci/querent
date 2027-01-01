@@ -105,6 +105,11 @@ end
 
 M.window_of = own_window
 
+--- The statements that have run before. What is taken goes into the file with the SQL.
+local function show_history()
+  require('querent.history').show()
+end
+
 --- A few words for a statement. What it reads from says more than `select`.
 local function title(sql)
   local text = sql:gsub('%-%-[^\n]*', ' '):gsub('/%*.-%*/', ' ')
@@ -1259,6 +1264,7 @@ local function add(tab, buffer, instead)
     close = M.close,
     more = M.more,
     messages = M.messages,
+    history = show_history,
     cancel = function()
       require('querent.session').cancel(session)
     end,
@@ -1274,7 +1280,7 @@ local function add(tab, buffer, instead)
       return says({ { 'delete_row', 'deletes the row' } })
     end,
     g = function()
-      return says({ { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'help', 'shows all keys' } })
+      return says({ { 'null', 'sets null' }, { 'tabs', 'lists the tabs' }, { 'keep', 'keeps this one' }, { 'close', 'closes it' }, { 'history', 'shows what has run' }, { 'help', 'shows all keys' } })
     end,
   }, {
     -- The row may still be on its way.
@@ -1767,6 +1773,7 @@ function M.follow(session)
     nothing = util.scratch('querent://result/nothing', 'querent-results')
     keys.map(nothing, 'results', {
       hide = M.hide,
+      history = show_history,
       help = function()
         keys.help('results')
       end,
@@ -1885,13 +1892,6 @@ function M.bring(tab)
   end
 end
 
---- Goes to a tab by its place, or lets the user pick one.
-function M.pick(place)
-  local tab, window = current()
-  if not tab then
-    return
-  end
-  local list = tab.session.tabs
 --- Remembers what is in front, before a question brings other rows there. Returns a function that
 --- puts it back, for a user who stays.
 function M.remember()
@@ -1915,6 +1915,13 @@ function M.remember()
   end
 end
 
+--- Goes to a tab by its place, or lets the user pick one.
+function M.pick(place)
+  local tab, window = current()
+  if not tab then
+    return
+  end
+  local list = tab.session.tabs
   if place > 0 then
     if list[place] then
       put(window, list[place])

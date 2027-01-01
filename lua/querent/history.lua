@@ -29,6 +29,8 @@ local function is_on(connection)
   return config.options.history and not wish.all and not wish.off[connection]
 end
 
+M.is_on = is_on
+
 --- Those that run now.
 local running = {}
 
@@ -65,6 +67,7 @@ function M.begin(order, statement)
   local text = statement.text
   local now = vim.uv.clock_gettime('realtime')
   local entry = { at = now.sec + math.floor(now.nsec / 1000000) / 1000, connection = order.connection }
+  entry.saved = statement.is_from_rows
   if statement.secret then
     -- Only that there was something, so that nobody wonders where it is.
     entry.withheld = (text:match('^%s*(%a+)') or 'a statement'):sub(1, 20)
@@ -98,6 +101,18 @@ function M.finish(entry, answer, err)
     entry.failed = err.is_unknown and 'unknown' or kind == 'cancelled' and 'cancelled' or 'failed'
   end
   write(entry)
+end
+
+--- The same for a save of changed `rows`, by their number. `is_renewed`: it has to be asked about once more, and nothing
+--- has run.
+function M.finish_save(entry, rows, answer, err, is_renewed)
+  if is_renewed then
+    running[entry] = nil
+  elseif answer and answer.outcome ~= 'notSaved' and answer.outcome ~= 'unknown' then
+    M.finish(entry, { affected = rows })
+  else
+    M.finish(entry, nil, err or { is_unknown = answer.outcome == 'unknown' })
+  end
 end
 
 vim.api.nvim_create_autocmd('VimLeavePre', {
@@ -193,7 +208,7 @@ local function items_of(entries)
     if production[name] == nil then
       production[name] = connections.is_production(name)
     end
-    item.text = name .. ' ' .. (entry.sql or entry.withheld)
+    item.text = name .. (entry.saved and ' rows: ' or ' ') .. (entry.sql or entry.withheld)
     -- Only for those on the screen. There can be thousands.
     item.parts = function()
       return {
@@ -201,6 +216,7 @@ local function items_of(entries)
         { (' %s '):format(name), production[name] and 'QuerentProduction' or nil },
         { (' '):rep(widths[2] - util.width(name)) },
         { padded(item.columns[3], widths[3], true) .. '  ', item.group or 'QuerentDim' },
+        { entry.saved and 'rows: ' or '', 'QuerentKey' },
         entry.sql and { (entry.sql:sub(1, 400):gsub('%s+', ' ')) } or { withheld(entry), 'QuerentDim' },
       }
     end
@@ -337,15 +353,16 @@ function M.show(connection)
     footer = 'Type to search, Enter puts it into the file and runs nothing',
     preview = function(item)
       local entry = item.entry
+      local from = entry.saved and '-- Saved from changed rows of a result, all at once.\n\n' or ''
       if not entry.sql then
-        return '-- ' .. withheld(entry)
+        return from .. '-- ' .. withheld(entry)
       end
-      return entry.length
+      return from .. (entry.length
           and ('%s\n\n-- Only this beginning was kept. The statement had %s characters.'):format(
             entry.sql,
             util.count(entry.length)
           )
-        or entry.sql
+        or entry.sql)
     end,
   }, function(item)
     local row = place and release(place)

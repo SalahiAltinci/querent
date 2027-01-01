@@ -55,6 +55,103 @@ return {
     end,
   },
   {
+    'the history opens from the rows and from the tree, and the statement goes into the file',
+    function()
+      local editor = world.with('shop', 'select 1 as first;\nselect 2 as second;\n', { env = world.fresh_home() })
+      run(editor, '<CR>', '1 row,')
+      run(editor, 'j<CR>', 'second')
+      local function takes(keys)
+        editor:type(keys)
+        editor:sees('Type to search')
+        editor:type('first')
+        editor:sees_no('1 row  select 2')
+        editor:type('<CR>')
+        editor:sees_no('Type to search')
+        editor:until_true('return vim.w.querent == nil and vim.fn.getline(".") == "select 1 as first;"')
+      end
+      takes('<C-w>jgh')
+      takes('<C-w>j\27[101;9u')
+      editor:command('Querent')
+      editor:sees('shop PostgreSQL')
+      takes('gg\27[101;9u')
+      equal(editor:lua([[
+        local found = 0
+        for _, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+          found = found + (line == 'select 1 as first;' and 1 or 0)
+        end
+        return found
+      ]]), 4)
+    end,
+  },
+  {
+    'saved rows are in the history, one entry for each save, and a password is not',
+    function()
+      world.querent('run', 'shop', 'drop table if exists kept')
+      world.querent('run', 'shop', 'create table kept (id int primary key, name text, password text)')
+      world.querent('run', 'shop', "insert into kept values (1, 'Ada', 'a'), (2, 'Eva', 'b')")
+      local env, home = world.fresh_home()
+      local editor = world.with('shop', 'select id, name from kept order by id;\nselect * from kept;\n', { env = env, width = 120 })
+      local path = home .. '/history/shop.jsonl'
+      local function opens(keys)
+        editor:type(keys)
+        editor:sees('row 1 ')
+        editor:is_done()
+        editor:type('<C-w>j')
+        editor:sees('i change')
+      end
+      local function save(answer, outcome)
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers(answer)
+        editor:sees(outcome)
+      end
+      opens('<CR>')
+      editor:type('gg<Tab>AX<CR>jAY<CR>')
+      editor:sees('2 changed')
+      save('<CR>', 'nothing was saved')
+      equal(#lines_of(path), 1)
+      save('y', '2 rows saved')
+      editor:is_done()
+      local entry = lines_of(path)[2]
+      equal({ entry.changed, entry.saved }, { 2, true })
+      local first, second = entry.sql:match('^(.-);\n(.*)$')
+      assert(first:find("name = 'AdaX'", 1, true) and second:find("name = 'EvaY'", 1, true), entry.sql)
+      -- One that the database refuses.
+      editor:type('o1<Tab>Bo<CR>')
+      editor:sees('1 new')
+      save('y', 'not saved')
+      editor:is_done()
+      equal(lines_of(path)[3].failed, 'failed')
+      editor:type('U<C-w>k')
+      opens('j<CR>')
+      editor:type('gg<Tab><Tab>sgeheim<CR>')
+      editor:sees('1 changed')
+      save('y', '1 row saved')
+      editor:is_done()
+      local last = lines_of(path)
+      last = last[#last]
+      equal({ last.withheld, last.sql, last.saved, last.changed }, { 'update', nil, true, 1 })
+      assert(not table.concat(vim.fn.readfile(path)):find('geheim'))
+      editor:type('<C-w>kgh')
+      editor:sees('2 changed  rows: update')
+      editor:sees('1 changed  rows: update ... not kept')
+      editor:type('AdaX')
+      editor:sees('Saved from changed rows of a result')
+      editor:sees_no('not kept')
+      editor:type('<CR>')
+      editor:until_true([[return table.concat(vim.fn.getline(1, '$'), ' '):find("'EvaY'", 1, true) ~= nil]])
+      editor:command('Querent history off shop')
+      editor:sees('nothing more is written down')
+      local count = #lines_of(path)
+      opens('<C-w>j:1<CR><C-w>kgg<CR>')
+      editor:type('gg<Tab>AZ<CR>')
+      editor:sees('1 changed')
+      save('y', '1 row saved')
+      editor:is_done()
+      equal(#lines_of(path), count)
+    end,
+  },
+  {
     'only the user can read the history, and it holds no password',
     function()
       local env, home = world.fresh_home()

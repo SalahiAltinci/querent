@@ -16,6 +16,7 @@ local events = require('querent.events')
 local float = require('querent.float')
 local keys = require('querent.keys')
 local grid = require('querent.grid')
+local history = require('querent.history')
 local bound_rows = require('querent.rows')
 local sessions = require('querent.session')
 local sql = require('querent.sql')
@@ -623,8 +624,8 @@ function M.change(options)
     is_empty = options.is_empty,
     is_selected = options.is_selected,
     save_keys = keys.of('results', 'save'),
-    large = options.large,
     window_keys = vim.list_extend(vim.list_extend({}, keys.of('results', 'history')), keys.of('results', 'tabs')),
+    large = options.large,
     changed = function(ways)
       results().set_editing(tab, { column = column, rows = #rows, ways = ways })
     end,
@@ -1496,6 +1497,25 @@ local function agree(order, tab, found, rows, renewed)
   end
 end
 
+--- The statements of a save as one entry for the history. The engine says whether a password could be
+--- in it. When it doesn't answer, it counts as one.
+local function for_history(order, found)
+  local text = table.concat(
+    vim.tbl_map(function(statement)
+      return statement.text
+    end, found.statements),
+    ';\n'
+  )
+  local answer = client.request('querent/statements', { connection = order.connection, text = text }, { quiet = true })
+  return {
+    text = text,
+    secret = not answer or #answer.statements == 0 or vim.iter(answer.statements):any(function(statement)
+      return statement.secret
+    end),
+    is_from_rows = true,
+  }
+end
+
 local STILL_HERE = 'Your changes are still here'
 
 --- Returns whether all is saved, and what to do once the order is over.
@@ -1551,6 +1571,8 @@ local function carry_out(order, tab)
   end
   order.may_write = true
   local answer, renewed
+  history.prepare(order.connection)
+  local noted = history.is_on(order.connection) and for_history(order, found)
   -- Once more only when the connection has ended before anything was saved, and something had been set
   -- in it that could give the same statements another meaning.
   repeat
@@ -1567,6 +1589,7 @@ local function carry_out(order, tab)
     session.lost = nil
     tab.is_saving, tab.is_slow = true, nil
     results().show_info(tab)
+    local entry = noted and history.begin(order, noted)
     answer, err, renewed = save_in_engine(order, {
       result = id,
       changes = list,
@@ -1578,6 +1601,9 @@ local function carry_out(order, tab)
     })
     if answer and answer.needsSettings then
       renewed = answer.problems
+    end
+    if entry then
+      history.finish_save(entry, #found.statements, answer, err, renewed)
     end
     if renewed then
       tab.is_saving = false

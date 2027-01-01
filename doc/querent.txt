@@ -270,8 +270,12 @@ Querent takes something for a parameter that is none, the option
 `gh` or `:Querent history` lists what has run in your files, on all
 connections, the newest first. Type to search in the whole statements. `Enter`
 puts the statement into the file, below the one at the cursor, and never runs
-it. A click chooses, and a second one takes. `gh` on a connection in the list
-at the left shows only what ran there.
+it. A click chooses, and a second one takes. The key does the same in the
+results, and the statement goes into the file above them. On a connection in
+the list at the left it shows only what ran there.
+
+Rows that you have changed and saved are in it too, one entry for each save,
+with `rows:` in front of the statements that ran for it.
 
 Each connection keeps at least its last 1,000 statements, in
 `stdpath('state')/querent/history`, unless they are very long together, and
@@ -377,12 +381,12 @@ A small window opens for the value. The first line says what the keys do: >
     Ctrl-U      empty the value, up to the cursor
     Ctrl-J      a new line in any value
     Ctrl-C      leave the value as it was
+    Ctrl-W      after `Esc`: take it and go to another window, as in
+                `Ctrl-W k`. `gh` and `gb` take it too
 <
 The word null is a text here, and so is a value with nothing in it. Only `gn`
 sets no value at all. In a new row, `<default>` is what the database fills in,
 and `<needed>` has to be filled in by you.
-    Ctrl-W      after `Esc`: take it and go to another window, as in
-                `Ctrl-W k`. `gh` and `gb` take it too
 
 Saving ~
 
@@ -491,15 +495,15 @@ doesn't ask, and the database then undoes the changes. `:bdelete` can't be
 stopped: it keeps the transaction and the rows, and opening the file again
 brings them back. For a buffer without a name there is a question.
 
+Rows that you save while a transaction is open belong to it. So rolling back
+gives them up too, and the question says so.
+
 ==============================================================================
 9. PRODUCTION DATABASES                                 *querent-production*
 
 A connection can be marked as production when you add or change it. The bar of
 its files is red then and says `PRODUCTION`. Each statement that may change
 something asks first, with the name of the connection and the whole statement.
-Rows that you save while a transaction is open belong to it. So rolling back
-gives them up too, and the question says so.
-
 `y` runs it, `Enter`, `Esc`, `n` and `q` don't. A key counts only after a
 moment without any, so what you were still typing answers nothing. For a whole
 file there is one question, which lists all such statements.
@@ -641,6 +645,7 @@ your files a mapping of yours always wins, also a global one;
     copy             `Y`         copy rows, also those of a selection
     more             `M`         get more rows
     messages         `m`         show what the database has said
+    history          `gh` `<D-e>`   what has run before
     next             `L`         next tab
     previous         `H`         previous tab
     tabs             `gb`        list of tabs; `3gb` goes to the third
@@ -656,7 +661,7 @@ your files a mapping of yours always wins, also a global one;
     collapse         `<Left>` `h`     close, or go to what it is in
     console          `c`         write SQL for this connection
     new_console      `C`         list its consoles, or make another one
-    history          `gh`        what has run on this connection
+    history          `gh` `<D-e>`   what has run on this connection
     use              `u`         use it for the file next to the list
     rows             `r`         first rows of a table
     definition       `d`         the SQL that creates something
