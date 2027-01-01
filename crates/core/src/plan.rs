@@ -142,9 +142,15 @@ pub fn begins(sql: &str, words: &[&str]) -> Result<(), String> {
     if text.starts_with('(') || words.iter().any(|one| word.eq_ignore_ascii_case(one)) {
         return Ok(());
     }
+    let more = if ["--", "/*", "#"].iter().any(|one| text.starts_with(one)) {
+        ", with no comment in front of it".to_owned()
+    } else if ["explain", "analyze", "analyse"].contains(&&*word.to_ascii_lowercase()) {
+        format!(", without `{word}` in front of it")
+    } else {
+        String::new()
+    };
     Err(format!(
-        "a plan can only be shown of a statement that begins with {} or `(`, with no comment or \
-         `explain` in front of it",
+        "a plan can only be shown of a statement that begins with {} or `(`{more}",
         words.join(", ")
     ))
 }
@@ -299,6 +305,14 @@ mod tests {
             let said = said(kind, sql, maria, answer);
             assert!(said.contains(expected), "{sql}: {said}");
         }
+    }
+
+    #[test]
+    fn why_a_text_has_no_plan_is_said_as_it_is() {
+        let why = |sql| statement(DatabaseKind::Mysql, sql).unwrap_err();
+        assert!(why("-- mine\nselect 1").ends_with("no comment in front of it"));
+        assert!(why("Explain select 1").ends_with("without `Explain` in front of it"));
+        assert!(why("begin").ends_with("or `(`"));
     }
 
     #[test]

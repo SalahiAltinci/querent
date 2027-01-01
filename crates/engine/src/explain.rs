@@ -73,12 +73,31 @@ fn has_plan(sql: &str) -> Result<(), String> {
         "select", "with", "table", "values", "insert", "update", "delete", "merge", "execute",
         "declare",
     ];
-    // Of what creates something, only what gets its rows from a query.
-    let mut words = sql.split(|c: char| !c.is_alphanumeric());
-    if plan::first_word(sql) == "create" && words.any(|word| word.eq_ignore_ascii_case("as")) {
+    if fills_a_table(sql) {
         return Ok(());
     }
     plan::begins(sql, &WORDS)
+}
+
+/// `create table t as select …`, or a materialized view. Of what creates something, only these get
+/// rows from a query, and so they have a plan.
+fn fills_a_table(sql: &str) -> bool {
+    const KINDS: [&str; 5] = ["global", "local", "temporary", "temp", "unlogged"];
+    const QUERIES: [&str; 5] = ["select", "with", "table", "values", "execute"];
+    let words: Vec<String> = sql
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut behind = words.iter().skip(1).map(String::as_str);
+    words.first().is_some_and(|word| word == "create")
+        && matches!(
+            behind.find(|word| !KINDS.contains(word)),
+            Some("table" | "materialized")
+        )
+        && words
+            .windows(2)
+            .any(|pair| pair[0] == "as" && QUERIES.contains(&&*pair[1]))
 }
 
 /// What runs before and after a plan.
@@ -318,12 +337,16 @@ mod tests {
             "merge into t using u on true when matched then delete",
             "create table t as select 1",
             "create materialized view v\nas select 1",
+            "CREATE TEMP TABLE t (a, b) AS (VALUES (1, 2))",
         ] {
             assert!(explain(sql).is_ok(), "{sql}");
         }
         for sql in [
             "begin",
             "create table t (id int)",
+            "create table t (id int generated always as identity)",
+            "create view v as select 1",
+            "create function f() returns int language sql as 'select 1'",
             "call f()",
             "explain select 1",
             "vacuum",

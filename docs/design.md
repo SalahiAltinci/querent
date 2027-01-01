@@ -808,7 +808,7 @@ The tool `explain`, `querent explain <connection> <statement>` and `:Querent exp
 - The plan stays as the database has written it. PostgreSQL and MySQL say how long a step took together with all steps below, for each of its loops, so the numbers alone don't show which one was slow. `plan.lua` works out what each step took by itself and writes its part in front, as a percentage: the time of the step times its loops, without the steps below. Below `Gather` the loops of several processes count as one time. The time of a `with` counts where it was read, and triggers, such as the check of a foreign key after a `delete`, count as steps. These parts come only from measured times. Costs are estimates in a unit that means nothing, and a percentage of them would look like a measurement.
 - The plans that are tables, those of MySQL and MariaDB without measuring and all of MariaDB, are shown as rows.
 - The values for `:id` are asked for as for a run. A plan for the parameter itself would need `prepare`, and isn't the one that runs.
-- What has no plan, such as `begin` or `create table t (id int)`, is refused before anything runs. PostgreSQL would call it a mistake in the statement, and the plugin would mark that in the file.
+- What has no plan, such as `begin`, `create table t (id int)` or `create view v as select 1`, is refused before anything runs. PostgreSQL would call it a mistake in the statement, and the plugin would mark that in the file.
 
 ## Neovim plugin
 
