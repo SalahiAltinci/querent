@@ -754,6 +754,41 @@ fn a_first_line_ending_in_a_hyphen_is_not_made_for_oracle() {
 }
 
 #[test]
+fn signs_stick_to_their_value_also_behind_an_operator() {
+    let style = Style::default();
+    for (dialect, tight, right) in [
+        (
+            Dialect::Mysql,
+            "select a!=-1, a%-1, a||-1, 5 div -3, ~-1;",
+            "select a != -1, a % -1, a || -1, 5 div -3, ~-1;",
+        ),
+        (
+            Dialect::Sqlite,
+            "select a!=-1, a%-1, a||-1, ~-1;",
+            "select a != -1, a % -1, a || -1, ~-1;",
+        ),
+        (
+            Dialect::Oracle,
+            "select a!=-1, a||-1, a**-1 from t;",
+            "select a != -1, a || -1, a ** -1 from t;",
+        ),
+        (
+            Dialect::Postgres,
+            "select a<-1, a=-1, a*-1;",
+            "select a < -1, a = -1, a * -1;",
+        ),
+        // Here `!=-` and `%-` are operators of their own.
+        (
+            Dialect::Postgres,
+            "select a!=-1, a%-1;",
+            "select a !=- 1, a %- 1;",
+        ),
+    ] {
+        assert_eq!(check(tight, dialect, &style, true), right, "{dialect:?}");
+    }
+}
+
+#[test]
 fn statements_that_share_a_line_get_one_each() {
     let style = Style::default();
     for (dialect, before, after) in [

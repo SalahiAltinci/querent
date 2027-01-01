@@ -1248,32 +1248,35 @@ impl<'a> Layout<'a> {
             // A star that stands for the columns is no operator.
             Kind::Symbol(b'*') => !self.is_star(at - 1),
             Kind::Symbol(_) => true,
-            Kind::Word => matches!(
-                &*before.word,
-                "select"
-                    | "where"
-                    | "and"
-                    | "or"
-                    | "not"
-                    | "then"
-                    | "else"
-                    | "when"
-                    | "return"
-                    | "by"
-                    | "in"
-                    | "between"
-                    | "like"
-                    | "values"
-                    | "set"
-                    | "on"
-                    | "case"
-                    | "distinct"
-                    | "all"
-                    | "returning"
-                    | "limit"
-                    | "offset"
-                    | "interval"
-            ),
+            Kind::Word => {
+                matches!(
+                    &*before.word,
+                    "select"
+                        | "where"
+                        | "and"
+                        | "or"
+                        | "not"
+                        | "then"
+                        | "else"
+                        | "when"
+                        | "return"
+                        | "by"
+                        | "in"
+                        | "between"
+                        | "like"
+                        | "values"
+                        | "set"
+                        | "on"
+                        | "case"
+                        | "distinct"
+                        | "all"
+                        | "returning"
+                        | "limit"
+                        | "offset"
+                        | "interval"
+                ) || self.dialect == Dialect::Mysql
+                    && matches!(&*before.word, "div" | "mod" | "xor")
+            }
             _ => false,
         }
     }
@@ -1306,7 +1309,8 @@ impl<'a> Layout<'a> {
             (_, Kind::Symbol(b':')) if self.is_cast(at) => false,
             (Kind::Symbol(b':'), _) if at >= 2 && self.is_cast(at - 2) => false,
             (Kind::Symbol(x), Kind::Symbol(y)) if is_operator(x) && is_operator(y) => {
-                !atom.glued || self.is_split(at)
+                // `a != -1`, but `~-1`, where both are signs.
+                !atom.glued || self.is_split(at) && !self.is_sign(self.operator_start(at))
             }
             (Kind::Symbol(b':' | b'$'), _) | (_, Kind::Symbol(b':' | b'$')) => kept,
             (Kind::Symbol(b'&'), _) | (_, Kind::Symbol(b'&'))
@@ -1366,6 +1370,19 @@ impl<'a> Layout<'a> {
         colon(at) && colon(at + 1) && self.atoms[at + 1].glued
     }
 
+    /// Where the operator begins that the symbol at `at` is written together with.
+    fn operator_start(&self, at: usize) -> usize {
+        let mut start = at;
+        while start > 0
+            && at - start < LONGEST_OPERATOR
+            && self.atoms[start].glued
+            && matches!(self.atoms[start - 1].token.kind, Kind::Symbol(s) if is_operator(s))
+        {
+            start -= 1;
+        }
+        start
+    }
+
     /// Whether `=-1` can be written as `= -1`, see [`splits`].
     fn is_split(&self, at: usize) -> bool {
         let operator =
@@ -1377,14 +1394,7 @@ impl<'a> Layout<'a> {
         if !sign(at) {
             return false;
         }
-        let mut start = at;
-        while start > 0
-            && at - start < LONGEST_OPERATOR
-            && self.atoms[start].glued
-            && operator(start - 1)
-        {
-            start -= 1;
-        }
+        let start = self.operator_start(at);
         let mut end = at + 1;
         while end < self.atoms.len()
             && end - at < LONGEST_OPERATOR
@@ -1397,7 +1407,8 @@ impl<'a> Layout<'a> {
             let token = &self.atoms[at].token;
             matches!(token.kind, Kind::Symbol(s) if b"~!@#^&|`?%".contains(&s))
         });
-        start < at && !special && (at..end).all(sign)
+        let apart = self.dialect != Dialect::Postgres || !special;
+        start < at && apart && (at..end).all(sign)
     }
 
     fn space_before_paren(&self, at: usize) -> bool {

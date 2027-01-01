@@ -445,7 +445,7 @@ fn gap_matters(text: &str, tokens: &[Token], at: usize, dialect: Dialect) -> boo
     match (one.kind, two.kind) {
         // Two operators in one, such as `<=`, which the lexer gives as two.
         (Kind::Symbol(a), Kind::Symbol(b)) if is_operator(a) && is_operator(b) => {
-            !(one.end == two.start && splits(text, tokens, at))
+            !(one.end == two.start && splits(text, tokens, at, dialect))
         }
         (_, Kind::Symbol(b'(')) if dialect == Dialect::Mysql => {
             // `count (*)` can call another function than `count(*)`.
@@ -472,9 +472,10 @@ pub(super) fn is_operator(symbol: u8) -> bool {
 /// No operator is longer, and looking no further keeps long runs of them cheap.
 pub(super) const LONGEST_OPERATOR: usize = 8;
 
-/// Whether `=-1` can be written as `= -1`: an operator of PostgreSQL ends in `+` or `-` only when
-/// it has one of a few other characters, and no other database knows `=-`.
-fn splits(text: &str, tokens: &[Token], at: usize) -> bool {
+/// Whether `=-1` can be written as `= -1`. An operator of PostgreSQL ends in `+` or `-` only when
+/// it has one of a few other characters, and no other database has one that ends in a sign, so
+/// there `!=-1` is `!=` and `-1`.
+fn splits(text: &str, tokens: &[Token], at: usize, dialect: Dialect) -> bool {
     let symbol = |at: usize| text.as_bytes()[tokens[at].start];
     let sign = |at: usize| matches!(symbol(at), b'+' | b'-');
     if !sign(at) {
@@ -497,7 +498,9 @@ fn splits(text: &str, tokens: &[Token], at: usize) -> bool {
         end += 1;
     }
     // Only before the signs at the end.
-    (at..end).all(sign) && !(start..end).any(|at| b"~!@#^&|`?%".contains(&symbol(at))) && start < at
+    let one =
+        dialect == Dialect::Postgres && (start..end).any(|at| b"~!@#^&|`?%".contains(&symbol(at)));
+    (at..end).all(sign) && !one && start < at
 }
 
 // The whole text
