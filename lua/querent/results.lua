@@ -349,7 +349,7 @@ local function info(tab, is_short)
         end
       end
     end
-    text = text .. '    '
+    text = text .. (shown[1] and '    ' or '')
     for _, hint in ipairs(shown) do
       local start = #text
       text = text .. hint[1]
@@ -2579,7 +2579,9 @@ function map_clicks(tab)
       -- The cursor stays on the row that the hints mean.
       return top_under_mouse(tab) and '<Ignore>' or usual
     end, { buffer = tab.buffer, expr = true, desc = 'Go there' })
-    local other = vim.fn.maparg(release, 'n', false, true)
+    local other = vim.api.nvim_buf_call(tab.buffer, function()
+      return vim.fn.maparg(release, 'n', false, true)
+    end)
     vim.keymap.set('n', release, function()
       -- The second click in a row is another one here, and not a double click.
       if not M.click(tab) and other.callback then

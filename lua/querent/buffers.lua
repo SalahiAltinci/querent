@@ -226,17 +226,18 @@ end
 --- A click into the rows or into the list of connections ends typing in the file. Neovim would stay in
 --- insert mode, where nothing works there: letters are keys, and nothing can be changed.
 local function map_click(buffer)
-  local click = '<LeftMouse>'
-  local is_taken = vim.api.nvim_buf_call(buffer, function()
-    return vim.fn.maparg(click, 'i') ~= ''
-  end)
-  if is_taken then
-    return
+  -- The first click in there can be the second one for Neovim.
+  for _, click in ipairs({ '<LeftMouse>', '<2-LeftMouse>', '<3-LeftMouse>', '<4-LeftMouse>' }) do
+    local is_taken = vim.api.nvim_buf_call(buffer, function()
+      return vim.fn.maparg(click, 'i') ~= ''
+    end)
+    if not is_taken then
+      vim.keymap.set('i', click, function()
+        local window = vim.fn.getmousepos().winid
+        return window ~= 0 and util.role(window) and '<Esc><LeftMouse>' or click
+      end, { buffer = buffer, expr = true, desc = 'Querent: Go there' })
+    end
   end
-  vim.keymap.set('i', click, function()
-    local window = vim.fn.getmousepos().winid
-    return window ~= 0 and util.role(window) and '<Esc>' .. click or click
-  end, { buffer = buffer, expr = true, desc = 'Querent: Go there' })
 end
 
 local function map(buffer)
