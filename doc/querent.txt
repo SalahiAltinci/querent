@@ -319,13 +319,13 @@ one, for example `gl`: >lua
 <
                                                              *querent-history*
 `gh` or `:Querent history` lists what has run in your files, on all
-connections, the newest first. Type to search in the whole statements. Capital
-letters count as soon as you type one: `se` finds every `select`, and `SE` only
-those that are written like this. `Enter` puts the statement into the file,
-below the one at the cursor, and never runs it. A click chooses, and a second
-one takes. The key does the same in the results, and the statement goes into
-the file above them. On a connection in the list at the left it shows only what
-ran there.
+connections, the newest first. `:Querent history shop` shows only what ran on
+`shop`, and so does `gh` on a connection in the list at the left. Type to
+search in the whole statements. Capital letters count as soon as you type one:
+`se` finds every `select`, and `SE` only those that are written like this.
+`Enter` puts the statement into the file, below the one at the cursor, and
+never runs it. A click chooses, and a second one takes. The key does the same
+in the results, and the statement goes into the file above them.
 
 Rows that you have changed and saved are in it too, one entry for each save,
 with `rows:` in front of the statements that ran for it. For passwords, see
@@ -676,7 +676,7 @@ follow.
     :Querent file                    run the whole file
     :Querent explain                 show how the database would run it
     :Querent explain analyze         run it, and show how long each step took
-    :Querent history                 show what has run before
+    :Querent history [name]          show what has run before
     :Querent history off [name]      write no history, also `on` and `clear`
     :Querent cancel                  cancel what runs
     :Querent commit                  keep the changes of the transaction

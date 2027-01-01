@@ -393,6 +393,36 @@ function M.show(connection)
   end)
 end
 
+--- The connections that have a history or can get one. `known` are those that exist.
+function M.names(known)
+  local all = {}
+  for _, name in ipairs(vim.list_extend(memory.logs('history'), known)) do
+    all[name] = true
+  end
+  local sorted = vim.tbl_keys(all)
+  table.sort(sorted)
+  return sorted
+end
+
+--- Shows what has run on a connection, also on one that is gone. Has to be called with `async.go`.
+function M.show_of(name)
+  if not connections.list then
+    connections.load()
+  end
+  local known = vim.tbl_map(function(connection)
+    return connection.name
+  end, connections.list or {})
+  if vim.list_contains(M.names(known), name) then
+    M.show(name)
+  else
+    util.warn(
+      ('there is no connection `%s`. `:Querent history` shows what has run on all, and `off`, `on` and `clear` change it'):format(
+        name
+      )
+    )
+  end
+end
+
 -- Turning it off, and emptying it
 
 local QUESTIONS = {
