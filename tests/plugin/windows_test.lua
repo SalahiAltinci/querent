@@ -98,6 +98,26 @@ return {
     end,
   },
   {
+    'K says what to press where there is no row',
+    function()
+      local editor = world.with('shop', 'select 5 as five;\n')
+      editor:keys('<CR>')
+      editor:sees(' five ')
+      editor:command('edit ' .. world.file('unused.sql', 'select 1;\n'))
+      editor:command('Querent connect shop')
+      editor:sees('Nothing has run in this file yet')
+      editor:goes_to_results()
+      editor:type('K')
+      editor:sees('nothing has run in this file yet, so there is no row here')
+      editor:command('Querent')
+      editor:sees('shop PostgreSQL')
+      editor:until_true("return vim.bo.filetype == 'querent-sidebar'")
+      editor:type('K')
+      editor:sees('here Enter opens this, d shows its SQL, g? shows all keys')
+      equal(editor:lua("return vim.fn.execute('messages'):find('manual entry') == nil"), true)
+    end,
+  },
+  {
     'a file with SQL and no connection says how to get one',
     function()
       local editor = world.editor({ file = world.file('bare.sql', 'select 1;\n'), before = 'vim.o.mouse = "a"' })

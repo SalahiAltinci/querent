@@ -1006,6 +1006,15 @@ local last_path
 
 local function set_up()
   buffer = util.scratch('querent://connections', 'querent-sidebar')
+  -- Neovim would look for a manual. Above SQL, `K` shows how a table is built.
+  vim.keymap.set('n', 'K', function()
+    local parts = {}
+    for _, its in ipairs({ { 'open', 'opens this' }, { 'definition', 'shows its SQL' }, { 'help', 'shows all keys' } }) do
+      local key = keys.first('sidebar', its[1])
+      table.insert(parts, key and key .. ' ' .. its[2])
+    end
+    util.say('here ' .. table.concat(parts, ', '))
+  end, { buffer = buffer, nowait = true, desc = 'Querent: What to press instead' })
   keys.map(buffer, 'sidebar', {
     open = toggle,
     expand = expand,

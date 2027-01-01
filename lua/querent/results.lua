@@ -1893,6 +1893,10 @@ function M.follow(session)
   if not nothing or not vim.api.nvim_buf_is_loaded(nothing) then
     nothing = util.scratch('querent://result/nothing', 'querent-results')
     keys.map(nothing, 'results', {
+      -- Neovim would look for a manual.
+      record = function()
+        util.say('nothing has run in this file yet, so there is no row here')
+      end,
       hide = M.hide,
       history = show_history,
       help = function()
