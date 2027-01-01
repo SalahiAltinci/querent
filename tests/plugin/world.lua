@@ -1,8 +1,9 @@
 --- What the tests of the plugin share: folders, an engine, a database, and Neovims to drive.
 local M = {}
 
---- Checks in here wait this long for the screen to show something.
-local PATIENCE = 15000
+--- Checks in here wait this long for the screen to show something. Only a failure takes that long. With
+--- several checks on one computer, the catalog of Oracle alone has taken more than 15 seconds.
+local PATIENCE = 60000
 
 local open = {}
 local program, environment
@@ -235,6 +236,16 @@ function M.tear_down()
   vim.fn.delete(M.folder, 'rf')
 end
 
+local homes = 0
+
+--- An environment in which Neovim remembers nothing of the other tests.
+function M.fresh_home()
+  homes = homes + 1
+  local home = ('%s/h%d'):format(M.folder, homes)
+  vim.fn.mkdir(home, 'p')
+  return { XDG_STATE_HOME = home, XDG_DATA_HOME = home }, home .. '/nvim/querent'
+end
+
 --- Writes a file and returns its path.
 function M.file(name, text)
   local path = M.folder .. '/files/' .. name
@@ -267,10 +278,10 @@ function M.editor(options)
       vim.g.clipboard = {
         name = 'test',
         copy = {
-          ['+'] = function(lines) _G.copied = table.concat(lines, '\n') end,
+          ['+'] = function(lines) _G.copied, _G.outside = table.concat(lines, '\n'), nil end,
           ['*'] = function() end,
         },
-        paste = { ['+'] = function() return {} end, ['*'] = function() return {} end },
+        paste = { ['+'] = function() return vim.split(_G.outside or _G.copied or '', '\n') end, ['*'] = function() return {} end },
       }
       vim.opt.rtp:prepend(%q)
       vim.o.swapfile = false
@@ -325,8 +336,32 @@ end
 --- Presses keys, as named in mappings.
 function Editor:keys(keys)
   -- As a terminal sends them.
-  keys = keys:gsub('<(%a+)>', { Up = '\27[A', Down = '\27[B', Right = '\27[C', Left = '\27[D' })
+  keys = keys
+    :gsub('<(%a+)>', { Up = '\27[A', Down = '\27[B', Right = '\27[C', Left = '\27[D', BS = '\127' })
+    :gsub('<S%-Tab>', '\27[Z')
+    :gsub('<S%-Down>', '\27[1;2B')
+    :gsub('<S%-Up>', '\27[1;2A')
   vim.fn.chansend(self.job, vim.api.nvim_replace_termcodes(keys, true, true, true))
+end
+
+--- Types as a person does, one key after the other.
+function Editor:type(keys)
+  local marked = keys:gsub('<[%w%-]+>', '\1%0\1')
+  for part in marked:gmatch('[^\1]+') do
+    for _, key in ipairs(part:match('^<.+>$') and { part } or vim.fn.split(part, '\\zs')) do
+      self:keys(key)
+      vim.wait(40)
+    end
+  end
+end
+
+--- Presses keys one after the other, as somebody types. Each has had its effect, or waits for the
+--- next one, before that comes.
+function Editor:types(text)
+  for char in text:gmatch('[%z\1-\127\194-\244][\128-\191]*') do
+    self:keys(char == '<' and '<lt>' or char)
+    vim.wait(100)
+  end
 end
 
 function Editor:lines()
@@ -436,16 +471,17 @@ function M.with(connection, text, options)
   return editor, name
 end
 
-function M.close_all()
+--- Ends all Neovims, but `kept`.
+function M.close_all(kept)
   for _, editor in ipairs(open) do
-    if not editor.ended then
+    if editor ~= kept and not editor.ended then
       vim.fn.jobstop(editor.job)
       vim.wait(5000, function()
         return editor.ended == true
       end, 10)
     end
   end
-  open = {}
+  open = { kept }
 end
 
 return M

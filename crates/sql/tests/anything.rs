@@ -7,7 +7,10 @@ use std::sync::LazyLock;
 
 use proptest::prelude::*;
 use querent_core::DatabaseKind;
-use querent_sql::{Dialect, Index, check, classify, complete, hover, touched};
+use querent_sql::{
+    Dialect, Index, check, classify, complete, fill, holds_password, hover, origin, parameters,
+    table_at, touched,
+};
 
 static SHOP: LazyLock<Index> = LazyLock::new(common::shop);
 
@@ -50,9 +53,15 @@ proptest! {
         let index = Index::new(SHOP.catalog().clone(), kind).unwrap();
         classify(&text, kind);
         touched(&text, dialect);
+        holds_password(&text, kind);
+        let count = parameters(&text, kind).len();
+        for place in fill(&text, kind, &vec![Some("a'b"); count]).places {
+            prop_assert!(text.get(place.source.clone()).is_some(), "{place:?}");
+        }
         for mark in check(&text, dialect, Some(&index)) {
             prop_assert!(text.get(mark.at.clone()).is_some(), "{mark:?}");
         }
+        origin(&[], &text, &index, true, |_| true);
         for (cursor, _) in text.char_indices().chain([(text.len(), ' ')]) {
             let found = complete(&text, cursor, dialect, Some(&index));
             prop_assert!(found.replace.start <= cursor && found.replace.end == cursor);
@@ -63,6 +72,7 @@ proptest! {
             if let Some(found) = hover(&text, cursor, dialect, &index) {
                 prop_assert!(text.get(found.at).is_some());
             }
+            table_at(&text, cursor, dialect, &index);
         }
     }
 }

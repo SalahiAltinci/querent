@@ -9,7 +9,7 @@ use querent_core::{
     DatabaseKind,
     catalog::{ObjectKind, Routine},
 };
-use querent_sql::{Dialect, Hover, Index, hover};
+use querent_sql::{Dialect, Hover, Index, hover, table_at};
 
 fn at_cursor(marked: &str) -> Option<Hover> {
     let shop = common::shop();
@@ -143,4 +143,35 @@ fn a_member_of_a_package_is_found_by_both_names() {
         assert_eq!(found.object.unwrap().signature.as_deref(), Some("KIT#1"));
     }
     assert_eq!(at("select price(1) from t"), None);
+}
+
+#[test]
+fn only_the_name_of_a_table_itself_leads_to_it() {
+    let shop = common::shop();
+    let at_cursor = |marked: &str| {
+        let offset = marked.find('|').unwrap();
+        let text = marked.replacen('|', "", 1);
+        let found = table_at(&text, offset, Dialect::Postgres, &shop)?;
+        Some(format!("{}.{}", found.schema, found.name))
+    };
+    for (marked, expected) in [
+        ("select * from or|ders", "public.orders"),
+        ("select * from ORD|ERS o", "public.orders"),
+        ("select * from archive.or|ders", "archive.orders"),
+        ("select * from \"Report |Data\"", "public.Report Data"),
+        ("select or|ders.id from orders", "public.orders"),
+        ("update or|ders set id = 1", "public.orders"),
+    ] {
+        assert_eq!(at_cursor(marked).as_deref(), Some(expected), "{marked}");
+    }
+    for marked in [
+        "select o|.id from orders o",
+        "select i|d from orders",
+        "select * from no|pe",
+        "with orders as (select 1) select * from or|ders",
+        "select 'or|ders'",
+        "sel|ect 1",
+    ] {
+        assert_eq!(at_cursor(marked), None, "{marked}");
+    }
 }

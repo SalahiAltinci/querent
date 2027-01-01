@@ -121,8 +121,13 @@ function M.set()
     ctermfg = group('FloatTitle').ctermfg,
     cterm = { bold = true },
   })
+  -- Rows with changes. Each also has a mark in front, for screens without colors.
+  text('QuerentChanged', 'DiagnosticWarn', M.TEXT, { bold = true, cterm = { bold = true } })
+  text('QuerentNew', 'DiagnosticOk', M.TEXT, { bold = true, cterm = { bold = true } })
+  text('QuerentDeleted', 'DiagnosticError', M.LESS, { strikethrough = true, cterm = { strikethrough = true } })
   text('QuerentLine', 'Comment', 1.5)
   text('QuerentKey', 'Special', M.TEXT)
+  text('QuerentKeyword', 'Statement', M.TEXT)
   text('QuerentError', 'DiagnosticError', M.TEXT)
   text('QuerentWarning', 'DiagnosticWarn', M.TEXT)
   text('QuerentOutcome', 'DiagnosticHint', M.TEXT)
@@ -221,6 +226,8 @@ function M.set()
   on_tab('QuerentTabProduction', 'DiagnosticError', M.TEXT, true)
   on_tab('QuerentTabError', 'DiagnosticError', M.TEXT)
   on_tab('QuerentTabOpen', 'DiagnosticWarn', M.TEXT, true)
+  -- The small window in which a value is changed.
+  define('QuerentEditing', { fg = readable(front, { chosen }, M.TEXT), bg = chosen, cterm = { reverse = true } })
   define('QuerentSelected', { bg = chosen, cterm = { reverse = true } })
 end
 

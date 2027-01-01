@@ -198,9 +198,32 @@ return {
     end,
   },
   {
+    'Cmd-Alt-L as a terminal sends it formats, also while the list of completion is open',
+    function()
+      local editor = open()
+      editor:keys('Goselect   *   from cust')
+      editor:until_true('return vim.fn.pumvisible() == 1')
+      -- With the keyboard protocol of kitty: `l` with Cmd and Alt.
+      editor:keys('\27[108;11u')
+      wait_for(editor, with(BEFORE, { 'select * from cust' }))
+      equal(editor:lua('return vim.fn.mode()'), 'i', 'still typing')
+      editor:keys('omers<Esc>')
+      wait_for(editor, with(BEFORE, { 'select * from customers' }))
+
+      -- A file without a connection has the same key.
+      local other = bare('select   1;\n')
+      other:keys('i')
+      other:keys('\27[108;11u')
+      wait_for(other, { 'select 1;' })
+      equal(other:lua('return vim.fn.mode()'), 'i', 'still typing')
+    end,
+  },
+  {
     'g? shows the keys, and a line says why something stays as it is',
     function()
-      local editor = world.with('shop', 'grant select on orders to public;\nselect (1;\nselect   2;\n', { width = 120 })
+      -- The list of keys is long.
+      local text = 'grant select on orders to public;\nselect (1;\nselect   2;\n'
+      local editor = world.with('shop', text, { width = 120, height = 50 })
       editor:keys('g?')
       editor:sees('Format the statement')
       editor:sees('g=')

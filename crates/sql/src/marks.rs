@@ -354,7 +354,7 @@ fn missing_relation(index: &Index, path: &[Name], name: &Name) -> String {
     let written: Vec<&str> = path.iter().map(|name| name.key.as_str()).collect();
     let mut message = format!("There is no table or view `{}`", written.join("."));
     if let Some(other) = index.with_other_capitals(name)
-        && index.dialect.is_exact()
+        && index.exact_names() == Some(true)
     {
         let quoted = index.dialect.written(other);
         message += &format!(". There is {quoted}, written like this");

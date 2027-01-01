@@ -4,10 +4,13 @@ local bar = require('querent.bar')
 local client = require('querent.client')
 local config = require('querent.config')
 local connections = require('querent.connections')
+local consoles = require('querent.consoles')
 local events = require('querent.events')
 local keys = require('querent.keys')
 local picker = require('querent.picker')
+local reopen = require('querent.reopen')
 local sessions = require('querent.session')
+local typing = require('querent.typing')
 local util = require('querent.util')
 
 local M = {}
@@ -20,6 +23,8 @@ local open = {}
 --- What is known of each connection: `outline`, `loading` and `problem`, the details of
 --- `relations`, and the contents of the database's own schemas, `system`.
 local databases = {}
+--- Files of the last time that can be opened again, as long as none is open.
+local offers = {}
 --- The node of each line, and the highlighted parts.
 local nodes, marks = {}, {}
 
@@ -266,6 +271,36 @@ local function add_schema(depth, parent, schema)
   end)
 end
 
+--- The consoles of a connection, when there is more than the first one.
+local function add_consoles(name, path)
+  local others = consoles.others(name)
+  if #others == 0 then
+    return
+  end
+  local group = {
+    path = path .. '\0\0consoles',
+    connection = name,
+    kind = 'group',
+    name = 'consoles',
+    opens = true,
+  }
+  if open[group.path] == nil then
+    open[group.path] = true
+  end
+  add(1, group, { { 'consoles' }, { ' ' .. #others + 1, 'QuerentDim' } })
+  if open[group.path] then
+    -- The first one has no name.
+    for index = 0, #others do
+      add(2, {
+        path = group.path .. '\0' .. (others[index] or ''),
+        connection = name,
+        kind = 'console',
+        console = others[index],
+      }, { { others[index] or 'console' } })
+    end
+  end
+end
+
 local function add_connection(connection)
   local node = {
     path = connection.name,
@@ -285,6 +320,7 @@ local function add_connection(connection)
   if not open[node.path] or connection.problem then
     return
   end
+  add_consoles(connection.name, node.path)
   local known = database(connection.name)
   local outline = known.outline
   if known.problem then
@@ -403,6 +439,15 @@ end
 local function build()
   nodes, marks = {}, {}
   add_hints()
+  -- Without any connection, there is something else to do first.
+  local has_none = connections.list ~= nil and #connections.list == 0
+  for index, offer in ipairs(has_none and {} or offers) do
+    local key = keys.first('sidebar', 'open') or 'Enter'
+    note(0, { path = '\0offer' .. index, kind = 'offer', offer = offer }, ('%s reopens %s'):format(key, offer.text), 'QuerentTitle')
+  end
+  if #offers > 0 and not has_none then
+    table.insert(nodes, { path = '\0below', kind = 'hint', text = '' })
+  end
   local list = connections.list
   if connections.problem then
     note(0, { path = '\0problem', kind = 'problem' }, connections.problem, 'QuerentError')
@@ -428,6 +473,11 @@ end
 
 --- The window with the list in this tab page.
 function M.window()
+  -- Somebody can have split it, and a key belongs to the window with the cursor.
+  local here = vim.api.nvim_get_current_win()
+  if buffer and vim.api.nvim_win_get_buf(here) == buffer then
+    return here
+  end
   for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     -- For a moment there can be a file in it, see `buffers.lua`.
     if util.role(window) == 'sidebar' and vim.api.nvim_win_get_buf(window) == buffer then
@@ -652,7 +702,11 @@ local function toggle()
   if not node then
     return
   end
-  if node.kind == 'locked' then
+  if node.kind == 'offer' then
+    offers = {}
+    M.draw()
+    reopen.open(node.offer)
+  elseif node.kind == 'locked' then
     async.go(connections.unlock)
   elseif node.kind == 'empty' then
     async.go(add_connection_here)
@@ -664,6 +718,8 @@ local function toggle()
       load_node(node)
     end
     M.draw()
+  elseif node.kind == 'console' then
+    consoles.open(node.connection, node.console)
   elseif OBJECTS[node.kind] then
     definition()
   end
@@ -752,7 +808,7 @@ local function refresh()
   end)
 end
 
---- Opens everything above an object and goes there.
+--- Opens everything above an object and goes there. Returns its node, or nothing if it isn't there.
 local function reveal(name, schema, group, object, system)
   local base = system and name .. '\0\0system\0' .. schema or name .. '\0' .. schema
   if system then
@@ -767,9 +823,93 @@ local function reveal(name, schema, group, object, system)
   for index, node in ipairs(nodes) do
     if node.path == wanted then
       vim.api.nvim_win_set_cursor(M.window(), { index, 0 })
-      return
+      return node
     end
   end
+end
+
+--- The names in a database, which are read first if nobody has. Returns nothing after an error, and
+--- has said so then. Has to be called with `async.go`.
+local function outline_of(name)
+  if not connections.list then
+    connections.load()
+  end
+  local known = database(name)
+  if not known.outline then
+    load(name)
+    -- Somebody else may be loading it already.
+    while known.loading do
+      async.sleep(30)
+    end
+    if not known.outline then
+      util.warn(known.problem or 'the database did not answer')
+    end
+  end
+  return known.outline
+end
+
+--- Whether something is a view, also one that keeps its rows.
+local function is_view(relation)
+  return relation.kind == 'view' or relation.kind == 'materializedView'
+end
+
+--- Where somebody was typing who has come here with a key. `hide` leads back there.
+local way_back
+
+--- Goes to a table or view and opens it. `place` is from `typing.remember`, for the way back.
+function M.show_table(name, schema, relation, place)
+  place = place and place.was_typing and place or nil
+  local function stay()
+    if place then
+      typing.back(place)
+    end
+  end
+  --- Its node, if it is in the list.
+  local function go()
+    for _, its in ipairs(database(name).outline.schemas) do
+      if its.name == schema then
+        local content = its
+        if its.system then
+          -- Those of the database itself have come empty.
+          load_system({ connection = name, schema = schema })
+          local entry = database(name).system[schema]
+          for _ = 1, 100 do
+            if entry.schema or entry.problem then
+              break
+            end
+            async.sleep(30)
+          end
+          content = entry.schema or {}
+        end
+        for _, one in ipairs(content.relations or {}) do
+          if one.name == relation then
+            return reveal(name, schema, is_view(one) and 'views' or 'tables', relation, its.system)
+          end
+        end
+      end
+    end
+  end
+  async.go(function()
+    if not outline_of(name) then
+      stay()
+      return
+    end
+    local node = go()
+    if not node then
+      -- It is newer than the list.
+      load(name)
+      node = go()
+    end
+    if not node then
+      util.say(('%s.%s isn\'t in the list of connections'):format(schema, relation))
+      stay()
+      return
+    end
+    way_back = place
+    open[node.path] = true
+    load_node(node)
+    M.draw()
+  end)
 end
 
 --- Lets the user find an object of a connection by its name.
@@ -783,27 +923,16 @@ function M.find(name)
     if not name then
       return
     end
-    if not connections.list then
-      connections.load()
-    end
-    local known = database(name)
-    if not known.outline then
-      load(name)
-      -- Somebody else may be loading it already.
-      while known.loading do
-        async.sleep(30)
-      end
-      if not known.outline then
-        util.warn(known.problem or 'the database did not answer')
-        return
-      end
+    local outline = outline_of(name)
+    if not outline then
+      return
     end
     local own = 0
-    for _, schema in ipairs(known.outline.schemas) do
+    for _, schema in ipairs(outline.schemas) do
       own = own + (schema.system and 0 or 1)
     end
     local items = {}
-    for _, schema in ipairs(known.outline.schemas) do
+    for _, schema in ipairs(outline.schemas) do
       local function offer(group, kind, object, tail)
         local path = group == 'functions' and object .. '\0' .. tail or object
         local prefix = own > 1 and schema.name .. '.' or ''
@@ -816,10 +945,9 @@ function M.find(name)
         })
       end
       for _, relation in ipairs(schema.relations or {}) do
-        local is_view = relation.kind == 'view' or relation.kind == 'materializedView'
         offer(
-          is_view and 'views' or 'tables',
-          is_view and 'view' or has_keys(name) and 'keys' or 'table',
+          is_view(relation) and 'views' or 'tables',
+          is_view(relation) and 'view' or has_keys(name) and 'keys' or 'table',
           relation.name
         )
       end
@@ -850,6 +978,20 @@ local function with_connection(work)
   end
 end
 
+--- Does something with a console if the cursor is on one that has a name.
+local function on_console(work, otherwise)
+  return function()
+    local node = node_under_cursor()
+    if not node or node.kind ~= 'console' then
+      otherwise()
+    elseif node.console then
+      async.go(work, node.connection, node.console)
+    else
+      util.say('the first console belongs to the connection and has its name')
+    end
+  end
+end
+
 --- Where the cursor was before it went to a hint.
 local last_line
 --- Where it was when the window closed.
@@ -862,6 +1004,17 @@ local function set_up()
     expand = expand,
     collapse = collapse,
     console = console,
+    new_console = function()
+      local name = connection_under_cursor()
+      if name then
+        require('querent.consoles').choose(name)
+      end
+    end,
+    history = function()
+      -- On a line that belongs to no connection: of all.
+      local node = node_under_cursor()
+      require('querent.history').show(node and node.connection)
+    end,
     use = use,
     rows = rows,
     definition = definition,
@@ -873,12 +1026,17 @@ local function set_up()
       async.go(add_connection_here)
     end,
     edit = with_connection(connections.edit),
-    rename = with_connection(connections.rename),
+    rename = on_console(consoles.rename_one, with_connection(connections.rename)),
     test = with_connection(connections.test),
-    remove = with_connection(connections.remove),
+    remove = on_console(consoles.remove, with_connection(connections.remove)),
     hide = M.hide,
     help = function()
       keys.help('sidebar')
+    end,
+  }, false, {
+    g = function()
+      local key = keys.first('sidebar', 'help')
+      return key and key .. ' shows all keys' or 'nothing begins with this key here'
     end,
   })
   local actions = {
@@ -932,6 +1090,13 @@ local function set_up()
       toggle()
     end
   end, { buffer = buffer, desc = 'Querent: Show the rows of a table, or open what is there' })
+  vim.api.nvim_create_autocmd('WinLeave', {
+    buffer = buffer,
+    callback = function()
+      -- Somebody has gone on by themselves.
+      way_back = nil
+    end,
+  })
   vim.api.nvim_create_autocmd('CursorMoved', {
     buffer = buffer,
     callback = function()
@@ -991,6 +1156,7 @@ function M.show()
   window = vim.api.nvim_open_win(buffer, true, { split = 'left', win = -1, width = width })
   vim.w[window].querent = 'sidebar'
   dress(window)
+  offers = reopen.offers()
   M.draw()
   go_to_first(window)
   async.go(connections.load)
@@ -1004,7 +1170,11 @@ function M.hide()
     if #vim.api.nvim_tabpage_list_wins(0) == 1 then
       util.main_window()
     end
+    local place = way_back
     vim.api.nvim_win_close(window, false)
+    if place then
+      typing.back(place)
+    end
     util.swallow_q()
   end
 end
@@ -1036,6 +1206,17 @@ events.on('connections', function()
     if (nodes[vim.api.nvim_win_get_cursor(window)[1]] or { kind = 'hint' }).kind == 'hint' then
       go_to_first(window)
     end
+  end
+end)
+
+events.on('consoles', function()
+  M.draw()
+end)
+
+events.on('sessions', function()
+  if #offers > 0 and #reopen.offers() == 0 then
+    offers = {}
+    M.draw()
   end
 end)
 

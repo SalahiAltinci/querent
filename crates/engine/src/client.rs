@@ -15,22 +15,24 @@ use std::{
 
 use futures_util::FutureExt;
 use querent_core::{
-    AgentAccess, DatabaseKind, Error, ErrorKind, Limits, Purpose,
+    Access, AgentAccess, Cell, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Origin,
+    OriginColumn, Profile, Purpose, RowChange,
     catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
 };
 use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
-        CellResult, Close, ConnectionInfo, Connections, ConnectionsResult, Definition,
-        DefinitionResult, Empty, EndTransaction, Export, GetCatalog, GetCell, GetRelation,
-        InitializationOptions, Open, OpenResult, Outline, ReadKey, ReadKeyResult, RelationResult,
-        Release, Rows, Run, RunParams, Shutdown, SshCommand, SshLogin, SshLoginDone,
-        SshLoginResult, Statements, StatementsResult, Status, StatusResult, TestAgentLogin,
-        TestAgentLoginResult, Unlock,
+        CellResult, ChangeStatement, Changes, ChangesResult, Close, ConnectionInfo, Connections,
+        ConnectionsResult, Definition, DefinitionResult, Empty, EndTransaction, ExactResult,
+        ExactValue, Export, Fill, FillResult, GetCatalog, GetCell, GetExact, GetOrigin,
+        GetRelation, InitializationOptions, Open, OpenResult, Outline, ProfileVersion, ReadKey,
+        ReadKeyResult, RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown,
+        SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status,
+        StatusResult, TestAgentLogin, TestAgentLoginResult, Unlock,
     },
 };
-use querent_sql::{Dialect, ending, redis::read_key, select_all};
+use querent_sql::{Dialect, Index, Plan, ending, origin, redis::read_key, rounded, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value, json,
@@ -56,11 +58,12 @@ use crate::{
     export::export,
     host::{Host, rules},
     internal,
-    language::{Answer, Language, statements},
+    language::{Answer, Language, filled, statements},
     policy::{self, Need, Role},
     results::StoredResult,
     room::{Room, Taken},
-    session::{Session, limits},
+    save::Order,
+    session::{MAY_HIDE, Session, limits},
     tunnel::{self, Login},
 };
 
@@ -78,6 +81,8 @@ const SMALL: usize = 64 * 1024;
 const DEFINITION: usize = 1024 * 1024;
 /// Leaves space for the rest of the message.
 const MAX_ANSWER: usize = MAX_MESSAGE - 4096;
+/// Each takes a few round trips to the database, and nobody reads a longer list of statements.
+const MOST_CHANGES: usize = 1_000;
 /// How long a client gets to read the last messages.
 const FLUSH: Duration = Duration::from_secs(1);
 
@@ -398,7 +403,7 @@ impl Client {
             Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
             Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
-        let waits_for_database = [Run::NAME, EndTransaction::NAME].contains(&method);
+        let waits_for_database = [Run::NAME, EndTransaction::NAME, Save::NAME].contains(&method);
         let ends_engine = method == Shutdown::NAME;
         let client = Arc::clone(self);
         self.tasks.spawn(async move {
@@ -532,6 +537,25 @@ impl Client {
                     })
                 })
             }
+            Fill::NAME => {
+                let params = read::<Fill>(params)?;
+                let encoding = self.hello.get().ok_or_else(crashed)?.language.encoding();
+                work(async move {
+                    let engine = &client.engine;
+                    let profile = engine.profile(role, &params.connection, Need::Rows).await?;
+                    let version = engine.catalogs.version(&profile);
+                    let fill = move || filled(params.statements, encoding, profile.kind);
+                    let rules = rules(&profile);
+                    let statements = tokio::task::spawn_blocking(fill)
+                        .await
+                        .map_err(|_| crashed())?;
+                    Ok(FillResult {
+                        statements,
+                        rules,
+                        version,
+                    })
+                })
+            }
             Run::NAME => client.run(role, read::<Run>(params)?, cancel)?,
             EndTransaction::NAME => {
                 let params = read::<EndTransaction>(params)?;
@@ -590,6 +614,63 @@ impl Client {
                     let answer = raw(&CellResult { value });
                     Reply { answer, room }
                 })
+            }
+            GetOrigin::NAME => {
+                let params = read::<GetOrigin>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                if params.hold {
+                    session.results().hold(params.result);
+                }
+                let host = self.host()?;
+                work(async move { Ok(changeable(&host, &session, &result).await?.1) })
+            }
+            GetExact::NAME => {
+                let params = read::<GetExact>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let host = self.host()?;
+                work(async move {
+                    let values = exact(&host, &session, &result, params.row).await?;
+                    Ok(ExactResult { values })
+                })
+            }
+            Changes::NAME => {
+                let params = read::<Changes>(params)?;
+                let (_, session, result) = self.result(params.result)?;
+                let host = self.host()?;
+                work(async move {
+                    let engine = &client.engine;
+                    let name = &session.connection;
+                    let profile = engine.profile(role, name, Need::Rows).await?;
+                    let version = engine.catalogs.version(&profile);
+                    if version != session.version {
+                        return Err(outdated(name));
+                    }
+                    let checks_keys = checks_keys(&session, &profile).await;
+                    let planned =
+                        plan(&host, &session, &result, params.changes, checks_keys).await?;
+                    let (statements, notes, problems) = match planned {
+                        Ok(plan) => {
+                            let steps = plan.steps.into_iter().map(|step| ChangeStatement {
+                                text: step.text,
+                                change: step.change,
+                                spans: step.spans,
+                            });
+                            (steps.collect(), plan.notes, Vec::new())
+                        }
+                        Err(problems) => (Vec::new(), Vec::new(), problems),
+                    };
+                    Ok(ChangesResult {
+                        statements,
+                        problems,
+                        notes,
+                        rules: rules(&profile),
+                        version,
+                    })
+                })
+            }
+            Save::NAME => {
+                let params = read::<Save>(params)?;
+                self.save(role, params, cancel)?
             }
             Export::NAME => {
                 let params = read::<Export>(params)?;
@@ -745,6 +826,77 @@ impl Client {
                 // for the rows on their own.
                 result.rows.clear();
                 raw(&result)
+            });
+            Reply { answer, room }
+        }))
+    }
+
+    /// Checks changes of rows once more, and runs them if they still mean the same.
+    fn save(
+        self: &Arc<Self>,
+        role: Role,
+        params: SaveParams,
+        cancel: &CancellationToken,
+    ) -> Result<Work, RpcError> {
+        let client = Arc::clone(self);
+        let session = lock(&self.sessions)
+            .get(&params.session)
+            .cloned()
+            .ok_or_else(|| no_session(params.session))?;
+        // Not `NOT_FOUND`, which would mean that the session has lost its connection.
+        let (_, owner, result) = self.result(params.result).map_err(|_| {
+            RpcError::new(
+                code::OUTDATED,
+                "the engine doesn't have these rows any more, so nothing was run",
+            )
+        })?;
+        for session in [&session, &owner] {
+            let named = (Some(&params.connection), Some(params.version));
+            check_session(session, named)?;
+        }
+        if session.rules.production && !params.confirmed {
+            return Err(RpcError::new(
+                code::NEEDS_CONFIRMATION,
+                format!("`{}` is a production database", session.connection),
+            ));
+        }
+        let host = self.host()?;
+        let room = self.room.clone();
+        let cancel = cancel.clone();
+        Ok(Box::pin(async move {
+            // What the notes say doesn't matter any more.
+            let planned = plan(&host, &owner, &result, params.changes, true);
+            let plan = match cancel.run_until_cancelled(planned).await {
+                Some(Ok(Ok(plan))) => plan,
+                Some(Err(error)) => return Err(error).into(),
+                None => {
+                    let error = Error::new(ErrorKind::Cancelled, "cancelled before it started");
+                    return Err(error.into()).into();
+                }
+                Some(Ok(Err(_))) => return Err(means_something_else()).into(),
+            };
+            let texts = plan.steps.iter().map(|step| &step.text);
+            if plan.steps.is_empty() || !texts.eq(&params.statements) {
+                return Err(means_something_else()).into();
+            }
+            let order = Order {
+                plan,
+                kind: session.rules.kind,
+                result,
+                any_settings: params.any_settings,
+            };
+            let check = client
+                .check_again(role, params.session, &session, true)
+                .boxed();
+            let replaces = (params.result, owner);
+            let (saved, room) = session.save(order, replaces, cancel, room, check).await;
+            let answer = saved.and_then(|mut saved| {
+                let json = raw(&saved)?;
+                if json.get().len() <= MAX_ANSWER {
+                    return Ok(json);
+                }
+                saved.rows.clear();
+                raw(&saved)
             });
             Reply { answer, room }
         }))
@@ -1104,7 +1256,14 @@ impl Client {
 
 /// Whether the session is the one that the client means.
 fn check_order(session: &Session, params: &RunParams) -> Result<(), RpcError> {
-    if let Some(wanted) = &params.connection
+    check_session(session, (params.connection.as_ref(), params.version))
+}
+
+fn check_session(
+    session: &Session,
+    (connection, version): (Option<&String>, Option<ProfileVersion>),
+) -> Result<(), RpcError> {
+    if let Some(wanted) = connection
         && *wanted != session.connection
     {
         return Err(RpcError::new(
@@ -1115,7 +1274,7 @@ fn check_order(session: &Session, params: &RunParams) -> Result<(), RpcError> {
             ),
         ));
     }
-    match params.version {
+    match version {
         Some(version) if version != session.version => Err(outdated(&session.connection)),
         _ => Ok(()),
     }
@@ -1128,6 +1287,157 @@ fn outdated(connection: &str) -> RpcError {
             "`{connection}` has been changed since this session was opened, so nothing was run"
         ),
     )
+}
+
+fn means_something_else() -> RpcError {
+    RpcError::new(
+        code::OUTDATED,
+        "the table has changed since you saw these statements, so nothing was run. Save again to \
+         see what the changes mean now",
+    )
+}
+
+/// Which table a result is from and what can be changed, with the catalog that says so.
+async fn changeable(
+    host: &Host,
+    session: &Session,
+    result: &Arc<StoredResult>,
+) -> Result<(Option<Arc<Index>>, Origin), RpcError> {
+    let nothing = |problem: &str| Origin {
+        problem: Some(problem.to_owned()),
+        columns: vec![OriginColumn::default(); result.columns.len()],
+        ..Origin::default()
+    };
+    let name = &session.connection;
+    let kind = session.rules.kind;
+    match kind {
+        DatabaseKind::Redis => {
+            let problem = "Redis has no tables. A command such as `set` or `hset` changes a value";
+            return Ok((None, nothing(problem)));
+        }
+        DatabaseKind::Demo => {
+            return Ok((
+                None,
+                nothing("the demo database only pretends to change something"),
+            ));
+        }
+        _ => {}
+    }
+    let catalog = host.catalog(name, false).await?;
+    let result = Arc::clone(result);
+    let may_hide = result.may_hide;
+    let found = tokio::task::spawn_blocking(move || {
+        let mut index = Index::new(catalog, kind)?;
+        if let Some(schema) = &result.schema {
+            index = index.looking_in(schema);
+        }
+        let unique = |columns: &[usize]| result.is_unique(columns);
+        let knows_schema = result.schema.is_some();
+        let origin = origin(
+            &result.columns,
+            &result.statement,
+            &index,
+            knows_schema,
+            unique,
+        );
+        Some((Arc::new(index), origin))
+    });
+    let found = found.await.map_err(|_| crashed())?;
+    let (index, mut origin) = found.ok_or_else(crashed)?;
+    let problem = if session.rules.access == Access::ReadOnly {
+        Some(format!(
+            "`{name}` is set to read-only. `:Querent edit {name}` changes that"
+        ))
+    } else {
+        may_hide.then(|| MAY_HIDE.to_owned())
+    };
+    if problem.is_some() {
+        origin.table = None;
+        origin.adds_to = None;
+        origin.key.clear();
+        origin.problem = problem;
+    }
+    Ok((Some(index), origin))
+}
+
+/// The values of a row that its result shows only rounded, in full.
+async fn exact(
+    host: &Host,
+    session: &Session,
+    result: &Arc<StoredResult>,
+    row: usize,
+) -> Result<Vec<ExactValue>, RpcError> {
+    let (Some(index), origin) = changeable(host, session, result).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(row) = result.rows(row, 1).first() else {
+        return Ok(Vec::new());
+    };
+    let Some(found) = rounded(&index, &origin, row) else {
+        return Ok(Vec::new());
+    };
+    let read = match found.sql {
+        Some(sql) => session.ask(sql).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let values = found.columns.into_iter().enumerate().map(|(at, column)| {
+        let is_same = read.get(2 * at) == row.get(column);
+        let value = read.get(2 * at + 1).filter(|_| is_same);
+        ExactValue {
+            column,
+            value: value.and_then(Cell::as_str).map(str::to_owned),
+        }
+    });
+    Ok(values.collect())
+}
+
+/// Whether the database looks after foreign keys. SQLite does only when the connection or the user
+/// has told it to.
+async fn checks_keys(session: &Session, profile: &Profile) -> bool {
+    if session.rules.kind != DatabaseKind::Sqlite {
+        return true;
+    }
+    match session.ask("pragma foreign_keys".to_owned()).await {
+        Some(row) => row.first().and_then(Cell::as_str) == Some("1"),
+        // The next session will do as the connection says.
+        None => profile
+            .options
+            .get("foreign-keys")
+            .is_some_and(|value| value == "true"),
+    }
+}
+
+async fn plan(
+    host: &Host,
+    session: &Session,
+    result: &Arc<StoredResult>,
+    changes: Vec<RowChange>,
+    checks_keys: bool,
+) -> Result<Result<Plan, Vec<ChangeProblem>>, RpcError> {
+    if changes.len() > MOST_CHANGES {
+        return Err(RpcError::new(
+            code::INVALID_PARAMS,
+            format!(
+                "{} rows are too many to save at once. The most is {MOST_CHANGES}. A statement \
+                 can change more",
+                changes.len()
+            ),
+        ));
+    }
+    let (index, origin) = changeable(host, session, result).await?;
+    let Some(index) = index else {
+        return Err(RpcError::new(
+            code::REFUSED,
+            origin.problem.unwrap_or_default(),
+        ));
+    };
+    let result = Arc::clone(result);
+    let planned = tokio::task::spawn_blocking(move || {
+        querent_sql::plan(&index, &origin, &changes, checks_keys, |at| {
+            result.rows(at, 1).first()
+        })
+    });
+    planned.await.map_err(|_| crashed())
 }
 
 /// The names in a catalog, or in one of its schemas.
@@ -1161,6 +1471,7 @@ fn outline(catalog: &Catalog, wanted: Option<&str>) -> Catalog {
         })
         .collect();
     Catalog {
+        exact_names: catalog.exact_names,
         server: catalog.server.clone(),
         default_schemas: catalog.default_schemas.clone(),
         missing: catalog.missing.clone(),

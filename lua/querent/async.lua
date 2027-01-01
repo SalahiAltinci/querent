@@ -21,6 +21,13 @@ function M.go(work, ...)
   step(...)
 end
 
+--- A function that runs `work` in this way.
+function M.starts(work)
+  return function(...)
+    M.go(work, ...)
+  end
+end
+
 --- `start` gets a function and calls it once with what `wait` then returns.
 function M.wait(start)
   return coroutine.yield(start)

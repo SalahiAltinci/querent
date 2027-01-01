@@ -1,6 +1,8 @@
 //! Understanding SQL without a database: which statement is which, and what it does, what
 //! can be typed next, and what is wrong.
 
+mod allowed;
+mod change;
 mod classify;
 mod complete;
 mod dialect;
@@ -8,14 +10,19 @@ mod document;
 mod format;
 mod hover;
 mod index;
+mod literal;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 #[path = "../tests/common/live.rs"]
 mod live;
 mod marks;
+mod number;
+mod origin;
+mod parameters;
 mod parse;
 pub mod redis;
 mod resolve;
+mod secret;
 mod split;
 mod token;
 mod transaction;
@@ -23,6 +30,7 @@ mod unlimited;
 mod words;
 mod write;
 
+pub use change::{After, Given, GivenKind, Plan, Rounded, Step, plan, rounded};
 pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
@@ -30,10 +38,14 @@ pub use document::{Document, Encoding, Numbered};
 #[doc(hidden)]
 pub use format::verbatim;
 pub use format::{Edit, Formatted, KeywordCase, Left, Style, Why, apply, format};
-pub use hover::{Hover, hover};
+pub use hover::{Hover, hover, table_at};
 pub use index::Index;
 pub use marks::{Mark, MarkKind, check, touched};
+pub use number::canonical_number;
+pub use origin::origin;
+pub use parameters::{Filled, Parameter, Place, fill, parameters};
 pub use querent_core::StatementClass;
+pub use secret::holds_password;
 pub use split::{Piece, piece_at, split};
 pub use transaction::{ending, may_commit, transaction_step};
 pub use unlimited::changes_every_row;

@@ -4,7 +4,10 @@ local client = require('querent.client')
 local config = require('querent.config')
 local connections = require('querent.connections')
 local events = require('querent.events')
+local edit = require('querent.edit')
 local float = require('querent.float')
+local history = require('querent.history')
+local parameters = require('querent.parameters')
 local problems = require('querent.problems')
 local results = require('querent.results')
 local sessions = require('querent.session')
@@ -32,15 +35,25 @@ function M.clear(buffer)
   problems.set(buffer, nil)
 end
 
-local function put_question(options)
-  return wait(function(done)
+--- Asks something for an order, and goes back to insert mode if it was given there.
+local function put_question(order, options)
+  local window = vim.api.nvim_get_current_win()
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local answer = wait(function(done)
     ask(options, done)
   end)
+  if order.is_typing and vim.api.nvim_get_current_win() == window then
+    -- Whoever ran this while typing goes on with that.
+    pcall(vim.api.nvim_win_set_cursor, window, cursor)
+    vim.cmd.startinsert({ bang = cursor[2] >= #vim.api.nvim_get_current_line() })
+  end
+  return answer
 end
 
 --- Asks before something may change a production database, or every row of a table. Shows all of
 --- the statements.
-local function agree(connection, statements, production)
+local function agree(order, statements)
+  local connection, production = order.connection, order.rules.production
   local every = 0
   for _, statement in ipairs(statements) do
     every = every + (statement.everyRow and 1 or 0)
@@ -75,7 +88,7 @@ local function agree(connection, statements, production)
     table.insert(lines, '')
   end
   lines[#lines] = nil
-  return put_question({
+  return put_question(order, {
     title = (production and 'PRODUCTION: ' or 'Every row: ') .. connection,
     lines = lines,
     marks = list,
@@ -88,7 +101,8 @@ end
 --- Where a position in the statement is in the buffer: line and byte, from 0. `position` counts
 --- characters from 0.
 local function place(statement, position)
-  local before = vim.fn.strcharpart(statement.text, 0, position)
+  position = parameters.source_position(statement, position)
+  local before = vim.fn.strcharpart(statement.source or statement.text, 0, position)
   local _, breaks = before:gsub('\n', '')
   local start = statement.range.start
   if breaks == 0 then
@@ -99,7 +113,7 @@ end
 
 --- Marks the lines of a statement while it runs, and says at its end what became of it.
 local function mark(buffer, statement, text, group)
-  if not (buffer and vim.api.nvim_buf_is_valid(buffer)) then
+  if not (buffer and vim.api.nvim_buf_is_loaded(buffer)) then
     return
   end
   local range = statement.range
@@ -127,6 +141,11 @@ local function mark(buffer, statement, text, group)
   end
 end
 
+--- The values that a statement ran with, for behind its outcome.
+local function with_values(statement)
+  return statement.with and '   ' .. statement.with or ''
+end
+
 --- How long the highlight stays at least, so that one sees it.
 local SHORTEST = 150
 
@@ -149,7 +168,7 @@ local function mark_end(buffer, statement, text, group)
   end, math.ceil(rest))
 end
 
-local function outcome(answer)
+local function outcome(answer, statement)
   local parts = {}
   if answer.columns then
     table.insert(parts, (answer.truncated and 'first ' or '') .. util.many(answer.rowCount, 'row'))
@@ -159,7 +178,7 @@ local function outcome(answer)
     table.insert(parts, 'done')
   end
   table.insert(parts, util.duration(answer.elapsedMs))
-  return table.concat(parts, ', ')
+  return table.concat(parts, ', ') .. with_values(statement)
 end
 
 --- Errors about the way to the database, which say nothing about the statement.
@@ -185,9 +204,9 @@ local function show_error(order, statement, err, options)
       local line, column = place(statement, data.position)
       err.line, err.column = line, column
       problems.set(buffer, { line = line, column = column, message = util.one_line(err.message) })
-      mark_end(buffer, statement, '', 'QuerentError')
+      mark_end(buffer, statement, with_values(statement), 'QuerentError')
     else
-      mark_end(buffer, statement, became, 'QuerentError')
+      mark_end(buffer, statement, became .. with_values(statement), 'QuerentError')
     end
   end
   results.add_error(order, statement, err, options)
@@ -263,7 +282,7 @@ local function prepare(order, statements)
       session.lost = nil
       return false, #statements > 1 and message .. '. Nothing was run' or message
     elseif #writes > 0 and first ~= 'begin' then
-      local go_on = put_question({
+      local go_on = put_question(order, {
         title = 'The transaction is lost',
         lines = {
           ('The open transaction on %s has ended without you.'):format(order.connection),
@@ -288,7 +307,7 @@ local function prepare(order, statements)
     or config.options.ask_without_where and every
     or {}
   if #questions > 0 then
-    if not agree(order.connection, questions, order.rules.production) then
+    if not agree(order, questions) then
       return false, 'nothing was run'
     end
     for _, statement in ipairs(questions) do
@@ -296,7 +315,7 @@ local function prepare(order, statements)
     end
   end
   if session.id and session.version ~= order.version and session.transaction ~= 'idle' then
-    local how = put_question({
+    local how = put_question(order, {
       title = order.connection .. ' was changed',
       lines = {
         ('Somebody has changed the connection %s.'):format(order.connection),
@@ -346,15 +365,21 @@ local function run_all(order, statements, agreed, options)
       mark(buffer, statement)
     end
     local before = order.session.transaction
+    local entry = options.is_from_file and history.begin(order, statement)
     local answer, err = execute(order, statement, {
       confirmed = agreed[statement],
       max_rows = options.max_rows,
     })
+    if entry then
+      history.finish(entry, answer, err)
+    end
     local about = {
       of = #statements > 1 and { number, #statements } or nil,
       buffer = buffer,
       many = options.max_rows ~= nil,
       row = options.row,
+      column = options.column,
+      instead = options.instead,
       -- Some databases end a statement normally that somebody has cancelled.
       cancelled = order.cancelled,
     }
@@ -378,7 +403,7 @@ local function run_all(order, statements, agreed, options)
       show_error(order, statement, err, about)
       return false
     end
-    mark_end(buffer, statement, outcome(answer), 'QuerentOutcome')
+    mark_end(buffer, statement, outcome(answer, statement), 'QuerentOutcome')
     local lost = before == 'open' and order.session.lost
     totals.affected = totals.affected + (answer.affected or 0)
     totals.elapsed = totals.elapsed + answer.elapsedMs
@@ -405,6 +430,8 @@ end
 
 --- Finds the statements of an order and runs them.
 local function carry_out(order, what, options)
+  -- What the plugin runs by itself, such as the first rows of a table, isn't for the history.
+  options.is_from_file = options.buffer ~= nil
   local found, err = client.request('querent/statements', {
     connection = order.connection,
     text = what.text,
@@ -415,7 +442,7 @@ local function carry_out(order, what, options)
     util.warn(client.describe(err))
     return false
   end
-  order.version, order.rules = found.version, found.rules
+  order.version, order.rules, order.is_typing = found.version, found.rules, options.is_typing
   if options.version and options.version ~= order.version then
     util.warn(
       ('`%s` has been changed since, so these rows would come from somewhere else. Run the statement itself again'):format(
@@ -435,13 +462,43 @@ local function carry_out(order, what, options)
     util.say('there is no statement here')
     return false
   end
+  if options.is_from_file and config.options.ask_parameters then
+    -- First, so that every question and the history have the statement that runs.
+    local why
+    statements, why = parameters.fill(order, statements, what.on_ready)
+    why = why or stopped(order)
+    if not statements or why then
+      util.say(why)
+      return false
+    end
+  end
+  what.on_ready()
+  if options.is_from_file then
+    history.prepare(order.connection)
+  end
   local buffer = options.buffer
   if buffer then
-    if not vim.api.nvim_buf_is_valid(buffer) or vim.b[buffer].changedtick ~= options.tick then
+    if not vim.api.nvim_buf_is_loaded(buffer) or vim.b[buffer].changedtick ~= options.tick then
       -- The order stays as it was, but its places in the text are wrong now.
       options.buffer = nil
     else
       M.clear(buffer)
+    end
+  end
+  local choices = {}
+  if options.is_automatic and (options.instead.unsaved > 0 or options.instead.closed) then
+    return false
+  end
+  for _, statement in ipairs(statements) do
+    -- Its rows would take the place of those that somebody has changed.
+    local tab = results.last_of(order.session, statement.text)
+    local has_answer = tab and tab.may_go and tab.may_go == tab.turn
+    if tab and not has_answer and not options.is_automatic and not choices[tab] then
+      choices[tab] = edit.decide(tab, 'Run it again')
+      if not choices[tab] then
+        util.say('nothing was run')
+        return false
+      end
     end
   end
   local go_on, agreed = prepare(order, statements)
@@ -449,7 +506,18 @@ local function carry_out(order, what, options)
     util.say(agreed)
     return false
   end
-  return run_all(order, statements, agreed, options)
+  -- After the last question. What is thrown away goes when the new rows are there.
+  for tab, choice in pairs(choices) do
+    if choice == 'save' and not edit.save(tab, order) then
+      return false
+    end
+    tab.may_go = choice == 'discard' and tab.decided or tab.may_go
+  end
+  local worked = run_all(order, statements, agreed, options)
+  for tab in pairs(choices) do
+    tab.may_go = nil
+  end
+  return worked
 end
 
 --- Runs statements in a session, up to the first error. Has to be called with `async.go`.
@@ -458,14 +526,19 @@ end
 --- statement there, or a `range`. The engine finds the statements in it, not in a copy of the
 --- buffer that it has from before.
 ---
+--- `what.on_ready` is called when the user can go on: a window waits for them, or nothing more does.
+---
 --- - `buffer` and `tick`: where the text is from, and its `changedtick` then
+--- - `is_typing`: the key came in insert mode
 --- - `max_rows`: instead of the usual limit
---- - `row`: where the cursor goes in the results
+--- - `row` and `column`: where the cursor goes in the results
+--- - `instead`: the result whose place the rows take
 --- - `version`: of the connection that the user means, if it isn't the present one
 ---
 --- Returns whether all of them worked.
 function M.run(session, what, options)
   util.clear_message()
+  what.on_ready = what.on_ready or function() end
   local order = sessions.begin(session)
   if not order then
     local message = util.warn(
@@ -480,6 +553,7 @@ function M.run(session, what, options)
   local ok, worked = xpcall(carry_out, debug.traceback, order, what, vim.deepcopy(options or {}))
   -- Whatever happens, the next statement can run.
   sessions.finish(order)
+  what.on_ready()
   if order.complaint then
     -- It isn't true any more.
     util.clear_message(order.complaint)

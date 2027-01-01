@@ -1,0 +1,98 @@
+# What scripts/check.sh does on a developer's computer, for each push to main and each pull request.
+#
+# It runs code of pull requests of strangers. So it has a token that can only read, no secrets and
+# no cache that a later run would take over, and it leaves no token in the checkout. Actions are
+# pinned to commits, and Neovim to a sum.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # With all databases from compose.yaml but Oracle, whose image is too large.
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust, as rust-toolchain.toml says
+        run: rustup toolchain install
+      - name: Install Neovim and what the tests call
+        env:
+          URL: https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz
+          SHA256: c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0
+        run: |
+          curl --fail --silent --show-error --location --proto =https --output "$RUNNER_TEMP/nvim.tar.gz" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/nvim.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends age sqlite3
+      - name: Start the databases
+        run: scripts/test-db.sh up postgres mysql mariadb redis ssh
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- --deny warnings
+      - name: Tests without a database
+        run: cargo test --workspace --locked --quiet
+      - name: Tests with a database, but not Oracle
+        run: cargo test --workspace --exclude querent-oracle --locked --quiet -- --ignored --skip oracle
+      - name: Tests of the plugin, but not with Oracle
+        env:
+          QUERENT_TEST_SKIP: oracle,ora keeps
+        run: nvim --clean --headless -l tests/plugin/run.lua
+
+  # macOS runners have no Docker. PostgreSQL comes from Homebrew, for the tests of the plugin.
+  # What needs another server only runs on Linux.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust, as rust-toolchain.toml says
+        run: rustup toolchain install
+      - name: Install Neovim and what the tests call
+        env:
+          URL: https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-macos-arm64.tar.gz
+          SHA256: e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          curl --fail --silent --show-error --location --proto =https --output "$RUNNER_TEMP/nvim.tar.gz" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/nvim.tar.gz" | shasum -a 256 --check
+          tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nvim-macos-arm64/bin" >> "$GITHUB_PATH"
+          brew install age postgresql@18
+      - name: Start PostgreSQL
+        run: |
+          postgres=$(brew --prefix postgresql@18)/bin
+          echo querent > "$RUNNER_TEMP/password"
+          "$postgres/initdb" --pgdata="$RUNNER_TEMP/pg" --username=querent \
+            --pwfile="$RUNNER_TEMP/password" --auth=scram-sha-256 --encoding=UTF8 --locale=C
+          "$postgres/pg_ctl" --pgdata="$RUNNER_TEMP/pg" --log="$RUNNER_TEMP/pg.log" --wait \
+            --options="-p 54329 -c listen_addresses=127.0.0.1 -c unix_socket_directories=/tmp -c max_connections=300" \
+            start
+          PGPASSWORD=querent "$postgres/createdb" --host=127.0.0.1 --port=54329 --username=querent querent
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- --deny warnings
+      - name: Tests without a database
+        run: cargo test --workspace --locked --quiet
+      - name: Tests of the plugin that need only PostgreSQL and SQLite
+        env:
+          QUERENT_TEST_SKIP: oracle,ora keeps,mysql,my keeps,maria,redis,SSH server,other databases
+        run: nvim --clean --headless -l tests/plugin/run.lua

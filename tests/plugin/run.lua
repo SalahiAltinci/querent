@@ -1,5 +1,8 @@
 --- Runs the tests of the plugin: nvim --clean --headless -l tests/plugin/run.lua [part of a name]
 ---
+--- `QUERENT_TEST_SKIP` leaves out the tests whose name has one of these parts, split by commas, for
+--- a computer without all the database servers, as on GitHub.
+---
 --- Each test drives a Neovim of its own, in a terminal, as a person would: with keys, and by
 --- looking at the screen. The files run side by side, each with an engine and a database of its
 --- own, which are gone at the end.
@@ -15,12 +18,28 @@ local FILES = {
   'questions',
   'lost',
   'results',
+  'editing',
+  'saving',
   'tabs',
   'windows',
   'writing',
   'databases',
+  'history',
+  'reopening',
+  'parameters',
+  'typing',
+  'install',
+  'release',
   'format',
 }
+
+local skipped = vim.split(vim.env.QUERENT_TEST_SKIP or '', ',', { trimempty = true })
+
+local function is_skipped(name)
+  return vim.iter(skipped):any(function(part)
+    return name:find(part, 1, true) ~= nil
+  end)
+end
 
 --- Runs the tests of one file. Returns how many there were and how many have failed.
 local function run(name, wanted)
@@ -28,7 +47,7 @@ local function run(name, wanted)
   local count, failed = 0, 0
   local finished, problem = xpcall(function()
     local tests = vim.tbl_filter(function(test)
-      return not wanted or test[1]:find(wanted, 1, true) ~= nil
+      return not is_skipped(test[1]) and (not wanted or test[1]:find(wanted, 1, true) ~= nil)
     end, require(name .. '_test'))
     if #tests == 0 then
       return
@@ -74,4 +93,7 @@ for _, one in ipairs(running) do
   end
 end
 io.stdout:write(('plugin: %d tests, %d failed\n'):format(count, failed))
+if #skipped > 0 then
+  io.stdout:write(('left out: the tests with %s in their name\n'):format(table.concat(skipped, ', ')))
+end
 os.exit(failed == 0 and 0 or 1)

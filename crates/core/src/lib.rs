@@ -2,6 +2,7 @@
 //! errors and the catalog. Also the demo database, which stands in for a real one in tests.
 
 pub mod catalog;
+mod change;
 pub mod demo;
 mod driver;
 mod error;
@@ -13,6 +14,9 @@ mod temporary;
 pub mod text;
 mod value;
 
+pub use change::{
+    ChangeProblem, NewValue, Origin, OriginColumn, RowChange, Span, TablePath, Theirs, Unset,
+};
 pub use driver::{
     Cancel, Driver, Limits, Notice, Output, Purpose, Session, Summary, TransactionState,
 };
