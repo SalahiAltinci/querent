@@ -19,7 +19,7 @@ use crate::{
 /// Characters of each part of a name. Of a longer one, the beginning and the end are shown.
 const NAME: usize = 20;
 /// Names of one action that are written out.
-const NAMES: usize = 3;
+pub(crate) const NAMES: usize = 3;
 /// The same for the columns of an update.
 const COLUMNS: usize = 3;
 /// Characters of each column.
@@ -164,7 +164,7 @@ pub(crate) fn describe(statement: &str, kind: DatabaseKind, world: &mut World) -
         world.apply(strict, &found);
         actions
     } else {
-        world.apply_unread(reader.word(0));
+        world.apply_unread();
         may_stay |= dialect == Dialect::Mysql;
         let mut actions = reader.statement().unwrap_or_default();
         actions.extend(reader.calls());
@@ -419,7 +419,7 @@ fn words(strict: &Strict, found: &Found, reader: &Reader) -> Vec<Action> {
             };
             vec![Action::new(format!("run {word}{on}"), CHANGES)]
         }
-        What::Named(_) | What::Plain => reader
+        What::Named(_) | What::Comment | What::Plain => reader
             .statement()
             .unwrap_or_else(|| vec![Action::unknown()]),
     }
@@ -1176,7 +1176,7 @@ fn several(verb: &str) -> Action {
 pub(crate) mod tests {
     use querent_core::{
         DatabaseKind::{Mysql, Oracle, Postgres, Redis, Sqlite},
-        facts::{Change, Facts, FollowUp, ObjectName, Question, Reference, TableFacts},
+        facts::{Change, Facts, FollowUp, NO_TYPE, ObjectName, Question, Reference, TableFacts},
     };
 
     use super::*;
@@ -1292,6 +1292,7 @@ pub(crate) mod tests {
         };
         let types = question.types.iter().map(|one| match &*one.name {
             "mood" => None,
+            "fresh" => Some(NO_TYPE),
             _ => Some("has a check of its own"),
         });
         let sequences = question.sequences.iter();
@@ -1428,6 +1429,209 @@ pub(crate) mod tests {
             "delete from a where nothing = 1",
         ] {
             assert_eq!(has_count(&[], sql), None, "{sql}");
+        }
+    }
+
+    /// Whether the last of these statements says that there may be more.
+    fn is_open_behind(statements: &str, kind: DatabaseKind) -> bool {
+        let all: Vec<&str> = statements.split("; ").collect();
+        let lookup = looked_up(&all, kind);
+        let dialect = Dialect::of(kind).unwrap();
+        let mut world = World::new(dialect, lookup.as_ref(), true);
+        let mut last = Vec::new();
+        for sql in all {
+            last = describe(sql, kind, &mut world).actions;
+        }
+        last.iter().any(|one| one.effect.maybe_more)
+    }
+
+    #[test]
+    fn behind_these_statements_the_words_are_as_sure_as_before() {
+        for (kind, sql) in [
+            (
+                Postgres,
+                "update a set b = 1 where id = 2; delete from log where id = 1",
+            ),
+            (
+                Postgres,
+                "create table n (a int references customers on delete set null); delete from log",
+            ),
+            (
+                Sqlite,
+                "create table n (id int, a int references customers on delete cascade); insert into \
+                 n select id, b from a; drop table a; alter table n rename to a",
+            ),
+            (
+                Postgres,
+                "alter table a add x int; update a set x = b; alter table a alter x set not null; create index i on a (x)",
+            ),
+            (
+                Postgres,
+                "alter table a add x mood default 'ok', alter b set default 3; update a set x = 'ok'",
+            ),
+            (
+                Postgres,
+                "alter table a add constraint k check (b > 0); update a set b = 3",
+            ),
+            (
+                Postgres,
+                "create index i on a (lower(note)); comment on table a is 'x'; delete from a where id = 1",
+            ),
+            (
+                Postgres,
+                "create table n (id int, b int); insert into n select id, b from a; delete from n where b = 1",
+            ),
+            (
+                Postgres,
+                "create table n (id int, a int references customers on delete cascade); insert into n values (1, 2)",
+            ),
+            (
+                Postgres,
+                "create table n (id int, a int references customers on delete cascade); update a set b = 1",
+            ),
+            (
+                Postgres,
+                "create table n (id int, a int references customers); delete from customers where id = 1",
+            ),
+            (
+                Postgres,
+                "create table if not exists a (id int); update a set note = 'x' where id = 1",
+            ),
+            (
+                Postgres,
+                "create type fresh as enum ('x'); alter table a add m fresh; update a set m = 'x'",
+            ),
+            (
+                Postgres,
+                "create sequence q; insert into a (id) values (nextval('q'))",
+            ),
+            (Postgres, "drop table log; delete from a where id = 1"),
+            (
+                Postgres,
+                "drop table log; create table log (id int); insert into log values (1)",
+            ),
+            (
+                Postgres,
+                "create function f() returns int language sql as 'select 1'; create trigger t after insert on a execute function f()",
+            ),
+            (
+                Sqlite,
+                "create table n (id int); insert into n select id from a; drop table a; alter table n rename to a",
+            ),
+            (
+                Mysql,
+                "alter table a add t timestamp on update current_timestamp, add index (b); update a set b = 1",
+            ),
+            (
+                Oracle,
+                "alter table a add (x int); alter table a modify (x not null); update a set x = 1",
+            ),
+        ] {
+            assert!(!is_open_behind(sql, kind), "{kind}: {sql}");
+        }
+    }
+
+    #[test]
+    fn behind_every_other_statement_nobody_can_be_sure() {
+        for (kind, sql) in [
+            (Postgres, "alter table a rename b to x; update a set c = 1"),
+            (Postgres, "alter table a drop note; update a set c = 1"),
+            (
+                Postgres,
+                "alter table a alter b type bigint; update a set c = 1",
+            ),
+            (Postgres, "alter table a owner to x; update a set c = 1"),
+            (
+                Postgres,
+                "alter table a drop constraint k; update a set c = 1",
+            ),
+            (
+                Postgres,
+                "alter table a add wipe int; update a set c = 1 where a.wipe = 1",
+            ),
+            (
+                Postgres,
+                "alter table a set (fillfactor = 50); update a set c = 1",
+            ),
+            (
+                Postgres,
+                "insert into watched values (1, 'x'); update a set c = 1",
+            ),
+            (Postgres, "update a set b = wipe(); update a set c = 1"),
+            (Postgres, "delete from v where id = 1; update a set c = 1"),
+            (Postgres, "drop schema x cascade; drop table a"),
+            (Postgres, "drop table log cascade; create table n (id int)"),
+            (Postgres, "drop view x; create index i on a (b)"),
+            (Postgres, "drop table log; insert into log values (1)"),
+            (Postgres, "grant usage on schema x to y; update a set c = 1"),
+            (Postgres, "create view x as select 1; update a set c = 1"),
+            (Postgres, "analyze a; update a set c = 1"),
+            // The name is somebody else's too.
+            (Postgres, "create table x.a (id int); update a set c = 1"),
+            (
+                Postgres,
+                "create table if not exists x.a (id int); update a set c = 1",
+            ),
+            (Postgres, "create temp table a (id int); update a set c = 1"),
+            (
+                Postgres,
+                "create type x.mood as enum ('a'); insert into a (note) values ('x'::mood)",
+            ),
+            (
+                Postgres,
+                "create sequence x.mood; insert into a (note) values ('x'::mood)",
+            ),
+            (
+                Postgres,
+                "create type x.fresh as enum ('a'); insert into a (note) values ('x'::fresh)",
+            ),
+            // Keys that the database didn't know when it was asked.
+            (
+                Postgres,
+                "create table n (a int references customers on delete cascade); delete from customers where id = 1",
+            ),
+            (
+                Postgres,
+                "create table n (a int references customers on delete set null); delete from customers where id = 1",
+            ),
+            (
+                Postgres,
+                "create table n (a int references customers on update cascade); update customers set id = 1",
+            ),
+            (
+                Postgres,
+                "alter table a add x int references customers on delete cascade; delete from customers where id = 1",
+            ),
+            (
+                Postgres,
+                "alter table a add foreign key (b) references customers; truncate customers cascade",
+            ),
+            (
+                Sqlite,
+                "create table n (id int); delete from n where id = 1",
+            ),
+            (Mysql, "create table n (id int); update n set id = 1"),
+            (Sqlite, "create table n (id int); drop table n"),
+            (
+                Sqlite,
+                "create table n (a int references log on delete cascade); drop table log",
+            ),
+            (
+                Sqlite,
+                "pragma foreign_keys = on; delete from a where id = 1",
+            ),
+            (Mysql, "alter table a modify b int; update a set c = 1"),
+            // A trigger that waits for definitions can have come.
+            (
+                Postgres,
+                "create event trigger e on sql_drop execute function f(); comment on table a is 'x'",
+            ),
+            (
+                Oracle,
+                "create trigger e after create on schema begin null; end; create table n (id int)",
+            ),
+        ] {
+            assert!(is_open_behind(sql, kind), "{kind}: {sql}");
         }
     }
 

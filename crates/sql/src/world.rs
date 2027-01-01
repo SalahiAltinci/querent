@@ -9,7 +9,7 @@ use querent_core::facts::{Change, FollowUp, TableFacts};
 
 use crate::{
     Dialect,
-    action::quoted,
+    action::{NAMES, quoted},
     lookup::{Lookup, object_name},
     strict::{Conflict, Ident, Name, Part, Strict, What, is_innodb},
 };
@@ -23,8 +23,16 @@ struct Known<'a> {
     columns: Option<Vec<String>>,
     /// A table that the request creates has nothing here.
     facts: Option<&'a TableFacts>,
-    /// Why it isn't simple.
-    doubt: Option<&'static str>,
+}
+
+/// What a statement before may have made untrue of what the database said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Changed {
+    Nothing,
+    /// What names stand for, and what follows a change of rows.
+    Names,
+    /// Also what runs when something is created or dropped.
+    Everything,
 }
 
 pub struct World<'a> {
@@ -33,20 +41,17 @@ pub struct World<'a> {
     lookup: Option<&'a Lookup>,
     /// Whether the server follows the keys of tables that refer to others.
     follows_keys: bool,
+    /// Once it isn't `Nothing`, the rest of this doesn't matter any more.
+    before: Changed,
     /// Created, changed or dropped by the request. `None` when it is gone.
-    changed: HashMap<Key, Option<Known<'a>>>,
-    routines: HashSet<String>,
-    types: HashSet<String>,
-    sequences: HashSet<String>,
-    /// Tables whose rows a statement before has changed.
+    tables: HashMap<Key, Option<Known<'a>>>,
+    /// An `enum` or a sequence that the request creates.
+    named: HashSet<Key>,
+    /// Tables whose rows or columns a statement before has changed.
     touched: HashSet<Key>,
-    /// Nobody knows which these are.
-    is_all_touched: bool,
-    /// A statement before can have changed what the others mean.
-    is_in_doubt: bool,
-    has_new_followers: bool,
-    /// Keys still name the old one.
-    has_new_names: bool,
+    /// The tables that the keys of the request lead to, and which changes there rows follow. `None`
+    /// when nobody knows which table it is.
+    followed: Vec<(Option<Key>, Change)>,
 }
 
 /// What becomes of the rows of one table, as far as it was followed.
@@ -81,6 +86,8 @@ pub(crate) struct Found {
     /// A rollback may leave something of it.
     pub may_stay: bool,
     follower_keys: Vec<Key>,
+    /// Those of the followers whose triggers run.
+    firing: HashSet<Key>,
 }
 
 impl<'a> World<'a> {
@@ -90,21 +97,17 @@ impl<'a> World<'a> {
             dialect,
             lookup,
             follows_keys,
-            changed: HashMap::new(),
-            routines: HashSet::new(),
-            types: HashSet::new(),
-            sequences: HashSet::new(),
+            before: Changed::Nothing,
+            tables: HashMap::new(),
+            named: HashSet::new(),
             touched: HashSet::new(),
-            is_all_touched: false,
-            is_in_doubt: false,
-            has_new_followers: false,
-            has_new_names: false,
+            followed: Vec::new(),
         }
     }
 
     fn known(&self, facts: &'a TableFacts) -> Option<(Key, Known<'a>)> {
         let key = (facts.schema.clone(), facts.name.clone());
-        if let Some(changed) = self.changed.get(&key) {
+        if let Some(changed) = self.tables.get(&key) {
             return changed.clone().map(|known| (key, known));
         }
         let columns = facts.columns.iter();
@@ -112,14 +115,13 @@ impl<'a> World<'a> {
         let known = Known {
             columns: Some(columns.collect()),
             facts: Some(facts),
-            doubt: facts.doubt,
         };
         Some((key, known))
     }
 
     fn find(&self, name: &Name) -> Option<(Key, Known<'a>)> {
         let new = self.new_key(name);
-        if let Some(Some(known)) = self.changed.get(&new)
+        if let Some(Some(known)) = self.tables.get(&new)
             && known.facts.is_none()
         {
             return Some((new, known.clone()));
@@ -128,7 +130,7 @@ impl<'a> World<'a> {
         match facts {
             Some(facts) => self.known(facts),
             // It can have this name only since a statement before.
-            None => self.changed.get(&new)?.clone().map(|known| (new, known)),
+            None => self.tables.get(&new)?.clone().map(|known| (new, known)),
         }
     }
 
@@ -136,19 +138,50 @@ impl<'a> World<'a> {
     fn new_key(&self, name: &Name) -> Key {
         let facts = self.lookup.and_then(Lookup::facts);
         let name = object_name(name, self.dialect);
-        let case = |text: String| match facts {
-            Some(facts) if facts.ignores_case => text.to_lowercase(),
-            _ => text,
-        };
-        let schema = name.schema.map(case);
         let new = || facts.map_or(String::new(), |facts| facts.new_schema.clone());
-        (schema.unwrap_or_else(new), case(name.name))
+        (
+            name.schema.map_or_else(new, |schema| self.folded(&schema)),
+            self.folded(&name.name),
+        )
+    }
+
+    fn folded(&self, text: &str) -> String {
+        let facts = self.lookup.and_then(Lookup::facts);
+        match facts.is_some_and(|facts| facts.ignores_case) {
+            true => text.to_lowercase(),
+            false => text.to_owned(),
+        }
+    }
+
+    /// Whether this table is where a new one with this name would go.
+    fn is_at(&self, (schema, name): &Key, new: &Key) -> bool {
+        (self.folded(schema), self.folded(name)) == *new
+    }
+
+    /// Whether nothing else that the request names is called like this, in whatever schema. Only
+    /// then no name means something else once it is there.
+    fn is_new(&self, name: &Name) -> bool {
+        let Some(lookup) = self.lookup else {
+            return false;
+        };
+        let new = self.new_key(name);
+        let is_gone = |facts: &TableFacts| {
+            let key = (facts.schema.clone(), facts.name.clone());
+            self.is_at(&key, &new) && matches!(self.tables.get(&key), Some(None))
+        };
+        let mut made = self.tables.iter().filter(|(_, known)| {
+            let known = known.as_ref();
+            known.is_some_and(|known| known.facts.is_none())
+        });
+        !made.any(|(key, _)| key.1 == new.1)
+            && !self.named.iter().any(|key| key.1 == new.1)
+            && lookup.tables_called(&new.1).all(is_gone)
+            && !lookup.has_type_or_sequence(&new.1)
     }
 
     fn is_routine(&self, name: &str) -> bool {
         let facts = self.lookup.and_then(Lookup::facts);
-        self.routines.contains(name)
-            || facts.is_some_and(|facts| facts.routines.iter().any(|one| one == name))
+        facts.is_some_and(|facts| facts.routines.iter().any(|one| one == name))
     }
 
     fn confirm_types(&self, strict: &Strict, found: &mut Found) {
@@ -157,8 +190,7 @@ impl<'a> World<'a> {
                 continue;
             };
             let doubt = match self.lookup {
-                // Made by a statement before, as an enum.
-                _ if self.types.contains(&last.key) => None,
+                _ if self.named.contains(&self.new_key(name)) => None,
                 Some(lookup) => lookup.type_doubt(&object_name(name, self.dialect)),
                 None => None,
             };
@@ -167,11 +199,10 @@ impl<'a> World<'a> {
             }
         }
         for name in &strict.sequences {
-            let is_known = name.last().is_some_and(|last| {
+            let is_known = self.named.contains(&self.new_key(name)) || {
                 let name = object_name(name, self.dialect);
-                self.sequences.contains(&last.key)
-                    || self.lookup.is_some_and(|lookup| lookup.is_sequence(&name))
-            });
+                self.lookup.is_some_and(|lookup| lookup.is_sequence(&name))
+            };
             if !is_known {
                 found.doubt(format!("{} isn't a sequence", shown(name)));
             }
@@ -211,37 +242,47 @@ impl<'a> World<'a> {
         if is_definition && let Some(doubt) = facts.and_then(|facts| facts.definition_doubt) {
             found.doubt(format!("this database {doubt}"));
         }
-        if let What::Drop { object, names, .. } = &strict.what
-            && object == "table"
+        let drops_tables = matches!(&strict.what, What::Drop { object, .. } if object == "table");
+        // The words for these don't depend on what their names stand for.
+        let is_by_name = !drops_tables
+            && matches!(
+                strict.what,
+                What::Drop { .. }
+                    | What::Code { .. }
+                    | What::Named(_)
+                    | What::Said(_)
+                    | What::Comment
+                    | What::Plain
+            );
+        let matters = match is_by_name {
+            true => Changed::Everything,
+            false => Changed::Names,
+        };
+        if self.before >= matters {
+            found.doubt("a statement before it can change what this one does");
+        }
+        if let What::Drop { names, .. } = &strict.what
+            && drops_tables
         {
             for name in names {
                 // One that isn't there makes the statement fail, or do nothing.
                 let Some((key, known)) = self.find(name) else {
                     continue;
                 };
-                if let Some(doubt) = known.doubt {
+                if let Some(doubt) = known.facts.and_then(|facts| facts.doubt) {
                     found.doubt(format!("{} {doubt}", shown(name)));
                 }
                 if self.dialect == Dialect::Sqlite {
                     // It deletes the rows first, and what refers to them follows.
-                    if self.has_new_names {
-                        found.doubt("a statement before it gives a table another name");
-                    }
                     self.follow(&key, None, &mut found);
                 }
             }
         }
-        if matches!(
-            strict.what,
-            What::Drop { .. } | What::Code { .. } | What::Named(_) | What::Said(_) | What::Plain
-        ) {
+        if is_by_name || drops_tables {
             return found;
         }
         if let Some(doubt) = facts.and_then(|facts| facts.doubt) {
             found.doubt(format!("this database {doubt}"));
-        }
-        if self.is_in_doubt {
-            found.doubt("a statement before it can change what this one does");
         }
         self.confirm_types(strict, &mut found);
         self.confirm_names(strict, &mut found);
@@ -276,11 +317,14 @@ impl<'a> World<'a> {
             }
             let Some((_, known)) = self.find(&table.name) else {
                 let name = shown(&table.name);
-                found.doubt(format!("{name} isn't a table that this login can see"));
+                // Afterwards it can be one.
+                if self.before == Changed::Nothing {
+                    found.doubt(format!("{name} isn't a table that this login can see"));
+                }
                 tables.push(None);
                 continue;
             };
-            if let Some(doubt) = known.doubt {
+            if let Some(doubt) = known.facts.and_then(|facts| facts.doubt) {
                 found.doubt(format!("{} {doubt}", shown(&table.name)));
             }
             found.may_stay |= known.facts.is_some_and(|facts| facts.keeps_changes);
@@ -319,6 +363,7 @@ impl<'a> World<'a> {
             let name = &column.name.shown;
             match self.is_routine(&column.name.key) {
                 true => found.call(vec![name.clone()]),
+                false if self.before != Changed::Nothing => {}
                 false => found.doubt(format!("{} isn't a column of its table", quoted(&[name]))),
             }
         }
@@ -340,12 +385,6 @@ impl<'a> World<'a> {
             What::Truncate { .. } => (&[Truncate], &[], false),
             _ => return,
         };
-        if self.has_new_followers {
-            found.doubt("rows can follow along a key that a statement before it creates");
-        }
-        if self.has_new_names {
-            found.doubt("a statement before it gives a table another name");
-        }
         let tables = match strict.what {
             What::Truncate { .. } => &strict.tables[..],
             _ => strict.tables.get(..1).unwrap_or_default(),
@@ -367,7 +406,6 @@ impl<'a> World<'a> {
         }
         found.can_count = found.doubts.is_empty()
             && found.functions.is_empty()
-            && !self.is_all_touched
             && strict.tables.iter().all(|table| {
                 let found = self.find(&table.name);
                 found.is_none_or(|(key, _)| !self.touched.contains(&key))
@@ -391,7 +429,7 @@ impl<'a> World<'a> {
         found: &mut Found,
     ) -> Option<Key> {
         let key = (schema.to_owned(), name.to_owned());
-        if matches!(self.changed.get(&key), Some(None)) {
+        if matches!(self.tables.get(&key), Some(None)) {
             return None;
         }
         let shown = self.shown(schema, name);
@@ -414,6 +452,9 @@ impl<'a> World<'a> {
                 }
                 found.may_stay |= facts.keeps_changes;
                 found.fires(facts, &[kind]);
+                if facts.triggers.contains(&kind) {
+                    found.firing.insert(key.clone());
+                }
             }
             None => found.doubt(format!(
                 "nobody knows what hangs on the rows of {}",
@@ -433,6 +474,12 @@ impl<'a> World<'a> {
     fn follow(&self, start: &Key, updated: Option<&[Ident]>, found: &mut Found) {
         if !self.follows_keys {
             return;
+        }
+        // These take keys to a table that isn't there, and it has them from its first row on.
+        if matches!(self.dialect, Dialect::Mysql | Dialect::Sqlite)
+            && self.facts_of(start).is_none()
+        {
+            found.doubt("rows can follow along a key that has waited for its table");
         }
         let key = |name: &String| self.dialect.catalog_key(name);
         let changed = |table: &Key, named: Vec<String>| -> Vec<String> {
@@ -460,6 +507,11 @@ impl<'a> World<'a> {
                     Some(columns)
                 }
             };
+            let change = match updated {
+                None => Change::Delete,
+                Some(_) => Change::Update,
+            };
+            self.follow_new_keys(&target, change, found);
             let references = self.facts_of(&target).map(|facts| &facts.referred_by);
             for reference in references.into_iter().flatten() {
                 let action = match &updated {
@@ -486,6 +538,15 @@ impl<'a> World<'a> {
                 open.push((other, columns));
             }
         }
+        found.put_triggers_first();
+    }
+
+    fn follow_new_keys(&self, target: &Key, change: Change, found: &mut Found) {
+        let mut keys = self.followed.iter();
+        let is_it = |to: &Option<Key>| to.as_ref().is_none_or(|to| to == target);
+        if keys.any(|(to, when)| *when == change && is_it(to)) {
+            found.doubt("rows can follow along a key that a statement before it creates");
+        }
     }
 
     /// `truncate … cascade` empties every table that refers to one, whatever its key says.
@@ -493,6 +554,7 @@ impl<'a> World<'a> {
         let mut open = vec![start.clone()];
         let mut seen = HashSet::from([start.clone()]);
         while let Some(target) = open.pop() {
+            self.follow_new_keys(&target, Change::Truncate, found);
             let references = self.facts_of(&target).map(|facts| &facts.referred_by);
             for reference in references.into_iter().flatten() {
                 let name = (&*reference.schema, &*reference.name);
@@ -503,146 +565,166 @@ impl<'a> World<'a> {
                 }
             }
         }
+        found.put_triggers_first();
     }
 
-    /// The statement comes before the next one.
+    /// The statement comes before the next one. What the database said still holds only when it is
+    /// one of a few that are known to change nothing of it, or nothing but what is noted here.
     pub(crate) fn apply(&mut self, strict: &Strict, found: &Found) {
-        self.has_new_followers |= strict.has_followers;
-        let is_unclear =
-            !found.doubts.is_empty() || found.fires_triggers || !found.functions.is_empty();
         let first = strict.tables.first().map(|table| table.name.clone());
         let first = first.unwrap_or_default();
-        match &strict.what {
+        let is_clear =
+            found.doubts.is_empty() && found.functions.is_empty() && !found.fires_triggers;
+        let changed = match (is_clear, self.is_harmless(&strict.what, &first)) {
+            (false, _) => Changed::Everything,
+            (true, false) => Changed::Names,
+            (true, true) => Changed::Nothing,
+        };
+        self.before = self.before.max(changed);
+        if self.before == Changed::Nothing {
+            self.note(strict, &first, found);
+        }
+    }
+
+    /// The same for one that wasn't understood.
+    pub(crate) fn apply_unread(&mut self) {
+        self.before = Changed::Everything;
+    }
+
+    /// The list. Each of these has no doubt itself and calls no function of somebody, so the
+    /// tables that it leaves are as simple as before.
+    fn is_harmless(&self, what: &What, first: &Name) -> bool {
+        match what {
             What::Insert { .. } | What::Update { .. } | What::Delete(_) | What::Truncate { .. } => {
-                self.is_all_touched |= is_unclear;
+                true
+            }
+            What::CreateTable { if_missing, .. } => {
+                *if_missing && self.is_there(first) || self.is_new(first)
+            }
+            What::CreateIndex(_) | What::Comment => true,
+            // An `enum` runs nothing, and a sequence is only asked for numbers.
+            What::Named(name) => self.is_new(name),
+            What::Alter(parts) => {
+                let facts = self.find(first).and_then(|(_, known)| known.facts);
+                parts.iter().all(|part| self.is_harmless_part(part, facts))
+            }
+            // Whoever names it afterwards finds nothing here, and that is a doubt.
+            What::Drop {
+                object, cascade, ..
+            } => object == "table" && !cascade,
+            What::Code { .. } | What::Said(_) | What::Care | What::Plain => false,
+        }
+    }
+
+    fn is_harmless_part(&self, part: &Part, table: Option<&TableFacts>) -> bool {
+        match part {
+            // `a.b` can be a call of `b`, as long as there is no such column. And a key of SQLite
+            // can wait for a column, which then may change by itself.
+            Part::AddColumn(name) => {
+                let keys = table.into_iter().flat_map(|table| &table.referred_by);
+                let mut awaited = keys.flat_map(|key| &key.target_columns);
+                !self.is_routine(&name.key)
+                    && !awaited.any(|one| self.dialect.catalog_key(one) == name.key)
+            }
+            // What may be in a column, and what new rows get. Of a key, `followed` takes note.
+            Part::ChangeColumn(_) | Part::SetDefault(_) | Part::AddConstraint | Part::AddIndex => {
+                true
+            }
+            Part::DropColumn(..)
+            | Part::RenameColumn(..)
+            | Part::Rename(_)
+            | Part::ChangeType(_)
+            | Part::ChangeValues(_)
+            | Part::DropConstraint(..)
+            | Part::DropIndex(_)
+            | Part::EmptyPartition(_)
+            | Part::DropPartition(_)
+            | Part::RowSecurity(_)
+            | Part::Triggers(_)
+            | Part::Owner
+            | Part::Engine(_)
+            | Part::Other(_) => false,
+        }
+    }
+
+    /// Whether `create table if not exists` does nothing. One in another schema, where the name is
+    /// looked for too, doesn't keep the server from creating it.
+    fn is_there(&self, name: &Name) -> bool {
+        let new = self.new_key(name);
+        self.find(name)
+            .is_some_and(|(key, _)| self.is_at(&key, &new))
+    }
+
+    /// `table` has them.
+    fn note_keys(&mut self, strict: &Strict, table: &Key) {
+        for (name, change) in &strict.followed {
+            // Here a name without a schema means a table beside this one.
+            let is_beside = matches!(self.dialect, Dialect::Mysql | Dialect::Sqlite);
+            let target = self.find(name).map(|(key, _)| key);
+            let target = target.filter(|key| !is_beside || name.len() > 1 || key.0 == table.0);
+            self.followed.push((target, *change));
+        }
+    }
+
+    /// What a harmless statement has changed.
+    fn note(&mut self, strict: &Strict, first: &Name, found: &Found) {
+        match &strict.what {
+            What::CreateTable { .. } if self.is_there(first) => {}
+            What::CreateTable { columns, .. } => {
+                let key = self.new_key(first);
+                let columns = columns.as_ref().map(|columns| {
+                    let keys = columns.iter().map(|one| one.key.clone());
+                    keys.collect()
+                });
+                let known = Known {
+                    columns,
+                    facts: None,
+                };
+                self.touched.insert(key.clone());
+                self.tables.insert(key.clone(), Some(known));
+                self.note_keys(strict, &key);
+            }
+            What::Alter(parts) => {
+                let Some((key, mut known)) = self.find(first) else {
+                    return;
+                };
+                self.note_keys(strict, &key);
+                let new = parts.iter().filter_map(|part| match part {
+                    Part::AddColumn(name) => Some(name.key.clone()),
+                    _ => None,
+                });
+                known
+                    .columns
+                    .iter_mut()
+                    .for_each(|all| all.extend(new.clone()));
+                self.touched.insert(key.clone());
+                self.tables.insert(key, Some(known));
+            }
+            What::Drop { names, .. } => {
+                for name in names {
+                    if let Some((key, _)) = self.find(name) {
+                        self.tables.insert(key, None);
+                    }
+                }
+                self.touched.extend(found.follower_keys.iter().cloned());
+            }
+            What::Named(name) => {
+                self.named.insert(self.new_key(name));
+            }
+            What::Insert { .. } | What::Update { .. } | What::Delete(_) | What::Truncate { .. } => {
                 let tables = strict.tables.iter();
                 let keys = tables.filter_map(|table| self.find(&table.name));
                 let keys: Vec<Key> = keys.map(|(key, _)| key).collect();
                 self.touched.extend(keys);
                 self.touched.extend(found.follower_keys.iter().cloned());
             }
-            What::CreateTable {
-                columns,
-                if_missing,
-                ..
-            } => {
-                self.is_all_touched |= is_unclear;
-                if *if_missing && self.find(&first).is_some() {
-                    return;
-                }
-                let columns = columns.as_ref();
-                let columns =
-                    columns.map(|columns| columns.iter().map(|one| one.key.clone()).collect());
-                // What its columns call, every later change calls too. A query has run only once.
-                let doubt = match found.doubts.is_empty() {
-                    true => columns.as_ref().and_then(|_| lasting_doubt(found)),
-                    false => lasting_doubt(found),
-                };
-                self.create(&first, columns, doubt);
-            }
-            What::Care => self.is_all_touched |= is_unclear,
-            What::CreateIndex(_) => {
-                self.is_all_touched |= is_unclear;
-                if let (Some(doubt), Some((key, mut known))) =
-                    (lasting_doubt(found), self.find(&first))
-                {
-                    known.doubt = known.doubt.or(Some(doubt));
-                    self.changed.insert(key, Some(known));
-                }
-            }
-            What::Alter(parts) => self.alter(&first, parts, lasting_doubt(found)),
-            What::Drop { object, names, .. } => {
-                if object != "table" {
-                    return;
-                }
-                self.is_all_touched |= !found.followers.is_empty();
-                for name in names {
-                    if let Some((key, _)) = self.find(name) {
-                        self.changed.insert(key, None);
-                    }
-                }
-            }
-            What::Code { object, name, .. } => match &**object {
-                "view" | "synonym" => self.create(name, None, Some("is no table")),
-                "trigger" | "rule" | "policy" => self.is_in_doubt = true,
-                _ => {
-                    self.routines.extend(name.last().map(|one| one.key.clone()));
-                    // Members of a package.
-                    self.is_in_doubt |= object == "package";
-                }
-            },
-            What::Named(name) => {
-                let last = name.last().map(|one| one.key.clone());
-                self.types.extend(last.clone());
-                self.sequences.extend(last);
-            }
-            What::Said(_) | What::Plain => {}
+            What::CreateIndex(_)
+            | What::Comment
+            | What::Code { .. }
+            | What::Said(_)
+            | What::Care
+            | What::Plain => {}
         }
-    }
-
-    /// The same for one that wasn't understood.
-    pub(crate) fn apply_unread(&mut self, first_word: &str) {
-        self.is_all_touched = true;
-        self.is_in_doubt |= matches!(first_word, "create" | "alter" | "drop");
-    }
-
-    fn create(&mut self, name: &Name, columns: Option<Vec<String>>, doubt: Option<&'static str>) {
-        let key = self.new_key(name);
-        self.touched.insert(key.clone());
-        let known = Known {
-            columns,
-            facts: None,
-            doubt,
-        };
-        self.changed.insert(key, Some(known));
-    }
-
-    /// `doubt`: what is wrong with the table from now on.
-    fn alter(&mut self, name: &Name, parts: &[Part], doubt: Option<&'static str>) {
-        self.is_all_touched |= doubt.is_some();
-        let Some((mut key, mut known)) = self.find(name) else {
-            self.is_in_doubt = true;
-            return;
-        };
-        known.doubt = known.doubt.or(doubt);
-        self.touched.insert(key.clone());
-        for part in parts {
-            let columns = known.columns.iter_mut();
-            match part {
-                Part::AddColumn(column) => {
-                    columns.for_each(|all| all.push(column.key.clone()));
-                }
-                Part::DropColumn(column, _) => {
-                    columns.for_each(|all| all.retain(|one| *one != column.key));
-                }
-                Part::RenameColumn(old, new) => {
-                    for all in columns {
-                        all.retain(|one| *one != old.key);
-                        all.push(new.key.clone());
-                    }
-                }
-                Part::Rename(new) => {
-                    self.changed.insert(key.clone(), None);
-                    let (home, name) = self.new_key(new);
-                    let moves = new.len() > 1 || self.dialect == Dialect::Mysql;
-                    key = (if moves { home } else { key.0 }, name);
-                    self.touched.insert(key.clone());
-                    self.has_new_names = true;
-                }
-                Part::Triggers(_) | Part::RowSecurity(_) => self.is_in_doubt = true,
-                _ => {}
-            }
-        }
-        self.changed.insert(key, Some(known));
-    }
-}
-
-/// Why a table isn't simple any more after a statement that has changed what belongs to it.
-fn lasting_doubt(found: &Found) -> Option<&'static str> {
-    match (found.doubts.is_empty(), found.functions.is_empty()) {
-        (true, true) => None,
-        (true, false) => Some("calls a function since a statement before"),
-        (false, _) => Some("isn't simple since a statement before"),
     }
 }
 
@@ -663,6 +745,18 @@ impl Found {
         if !self.doubts.contains(&why) {
             self.doubts.push(why);
         }
+    }
+
+    /// Only the first few followers have room in the words.
+    fn put_triggers_first(&mut self) {
+        if self.followers.len() <= NAMES {
+            return;
+        }
+        let names = std::mem::take(&mut self.followers);
+        let keys = std::mem::take(&mut self.follower_keys);
+        let mut both: Vec<_> = names.into_iter().zip(keys).collect();
+        both.sort_by_key(|(_, key)| !self.firing.contains(key));
+        (self.followers, self.follower_keys) = both.into_iter().unzip();
     }
 
     fn fires(&mut self, facts: &TableFacts, kinds: &[Change]) {

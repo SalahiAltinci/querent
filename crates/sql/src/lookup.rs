@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use querent_core::{
     DatabaseKind,
-    facts::{Doubt, Facts, FollowUp, ObjectName, Question, TableFacts},
+    facts::{Doubt, Facts, FollowUp, NO_TYPE, ObjectName, Question, TableFacts},
 };
 
 use crate::{
@@ -54,6 +54,11 @@ pub(crate) fn object_name(name: &Name, dialect: Dialect) -> ObjectName {
     }
 }
 
+/// Whether capitals matter isn't asked: two names too many count as the same, never one too few.
+fn is_called(asked: &ObjectName, name: &str) -> bool {
+    asked.name.to_lowercase() == name.to_lowercase()
+}
+
 fn add<T: PartialEq>(list: &mut Vec<T>, one: T) {
     if !list.contains(&one) {
         list.push(one);
@@ -79,6 +84,9 @@ impl Lookup {
             };
             for table in &strict.tables {
                 add(&mut question.tables, object_name(&table.name, dialect));
+            }
+            for (name, _) in &strict.followed {
+                add(&mut question.tables, object_name(name, dialect));
             }
             for name in &strict.types {
                 add(&mut question.types, object_name(name, dialect));
@@ -187,6 +195,26 @@ impl Lookup {
     pub(crate) fn table(&self, name: &ObjectName) -> Option<&TableFacts> {
         let at = self.question.tables.iter().position(|one| one == name)?;
         self.facts()?.tables.get(at)?.as_ref()
+    }
+
+    /// What the names of the request with this last part stand for, in whatever schema they are.
+    pub(crate) fn tables_called(&self, name: &str) -> impl Iterator<Item = &TableFacts> {
+        let found = self.facts.iter().flat_map(|facts| &facts.tables);
+        let all = self.question.tables.iter().zip(found);
+        let all = all.filter(move |(asked, _)| is_called(asked, name));
+        all.filter_map(|(_, found)| found.as_ref())
+    }
+
+    /// The same for a type or a sequence. Most databases don't tell whether a type is there, and
+    /// then it is.
+    pub(crate) fn has_type_or_sequence(&self, name: &str) -> bool {
+        let Some(facts) = &self.facts else {
+            return true;
+        };
+        let mut types = self.question.types.iter().zip(&facts.types);
+        let mut sequences = self.question.sequences.iter().zip(&facts.sequences);
+        types.any(|(asked, doubt)| is_called(asked, name) && *doubt != Some(NO_TYPE))
+            || sequences.any(|(asked, is_there)| is_called(asked, name) && *is_there)
     }
 
     /// One whose schema and name the database has told.

@@ -47,6 +47,9 @@ pub struct Facts {
 /// text from the database, because it stands on the screen on which a person decides.
 pub type Doubt = &'static str;
 
+/// Of a type: nothing has this name where the database looks for it.
+pub const NO_TYPE: Doubt = "isn't a type that this login can see";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableFacts {
     /// Both as the database has them.

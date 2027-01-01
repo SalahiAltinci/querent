@@ -20,8 +20,8 @@ use std::{
 
 use futures_util::FutureExt;
 use querent_core::{
-    ChangedRows, DatabaseKind, Driver, Limits, Login, Output, Profile, Purpose, Secret, Session,
-    demo::test_database, facts::Facts,
+    ChangedRows, DatabaseKind, Driver, Effect, Limits, Login, Output, Profile, Purpose, Secret,
+    Session, demo::test_database, facts::Facts,
 };
 use querent_mysql::MysqlDriver;
 use querent_oracle::OracleDriver;
@@ -31,6 +31,9 @@ use querent_sql::{
 };
 use querent_sqlite::SqliteDriver;
 use tokio::sync::mpsc;
+
+#[path = "words/before.rs"]
+mod before;
 
 /// Of the statements with something in them, for each database. Oracle needs a tenth of a second
 /// for each.
@@ -43,6 +46,12 @@ type Rows = BTreeMap<String, String>;
 struct Place {
     kind: DatabaseKind,
     session: Box<dyn Session>,
+    /// Also what no row shows: the setup begins with taking everything away.
+    is_rebuilt: bool,
+    /// Looks after each statement, and takes only the words for this one.
+    is_close: bool,
+    /// Why the last request didn't run to its end, or wasn't even asked.
+    failed: Option<String>,
     /// Makes everything new.
     setup: Vec<String>,
     /// By the question. They stay true, because every change is taken back.
@@ -89,6 +98,22 @@ async fn must(session: &mut dyn Session, sql: &str) -> Vec<Vec<String>> {
     }
 }
 
+fn said(effect: &Effect) -> String {
+    effect.to_string().to_lowercase()
+}
+
+fn is_named(words: &[String], table: &str) -> bool {
+    let mut words = words.iter();
+    words.any(|text| text.contains(&format!("“{table}”")) || text.contains(&format!(".{table}”")))
+}
+
+/// It says that nobody knows.
+fn is_open(effect: &Effect) -> bool {
+    let said = effect.to_string();
+    let hints = ["call the function", "can't read", "with its triggers"];
+    effect.maybe_more || hints.iter().any(|hint| said.contains(hint))
+}
+
 impl Place {
     async fn new(kind: DatabaseKind, mut session: Box<dyn Session>, setup: Vec<String>) -> Self {
         for sql in &setup {
@@ -100,6 +125,9 @@ impl Place {
         let mut place = Self {
             kind,
             session,
+            is_rebuilt: false,
+            is_close: false,
+            failed: None,
             setup,
             facts: HashMap::new(),
             before: Rows::new(),
@@ -115,7 +143,8 @@ impl Place {
             .iter()
             .filter(|(name, rows)| now.get(*name) != Some(*rows));
         // The usual case, and everything takes seconds in Oracle.
-        let is_simple = changed.all(|(name, _)| name == "victim")
+        let is_simple = !self.is_rebuilt
+            && changed.all(|(name, _)| name == "victim")
             && now.contains_key("victim")
             && now.len() == self.before.len();
         let of_victim = |sql: &&String| !is_simple || sql.starts_with("insert into victim ");
@@ -133,8 +162,10 @@ impl Place {
             DatabaseKind::Postgres => {
                 let all = "select c.relname, query_to_xml(format('select * from only %s x \
                            order by x::text', c.oid::regclass), true, false, '')::text from \
-                           pg_class c where relkind in ('r', 'p') and relnamespace = \
-                           current_schema()::regnamespace and not relispartition";
+                           pg_class c where relkind in ('r', 'p') and not relispartition and \
+                           relnamespace = (select n::regnamespace from \
+                           unnest(current_schemas(false)) with ordinality s (n, at) order by at \
+                           desc limit 1)";
                 let rows = must(session, all).await.into_iter();
                 return rows.map(|row| (row[0].clone(), row[1].clone())).collect();
             }
@@ -188,6 +219,11 @@ impl Place {
         }
         let world = World::new(dialect, Some(&lookup), true);
         explain(&mut asked, self.kind, world).ok()?;
+        // The engine counts where the server refuses to write. Here a mistake is taken back.
+        let is_undone = self.kind != DatabaseKind::Oracle;
+        if is_undone {
+            must(&mut *self.session, "begin").await;
+        }
         for one in &mut asked {
             let Some(count) = one.count.clone() else {
                 continue;
@@ -199,13 +235,23 @@ impl Place {
                 None => None,
             };
             one.counted(rows, others.map(|(rows, _)| !rows.is_empty()));
+            if self.kind == DatabaseKind::Postgres && rows.is_none() {
+                // It takes nothing more in a transaction that has failed.
+                must(&mut *self.session, "rollback").await;
+                must(&mut *self.session, "begin").await;
+            }
+        }
+        if is_undone {
+            must(&mut *self.session, "rollback").await;
         }
         Some(asked)
     }
 
     /// What is wrong with the words of a request, and whether it did anything at all.
     async fn compare(&mut self, sql: &str) -> (Option<String>, bool) {
+        self.failed = None;
         let Some(asked) = self.words(sql).await else {
+            self.failed = Some("refused".to_owned());
             return (None, false);
         };
         let transaction = match self.kind {
@@ -219,6 +265,7 @@ impl Place {
         must(&mut *self.session, transaction).await;
         let mut wrong = None;
         let mut failed = false;
+        let mut last = self.before.clone();
         for one in &asked {
             match run(&mut *self.session, &one.text).await {
                 Ok((_, affected)) => {
@@ -228,8 +275,22 @@ impl Place {
                     {
                         wrong = Some(format!("{affected} rows instead of {agreed}"));
                     }
+                    if self.is_close {
+                        let now = self.rows().await;
+                        let words: Vec<String> = one.effects.iter().map(said).collect();
+                        let mut changed = last.iter().filter(|(name, rows)| {
+                            now.get(*name) != Some(*rows) && !is_named(&words, name)
+                        });
+                        if let Some((name, _)) = changed.next()
+                            && !one.effects.iter().any(is_open)
+                        {
+                            wrong = Some(format!("{name} has changed with {}", one.text));
+                        }
+                        last = now;
+                    }
                 }
-                Err(_) => {
+                Err(error) => {
+                    self.failed = Some(format!("{}: {error}", one.text));
                     failed = true;
                     break;
                 }
@@ -247,7 +308,12 @@ impl Place {
             true => self.rows().await,
             false => Rows::new(),
         };
-        if saves && now != self.before {
+        let only_rows = |one: &Asked| {
+            let rows = ["insert ", "update ", "delete "];
+            rows.iter().any(|start| one.text.starts_with(start))
+        };
+        let hides_something = self.is_rebuilt && !asked.iter().all(only_rows);
+        if saves && (now != self.before || hides_something) {
             self.restore(&now).await;
             assert_eq!(self.rows().await, self.before, "after {sql}");
         }
@@ -261,21 +327,10 @@ impl Place {
             .map(|(name, _)| name)
             .collect();
         let effects: Vec<_> = asked.iter().flat_map(|one| &one.effects).collect();
-        let words: Vec<String> = effects
-            .iter()
-            .map(|one| one.to_string().to_lowercase())
-            .collect();
-        // They say that nobody knows.
-        let is_open = effects.iter().any(|one| {
-            let said = one.to_string();
-            let hints = ["call the function", "can't read", "with its triggers"];
-            one.maybe_more || hints.iter().any(|hint| said.contains(hint))
-        });
+        let words: Vec<String> = effects.iter().map(|one| said(one)).collect();
+        let is_open = effects.iter().any(|one| is_open(one));
         for name in &changed {
-            let is_named = words.iter().any(|text| {
-                text.contains(&format!("“{name}”")) || text.contains(&format!(".{name}”"))
-            });
-            if !is_named && !is_open {
+            if !is_named(&words, name) && !is_open {
                 wrong = Some(format!("{name} has changed"));
             }
             let left = after.get(*name).map(|rows| self.count(rows));
@@ -285,7 +340,7 @@ impl Place {
             // `and the rows of “nodes” below them`
             let follows = words.iter().any(|text| {
                 let besides = text.split_once(" and ").map_or("", |(_, besides)| besides);
-                besides.contains(&format!("“{name}”"))
+                besides.contains(&format!("“{name}”")) || besides.contains(&format!(".{name}”"))
             });
             let of = format!("of “{name}”");
             let rows = effects
@@ -294,7 +349,11 @@ impl Place {
                 .filter_map(|one| one.rows);
             let (numbers, all): (Vec<_>, Vec<_>) =
                 rows.partition(|rows| matches!(rows, ChangedRows::Some(_)));
-            let says_less = !numbers.is_empty() && all.is_empty() && !follows;
+            // And the rest of its rows with it.
+            let is_dropped = words.iter().any(|text| {
+                text.starts_with("drop table ") && is_named(std::slice::from_ref(text), name)
+            });
+            let says_less = !numbers.is_empty() && all.is_empty() && !follows && !is_dropped;
             if is_empty && says_less && !is_open {
                 wrong = Some(format!("every row of {name} has gone"));
             }
@@ -1365,6 +1424,9 @@ async fn told(
     let mut place = Place {
         kind,
         session,
+        is_rebuilt: false,
+        is_close: false,
+        failed: None,
         setup: Vec::new(),
         facts: HashMap::new(),
         before: Rows::new(),
@@ -1658,6 +1720,9 @@ async fn everyday(
     let mut place = Place {
         kind,
         session,
+        is_rebuilt: false,
+        is_close: false,
+        failed: None,
         setup: Vec::new(),
         facts: HashMap::new(),
         before: Rows::new(),

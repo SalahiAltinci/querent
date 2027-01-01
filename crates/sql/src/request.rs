@@ -605,7 +605,7 @@ fn makes_code(reader: &Reader, strict: Option<&What>) -> bool {
     ];
     match strict {
         // An `enum` or a sequence.
-        Some(What::Named(_) | What::Plain) => return false,
+        Some(What::Named(_) | What::Comment | What::Plain) => return false,
         Some(What::Alter(parts)) => {
             return parts.iter().any(|part| matches!(part, Part::Triggers(_)));
         }
@@ -1027,20 +1027,20 @@ mod tests {
         // Whatever comes in front, the dangerous ones are named.
         let texts = [
             "set lock_timeout = '5s'",
-            "create table a (b int)",
-            "create index i on a (b)",
-            "create view v as select 1",
-            "insert into a values (1)",
-            "insert into a values (2)",
-            "comment on table a is 'x'",
+            "create table n (b int)",
+            "create index i on n (b)",
+            "insert into n values (1)",
+            "insert into n values (2)",
+            "comment on table n is 'x'",
             "drop table orders",
             "grant all on customers to public",
+            "create view v as select 1",
         ];
         assert_eq!(
             asks(&texts, Postgres),
-            "change the PRODUCTION database “shop” for an AI agent: create table “a”. Also: drop \
-             table “orders”, grant ALL on “customers” to “PUBLIC”, create index “i” on “a”, and \
-             5 more that only add or set something. The agent wrote: create table a (b int)"
+            "change the PRODUCTION database “shop” for an AI agent: create table “n”. Also: drop \
+             table “orders”, grant ALL on “customers” to “PUBLIC”, create index “i” on “n”, and \
+             5 more that only add or set something. The agent wrote: create table n (b int)"
         );
         assert!(asks(&["vacuum a"], Postgres).contains("run vacuum on “a”. This can't be undone."));
         assert!(asks(&["call p()"], Postgres).contains("agent: run something that Querent can't"));

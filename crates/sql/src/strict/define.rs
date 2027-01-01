@@ -1,5 +1,7 @@
 //! The statements that create, change and drop objects.
 
+use querent_core::facts::Change;
+
 use super::{Conflict, Ident, Name, Parser, What, is_serial};
 use crate::{Dialect, token::Kind};
 
@@ -292,17 +294,26 @@ impl Parser<'_> {
     }
 
     fn reference(&mut self) -> Option<()> {
-        self.name()?;
+        let target = self.name()?;
         if self.is_sign(b'(') {
             self.in_brackets(|parser| parser.ident().map(drop))?;
         }
+        // `truncate … cascade` asks no key what it says.
+        self.followed.push((target.clone(), Change::Truncate));
         loop {
             if self.eat("on") {
-                self.eat_one(&["delete", "update"]).then_some(())?;
+                let change = match self.word() {
+                    "delete" => Change::Delete,
+                    "update" => Change::Update,
+                    _ => return None,
+                };
+                self.at += 1;
                 let follows = self.eat("cascade")
                     || self.eat_all(&["set", "null"])
                     || self.eat_all(&["set", "default"]);
-                self.has_followers |= follows;
+                if follows {
+                    self.followed.push((target.clone(), change));
+                }
                 (follows || self.eat("restrict") || self.eat_all(&["no", "action"]))
                     .then_some(())?;
             } else if !self.when_checked() {
@@ -881,7 +892,7 @@ impl Parser<'_> {
         if !self.eat("null") {
             self.need_kind(Kind::String)?;
         }
-        Some(What::Plain)
+        Some(What::Comment)
     }
 
     /// `grant select on a to b`. The words say all of it, because everything counts.

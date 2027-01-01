@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use querent_core::{
     Error,
-    facts::{Change, Doubt, Facts, FollowUp, ObjectName, Question, Reference, TableFacts},
+    facts::{Change, Doubt, Facts, FollowUp, NO_TYPE, ObjectName, Question, Reference, TableFacts},
 };
 
 use crate::{
@@ -481,6 +481,7 @@ pub async fn load(wire: &mut Wire, question: &Question) -> Result<Facts, Error> 
     facts.types = types
         .iter()
         .map(|id| match is_simple(*id, &kinds, &is_harmless) {
+            _ if *id == 0 => Some(NO_TYPE),
             true => None,
             false => Some("isn't a simple type"),
         })

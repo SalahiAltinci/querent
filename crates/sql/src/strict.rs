@@ -10,6 +10,8 @@ mod define;
 
 use std::ops::Range;
 
+use querent_core::facts::Change;
+
 use crate::{
     Dialect,
     token::{Kind, Lexer, Token},
@@ -106,6 +108,7 @@ pub(crate) enum What {
     Said(String),
     /// `analyze` and the like, which compute what indexes compute.
     Care,
+    Comment,
     /// What `action.rs` says about it is all.
     Plain,
 }
@@ -127,8 +130,8 @@ pub(crate) struct Strict {
     /// Without those that every database of this kind has.
     pub types: Vec<Name>,
     pub sequences: Vec<Name>,
-    /// A key in it says that other rows follow a change.
-    pub has_followers: bool,
+    /// The tables that its keys lead to, and which changes there reach rows here.
+    pub followed: Vec<(Name, Change)>,
 }
 
 /// `None` when some token isn't explained.
@@ -144,7 +147,7 @@ pub(crate) fn read(statement: &str, dialect: Dialect) -> Option<Strict> {
         reaching: parser.reaching,
         types: parser.types,
         sequences: parser.sequences,
-        has_followers: parser.has_followers,
+        followed: parser.followed,
     })
 }
 
@@ -326,7 +329,7 @@ pub(super) struct Parser<'a> {
     reaching: Vec<String>,
     types: Vec<Name>,
     sequences: Vec<Name>,
-    has_followers: bool,
+    followed: Vec<(Name, Change)>,
 }
 
 impl<'a> Parser<'a> {
@@ -359,7 +362,7 @@ impl<'a> Parser<'a> {
             reaching: Vec::new(),
             types: Vec::new(),
             sequences: Vec::new(),
-            has_followers: false,
+            followed: Vec::new(),
         }
     }
 
