@@ -64,7 +64,13 @@ pub fn plain(error: &ServerError) -> Error {
     if !detail.is_empty() {
         result = result.detail(detail.join("\n"));
     }
-    if let Some(help) = help.first() {
+    // Whichever command was the one too many, also one of the driver's own.
+    if error.number == 1000 {
+        result = result.hint(
+            "This session has too many open cursors, and a new one begins without them. In \
+             Neovim, `:Querent disconnect` and then `:Querent connect` begin one.",
+        );
+    } else if let Some(help) = help.first() {
         result = result.hint((*help).to_owned());
     }
     result
@@ -132,10 +138,6 @@ fn advice(error: &ServerError, text: &str) -> Option<&'static str> {
         (29481, _) => Some(
             "Querent can't show what `dbms_sql.return_result` returns. Print it with \
              `dbms_output`, or put the query into a function and select from that.",
-        ),
-        (1000, _) => Some(
-            "This session has too many open cursors, and a new one begins without them. In \
-             Neovim, `:Querent disconnect` and then `:Querent connect` begin one.",
         ),
         (1008, _) => {
             Some("The statement has variables such as `:a`, for which there are no values.")
@@ -223,8 +225,11 @@ mod tests {
 
     #[test]
     fn whoever_has_too_many_open_cursors_learns_the_way_out() {
-        let result = of_statement(&error(1000, 0, "ORA-01000: x"), "select 1 from dual");
-        assert!(result.hint.unwrap().contains(":Querent disconnect"));
+        let error = error(1000, 0, "ORA-01000: x\nHelp: https://docs.oracle.com/x");
+        let own = not_run(plain(&error));
+        for result in [of_statement(&error, "select 1 from dual"), own] {
+            assert!(result.hint.unwrap().contains(":Querent disconnect"));
+        }
     }
 
     #[test]
