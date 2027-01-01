@@ -484,6 +484,34 @@ fn every_type_of_oracle_survives_the_way_into_a_file_and_back() {
 
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
+fn empty_large_values_of_oracle_stay_empty_in_an_insert() {
+    let home = home();
+    add_server(&home, "ora", "oracle", 15219);
+    let table = unique("empties");
+    let create = format!("create table {table} (id number, c clob, n nclob, b blob)");
+    sql(&home, "ora", &create);
+    let fill = format!("insert into {table} values (1, empty_clob(), empty_clob(), empty_blob())");
+    sql(&home, "ora", &fill);
+    sql(
+        &home,
+        "ora",
+        &format!("insert into {table} (id) values (2)"),
+    );
+    good(&home.run(&["export", "ora", &table, "-o", "a.sql"]));
+    sql(&home, "ora", &format!("truncate table {table}"));
+    let script = fs::read_to_string(home.path("a.sql")).unwrap();
+    run_all(DatabaseKind::Oracle, 15219, &script);
+    let lengths = format!(
+        "select id, dbms_lob.getlength(c) + dbms_lob.getlength(n) + dbms_lob.getlength(b) \
+         from {table} order by id"
+    );
+    let found = sql(&home, "ora", &lengths);
+    sql(&home, "ora", &format!("drop table {table} purge"));
+    assert_eq!(found.trim_end(), "1\t0\n2\t\\N", "{script}");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
 fn rows_go_through_all_kinds_of_databases_to_mysql_and_mariadb() {
     rows_go_through(&[
         ("pg", "postgres", 54329),

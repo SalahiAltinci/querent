@@ -412,6 +412,14 @@ fn write(
         AsText, Bits, Boolean, Bytes, Day, Decimal, Fixed, Float, Integer, Large, Moment, Months,
         National, Opaque, Plain, Seconds, Text, Untyped,
     };
+    // The one empty thing that isn't null for Oracle.
+    if in_file && dialect == Dialect::Oracle && value == Some("") {
+        match type_name.to_ascii_lowercase().as_str() {
+            "clob" | "nclob" => return Ok("empty_clob()".to_owned()),
+            "blob" => return Ok("empty_blob()".to_owned()),
+            _ => {}
+        }
+    }
     // Oracle knows no empty text.
     let Some(value) = value.filter(|value| !(value.is_empty() && dialect == Dialect::Oracle))
     else {

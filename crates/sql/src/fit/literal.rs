@@ -168,6 +168,11 @@ mod tests {
             (Dialect::Sqlite, "real", "-Inf", "-9e999"),
             (Dialect::Oracle, "NVARCHAR2(5)", "ü", "n'ü'"),
             (Dialect::Oracle, "CLOB", "x", "to_clob('x')"),
+            (Dialect::Oracle, "CLOB", "", "empty_clob()"),
+            (Dialect::Oracle, "NCLOB", "", "empty_clob()"),
+            (Dialect::Oracle, "BLOB", "0x", "empty_blob()"),
+            (Dialect::Oracle, "VARCHAR2(9)", "", "null"),
+            (Dialect::Oracle, "RAW(5)", "0x", "null"),
             (Dialect::Oracle, "JSON", "[1]", "json(to_clob('[1]'))"),
             (
                 Dialect::Oracle,
