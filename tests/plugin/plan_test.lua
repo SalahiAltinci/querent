@@ -375,6 +375,7 @@ Sort  (cost=1..2 rows=3 width=4) (actual time=99.000..100.000 rows=7.00 loops=1)
     -> Filter: (t.a = 77)  (cost=1.2 rows=3) (actual time=0.01..89 rows=3 loops=1)
         -> Table scan on t  (cost=1.2 rows=3) (actual time=0.01..70 rows=2e+5 loops=1)]]),
         'The database has read 200,000 rows of t, one after the other, and kept 3. An index on a may help.'
+          .. ' If there is one, this plan doesn\'t use it.'
       )
     end,
   },

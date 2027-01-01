@@ -207,8 +207,8 @@ end
 local MANY, FEW = 1000, 0.1
 
 --- One plain sentence about the slowest step, when it has read a table row by row and kept few of them.
---- These are the numbers of the plan. That an index would be faster is likely and not certain. Nothing when
---- the numbers don't show it.
+--- These are the numbers of the plan. That an index would be faster is likely and not certain, and the plan
+--- doesn't say whether there is one that it can't use. Nothing when the numbers don't show it.
 function M.advice(lines)
   local steps, sum = M.steps(lines), 0
   for _, its in ipairs(steps) do
@@ -247,7 +247,10 @@ function M.advice(lines)
     relation,
     about,
     util.count(math.floor(slowest.kept + 0.5)),
-    #columns > 0 and #columns <= 3 and (' An index on %s may help.'):format(table.concat(columns, ' or ')) or ''
+    #columns > 0
+        and #columns <= 3
+        and (' An index on %s may help. If there is one, this plan doesn\'t use it.'):format(table.concat(columns, ' or '))
+      or ''
   )
 end
 

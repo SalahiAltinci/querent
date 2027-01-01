@@ -302,10 +302,13 @@ When the slowest step has read a table row by row and kept few of them, one
 sentence above the plan says so, with the numbers of the plan: >
 
      The database has read 30,000 rows of events, one after the other, and
-     kept 10. An index on order_id may help.
+     kept 10. An index on order_id may help. If there is one, this plan
+     doesn't use it.
 <
-It names a column only for a simple comparison, and can't know whether an index
-would be used.
+It names a column only for a simple comparison. When that column has an index
+already, a second one doesn't help. Often the comparison is the reason: a
+number for a column of texts, as in `code = 5`, or a column that is converted,
+as in `id::text = '5'`. Write `code = '5'` and `id = 5`.
 
 A plan that wasn't measured has no times, only the costs that the database
 estimates. `Y` copies the plan, without what Querent wrote in front.
