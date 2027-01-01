@@ -149,7 +149,8 @@ pub fn run(args: Args) -> Result<(), Failure> {
         _ if args.check => {}
         Some(file) if args.write => {
             if new != text {
-                replace(file, &new).map_err(|error| format!("can't write {name}: {error}"))?;
+                replace(file, &text, &new)
+                    .map_err(|error| format!("can't write {name}: {error}"))?;
             }
         }
         _ => write_out(new.as_bytes())?,
@@ -231,9 +232,9 @@ fn report(places: &Document, done: &Formatted) -> Value {
     json!({"edits": edits.collect::<Vec<_>>(), "left": left.collect::<Vec<_>>()})
 }
 
-/// Puts a new text in place of a file, or leaves the old one: never a half. A link stays a link,
-/// and the file keeps its mode and its extended attributes.
-fn replace(file: &Path, text: &str) -> io::Result<()> {
+/// Puts a new text in place of a file that still has the old one, or leaves it as it is: never a
+/// half. A link stays a link, and the file keeps its mode and its extended attributes.
+fn replace(file: &Path, before: &str, text: &str) -> io::Result<()> {
     let file = fs::canonicalize(file)?;
     // A new file would take the place of one that nobody may write to.
     let old = fs::OpenOptions::new().write(true).open(&file)?;
@@ -254,6 +255,14 @@ fn replace(file: &Path, text: &str) -> io::Result<()> {
         copy_attributes(&fs::File::open(&file)?, &new);
         new.set_permissions(metadata.permissions())?;
         new.sync_all()?;
+        // Formatting takes a while, and an editor may have saved the file meanwhile. What it
+        // has written is worth more than the new layout.
+        if fs::read(&file)? != before.as_bytes() {
+            return Err(io::Error::other(
+                "somebody has written to it while it was formatted. It stays as it is now; run \
+                 the command again",
+            ));
+        }
         fs::rename(&temporary, &file)
     })();
     if written.is_err() {
@@ -301,3 +310,30 @@ fn copy_attributes(from: &fs::File, to: &fs::File) {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn copy_attributes(_: &fs::File, _: &fs::File) {}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_saved_while_formatting_is_not_overwritten() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.sql");
+        fs::write(&file, "select  1;\nselect 2;\n").unwrap();
+        let problem = replace(&file, "select  1;\n", "select 1;\n").unwrap_err();
+        assert!(
+            problem.to_string().contains("somebody has written"),
+            "{problem}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "select  1;\nselect 2;\n"
+        );
+        assert_eq!(
+            fs::read_dir(folder.path()).unwrap().count(),
+            1,
+            "nothing is left behind"
+        );
+    }
+}
