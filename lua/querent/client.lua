@@ -9,7 +9,7 @@ local M = {}
 
 local PROTOCOL = 1
 --- The number of the requests that this plugin needs, `REQUESTS` in crates/protocol.
-M.REQUESTS = 6
+M.REQUESTS = 7
 
 --- Codes of errors, see "Protocol" in docs/design.md.
 M.DATABASE = -32001
@@ -194,6 +194,11 @@ local function start(attempt)
                 range = { start = place.position, ['end'] = place.position },
               })
             else
+              if not err and type(found) == 'table' and found.reading then
+                vim.schedule(function()
+                  util.say('the tables are still being read. Try again in a moment')
+                end)
+              end
               callback(err, vim.NIL)
             end
           end, ...)

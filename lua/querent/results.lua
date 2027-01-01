@@ -14,7 +14,6 @@ local grid = require('querent.grid')
 local keys = require('querent.keys')
 local parameters = require('querent.parameters')
 local picker = require('querent.picker')
-local problems = require('querent.problems')
 local bound_rows = require('querent.rows')
 local sessions = require('querent.session')
 local util = require('querent.util')
@@ -1689,7 +1688,7 @@ function M.add_error(order, statement, err, options)
     is_unknown = err.is_unknown,
     renewed = err.renewed,
     source = options.buffer,
-    line = err.line,
+    where = err.where,
   })
   local session = tab.session
   local display = add(tab, options.buffer)
@@ -2195,13 +2194,16 @@ end
 
 function M.go_to_error(tab)
   local window = tab.source and vim.api.nvim_buf_is_valid(tab.source) and vim.fn.bufwinid(tab.source) or -1
-  if window == -1 or not tab.line then
+  if window == -1 or not tab.where then
+    return
+  end
+  local line, column = tab.where()
+  if not line then
+    util.say('the statement has changed since it ran, so the place of this error isn\'t certain')
     return
   end
   vim.api.nvim_set_current_win(window)
-  local line, column = problems.failed(tab.source)
-  local last = vim.api.nvim_buf_line_count(tab.source)
-  vim.api.nvim_win_set_cursor(window, { math.min((line or tab.line) + 1, last), column or 0 })
+  vim.api.nvim_win_set_cursor(window, { line + 1, column })
 end
 
 -- Copying

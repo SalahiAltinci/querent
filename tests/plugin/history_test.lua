@@ -152,6 +152,62 @@ return {
     end,
   },
   {
+    'a save in a transaction says what became of it',
+    function()
+      world.querent('run', 'shop', 'drop table if exists kept')
+      world.querent('run', 'shop', 'create table kept (id int primary key, name text)')
+      world.querent('run', 'shop', "insert into kept values (1, 'Ada')")
+      local env, home = world.fresh_home()
+      local path = home .. '/history/shop.jsonl'
+      local editor = world.with('shop', 'begin;\nselect * from kept;\n', { env = env, width = 120 })
+      local function saves(value)
+        editor:type('gg<CR>')
+        editor:sees('transaction open')
+        editor:is_done()
+        editor:type('j<CR>')
+        editor:sees('row 1 ')
+        editor:is_done()
+        editor:type('<C-w>j')
+        editor:sees('i change')
+        editor:type('gg0<Tab>s' .. value .. '<CR>')
+        editor:sees('1 changed')
+        editor:type(':w<CR>')
+        editor:sees('No, go on editing')
+        editor:answers('y')
+        editor:sees('1 row changed in the open')
+        editor:is_done()
+        editor:type('<C-w>k')
+      end
+      local function shows(what, value)
+        editor:type('gh')
+        editor:sees(what .. '  rows: update')
+        editor:type(value)
+        editor:sees('-- From changed rows of a result')
+        local is_undone = editor:screen():find('undone with its transaction', 1, true) ~= nil
+        equal(is_undone, what:find('undone') ~= nil)
+        editor:type('<Esc>')
+        editor:sees_no('-- From changed rows')
+      end
+      saves('Eva')
+      shows('1 open', 'Eva')
+      editor:command('Querent rollback')
+      editor:sees_no('transaction open')
+      shows('1 undone', 'Eva')
+      saves('Bo')
+      editor:command('Querent commit')
+      editor:sees_no('transaction open')
+      shows('1 changed', 'Bo')
+      -- Whoever closes the terminal leaves it to the engine, which rolls back.
+      saves('Mia')
+      editor:loses_its_terminal()
+      local records = lines_of(path)
+      local last = records[#records]
+      equal({ last.became, last.sql }, { 'undone', nil })
+      assert(records[#records - 1].sql:find("'Mia'", 1, true), vim.inspect(records))
+      equal(last.of, records[#records - 1].at)
+    end,
+  },
+  {
     'a password in a saved row is not in the history when the word for it is only beside it',
     function()
       local function sql(statement)

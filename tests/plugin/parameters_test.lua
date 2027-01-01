@@ -171,7 +171,7 @@ return {
       editor:sees('select \'something long\', nope')
       editor:until_true([[
         local tab = require('querent.buffers').current_session().current
-        return tab.kind == 'error' and tab.line == 1
+        return tab.kind == 'error' and tab.where() == 1
       ]])
       -- The one of the run, and not that of the language server, which knows only the file.
       local column = editor:lua([[

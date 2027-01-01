@@ -495,7 +495,7 @@ function Editor:knows_the_table_at(line, column)
       local client = vim.lsp.get_clients({ name = 'querent' })[1]
       local at = { uri = vim.uri_from_bufnr(0), position = { line = select(1, ...), character = select(2, ...) } }
       local found = client and client:request_sync('querent/tableAt', at, 2000, 0)
-      return found ~= nil and type(found.result) == 'table'
+      return found ~= nil and type(found.result) == 'table' and found.result.name ~= nil
     ]],
     line,
     column
