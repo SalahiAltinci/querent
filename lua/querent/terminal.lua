@@ -98,7 +98,9 @@ end
 --- - `close`: close the window by itself when it worked
 --- - `cwd`: the folder to run in
 function M.run(command, options)
-  if vim.fn.reg_executing() ~= '' then
+  if vim.v.exiting ~= vim.NIL then
+    return false
+  elseif vim.fn.reg_executing() ~= '' then
     -- The rest of the macro would be typed into the questions.
     util.warn('a macro can\'t do this')
     return false
@@ -192,11 +194,22 @@ function M.run(command, options)
         end
       end,
     })
+    -- Before it leaves, Neovim waits for its programs. One that has only just started may never
+    -- hear that its terminal is gone.
+    local leaving = vim.api.nvim_create_autocmd('VimLeavePre', {
+      callback = function()
+        local found, process = pcall(vim.fn.jobpid, job)
+        if found then
+          vim.uv.kill(process, 'sigterm')
+        end
+      end,
+    })
     vim.api.nvim_create_autocmd('WinClosed', {
       pattern = tostring(window),
       once = true,
       callback = function()
         vim.api.nvim_del_autocmd(watch)
+        vim.api.nvim_del_autocmd(leaving)
       end,
     })
     begin_typing(window, runs)
