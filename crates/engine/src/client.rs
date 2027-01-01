@@ -1624,7 +1624,10 @@ fn no_session(session: u64) -> RpcError {
 fn no_result(result: u64) -> RpcError {
     RpcError::new(
         code::NOT_FOUND,
-        format!("result {result} is gone. The engine keeps the last 20 of a session"),
+        format!(
+            "the engine doesn't have result {result} any more. It keeps the last 20 of a session, \
+             as long as it runs. Run the statement again"
+        ),
     )
 }
 
