@@ -11,6 +11,8 @@ M.places = {
     { 'run_typing', 'While typing: run the statement at the cursor' },
     { 'run_always', 'Run the statement, also while typing, if the terminal sends this key' },
     { 'run_file', 'Run the whole file, one statement after the other', 'file' },
+    { 'format', 'Format the statement, or the selection' },
+    { 'format_always', 'The same, also while typing' },
     { 'cancel', 'Cancel what is running', 'cancel' },
     { 'connection', 'Use another connection for this file', 'connect' },
     { 'next', 'Go to the next tab', 'next' },
@@ -29,6 +31,7 @@ M.places = {
       { 'Ctrl-W j', 'Go down to the results. Ctrl-W k comes back' },
       { 'Ctrl-W h', 'Go to the connections at the left. Ctrl-W l comes back' },
       { ':Querent', 'Show or hide all connections' },
+      { ':Querent format', 'Format the whole file, or the lines of a range' },
       { ':Querent commit', 'Keep the changes of an open transaction' },
       { ':Querent rollback', 'Undo them' },
     },
@@ -61,6 +64,7 @@ M.places = {
     { 'copy', 'Copy rows as CSV, JSON or insert. In a selection: these rows', 'copy' },
     { 'more', 'Get more rows, when there are more', 'more' },
     { 'messages', 'Show what the database has said', 'messages' },
+    { 'history', 'Show what has run before, and put one of it into the file', 'history' },
     { 'next', 'Go to the next tab, a newer result' },
     { 'previous', 'Go to the previous tab, an older result' },
     { 'tabs', 'Pick a result from a list; 3gb goes to the third' },
@@ -118,12 +122,14 @@ local NAMES = {
   ['<Tab>'] = 'Tab',
   ['<S-Tab>'] = 'Shift-Tab',
   ['<2-LeftRelease>'] = 'double click',
+  ['<D-M-l>'] = 'Cmd-Alt-L',
   ['<S-Down>'] = 'Shift-Down',
   ['<S-Up>'] = 'Shift-Up',
 }
 
 function M.readable(key)
-  local letter = key:match('^<D%-(.+)>$')
+  -- One key with Cmd. With another modifier as well, it has a name above.
+  local letter = key:match('^<D%-(%w+)>$')
   if letter then
     return 'Cmd-' .. (letter == 'CR' and 'Enter' or letter:upper())
   end

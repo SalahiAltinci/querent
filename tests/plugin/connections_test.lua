@@ -239,6 +239,24 @@ return {
           end
         ]])
       end
+      -- What the wheel does when there is more than the window shows.
+      editor:lua([[
+        require('querent.async').go(function()
+          local command = { 'sh', '-c', 'seq 30; for i in 1 2; do read -r line; echo "got $line"; done; read -r line' }
+          require('querent.terminal').run(command, { title = 'Try', asks = true, close = true, height = 10 })
+        end)
+      ]])
+      editor:sees('30')
+      for turn, before in ipairs({ '', '<C-w>' }) do
+        editor:sees('-- TERMINAL --')
+        editor:mouse('wheel', { 'up' }, '25')
+        editor:sees_no('-- TERMINAL --')
+        editor:keys(before .. ':dummy €' .. turn .. '<CR>')
+        editor:sees('got :dummy €' .. turn)
+      end
+      editor:keys('<CR>')
+      editor:sees_no(' Try ')
+      nothing_is_known()
       -- While typing, where the window used to open without the terminal mode.
       stop_the_engine()
       editor:keys('iselect 41 + 1 as answer;')
@@ -254,17 +272,42 @@ return {
       editor:sees('-- INSERT --')
       nothing_is_known()
       editor:keys('<Esc>')
+      local function leave()
+        editor:keys('<C-\\><C-n>')
+        editor:sees_no('-- TERMINAL --')
+      end
       for _, leaves in ipairs({
         function()
           editor:click('Passphrase')
         end,
         function()
-          vim.rpcrequest(editor.channel, 'nvim_input_mouse', 'wheel', 'up', '', 0, 14, 50)
-          editor:sees_no('-- TERMINAL --')
+          editor:mouse('wheel', { 'up' }, 'Passphrase')
+        end,
+        -- The text, the rows of the statement before, and the line of the messages.
+        function()
+          editor:click('select 41')
+          editor:click('answer ')
+          editor:click('-- TERMINAL --')
         end,
         function()
-          editor:keys('<C-\\><C-n>')
-          editor:sees_no('-- TERMINAL --')
+          editor:mouse('right', { 'press', 'release' }, 'select 41')
+          editor:mouse('right', { 'press', 'release' }, 'Passphrase')
+          editor:mouse('middle', { 'press', 'release' }, 'select 41')
+        end,
+        leave,
+        function()
+          leave()
+          editor:click('select 41')
+          editor:mouse('right', { 'press', 'release' }, 'Passphrase')
+        end,
+        function()
+          leave()
+          -- The help, and the text that was in the window before.
+          editor:keys('<F1>')
+          editor:sees('-- TERMINAL --')
+          leave()
+          editor:keys('<C-o>')
+          editor:sees('-- TERMINAL --')
         end,
         function()
           editor:keys('<C-\\><C-n><C-w>p')
@@ -280,11 +323,51 @@ return {
         editor:sees('-- TERMINAL --')
         leaves()
         vim.wait(200)
+        equal(editor:lua('return vim.bo.buftype'), 'terminal')
         editor:keys('my:dummy words<CR>')
         editor:sees_no('Passphrase')
         editor:sees('row 1 · answer')
+        equal(editor:lua('return vim.fn.getline(1)'), 'select 41 + 1 as answer;')
         nothing_is_known()
       end
+      -- Without looking, somebody tries it once more than it asks. The time stands still, so that
+      -- a busy computer can't make a pause between the letters.
+      editor:is_done()
+      stop_the_engine()
+      editor:lua([[
+        _G.hrtime = vim.uv.hrtime
+        local now = vim.uv.hrtime()
+        vim.uv.hrtime = function()
+          return now
+        end
+      ]])
+      editor:keys('<CR>')
+      for attempt = 1, 3 do
+        editor:until_true(
+          [[
+            local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
+            return select(2, text:gsub('Passphrase', '')) == ...
+          ]],
+          attempt
+        )
+        editor:keys('qmy:dummy word<CR>')
+      end
+      editor:sees('Enter closes this')
+      editor:lua([[
+        vim.keymap.set('n', '<F2>', function()
+          _G.has_come = true
+        end)
+      ]])
+      editor:keys('qmy:dummy words<CR><F2>')
+      editor:until_true('return _G.has_come')
+      editor:sees('Enter closes this')
+      nothing_is_known()
+      -- After a pause, the keys do again what they do in every window.
+      editor:lua('vim.uv.hrtime = _G.hrtime')
+      vim.wait(1100)
+      editor:keys('<CR>')
+      editor:sees('the SSH key is still locked')
+      equal(editor:lua('return vim.fn.getline(1)'), 'select 41 + 1 as answer;')
     end,
   },
   {

@@ -5,6 +5,7 @@ mod connect;
 mod definition;
 mod error;
 mod facts;
+mod load;
 mod names;
 mod session;
 mod statement;

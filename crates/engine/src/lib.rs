@@ -5,7 +5,7 @@ mod approval;
 pub mod caller;
 mod catalogs;
 mod client;
-mod export;
+pub mod export;
 mod fenced;
 mod host;
 mod language;
@@ -21,6 +21,7 @@ mod save;
 mod session;
 mod signins;
 mod startup;
+mod transfer;
 mod tunnel;
 
 use std::{

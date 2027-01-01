@@ -7,6 +7,7 @@ pub mod demo;
 mod driver;
 mod error;
 pub mod facts;
+mod load;
 pub mod paths;
 mod profile;
 mod secret;
@@ -22,6 +23,7 @@ pub use driver::{
     Cancel, Driver, Limits, Notice, Output, Purpose, Session, Summary, TransactionState,
 };
 pub use error::{Error, ErrorKind};
+pub use load::{Converted, LoadColumn, LoadError, LoadRow, LoadTarget};
 pub use profile::{
     Access, AgentAccess, AgentChanges, DatabaseKind, ExposedProfile, Login, Profile, ProfileStore,
     SshTunnel, StoreError, TlsMode, is_valid_name,

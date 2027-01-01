@@ -14,8 +14,8 @@ use std::{
 
 use async_trait::async_trait;
 use querent_core::{
-    Access, Cancel, Cell, Error, ErrorKind, Limits, Output, Purpose, Session, Summary,
-    TransactionState,
+    Access, Cancel, Cell, Converted, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget,
+    Output, Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
     facts::{Facts, Question},
 };
@@ -31,7 +31,7 @@ use crate::{
     connect::Connected,
     definition,
     error::{CANCELLED, CHANGED_JUST_NOW, line_start, not_run, notice},
-    facts, rights,
+    facts, load, rights,
     server::{Server, Whose},
     statement::{self, Ran},
     wire::Canceler,
@@ -203,10 +203,12 @@ impl OracleSession {
     ) -> Result<Summary, Error> {
         // To explain means to write to a temporary table, but nothing of the statement runs.
         if statement.kind == Kind::Query {
-            self.server
-                .command(Whose::Caller, "set transaction read only")
-                .await
-                .map_err(not_run)?;
+            let command = "set transaction read only";
+            if let Err(error) = self.server.command(Whose::Caller, command).await {
+                self.canceler.end();
+                self.leave_nothing_open().await;
+                return Err(not_run(error));
+            }
         }
         let result = if self.server.wire.is_cancel_wanted() {
             Err(cancelled())
@@ -219,8 +221,18 @@ impl OracleSession {
         self.canceler.end();
         if statement.kind == Kind::Query || statement.words(1) == ["explain"] {
             self.server.rollback().await;
+        } else {
+            self.leave_nothing_open().await;
         }
         result
+    }
+
+    /// The server can cancel a request after it has done all of it. Then `set transaction` fails
+    /// and the transaction has begun all the same, and each later one would fail because of it.
+    async fn leave_nothing_open(&mut self) {
+        if self.server.in_transaction {
+            self.server.rollback().await;
+        }
     }
 
     /// The user's own transactions are fine, as long as they are read-only from the beginning.
@@ -657,6 +669,45 @@ impl Session for OracleSession {
         result
     }
 
+    async fn for_files(&mut self) -> Result<(), Error> {
+        self.busy = true;
+        let result = self.server.command(Whose::Caller, load::FOR_FILES).await;
+        self.busy = false;
+        result
+    }
+
+    async fn load(&mut self, target: &LoadTarget, rows: &[LoadRow]) -> Result<u64, LoadError> {
+        self.busy = true;
+        self.canceler.begin();
+        let result = load::load(&mut self.server, target, rows).await;
+        self.canceler.end();
+        self.busy = false;
+        result
+    }
+
+    async fn structure(&mut self, target: &LoadTarget, lock: bool) -> Result<String, Error> {
+        self.busy = true;
+        self.canceler.begin();
+        let result = load::structure(&mut self.server, target, lock).await;
+        self.canceler.end();
+        self.busy = false;
+        result
+    }
+
+    async fn convert(
+        &mut self,
+        target: &LoadTarget,
+        _: bool,
+        rows: &[LoadRow],
+    ) -> Result<Vec<Vec<Option<Converted>>>, LoadError> {
+        self.busy = true;
+        self.canceler.begin();
+        let result = load::convert(&mut self.server, target, rows).await;
+        self.canceler.end();
+        self.busy = false;
+        result
+    }
+
     async fn close(mut self: Box<Self>) {
         let _ = timeout(CLOSE_TIMEOUT, self.server.close()).await;
     }
@@ -682,18 +733,22 @@ impl Drop for OracleSession {
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
-    use crate::wire::{Framing, Wire};
+    use crate::buffer::Writer;
+    use crate::wire::{DATA, Framing, Wire, read_packet, write_packets};
+
+    const FRAMING: Framing = Framing {
+        wide: true,
+        largest: 8192,
+    };
+    const IN_TRANSACTION: u64 = 2;
 
     #[tokio::test(start_paused = true)]
     async fn the_driver_gives_up_on_a_statement_that_ignores_requests_to_cancel() {
         let (near, _far) = tokio::io::duplex(64 * 1024);
-        let framing = Framing {
-            wide: true,
-            largest: 8192,
-        };
-        let wire = Wire::new(Box::new(near), BytesMut::new(), framing);
+        let wire = Wire::new(Box::new(near), BytesMut::new(), FRAMING);
         let canceler = wire.canceler();
         canceler.begin();
         let limit = Duration::from_secs(10);
@@ -703,5 +758,76 @@ mod tests {
         assert!(wire.is_cancel_wanted());
         let waited = started.elapsed();
         assert!(waited >= limit + CANCEL_PATIENCE && waited < limit + CANCEL_PATIENCE * 2);
+    }
+
+    /// The last message of an answer.
+    fn answer(status: u64, error: u32) -> Vec<u8> {
+        let mut body = Writer::default();
+        body.u8(4).number(status).zeros(27).number(error.into());
+        body.number(0);
+        if error > 0 {
+            body.bytes(format!("ORA-{error:05}: as the test wants it").as_bytes());
+        }
+        body.bytes
+    }
+
+    /// With a server that gives these answers, whatever it is asked.
+    async fn run_against(mode: Mode, sql: &str, answers: Vec<Vec<u8>>) -> OracleSession {
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        let server = async move {
+            let mut input = BytesMut::new();
+            let count = answers.len();
+            for answer in answers {
+                let request = read_packet(&mut far, &mut input, FRAMING);
+                let request = timeout(Duration::from_secs(1), request).await;
+                request.expect("fewer requests than answers").unwrap();
+                let mut packets = Vec::new();
+                write_packets(&mut packets, FRAMING, DATA, 0, &answer);
+                far.write_all(&packets).await.unwrap();
+            }
+            // Keeps the connection, and sees whether there is a request too many.
+            let more = read_packet(&mut far, &mut input, FRAMING);
+            assert!(
+                timeout(Duration::from_secs(1), more).await.is_err(),
+                "more than {count} requests"
+            );
+        };
+        let connected = Connected {
+            wire: Wire::new(Box::new(near), BytesMut::new(), FRAMING),
+            notices: Vec::new(),
+            version: [19, 0, 0, 0, 0],
+            database_zone: 0,
+        };
+        let mut session = OracleSession {
+            canceler: Arc::new(connected.wire.canceler()),
+            server: Server::new(connected),
+            mode,
+            explicit: false,
+            busy: false,
+            has_read_only: Some(false),
+            rights_checked: Some(Clock::now()),
+            last_row: None,
+        };
+        session.canceler.begin();
+        session.canceler.cancel().await.unwrap();
+        let statement = Statement::read(sql).unwrap().unwrap();
+        let (output, _rows) = mpsc::channel(4);
+        let run = async {
+            let result = session.read(&statement, Limits::default(), &output).await;
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled, "{sql}");
+        };
+        tokio::join!(run, server);
+        session
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transaction_that_begins_although_it_was_cancelled_is_rolled_back() {
+        let begun = || vec![answer(IN_TRANSACTION, 1013), answer(0, 0)];
+        let session = run_against(Mode::Agent, "select 1 from dual", begun()).await;
+        assert_eq!(session.transaction(), TransactionState::Idle);
+        // In time, so that there is nothing to roll back.
+        let not_begun = vec![answer(0, 1013)];
+        let session = run_against(Mode::Agent, "select 1 from dual", not_begun).await;
+        assert_eq!(session.transaction(), TransactionState::Idle);
     }
 }

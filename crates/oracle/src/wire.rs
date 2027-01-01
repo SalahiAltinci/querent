@@ -73,10 +73,13 @@ impl Packet {
         (self.kind == MARKER).then(|| self.body.get(2).copied().unwrap_or(INTERRUPT))
     }
 
-    fn ends_answer(&self) -> bool {
+    /// `begins_message`: nothing of a message is still waiting for its rest. Otherwise the first
+    /// byte is any byte of a value, and says nothing.
+    fn ends_answer(&self, begins_message: bool) -> bool {
         self.data_flags & (FLAG_END | FLAG_EOF) != 0
-            || self.body[..] == [MESSAGE_END]
-            || (self.body.len() > 1 && self.body[0] == MESSAGE_RENEGOTIATE)
+            || begins_message
+                && (self.body[..] == [MESSAGE_END]
+                    || (self.body.len() > 1 && self.body[0] == MESSAGE_RENEGOTIATE))
     }
 }
 
@@ -462,7 +465,7 @@ impl Wire {
     }
 
     fn add(&mut self, packet: Packet) {
-        self.answer_ended = self.marks_end && packet.ends_answer();
+        self.answer_ended = self.marks_end && packet.ends_answer(self.answer.is_empty());
         if self.answer.is_empty() {
             self.answer = packet.body;
         } else {
@@ -623,6 +626,24 @@ mod tests {
         let endless = |_: &mut Reader<'_>| Err::<(), _>(Bad::Short);
         let error = wire.message(endless).await.unwrap_err();
         assert!(error.message.contains("too long"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_value_in_two_packets_can_have_any_byte_at_the_cut() {
+        for byte in [MESSAGE_END, MESSAGE_RENEGOTIATE] {
+            for rest in [&[byte][..], &[byte, 7]] {
+                let (mut wire, mut far) = narrow(1024);
+                wire.marks_end = true;
+                let mut packets = Vec::new();
+                for part in [&[1, 2][..], rest, &[3, 4]] {
+                    write_packets(&mut packets, wire.line.framing, DATA, 0, part);
+                }
+                far.write_all(&packets).await.unwrap();
+                let length = 4 + rest.len();
+                let whole = wire.message(|reader| reader.take(length).map(<[u8]>::to_vec));
+                assert_eq!(whole.await.unwrap(), [&[1, 2], rest, &[3, 4]].concat());
+            }
+        }
     }
 
     #[test]

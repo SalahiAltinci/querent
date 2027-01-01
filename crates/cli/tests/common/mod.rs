@@ -3,6 +3,7 @@
 
 pub mod home;
 pub mod screen;
+pub mod script;
 
 use std::{
     fs::File,
@@ -38,6 +39,9 @@ pub fn person() -> &'static str {
 
 pub const CTRL_C: &[u8] = b"\x03";
 
+/// For one thing to happen, on a computer that is busy with other tests.
+pub const PATIENCE: Duration = Duration::from_secs(90);
+
 /// The text with each line break, and the indent of the row after it, as one blank, and for each
 /// of its bytes where that byte ends in the original.
 fn joined(text: &str) -> (String, Vec<usize>) {
@@ -69,6 +73,8 @@ pub struct Terminal {
     answered: usize,
     /// The beginning of a character whose end hasn't arrived yet.
     piece: Vec<u8>,
+    /// For how long nothing may come.
+    silence: Duration,
 }
 
 impl Terminal {
@@ -139,6 +145,7 @@ impl Terminal {
             seen: String::new(),
             piece: Vec::new(),
             answered: 0,
+            silence: Duration::from_secs(30),
         }
     }
 
@@ -179,7 +186,7 @@ impl Terminal {
                 if self.seen[self.answered..].contains(text) {
                     return self.expect(text);
                 }
-                if self.has_output(100) {
+                if self.has_more(100) {
                     assert!(self.read(), "no `{text}` in `{}`", self.seen);
                 }
             }
@@ -187,26 +194,12 @@ impl Terminal {
         panic!("no `{text}` in `{}`", self.seen);
     }
 
-    fn has_output(&self, milliseconds: i32) -> bool {
-        let mut ready = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&self.keyboard_and_screen),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: the pointer is valid for the one entry it stands for.
-        unsafe { libc::poll(&mut ready, 1, milliseconds) != 0 }
-    }
-
     /// False at the end of the program.
     fn read(&mut self) -> bool {
-        let mut ready = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&self.keyboard_and_screen),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: the pointer is valid for the one entry it stands for.
-        let count = unsafe { libc::poll(&mut ready, 1, 60_000) };
-        assert_ne!(count, 0, "nothing new for a minute after `{}`", self.seen);
+        let seconds = self.silence.as_secs();
+        let has_more = self.has_more(self.silence.as_millis() as i32);
+        let seen = &self.seen;
+        assert!(has_more, "nothing new for {seconds} seconds after `{seen}`");
         let mut buffer = [0; 4096];
         // Linux reports an error at the end, macOS nothing.
         let length = self.keyboard_and_screen.read(&mut buffer).unwrap_or(0);
@@ -223,9 +216,33 @@ impl Terminal {
 
     /// Reads no further than that, so a program that prints a lot has to wait.
     pub fn wait_for(&mut self, text: &str) {
+        let start = Instant::now();
         while !self.seen.contains(text) {
             assert!(self.read(), "no `{text}` in `{}`", self.seen);
+            // Of a program that shows its progress there is always something new.
+            let waited = start.elapsed();
+            assert!(waited < PATIENCE, "no `{text}` in `{}`", self.seen);
         }
+    }
+
+    /// For Oracle, which can take a minute to read its catalog when others keep it busy.
+    pub fn wait_longer(&mut self) {
+        self.silence = Duration::from_secs(300);
+    }
+
+    /// Reads what is there already. Without that, the program can wait for somebody who reads it.
+    pub fn catch_up(&mut self) {
+        while self.has_more(0) && self.read() {}
+    }
+
+    fn has_more(&self, milliseconds: i32) -> bool {
+        let mut ready = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&self.keyboard_and_screen),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the pointer is valid for the one entry it stands for.
+        unsafe { libc::poll(&mut ready, 1, milliseconds) != 0 }
     }
 
     /// Waits for a new question and answers it.

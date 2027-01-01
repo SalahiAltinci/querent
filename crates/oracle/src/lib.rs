@@ -13,6 +13,7 @@ mod connect;
 mod definition;
 mod error;
 mod facts;
+mod load;
 mod login;
 mod names;
 mod object;

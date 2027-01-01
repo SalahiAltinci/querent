@@ -10,6 +10,7 @@ mod definition;
 mod error;
 mod facts;
 mod grants;
+mod load;
 mod session;
 mod statement;
 mod value;

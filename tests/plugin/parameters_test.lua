@@ -380,6 +380,8 @@ return {
       world.fill()
       local editor = world.with('shop', 'delete from t where id = :id;\nabc\n', { env = world.fresh_home() })
       editor:type('A')
+      -- Right behind another key, as on a busy computer, it would count as pasted.
+      editor:until_true([[return vim.api.nvim_get_mode().mode == 'i']])
       editor:keys('<C-j>')
       editor:sees('Values for shop')
       -- Faster than anybody could read.
@@ -445,7 +447,7 @@ return {
       local editor = world.with('shop', '\n', { env = world.fresh_home(), setup = { ask_without_where = false } })
       -- Without bracketed paste, a terminal sends the letters and line feeds as they are.
       editor:type('i')
-      vim.fn.chansend(editor.job, 'delete from t where id > 2\n  and id < 4;\n')
+      editor:sends('delete from t where id > 2\n  and id < 4;\n')
       editor:until_true('return vim.api.nvim_buf_line_count(0) == 3')
       vim.wait(300)
       equal(world.count(), 10)
@@ -464,7 +466,7 @@ return {
       editor:type('<Esc>:%d<CR>iselect * from cust')
       editor:until_true('return vim.fn.pumvisible() == 1')
       vim.wait(50)
-      vim.fn.chansend(editor.job, '\nwhere id = 1')
+      editor:sends('\nwhere id = 1')
       editor:until_true('return vim.api.nvim_get_current_line():find("id = 1", 1, true) ~= nil')
       equal(editor:lua('return vim.fn.getline(1)'), 'select * from cust')
       equal(editor:lua('return vim.trim(vim.fn.getline(2))'), 'where id = 1')
@@ -475,6 +477,7 @@ return {
     function()
       local editor = world.with('live', '\n', { env = world.fresh_home() })
       editor:type('idelete from orders where id = 0')
+      editor:until_true('return vim.api.nvim_get_current_line() == "delete from orders where id = 0"')
       editor:keys('<C-j>')
       editor:sees('This statement may change')
       editor:answers('<CR>')
@@ -489,14 +492,15 @@ return {
     function()
       local editor = world.with('shop', '\n', { env = world.fresh_home() })
       editor:type('iselect 4')
+      editor:until_true('return vim.api.nvim_get_current_line() == "select 4"')
       editor:keys('<C-j>')
       editor:sees('1 row,')
       editor:type('2')
       -- What a terminal sends for Ctrl-Enter, in both of the ways that Neovim asks for.
-      vim.fn.chansend(editor.job, '\27[13;5u')
+      editor:sends('\27[13;5u')
       editor:until_true('local t = require("querent.buffers").current_session().current return t.sql == "select 42"')
       editor:type(', 5')
-      vim.fn.chansend(editor.job, '\27[27;5;13~')
+      editor:sends('\27[27;5;13~')
       editor:until_true('local t = require("querent.buffers").current_session().current return t.sql == "select 42, 5"')
       equal(
         editor:lua('return { vim.api.nvim_get_mode().mode:sub(1, 1), vim.api.nvim_buf_get_lines(0, 0, -1, false) }'),

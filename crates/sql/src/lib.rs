@@ -8,6 +8,8 @@ mod classify;
 mod complete;
 mod dialect;
 mod document;
+pub mod fit;
+mod format;
 mod hover;
 mod index;
 mod literal;
@@ -30,6 +32,7 @@ mod split;
 mod strict;
 mod token;
 mod transaction;
+mod transfer;
 mod unlimited;
 mod words;
 mod world;
@@ -41,6 +44,9 @@ pub use classify::{classify, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
+#[doc(hidden)]
+pub use format::verbatim;
+pub use format::{Edit, Formatted, KeywordCase, Left, Style, Why, apply, format};
 pub use hover::{Hover, hover, table_at};
 pub use index::Index;
 pub use lookup::Lookup;
@@ -54,6 +60,10 @@ pub use request::{Asked, Statement, begins, explain, harmless_question, question
 pub use secret::holds_password;
 pub use split::{Piece, piece_at, split};
 pub use transaction::{ending, may_commit, transaction_step};
+pub use transfer::{
+    create_table, find_table, is_table_name, likely_name, load_target, new_column, new_table,
+    written_name, written_table,
+};
 pub use unlimited::changes_every_row;
 pub use world::World;
 pub use write::{Insert, select_all, single_table};

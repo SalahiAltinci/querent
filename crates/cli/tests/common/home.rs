@@ -146,3 +146,28 @@ pub fn bad(output: &Output) -> String {
     assert!(!output.status.success(), "{}", text(&output.stdout));
     text(&output.stderr)
 }
+
+pub fn add_server(home: &Home, name: &str, kind: &str, port: u16) {
+    good(&home.add(
+        name,
+        &format!(
+            "kind = \"{kind}\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"querent\"\n\
+             user = \"querent\"\npassword = \"querent\"\n"
+        ),
+    ));
+}
+
+/// The rows that a statement returns, without its header.
+pub fn sql(home: &Home, connection: &str, statement: &str) -> String {
+    let output = home.run(&["run", connection, statement, "--yes"]);
+    good(&output);
+    let printed = text(&output.stdout);
+    printed.lines().skip(1).collect::<Vec<_>>().join("\n")
+}
+
+pub fn unique(name: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    format!("querent_{name}_{:x}", now.as_nanos() % 0xff_ffff_ffff)
+}

@@ -26,7 +26,8 @@ CONTENTS                                                  *querent-contents*
    14. Options ............................... |querent-options|
    15. Colors ................................ |querent-colors|
    16. Coming from DataGrip .................. |querent-datagrip|
-   17. When something doesn't work ........... |querent-problems|
+   17. Formatting SQL ........................ |querent-format|
+   18. When something doesn't work ........... |querent-problems|
 
 ==============================================================================
 1. INSTALL                                                 *querent-install*
@@ -152,8 +153,14 @@ and the tab of this window is always there.
 
 A click goes to a tab, a click on `×` or with the middle button closes it.
 `:quit` closes the tab too when there are others, see `quit_closes_tab` in
-|querent-options|; `:quitall` leaves Neovim. A tab with an open transaction
-has a `Tx`.
+|querent-options|; `:quitall` leaves Neovim.
+
+Signs behind a name say what isn't in its place yet:
+
+    +       the text of the file isn't saved
+    ~       rows of a result of this file are changed and not saved
+    Tx      a transaction is open
+
 Neovim's own tab pages, |tabpage|, stay as they are.
 
                                                             *querent-reopen*
@@ -195,7 +202,9 @@ what is selected, also in a block, and `g Enter` runs the whole file. Several
 statements run one after the other and stop at the first error.
 
 The end of the statement says how many rows there are and how long it took.
-While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
+Where the line has no room for that, there is only a sign: `✓` for done, `✗`
+for failed or cancelled, `?` when nobody knows whether it worked. The line
+above the rows always says all of it. While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
 can go on writing.
 
 An error appears at its place in the SQL, and below in full. `Enter` there
@@ -250,7 +259,7 @@ runs before you can have seen it.
 What runs is the finished statement. It is also what the question for a
 production database shows, what an error points into, and what the history
 keeps. The file stays as it is. The values stand behind the outcome in the
-file and in the name of the result. The rows for other values take the place of
+file, where there is room, and in the name of the result. The rows for other values take the place of
 the last ones, unless you keep those or they have changes. To keep them, before
 you run the next values: `Ctrl-W b` goes to the rows, `gp` keeps them, and
 `Ctrl-W k` goes back to the SQL.
@@ -264,8 +273,14 @@ Querent takes something for a parameter that is none, the option
 `gh` or `:Querent history` lists what has run in your files, on all
 connections, the newest first. Type to search in the whole statements. `Enter`
 puts the statement into the file, below the one at the cursor, and never runs
-it. A click chooses, and a second one takes. `gh` on a connection in the list
-at the left shows only what ran there.
+it. A click chooses, and a second one takes. The key does the same in the
+results, and the statement goes into the file above them. On a connection in
+the list at the left it shows only what ran there.
+
+Rows that you have changed and saved are in it too, one entry for each save,
+with `rows:` in front of the statements that ran for it. For passwords, see
+below, all values and columns of the row count too: where the name of a setting
+is `smtp_password`, its value isn't kept.
 
 Each connection keeps at least its last 1,000 statements, in
 `stdpath('state')/querent/history`, unless they are very long together, and
@@ -330,6 +345,15 @@ register that you name before, as in `"ayy`.
 Searching with `/` finds everything in results of up to 5,000 rows. In larger
 ones it finds only rows that have been on the screen.
 
+                                                            *querent-export*
+A whole table goes into a file, and a file into a table, in a terminal: >
+
+    querent export shop orders -o orders.csv
+    querent import shop orders orders.csv
+<
+Both work with any number of rows. The import shows what it will do and asks
+first. `--help` behind either tells the formats and options.
+
 ==============================================================================
 7. CHANGING ROWS                                           *querent-editing*
 
@@ -371,6 +395,9 @@ A small window opens for the value. The first line says what the keys do: >
     Ctrl-U      empty the value, up to the cursor
     Ctrl-J      a new line in any value
     Ctrl-C      leave the value as it was
+    Ctrl-W      after `Esc`: take it and go to another window, as in
+                `Ctrl-W k`. `gh` and `gb` take it too. `Ctrl-W c`
+                only takes it, and the rows stay open
 <
 The word null is a text here, and so is a value with nothing in it. Only `gn`
 sets no value at all. In a new row, `<default>` is what the database fills in,
@@ -394,7 +421,8 @@ its reason.
 "Saved" and "not saved" are certain. If the connection ends in the moment in
 which the changes are being kept, Querent says that nobody knows.
 
-Nothing that you have typed goes away without a question, but with `:qa!`.
+Nothing that you have typed goes away without a question, but with `:qa!`, or
+when the window of the terminal closes, see |querent-transactions|.
 
 What can be changed ~
 
@@ -480,6 +508,9 @@ what should become of an open transaction, and of rows with changes. `:qa!`
 doesn't ask, and the database then undoes the changes. `:bdelete` can't be
 stopped: it keeps the transaction and the rows, and opening the file again
 brings them back. For a buffer without a name there is a question.
+
+Rows that you save while a transaction is open belong to it. So rolling back
+gives them up too, and the question says so.
 
 If the window of the terminal closes, or the terminal crashes, Neovim ends
 without a question. The database undoes an open transaction, and rows with
@@ -585,7 +616,8 @@ there.
 ==============================================================================
 13. KEYS                                                      *querent-keys*
 
-Keys exist only in Querent's own windows and in files with a connection. In
+Keys exist only in Querent's own windows, in files with a connection, and,
+for formatting, in every file with SQL. In
 your files a mapping of yours always wins, also a global one;
 `:checkhealth querent` lists those. The names at the left are for the option
 `keys`.
@@ -593,6 +625,8 @@ your files a mapping of yours always wins, also a global one;
   In a file with a connection: `keys.sql` ~
     run              `<CR>`      run the statement, or the selection
     run_file         `g<CR>`     run the whole file
+    format           `g=`        format the statement, or the selection
+    format_always    `<D-M-l>`   the same, also while typing
     run_always       `<C-CR>` `<D-CR>`   the same as `run`, also while typing
     run_typing       `<C-j>`     while typing: run the statement
     cancel           `<C-c>`     cancel what runs
@@ -634,6 +668,7 @@ your files a mapping of yours always wins, also a global one;
     copy             `Y`         copy rows, also those of a selection
     more             `M`         get more rows
     messages         `m`         show what the database has said
+    history          `gh` `<D-e>`   what has run before
     next             `L`         next tab
     previous         `H`         previous tab
     tabs             `gb`        list of tabs; `3gb` goes to the third
@@ -649,7 +684,7 @@ your files a mapping of yours always wins, also a global one;
     collapse         `<Left>` `h`     close, or go to what it is in
     console          `c`         write SQL for this connection
     new_console      `C`         list its consoles, or make another one
-    history          `gh`        what has run on this connection
+    history          `gh` `<D-e>`   what has run on this connection
     use              `u`         use it for the file next to the list
     rows             `r`         first rows of a table
     definition       `d`         the SQL that creates something
@@ -686,6 +721,8 @@ Everything works without this. To change something: >lua
       history = true,
       -- `:quit` in a file closes its tab when there are others.
       quit_closes_tab = true,
+      -- The case of keywords after formatting: 'keep', 'upper' or 'lower'.
+      keyword_case = 'keep',
       -- Other keys. A list gives several, `false` none.
       keys = {
         sql = { run = '<leader>r', next = false },
@@ -720,6 +757,7 @@ darker. To change one, set the group after the color scheme.
 
     What you want                 DataGrip      here ~
     Run the statement             Cmd-Enter     `Enter`, while typing `Ctrl-J`
+    Reformat the code             Cmd-Alt-L     `g=`, or Cmd-Alt-L
     See what ran before           a history     `gh`, or Cmd-E
     Go to a table                 Cmd-B         `gd`, or Cmd-B
     Another console               a new query   `C` at the left
@@ -730,18 +768,62 @@ darker. To change one, set the group after the color scheme.
     Change the value there        double click  `i`, and `Ctrl-S` saves
     Keep a result                 pin the tab   `Ctrl-W b`, `gp`, `Ctrl-W k`
 
-`Cmd-Enter`, `Cmd-E` and `Cmd-B` work here too, also while typing, if the
-terminal passes them on. That needs the keyboard protocol of kitty, see
-|querent-typing|, and that the terminal doesn't use these keys itself. Ghostty
-does for `Cmd-Enter`; `keybind = super+enter=unbind` in its configuration
-changes that.
+`Cmd-Enter`, `Cmd-E`, `Cmd-B` and `Cmd-Alt-L` work here too, also while
+typing, if the terminal passes them on. That needs the keyboard protocol of
+kitty, see |querent-typing|, and that the terminal doesn't use these keys
+itself. Ghostty does for `Cmd-Enter`; `keybind = super+enter=unbind` in its
+configuration changes that.
 
 Inside of tmux they don't arrive. It sends `Esc` and the letter instead, so
 `Cmd-E` ends insert mode and moves the cursor to the end of a word. Use
-`Ctrl-J`, `gh` and `gd` there.
+`Ctrl-J`, `gh`, `gd` and `g=` there.
 
 ==============================================================================
-17. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
+17. FORMATTING SQL                                          *querent-format*
+
+In any file with SQL, with a connection or without:
+
+    `g=`               format the statement under the cursor, or the selection
+    `Cmd-Alt-L`        the same, also while typing, if the terminal sends it
+    `:Querent format`  format the whole file, or the lines of a range
+
+The cursor stays at its word, one `u` takes it back, and `.` does `g=`
+again. Neovim's `gq` works too: `gqq`, `gqip`, `gggqG`, and `gq` in a
+selection. A statement is always formatted as a whole. A `formatexpr` or
+`formatprg` of yours stays for `gq`.
+
+Only blanks and line breaks change, and the case of keywords if you set the
+option `keyword_case`. Comments stay. A statement with a mistake, a procedure
+or function, PL/SQL, commands of `psql`, `mysql`, `sqlite3` or SQL*Plus and what follows
+`delimiter` stay as they are, and a line at the bottom says why.
+
+That line is short. "a setting may change it" means that a server with a setting
+other than the usual one, such as `NO_BACKSLASH_ESCAPES` in MySQL, could read
+the statement differently once it is formatted, so it stays. "first line ends
+in `-`" means that in Oracle, or without a connection, the first line of the
+statement ends in `-`, or would after formatting, and SQL*Plus would join the
+next line to it.
+
+What you have broken onto lines stays broken: a query that has a line break
+before a clause, behind `select` or `set`, before `when`, `and` or `or`, or
+in a list, gets a line for each clause.
+
+A file without a connection is read as PostgreSQL, and a statement that
+another database would read differently stays: give the file its connection
+with `gs`. While a statement of the file runs, or a question about it is open,
+nothing is formatted.
+
+The longest line is 'textwidth', or 100 when that is 0. The indentation is the
+one that the file already uses. Else it is yours, if you or an `.editorconfig`
+have set 'expandtab', 'shiftwidth' or 'tabstop', and else four spaces.
+Neovim's own `gw` doesn't ask Querent.
+
+In a shell, `querent format file.sql` prints the formatted file, `-w` writes
+it, `--check` only says whether it is formatted, and `--dialect mysql` says
+for which database it is.
+
+==============================================================================
+18. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
 
 `:checkhealth querent` looks for the program and the engine, and says what to
 do. Some things it can tell:

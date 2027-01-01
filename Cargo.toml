@@ -35,7 +35,9 @@ base64 = "0.23"
 block2 = "0.6"
 bytes = "1.12"
 cbc = { version = "0.2", default-features = false, features = ["block-padding"] }
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+# For files that programs on Windows have written. It is what Firefox uses.
+encoding_rs = "0.8"
 # Only because the iterators of postgres-protocol are of this kind.
 fallible-iterator = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

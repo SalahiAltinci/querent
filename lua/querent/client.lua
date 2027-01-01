@@ -176,6 +176,7 @@ local function start(attempt)
         if WRITES[method] and type(params) == 'table' then
           params = vim.tbl_extend('force', params, { confirmed = take_agreement(method, params) })
         end
+        params, callback = require('querent.format').complete(method, params, callback)
         if method == 'textDocument/completion' and type(params) == 'table' and params.context then
           -- For the list. The plugin's own question whether something is chosen has no context.
           callback = only_latest(callback)

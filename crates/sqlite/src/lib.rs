@@ -6,6 +6,7 @@ mod connect;
 mod ddl;
 mod error;
 mod facts;
+mod load;
 mod run;
 mod session;
 mod text;

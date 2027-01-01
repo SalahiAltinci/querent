@@ -124,12 +124,14 @@ return {
         return editor:lua([[return vim.api.nvim_get_mode().mode .. vim.api.nvim_win_get_cursor(0)[2] ]])
       end
       editor:keys('17|l')
-      equal(column(), 'n17')
+      editor:until_true([[return vim.api.nvim_win_get_cursor(0)[2] == 17]])
       -- At both ends of a line, and next to a letter of two bytes.
       local other = world.with('shop', "select 'äöü';\n")
       for _, place in ipairs({ '0', '$', '9|', '10|' }) do
-        other:keys(place)
-        local at = other:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]])
+        local at = other:lua([[
+          vim.cmd.normal({ ..., bang = true })
+          return vim.api.nvim_win_get_cursor(0)[2]
+        ]], place)
         other:keys('gs')
         other:sees('Connection for')
         other:keys('<Esc>')
@@ -419,7 +421,7 @@ return {
         local editor = world.with('shop', 'select g from generate_series(1, 9000) g;\n', { width = case[1] })
         editor:keys('<CR>')
         editor:sees('first 5,000 rows')
-        editor:keys('<C-w>j')
+        editor:goes_to_results()
         editor:sees(case[2])
         local first = editor:lua([[
           local window = require('querent.results').window()

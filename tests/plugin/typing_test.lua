@@ -22,11 +22,11 @@ end
 --- Puts the cursor there, and begins to type if that is wanted.
 local function go(editor, column, is_typing)
   editor:keys('<Esc>')
-  vim.wait(60)
+  editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
   editor:lua('vim.api.nvim_win_set_cursor(0, { 1, ... })', column)
   if is_typing then
     editor:keys('i')
-    vim.wait(60)
+    editor:until_true([[return vim.api.nvim_get_mode().mode == 'i']])
   end
 end
 
@@ -84,12 +84,13 @@ return {
         editor:keys('gg<Tab>AX<CR>')
         editor:sees('1 changed')
         editor:keys('<C-w>k')
+        editor:until_true('return vim.w.querent == nil')
       end
       local function begin(column, is_typing)
         go(editor, math.min(column, #sql))
         if is_typing then
           editor:keys(column > #sql and 'a' or 'i')
-          vim.wait(60)
+          editor:until_true([[return vim.api.nvim_get_mode().mode == 'i']])
         end
       end
       editor:keys('<CR>')
@@ -245,6 +246,7 @@ return {
       editor:keys('j<CR>')
       has_run(editor, 'select 1')
       local column = #'select 7; select * from cust'
+      editor:knows_the_table_at(0, column)
       go(editor, column, true)
       -- As a terminal with the keyboard protocol of kitty sends Cmd-E and Cmd-B.
       editor:keys('\27[101;9u')
@@ -295,13 +297,13 @@ return {
       editor:keys('<CR>')
       editor:sees('Values for shop')
       vim.wait(400)
-      vim.fn.chansend(editor.job, '\27[200~Ada Lovelace\n\27[201~')
+      editor:sends('\27[200~Ada Lovelace\n\27[201~')
       shows('Ada Lovelace')
       editor:type('!')
       shows('Ada Lovelace!')
       editor:keys('<C-u>')
       shows('')
-      vim.fn.chansend(editor.job, '\27[200~Ada\nLovelace\n\27[201~')
+      editor:sends('\27[200~Ada\nLovelace\n\27[201~')
       shows('Ada↵Lovelace')
       editor:type('!<CR>')
       has_run(editor, "select 'Ada\nLovelace!', 1")

@@ -19,6 +19,8 @@ M.options = {
   ask_parameters = true,
   --- `:quit` in a file closes its tab when there are others, instead of leaving Neovim.
   quit_closes_tab = true,
+  --- The case of keywords after formatting: `keep`, `upper` or `lower`.
+  keyword_case = 'keep',
   --- Write down what runs in a file, for `:Querent history`.
   history = true,
   keys = {
@@ -28,6 +30,11 @@ M.options = {
       run_file = 'g<CR>',
       run_always = { '<C-CR>', '<D-CR>' },
       run_typing = '<C-j>',
+      --- Format the statement at the cursor, or the selected ones. Also in a file without a
+      --- connection.
+      format = 'g=',
+      --- The same, also while typing: Cmd-Alt-L, where the terminal sends it.
+      format_always = '<D-M-l>',
       cancel = '<C-c>',
       connection = 'gs',
       next = 'L',
@@ -72,6 +79,7 @@ M.options = {
       close = 'gX',
       more = 'M',
       messages = 'm',
+      history = { 'gh', '<D-e>' },
       cancel = '<C-c>',
       hide = 'q',
       help = 'g?',
@@ -82,7 +90,7 @@ M.options = {
       collapse = { '<Left>', 'h' },
       console = 'c',
       new_console = 'C',
-      history = 'gh',
+      history = { 'gh', '<D-e>' },
       use = 'u',
       rows = 'r',
       definition = 'd',

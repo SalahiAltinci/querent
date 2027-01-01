@@ -262,6 +262,29 @@ fn sessions_share_a_tunnel_and_certificates_are_checked_against_the_database() {
 
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
+fn files_go_through_a_tunnel_in_both_directions() {
+    let home = Home::new();
+    home.add("shop", "host = \"localhost\"", &server("querent"));
+    let table = format!("querent_tunnel_{}", std::process::id());
+    let file = home.path("a.csv");
+    fs::write(&file, "id,day\n1,2024-01-31\n2,\n").unwrap();
+    let import = [
+        "import",
+        "shop",
+        &table,
+        file.to_str().unwrap(),
+        "--create",
+        "--yes",
+    ];
+    let imported = home.run(&import);
+    let exported = home.run(&["export", "shop", &table]);
+    home.run(&["run", "shop", &format!("drop table {table}")]);
+    good(&imported);
+    assert_eq!(good(&exported), "id,day\n1,2024-01-31\n2,\n");
+}
+
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
 fn ctrl_c_cancels_a_statement_behind_a_tunnel() {
     let home = Home::new();
     home.add("shop", "host = \"localhost\"", &server("querent"));
@@ -637,6 +660,8 @@ fn a_new_server_that_wants_a_password_is_reached_with_a_login_at_a_terminal() {
     // Leaving in the middle leaves nothing behind.
     let mut terminal = login();
     terminal.wait_for("(yes/no");
+    // A signal between the question of `ssh` and the moment it begins to read can be lost.
+    sleep(Duration::from_millis(300));
     terminal.press(CTRL_C);
     terminal.end();
     home.assert_nothing_is_left(&[]);

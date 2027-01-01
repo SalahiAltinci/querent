@@ -65,6 +65,9 @@ vim.api.nvim_create_autocmd('FileType', {
   group = group,
   pattern = { 'sql', 'mysql', 'plsql' },
   callback = function(event)
+    if vim.bo[event.buf].buftype == '' then
+      require('querent.format').attach(event.buf)
+    end
     opened(event.buf, true)
   end,
 })

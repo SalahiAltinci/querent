@@ -8,8 +8,9 @@ use std::{
 use querent_core::paths;
 use querent_protocol::{
     Client, ClientError, ClientKind, Connector, Method, REQUESTS, code,
-    methods::{Empty, Status, Unlock, UnlockParams},
+    methods::{Connections, Empty, Open, OpenParams, OpenResult, Status, Unlock, UnlockParams},
 };
+use querent_sql::likely_name;
 
 use crate::{
     Failure, caller,
@@ -78,6 +79,26 @@ where
     M::Params: Clone,
 {
     Ok(timed_request::<M>(client, params).await?.0)
+}
+
+/// Opens a session. A name that is nearly right gets a hint.
+pub async fn open(client: &Client, name: &str) -> Result<OpenResult, Failure> {
+    let params = OpenParams {
+        connection: name.to_owned(),
+    };
+    let error = match request::<Open>(client, params).await {
+        Ok(opened) => return Ok(opened),
+        Err(error) => error,
+    };
+    if !error.to_string().contains("there is no connection named") {
+        return Err(error);
+    }
+    let known = client.request::<Connections>(Empty {})?.await?.connections;
+    let names = known.iter().map(|info| &*info.name);
+    Err(match likely_name(name, names) {
+        Some(likely) => format!("{error}. Did you mean `{}`?", terminal::printable(likely)).into(),
+        None => error,
+    })
 }
 
 /// The key stayed closed, so the request has not been tried with any connection.
