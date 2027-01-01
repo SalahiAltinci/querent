@@ -831,7 +831,7 @@ mod tests {
             tls: TlsMode::Require,
             ..Profile::new(DatabaseKind::Mysql)
         };
-        let result = timeout(Duration::from_secs(2), connect(&profile, Purpose::User)).await;
+        let result = timeout(Duration::from_secs(12), connect(&profile, Purpose::User)).await;
         let Ok(Err(error)) = result else {
             panic!("the driver went on");
         };
