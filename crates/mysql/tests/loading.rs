@@ -70,11 +70,13 @@ async fn mysql_compares_values_also_where_every_table_needs_a_key() {
             // MariaDB has no such setting.
             assert_eq!(error.code.as_deref(), Some("1193"));
         }
-        let rows: Vec<_> = (0..30).map(|n| vec![Some(format!("[ {n}]"))]).collect();
-        let converted = s.convert(&target("json"), true, &rows).await.unwrap();
+        // Not `json`, which MariaDB keeps as it was written.
+        let rows: Vec<_> = (0..30).map(|n| vec![Some(n.to_string())]).collect();
+        let target = target("decimal(5,1)");
+        let converted = s.convert(&target, true, &rows).await.unwrap();
         for (n, row) in converted.iter().enumerate() {
             let stored = row[0].as_ref().unwrap().stored.as_deref();
-            assert_eq!(stored, Some(format!("[{n}]").as_str()));
+            assert_eq!(stored, Some(format!("{n}.0").as_str()));
         }
     })
     .await;
