@@ -789,6 +789,37 @@ fn signs_stick_to_their_value_also_behind_an_operator() {
 }
 
 #[test]
+fn the_word_after_as_is_a_keyword_where_a_query_follows() {
+    let style = Style {
+        keywords: KeywordCase::Upper,
+        ..Style::default()
+    };
+    for dialect in [Dialect::Postgres, Dialect::Oracle, Dialect::Sqlite] {
+        assert_eq!(
+            check(
+                "create view v as select a as b from t;",
+                dialect,
+                &style,
+                true
+            ),
+            "CREATE VIEW v AS SELECT a AS b FROM t;"
+        );
+        assert_eq!(
+            check(
+                "create view v as with c as (select 1) select * from c;",
+                dialect,
+                &style,
+                true
+            )
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+            "CREATE VIEW v AS WITH c AS (SELECT 1) SELECT * FROM c;"
+        );
+    }
+}
+
+#[test]
 fn statements_that_share_a_line_get_one_each() {
     let style = Style::default();
     for (dialect, before, after) in [

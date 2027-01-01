@@ -1160,7 +1160,12 @@ impl<'a> Layout<'a> {
         let dotted = before.is_some_and(|before| before.token.is(b'.'))
             || after.is_some_and(|after| after.token.is(b'.'));
         let phrase = !dotted && self.is_phrase(at);
-        let named = dotted || before.is_some_and(|before| before.word == "as");
+        // A name can follow `as`, and also the query of a view.
+        let named = dotted
+            || before.is_some_and(|before| before.word == "as")
+                && !self.dialect.is_reserved(&atom.word)
+                && !matches!(&*atom.word, "select" | "with" | "values")
+                && !(atom.word == "materialized" && after.is_some_and(|a| a.token.is(b'(')));
         let strict = Dialect::Mysql.is_reserved(&atom.word);
         let keyword = match self.dialect {
             Dialect::Mysql => strict,
