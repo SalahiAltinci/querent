@@ -774,6 +774,8 @@ function M.go_to_table(buffer)
       else
         show()
       end
+    elseif found and found.reading then
+      util.say(('the tables of `%s` are still being read. Try again in a moment'):format(state.session.connection))
     else
       as_usual()
     end

@@ -843,3 +843,30 @@ async fn the_name_of_a_table_leads_to_it() {
     let found = editor.request("querent/tableAt", at(0, 9)).await;
     assert_eq!(found["result"], Value::Null);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_says_that_there_is_no_table_while_the_tables_are_being_read() {
+    let gate = Arc::new(Semaphore::new(0));
+    let recorder = Recorder {
+        catalogs: Some(Arc::clone(&gate)),
+        ..Recorder::default()
+    };
+    let engine = TestEngine::with(usual_store(), recorder, Duration::from_secs(60));
+    let mut editor = Editor::start(&engine).await;
+    editor.attach("other").await;
+    editor.open("select * from orders;").await;
+    let at = json!({"uri": URI, "position": {"line": 0, "character": 16}});
+    let found = editor.request("querent/tableAt", at.clone()).await;
+    assert_eq!(found["result"], json!({"reading": true}));
+    gate.add_permits(10);
+    let read = async {
+        loop {
+            let found = editor.request("querent/tableAt", at.clone()).await;
+            if found["result"]["reading"].is_null() {
+                return found;
+            }
+        }
+    };
+    let found = timeout(Duration::from_secs(30), read).await.unwrap();
+    assert_eq!(found["result"]["name"], "orders");
+}

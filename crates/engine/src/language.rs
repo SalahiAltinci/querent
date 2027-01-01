@@ -18,7 +18,7 @@ use querent_protocol::{
     methods::{
         Attach, AttachParams, Empty, FillProblem, FillStatement, FilledPlace, FilledStatement,
         ParameterInfo, Position, Range, StatementAt, StatementAtParams, StatementAtResult,
-        StatementsParams, TableAt,
+        StatementsParams, TableAt, TableAtResult,
     },
 };
 use querent_sql::{
@@ -661,6 +661,11 @@ impl Inner {
 
     /// The kind and index of a connection. Waits a moment for one that is still loading.
     async fn known(self: &Arc<Self>, connection: Option<&str>) -> Known {
+        self.known_so_far(connection).await.0
+    }
+
+    /// The same, and whether it is still loading after that moment.
+    async fn known_so_far(self: &Arc<Self>, connection: Option<&str>) -> (Known, bool) {
         let Some(connection) = connection else {
             return Known::default();
         };
@@ -671,7 +676,9 @@ impl Inner {
         }
         let _ = timeout(PATIENCE, self.load(connection)).await;
         let known = self.state().connections.get(connection).cloned();
-        known.unwrap_or_default()
+        let known = known.unwrap_or_default();
+        let is_loading = !is_over && known.index.is_none();
+        (known, is_loading)
     }
 
     // Requests
@@ -814,11 +821,15 @@ impl Inner {
     }
 
     async fn table_at(self: Arc<Self>, snapshot: Snapshot) -> Answer {
-        let known = self.known(snapshot.connection.as_deref()).await;
+        let (known, is_loading) = self.known_so_far(snapshot.connection.as_deref()).await;
         let dialect = known.kind.and_then(Dialect::of);
         let found = match (dialect, known.index) {
             (Some(dialect), Some(index)) => {
-                table_at(&snapshot.text, snapshot.offset, dialect, &index)
+                table_at(&snapshot.text, snapshot.offset, dialect, &index).map(TableAtResult::Found)
+            }
+            // Redis has no tables.
+            _ if is_loading && known.kind != Some(DatabaseKind::Redis) => {
+                Some(TableAtResult::Reading { reading: true })
             }
             _ => None,
         };

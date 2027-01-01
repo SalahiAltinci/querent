@@ -73,7 +73,7 @@ methods! {
     /// to see before it goes into `querent/run`.
     Fill = "querent/fill", FillParams => FillResult;
     /// The table or view whose name is at a position in a buffer. `None` for anything else.
-    TableAt = "querent/tableAt", StatementAtParams => Option<ObjectPath>;
+    TableAt = "querent/tableAt", StatementAtParams => Option<TableAtResult>;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
     Shutdown = "querent/shutdown", Empty => Empty;
@@ -446,6 +446,18 @@ pub struct OriginParams {
     pub hold: bool,
 }
 
+/// What is at a position, if there is anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TableAtResult {
+    Found(ObjectPath),
+    /// Nobody knows yet, because the tables of the connection are still being read. Clients from
+    /// before this was said take it for nothing.
+    Reading {
+        reading: bool,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExactParams {
@@ -803,7 +815,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (4, "67dfdf586b14267b"),
+            (4, "79069adaa28ead0f"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

@@ -608,6 +608,26 @@ return {
     end,
   },
   {
+    'gd says so while the tables are still being read',
+    function()
+      local editor = world.with('shop', 'select id\nfrom orders;\n', { env = world.fresh_home() })
+      -- The engine waits for half a second, and its answer comes from here.
+      editor:lua([[
+        local client = require('querent.client')
+        local send = client.send
+        client.send = function(method, params, options, done)
+          if method == 'querent/tableAt' then
+            return done({ reading = true })
+          end
+          return send(method, params, options, done)
+        end
+      ]])
+      editor:type('jwgd')
+      editor:sees('the tables of `shop` are still being read')
+      equal(editor:lua('return vim.api.nvim_win_get_cursor(0)'), { 2, 5 })
+    end,
+  },
+  {
     'gd shows a table in the list of connections, and does the usual on everything else',
     function()
       local text = 'select o.id\nfrom orders o\njoin cheap c on true;\nselect relname from pg_class;\n'
@@ -617,7 +637,7 @@ return {
         local client = vim.lsp.get_clients({ name = 'querent' })[1]
         local at = { uri = vim.uri_from_bufnr(0), position = { line = 1, character = 6 } }
         local found = client and client:request_sync('querent/tableAt', at, 2000, 0)
-        return found ~= nil and type(found.result) == 'table'
+        return found ~= nil and type(found.result) == 'table' and found.result.name ~= nil
       ]])
       -- On the other name of the table: to where it stands first, as in every file.
       editor:type('2G$gd')

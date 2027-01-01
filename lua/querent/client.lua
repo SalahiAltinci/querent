@@ -193,6 +193,11 @@ local function start(attempt)
                 range = { start = place.position, ['end'] = place.position },
               })
             else
+              if not err and type(found) == 'table' and found.reading then
+                vim.schedule(function()
+                  util.say('the tables are still being read. Try again in a moment')
+                end)
+              end
               callback(err, vim.NIL)
             end
           end, ...)
