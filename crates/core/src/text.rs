@@ -16,6 +16,64 @@ pub fn escape(text: &str, is_bad: impl Fn(char) -> bool, show: impl Fn(char) -> 
     result
 }
 
+/// Writes out what looks like something else, for a text that somebody decides about: signs that
+/// look like those of ASCII, blanks that aren't the usual one, and letters of another alphabet
+/// among Latin ones. A word that is all in one alphabet stays as it is.
+pub fn reveal(text: &str, show: impl Fn(char) -> String) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut word = String::new();
+    let end_word = |word: &mut String, result: &mut String| {
+        let has_latin = word.chars().any(is_latin);
+        for c in word.drain(..) {
+            if has_latin && !is_latin(c) && !c.is_numeric() {
+                *result += &show(c);
+            } else {
+                result.push(c);
+            }
+        }
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        end_word(&mut word, &mut result);
+        if is_look_alike(c) {
+            result += &show(c);
+        } else {
+            result.push(c);
+        }
+    }
+    end_word(&mut word, &mut result);
+    result
+}
+
+fn is_latin(c: char) -> bool {
+    c.is_alphabetic() && matches!(c, '\0'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+}
+
+fn is_look_alike(c: char) -> bool {
+    let is_other_blank = c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r');
+    is_other_blank
+        || matches!(
+            c,
+            // Blank patterns and fillers.
+            '\u{2800}' | '\u{fe0e}' | '\u{fe0f}'
+            // Quotes, commas and accents.
+            | '\u{b4}' | '\u{2b9}'..='\u{2bf}' | '\u{2c8}' | '\u{2ca}'..='\u{2cb}'
+            | '\u{2018}'..='\u{201f}' | '\u{2032}'..='\u{2037}' | '\u{a78c}' | '\u{3001}'
+            // Semicolons and colons.
+            | '\u{37e}' | '\u{204f}' | '\u{2236}' | '\u{a789}' | '\u{589}' | '\u{61b}'
+            // Dashes and lines.
+            | '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{2043}' | '\u{fe58}' | '\u{fe63}'
+            // Slashes, stars, dots, bars, equals and brackets.
+            | '\u{2044}' | '\u{2215}' | '\u{29f8}' | '\u{2217}' | '\u{204e}' | '\u{2024}'
+            | '\u{2223}' | '\u{1c0}' | '\u{a78a}' | '\u{2e40}' | '\u{2768}'..='\u{2775}'
+        )
+        // The wide copies of all of ASCII.
+        || matches!(c, '\u{ff01}'..='\u{ff5e}')
+}
+
 /// Some invisible characters belong to normal text: the joiners in emoji and in the scripts of
 /// Persian and India, and the selectors for a variant of the character before. They are fine
 /// one at a time and after a character that isn't ASCII.
@@ -60,4 +118,32 @@ fn is_joiner(c: char) -> bool {
 
 fn is_selector(c: char) -> bool {
     matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_looks_like_something_else_is_written_out() {
+        let shown = |text: &str| reveal(text, |c| format!("<{:x}>", c as u32));
+        for (text, expected) in [
+            ("\u{430}dmin", "<430>dmin"),
+            ("1\u{37e} x", "1<37e> x"),
+            ("a\u{a0}b\u{2800}", "a<a0>b<2800>"),
+            ("it\u{2019}s", "it<2019>s"),
+            ("\u{ff1d}", "<ff1d>"),
+        ] {
+            assert_eq!(shown(text), expected);
+        }
+        for text in [
+            "Iğdır, 5 €",
+            "Москва 2",
+            "李小龙",
+            "a\tb\r\n",
+            "Größe: 3 °C",
+        ] {
+            assert_eq!(shown(text), text);
+        }
+    }
 }

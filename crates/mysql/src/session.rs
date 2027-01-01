@@ -21,6 +21,7 @@ use querent_core::{
     Access, Cancel, Converted, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice,
     Output, Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
+    facts::{Facts, MissingRight, ObjectName, Question},
 };
 use tokio::{
     runtime::Handle,
@@ -33,7 +34,7 @@ use crate::{
     connect::Canceler,
     definition,
     error::{INTERRUPTED, TOO_LONG, cancelled, not_run},
-    grants, load,
+    facts, grants, load,
     statement::{self, Ran},
     wire::{IN_READ_ONLY_TRANSACTION, IN_TRANSACTION, INIT_DB, PING, RESET_CONNECTION, Wire},
     words::{first_word, only_reads},
@@ -662,6 +663,16 @@ impl Session for MysqlSession {
         self.wire.lost
     }
 
+    fn keeps_failed_schema_changes(&self) -> bool {
+        // MySQL has made them all or nothing with version 8, the oldest that is let in. MariaDB
+        // hasn't: `drop table a, b` drops `a` and then finds that there is no `b`.
+        self.wire.mariadb
+    }
+
+    fn refuses_writes(&self) -> bool {
+        self.mode != Mode::ReadWrite
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         self.settle().await?;
         self.busy = true;
@@ -677,6 +688,53 @@ impl Session for MysqlSession {
         if result.is_err() {
             self.refresh_status().await;
         }
+        self.busy = false;
+        result.map_err(|error| self.by_us(error))
+    }
+
+    async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        let result = match self.set_for_own_queries().await {
+            Ok(back) => {
+                let result = facts::load(&mut self.wire, question).await;
+                self.set_back(&back).await;
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.refresh_status().await;
+        }
+        self.busy = false;
+        result.map_err(|error| self.by_us(error))
+    }
+
+    async fn missing_right(&mut self) -> Result<Option<MissingRight>, Error> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        let result = match self.set_for_own_queries().await {
+            Ok(back) => {
+                let result = facts::missing_right(&mut self.wire).await;
+                self.set_back(&back).await;
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.refresh_status().await;
+        }
+        self.busy = false;
+        result.map_err(|error| self.by_us(error))
+    }
+
+    async fn hold(&mut self, tables: &[ObjectName]) -> Result<(), Error> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        let result = facts::hold(&mut self.wire, tables).await;
         self.busy = false;
         result.map_err(|error| self.by_us(error))
     }

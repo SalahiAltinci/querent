@@ -85,14 +85,14 @@ fn look(statement: &str, kind: DatabaseKind) -> (StatementClass, Option<String>)
 
 /// How a server reads quotes, which its settings decide.
 #[derive(Clone, Copy)]
-struct Reading {
-    backslash: bool,
-    quoted_names: bool,
+pub(crate) struct Reading {
+    pub backslash: bool,
+    pub quoted_names: bool,
 }
 
 /// All that a server can be set to, the usual one first. A statement has to be harmless in each,
 /// because the text doesn't show which one it meets.
-fn readings(dialect: Dialect) -> Vec<Reading> {
+pub(crate) fn readings(dialect: Dialect) -> Vec<Reading> {
     let all = |backslashes: &[bool], quoted_names: &[bool]| {
         let pairs = backslashes.iter().flat_map(|&backslash| {
             quoted_names.iter().map(move |&quoted_names| Reading {

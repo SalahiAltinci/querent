@@ -696,9 +696,8 @@ async fn tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
-    // Firewalls forget connections that are silent for long.
-    socket.set_keepalive(true)?;
     let stream = socket.connect(address).await?;
+    tls::keep_alive(&stream)?;
     stream.set_nodelay(true)?;
     Ok(stream)
 }

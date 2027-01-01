@@ -1,18 +1,21 @@
 //! The engine: the one process that holds connections and passwords. Editors, agents and the
 //! shell are clients of its socket. See "Engine lifecycle" and "Protocol" in `docs/design.md`.
 
+mod approval;
 mod arrange;
 pub mod caller;
 mod catalogs;
 mod client;
 mod explain;
 pub mod export;
+mod fenced;
 mod host;
 mod language;
 mod log;
 mod order;
 mod origin;
 mod policy;
+mod presence;
 mod process;
 mod results;
 mod room;
@@ -48,9 +51,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
 use self::{
+    approval::Approvals,
     caller::Sign,
     catalogs::Catalogs,
+    fenced::Fenced,
     policy::{Need, Role},
+    presence::Presence,
     signins::SignIns,
     startup::Listening,
     tunnel::{Eager, Explained, Tunneled, Tunnels},
@@ -112,6 +118,7 @@ type Look = fn(Option<i32>) -> Option<Sign>;
 struct Engine {
     store: Arc<dyn ProfileStore>,
     drivers: Vec<Arc<dyn Driver>>,
+    approvals: Approvals,
     catalogs: Catalogs,
     sign_ins: SignIns,
     tunnels: Tunnels,
@@ -159,10 +166,16 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     let idle_exit = options.idle_exit.min(LONGEST_IDLE);
     let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Signal)?;
-    let mut engine = Engine::new(options.store, options.drivers, |_| None);
+    let store = match &options.files {
+        // The folders were temporary when it started. They have to stay it.
+        Some(files) if options.trust_clients => Fenced::around(options.store, files),
+        _ => options.store,
+    };
+    let mut engine = Engine::new(store, options.drivers, |_| None);
     let ssh_files = ssh_files(options.files.as_ref(), options.trust_clients);
     engine.tunnels = Tunnels::new(&options.state_dir, ssh_files);
     engine.files = options.files;
+    engine.approvals = Approvals::new(Presence::new(options.trust_clients, &options.state_dir));
     if !options.trust_clients {
         engine.look = caller::sign_of;
         engine.origin = Origin::find();
@@ -212,6 +225,9 @@ pub async fn run(options: Options) -> Result<Outcome, StartError> {
     info!(reason, "engine ends");
     listening.stop();
     engine.stop.cancel();
+    // The end of this process would close it, and the user would type the rest of their password
+    // into whatever is behind it.
+    engine.approvals.window_closed().await;
     let goodbye = async {
         while clients.join_next().await.is_some() {}
         engine.workers.close();
@@ -252,6 +268,8 @@ impl Engine {
         Self {
             store,
             drivers,
+            // `run` decides it for a real engine.
+            approvals: Approvals::new(Presence::nowhere()),
             catalogs: Catalogs::default(),
             sign_ins: SignIns::default(),
             tunnels: Tunnels::none(),

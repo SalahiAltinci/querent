@@ -6,6 +6,7 @@ mod change;
 pub mod demo;
 mod driver;
 mod error;
+pub mod facts;
 mod load;
 pub mod paths;
 pub mod plan;
@@ -25,10 +26,10 @@ pub use driver::{
 pub use error::{Error, ErrorKind};
 pub use load::{Converted, LoadColumn, LoadError, LoadRow, LoadTarget};
 pub use profile::{
-    Access, AgentAccess, DatabaseKind, ExposedProfile, Login, Profile, ProfileStore, SshTunnel,
-    StoreError, TlsMode, is_valid_name,
+    Access, AgentAccess, AgentChanges, DatabaseKind, ExposedProfile, Login, Profile, ProfileStore,
+    SshTunnel, StoreError, TlsMode, is_valid_name,
 };
 pub use secret::{Secret, serialize_exposed};
-pub use statement::{StatementClass, TransactionEnd, TransactionStep};
-pub use temporary::is_temporary;
+pub use statement::{ChangedRows, Effect, StatementClass, TransactionEnd, TransactionStep};
+pub use temporary::{is_temporary, leads_into_temporary, resolved};
 pub use value::{Cell, Column, ColumnSource, Row, RowOrder, ValueKind};

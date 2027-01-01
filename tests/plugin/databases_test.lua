@@ -359,7 +359,7 @@ return vim.list_extend(tests, {
       editor:sees('transaction open')
       editor:is_done()
       editor:command('Querent commit')
-      editor:sees('1 command of the transaction failed')
+      editor:sees('Command 1 of the transaction failed')
       editor:sees('not an integer')
       equal(editor:screen():find('are kept', 1, true), nil)
       world.querent('run', 'keys', ('del %s %s_b'):format(key, key))

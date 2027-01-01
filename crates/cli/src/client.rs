@@ -7,7 +7,7 @@ use std::{
 
 use querent_core::paths;
 use querent_protocol::{
-    Client, ClientError, ClientKind, Connector, Method, code,
+    Client, ClientError, ClientKind, Connector, Method, REQUESTS, code,
     methods::{Connections, Empty, Open, OpenParams, OpenResult, Status, Unlock, UnlockParams},
 };
 use querent_sql::likely_name;
@@ -32,13 +32,42 @@ pub fn block_on<F: Future>(work: F) -> std::io::Result<F::Output> {
     Ok(output)
 }
 
+/// Starting an engine takes less.
+pub const SLOW: Duration = Duration::from_secs(3);
+pub const MAY_HAVE_WINDOW: &str = "Waiting for the engine. One that was stopped ends only when \
+                                   nobody can type into its window for Touch ID or your password \
+                                   any more, so close that if it is open.";
+
+/// An engine that goes on running when a new version is installed.
+pub const OLD_ENGINE: &str = "the running engine is older than this program and doesn't know this \
+     yet. `querent stop` in a terminal of the user ends it, and the next command starts the new one";
+
 /// Connects to the engine, and starts it if there is none.
 pub async fn connect() -> Result<Client, Failure> {
-    let connector = Connector::from_environment()?;
     if let Some(sign) = caller::sign() {
         note!("Querent takes this program for an AI agent: {sign}");
     }
-    let client = connector.connect(caller::kind(ClientKind::Cli)).await?;
+    connect_as_anybody().await
+}
+
+/// The same for a command that agents are meant to use.
+pub async fn connect_as_anybody() -> Result<Client, Failure> {
+    let connector = Connector::from_environment()?;
+    let mut connected = std::pin::pin!(connector.connect(caller::kind(ClientKind::Cli)));
+    let client = tokio::select! {
+        client = &mut connected => client?,
+        () = tokio::time::sleep(SLOW) => {
+            note!("{MAY_HAVE_WINDOW}");
+            connected.await?
+        }
+    };
+    // The one on another computer is up to somebody else.
+    if client.requests() < REQUESTS && !connector.foreign {
+        note!(
+            "Note: the running engine is older than this program. `querent stop` ends it, and the \
+             next command starts the new one."
+        );
+    }
     memory::protect()?;
     Ok(client)
 }

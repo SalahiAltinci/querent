@@ -240,6 +240,7 @@ return {
         { 'Your own access', '' },
         { 'AI agents see', '' },
         { 'Another user', '' },
+        { 'Agents may ask', '' },
         { 'Production', '' },
         { 'Test it now?', 'n' },
       }) do

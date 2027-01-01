@@ -6,7 +6,7 @@
 
 mod address;
 mod changes;
-pub(crate) mod console;
+pub mod console;
 mod datagrip;
 mod import;
 mod login;
@@ -19,12 +19,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use querent_core::{AgentAccess, Profile, ProfileStore, SshTunnel, StoreError, paths};
+use querent_core::{
+    Access, AgentAccess, AgentChanges, DatabaseKind, Profile, ProfileStore, SshTunnel, StoreError,
+    paths,
+};
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
-        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, SshLogin,
-        SshLoginDone, SshLoginDoneParams, SshLoginResult, Status, TestAgentLogin,
+        CheckChanges, Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams,
+        SshLogin, SshLoginDone, SshLoginDoneParams, SshLoginResult, Status, TestAgentLogin,
     },
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
@@ -201,6 +204,7 @@ fn list() -> Result<(), Failure> {
         name,
         rules,
         problem,
+        takes_requests,
         ..
     } in answer.connections
     {
@@ -215,6 +219,9 @@ fn list() -> Result<(), Failure> {
             row[1] = rules.kind.to_string();
             row[2] = questions::name_of(&questions::ACCESS, rules.access).to_owned();
             row[3] = questions::name_of(&questions::AGENTS, rules.agents).to_owned();
+            if takes_requests {
+                row[3] += ", may ask";
+            }
             row[4] = if rules.production { "yes" } else { "no" }.to_owned();
         } else if problem.is_some() {
             "(problem)".clone_into(&mut row[1]);
@@ -548,6 +555,22 @@ fn read_stdin(name: &str) -> Result<Content, Failure> {
     if let Some(inside) = content.name.as_deref().filter(|inside| *inside != name) {
         return Err(format!("`name` is `{inside}` in this text, not `{name}`").into());
     }
+    let profile = &content.profile;
+    if profile.agent_changes == AgentChanges::Ask && !profile.takes_requests() {
+        note!(
+            "`agent-changes = \"ask\"` has no effect here: {}.",
+            match profile.access {
+                Access::ReadOnly => "with `access = \"read-only\"` nobody changes anything",
+                Access::ReadWrite => "with `agents = \"none\"` agents don't see the connection",
+            }
+        );
+    }
+    if profile.takes_requests() && profile.kind == DatabaseKind::Mysql {
+        note!(
+            "`querent connection test {name}` says whether this login can see all triggers. \
+             Without that, each question of an agent for a change says MAYBE MORE."
+        );
+    }
     Ok(content)
 }
 
@@ -682,6 +705,9 @@ fn test(name: String) -> Result<(), Failure> {
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
         tell(&format!("Connected to `{name}` in {elapsed} ms."))?;
+        if caller::sign().is_none() {
+            check_changes(&client, name.clone()).await?;
+        }
         // A login that agents can't use stays where it is: nothing sends its password.
         let found = client.request::<Connections>(Empty {})?.await?.connections;
         let is_blind = found.iter().any(|found| {
@@ -755,6 +781,25 @@ fn login(name: String) -> Result<(), Failure> {
         ))?;
         Ok(())
     })?
+}
+
+/// Says what would make every question about a change a warning, where somebody can end it. The
+/// connection itself works, so nothing here is an error.
+async fn check_changes(client: &Client, name: String) -> Result<(), Failure> {
+    let params = OpenParams { connection: name };
+    let Ok(found) = client.request::<CheckChanges>(params)?.await else {
+        return Ok(());
+    };
+    if let Some(missing) = found.missing {
+        note_wrapped(&format!(
+            "AI agents may ask you for changes here, and each question will say MAYBE MORE: this \
+             login has no right `{}`, so the database doesn't show it all triggers. An \
+             administrator can give it the right, with which it can also create triggers:\n{}",
+            printable(&missing.right),
+            set_apart(&missing.grant)
+        ));
+    }
+    Ok(())
 }
 
 /// Agents only learn that their login doesn't work. Here the user sees why.

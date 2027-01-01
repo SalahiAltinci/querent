@@ -19,22 +19,24 @@ use querent_core::{
     Access, AgentAccess, Cell, ChangeProblem, DatabaseKind, Error, ErrorKind, Limits, Origin,
     OriginColumn, Profile, Purpose, RowChange, RowOrder,
     catalog::{Catalog, ObjectKind, ObjectPath, Relation, Schema},
+    resolved,
 };
 use querent_protocol::{
     ClientKind, Frame, FrameError, FrameReader, Incoming, MAX_MESSAGE, Method, PROTOCOL, REQUESTS,
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
-        Arrange, ArrangeParams, CellResult, ChangeStatement, Changes, ChangesResult, Close,
-        CompleteCondition, ConditionResult, ConnectionInfo, Connections, ConnectionsResult,
-        Convert, Definition, DefinitionResult, Empty, EndTransaction, ExactResult, ExactValue,
-        Explain, Export, Fill, FillResult, Follow, FollowParams, FollowResult, GetCatalog, GetCell,
-        GetCondition, GetExact, GetOrigin, GetRelation, GetStructure, Import, ImportEnd,
-        ImportParams, ImportResult, ImportRows, InitializationOptions, More, Open, OpenResult,
-        Outline, PlanKind, ProfileVersion, Read, ReadKey, ReadKeyResult, RelatedRows,
-        RelationResult, Release, Rows, Run, RunParams, Save, SaveParams, Shutdown, Sort,
-        SortResult, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
-        StatementsResult, Status, StatusResult, StructureResult, TableName, TestAgentLogin,
-        TestAgentLoginResult, Unlock,
+        ApproveChange, Arrange, ArrangeParams, CHANGE_REQUESTS_CHANGED, CHANGE_RUNS, CellResult,
+        ChangeRequests, ChangeStatement, Changes, ChangesResult, CheckChanges, CheckChangesResult,
+        Close, CompleteCondition, ConditionResult, ConnectionInfo, Connections, ConnectionsResult,
+        Convert, Definition, DefinitionResult, ENGINE_ENDS, Empty, EndTransaction, ExactResult,
+        ExactValue, Explain, Export, Fill, FillResult, Follow, FollowParams, FollowResult,
+        GetCatalog, GetCell, GetCondition, GetExact, GetOrigin, GetRelation, GetStructure, Import,
+        ImportEnd, ImportParams, ImportResult, ImportRows, InitializationOptions, MissingRight,
+        More, Open, OpenResult, Outline, PlanKind, ProfileVersion, Read, ReadKey, ReadKeyResult,
+        RefuseChange, RelatedRows, RelationResult, Release, RequestChange, Rows, Run, RunParams,
+        Save, SaveParams, Shutdown, ShutdownResult, SilenceChanges, Sort, SortResult, SshCommand,
+        SshLogin, SshLoginDone, SshLoginResult, Statements, StatementsResult, Status, StatusResult,
+        StructureResult, TableName, TestAgentLogin, TestAgentLoginResult, TryApproval, Unlock,
     },
 };
 use querent_sql::{
@@ -55,13 +57,16 @@ use tokio::{
     },
     time::{Instant, timeout},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 use tracing::{info, warn};
 
 use crate::{
     Engine, Look,
     arrange::{self, Arranged},
-    caller::Sign,
+    caller::{Asker, Sign},
     catalogs::Change,
     explain::explain,
     export::export,
@@ -188,6 +193,8 @@ struct Client {
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
     /// Where somebody is typing a password or a code for an SSH server.
     logins: Mutex<HashMap<u64, Login>>,
+    /// It wants to hear about the changes that agents ask for.
+    watches: Mutex<Option<DropGuard>>,
     transfers: Transfers,
 }
 
@@ -200,6 +207,9 @@ struct Hello {
 /// How long a look at the program behind a client may take. Longer than that, and somebody who
 /// starts Neovim would notice.
 const PATIENCE: Duration = Duration::from_secs(3);
+
+/// The same for a hint that nobody has asked for.
+const CHECK_TIME: Duration = Duration::from_secs(10);
 
 /// `None` when it took too long, so that nobody knows yet.
 async fn recognize(look: Look, process: Option<i32>) -> Option<Option<Sign>> {
@@ -256,6 +266,7 @@ pub async fn serve(engine: Arc<Engine>, stream: UnixStream, process: Option<i32>
         ends_engine: AtomicBool::new(false),
         sessions: Mutex::default(),
         logins: Mutex::default(),
+        watches: Mutex::default(),
         transfers: Transfers::default(),
     });
 
@@ -417,10 +428,15 @@ impl Client {
             Ok(Err(error)) => Box::pin(std::future::ready(Err(error).into())),
             Err(_) => Box::pin(std::future::ready(Err(crashed()).into())),
         };
+        // These have to say what became of a statement also when they are cancelled.
         let waits_for_database = [
             Run::NAME,
             EndTransaction::NAME,
             Save::NAME,
+            RequestChange::NAME,
+            ApproveChange::NAME,
+            // Its window stays open whatever happens here.
+            TryApproval::NAME,
             Arrange::NAME,
             Read::NAME,
             More::NAME,
@@ -458,6 +474,8 @@ impl Client {
             // An error means that the client is gone. The queue empties itself or breaks, so
             // this can't wait forever once the client goes away.
             tokio::select! {
+                // An engine that is being stopped still says what became of a statement.
+                biased;
                 _ = client.output.send(message) => {}
                 () = client.gone.cancelled() => {}
             }
@@ -495,7 +513,9 @@ impl Client {
         Ok(match method {
             // Of the Language Server Protocol. The client says `exit` next.
             "shutdown" => ready(&Value::Null),
-            Shutdown::NAME => ready(&Empty {}),
+            Shutdown::NAME => ready(&ShutdownResult {
+                window_open: self.engine.approvals.has_window(),
+            }),
             Status::NAME => work(async move { client.status(role).await }),
             Unlock::NAME => {
                 let params = read::<Unlock>(params)?;
@@ -518,6 +538,10 @@ impl Client {
             TestAgentLogin::NAME => {
                 let params = read::<TestAgentLogin>(params)?;
                 work(async move { client.test_agent_login(params.connection).await })
+            }
+            CheckChanges::NAME => {
+                let params = read::<CheckChanges>(params)?;
+                work(async move { client.check_changes(params.connection).await })
             }
             SshLogin::NAME => {
                 let params = read::<SshLogin>(params)?;
@@ -620,6 +644,52 @@ impl Client {
                 };
                 client.run(role, run, None, cancel)?
             }
+            RequestChange::NAME => {
+                if role == Role::User {
+                    return Err(RpcError::new(
+                        code::REFUSED,
+                        "only agents have to ask for a change. `querent run` runs it right away",
+                    ));
+                }
+                let params = read::<RequestChange>(params)?;
+                let cancel = cancel.clone();
+                work(async move {
+                    let asker = Asker::of(client.sign(), client.process);
+                    let begun = CancellationToken::new();
+                    let work = client.engine.request_change(asker, params, &begun, &cancel);
+                    client.and_tell(work, &begun, CHANGE_RUNS).await
+                })
+            }
+            ChangeRequests::NAME => {
+                let params = read::<ChangeRequests>(params)?;
+                match params.watch {
+                    Some(true) => self.watch_requests()?,
+                    Some(false) => drop(lock(&self.watches).take()),
+                    None => {}
+                }
+                ready(&self.engine.approvals.list())
+            }
+            ApproveChange::NAME => {
+                let params = read::<ApproveChange>(params)?;
+                let cancel = cancel.clone();
+                work(async move {
+                    let work = client.engine.approve_change(params, &cancel);
+                    client
+                        .and_tell(work, &client.engine.stop, ENGINE_ENDS)
+                        .await
+                })
+            }
+            RefuseChange::NAME => {
+                let params = read::<RefuseChange>(params)?;
+                self.engine.approvals.refuse(params)?;
+                ready(&Empty {})
+            }
+            SilenceChanges::NAME => {
+                let params = read::<SilenceChanges>(params)?;
+                self.engine.approvals.silence(params.silent);
+                ready(&Empty {})
+            }
+            TryApproval::NAME => work(async move { client.engine.try_approval().await }),
             ReadKey::NAME => {
                 let params = read::<ReadKey>(params)?;
                 let text = read_key(&params.key, &params.type_name).ok_or_else(|| {
@@ -958,6 +1028,55 @@ impl Client {
         })
     }
 
+    /// Does the work, and sends the client a notification when something happens before its end.
+    async fn and_tell<T>(
+        &self,
+        work: impl Future<Output = T>,
+        event: &CancellationToken,
+        method: &str,
+    ) -> T {
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            () = event.cancelled() => {}
+        }
+        let tell = async {
+            if let Ok(host) = self.host() {
+                host.notify(method, Empty {}).await;
+            }
+        };
+        // Nobody waits for a client that is slow to read.
+        tokio::select! {
+            done = &mut work => return done,
+            () = tell => {}
+        }
+        work.await
+    }
+
+    /// Tells the client from now on when there are other requests of agents.
+    fn watch_requests(&self) -> Result<(), RpcError> {
+        let host = self.host()?;
+        let mut watches = lock(&self.watches);
+        if watches.is_some() {
+            return Ok(());
+        }
+        let (watching, mut changes) = self.engine.approvals.watch();
+        let end = CancellationToken::new();
+        let teller = host.clone();
+        host.spawn(
+            end.clone()
+                .run_until_cancelled_owned(async move {
+                    while changes.changed().await.is_ok() {
+                        teller.notify(CHANGE_REQUESTS_CHANGED, Empty {}).await;
+                    }
+                })
+                .map(|_| drop(watching)),
+        );
+        *watches = Some(end.drop_guard());
+        Ok(())
+    }
+
     fn session(&self, number: u64) -> Result<Arc<Session>, RpcError> {
         let session = lock(&self.sessions).get(&number).cloned();
         session.ok_or_else(|| no_session(number))
@@ -1278,10 +1397,10 @@ impl Client {
         let Some(files) = &self.engine.files else {
             return Ok(());
         };
-        let is_same = |one: &Path, other: &Path| {
-            let real = |path: &Path| path.canonicalize().ok();
-            one == other || real(one).is_some_and(|one| real(other) == Some(one))
-        };
+        // The engine has resolved its paths when it started, and only that counts: one that has
+        // become a link since doesn't lead it anywhere else.
+        let is_same =
+            |client: &Path, engine: &Path| client == engine || resolved(client) == *engine;
         let folder = (&options.config_dir, &files.config_dir);
         let key = (&options.ssh_key, &files.ssh_key);
         for ((client, engine), what, settings) in [
@@ -1328,6 +1447,7 @@ impl Client {
                 (None, _) => None,
             },
             notes: engine.origin.note().into_iter().collect(),
+            window_open: role == Role::User && engine.approvals.has_window(),
         })
     }
 
@@ -1401,6 +1521,7 @@ impl Client {
                         name,
                         rules: Some(rules(&profile)),
                         agent_login: profile.agent_login.is_some(),
+                        takes_requests: profile.takes_requests(),
                         via: match role {
                             Role::User => profile.ssh.as_ref().map(|ssh| ssh.host.clone()),
                             Role::Agent => None,
@@ -1414,6 +1535,7 @@ impl Client {
                     name,
                     rules: None,
                     agent_login: false,
+                    takes_requests: false,
                     via: None,
                     problem: (error != querent_core::StoreError::Locked).then(|| error.to_string()),
                 }),
@@ -1473,6 +1595,28 @@ impl Client {
         }
         database.close().await;
         Ok(TestAgentLoginResult { exists: true })
+    }
+
+    async fn check_changes(&self, connection: String) -> Result<CheckChangesResult, RpcError> {
+        let engine = &self.engine;
+        let profile = engine.profile(Role::User, &connection, Need::Rows).await?;
+        // Nobody else hides something without a word.
+        if !profile.takes_requests() || profile.kind != DatabaseKind::Mysql {
+            return Ok(CheckChangesResult { missing: None });
+        }
+        let mut database = engine.try_login(&profile, Purpose::User).await?;
+        let missing = timeout(CHECK_TIME, database.missing_right()).await;
+        let missing = match missing {
+            Ok(missing) => missing?,
+            Err(_) => None,
+        };
+        database.close().await;
+        Ok(CheckChangesResult {
+            missing: missing.map(|missing| MissingRight {
+                right: missing.name,
+                grant: missing.grant,
+            }),
+        })
     }
 
     async fn ssh_login(&self, connection: String) -> Result<SshLoginResult, RpcError> {

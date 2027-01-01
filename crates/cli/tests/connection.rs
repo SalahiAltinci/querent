@@ -547,6 +547,7 @@ fn edit(home: &Home, name: &str, answers: &[(&str, &str)]) -> String {
         "AI agents see",
         "Another user",
         "Password for reader",
+        "Agents may ask",
         "Production",
     ] {
         let answer = answers.iter().find(|(at, _)| question.starts_with(at));
@@ -683,6 +684,7 @@ fn a_password_does_not_move_to_a_machine_behind_another_ssh_server() {
             "Password for reader at localhost behind third (Enter or `-` for none)",
             "",
         ),
+        ("Agents may ask", ""),
         ("Production", ""),
         ("Test it now?", "n"),
     ] {
@@ -878,7 +880,14 @@ fn keys_that_are_no_text_do_not_end_up_in_a_value() {
     terminal.wait_for("Password for app");
     terminal.press(b"b\xfccher\n");
     terminal.answer("not UTF-8 text", "hunter2");
-    for question in ["TLS", "Your own", "AI agents", "Another user", "Production"] {
+    for question in [
+        "TLS",
+        "Your own",
+        "AI agents",
+        "Another user",
+        "Agents may ask",
+        "Production",
+    ] {
         terminal.answer(question, "");
     }
     terminal.answer("Test it now?", "n");
@@ -907,6 +916,7 @@ fn another_kind_of_database_starts_without_the_old_values() {
         ("File: ", "/shop.db"),
         ("Your own", ""),
         ("AI agents", ""),
+        ("Agents may ask", ""),
         ("Production", ""),
         ("Test it now?", "n"),
     ] {

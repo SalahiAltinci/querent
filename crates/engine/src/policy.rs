@@ -3,12 +3,12 @@
 
 use std::time::Duration;
 
-use querent_core::{AgentAccess, Error, ErrorKind, Profile, Purpose};
+use querent_core::{Access, AgentAccess, Error, ErrorKind, Profile, Purpose};
 use querent_protocol::{
     ClientKind, Method, RpcError, code,
     methods::{
-        Close, ConnectionRules, Connections, Definition, GetCatalog, Open, Release, Rows, Run,
-        Status,
+        Close, ConnectionRules, Connections, Definition, GetCatalog, Open, Release, RequestChange,
+        Rows, Run, Status,
     },
 };
 
@@ -55,7 +55,7 @@ pub fn role(claimed: Option<ClientKind>, sign: Option<&Sign>) -> Role {
 
 /// Whether the client may send this request at all.
 pub fn check_method(role: Role, method: &str) -> Result<(), RpcError> {
-    const FOR_AGENTS: [&str; 9] = [
+    const FOR_AGENTS: [&str; 10] = [
         Status::NAME,
         Connections::NAME,
         Open::NAME,
@@ -65,6 +65,7 @@ pub fn check_method(role: Role, method: &str) -> Result<(), RpcError> {
         Release::NAME,
         GetCatalog::NAME,
         Definition::NAME,
+        RequestChange::NAME,
     ];
     if role == Role::User || FOR_AGENTS.contains(&method) {
         Ok(())
@@ -97,6 +98,22 @@ pub fn check_connection(
         )),
         (AgentAccess::Schema | AgentAccess::Rows, _) => Ok(()),
     }
+}
+
+/// Whether agents may ask the user for a change. Only for a connection that they may see.
+pub fn check_request(name: &str, profile: &Profile) -> Result<(), RpcError> {
+    if profile.takes_requests() {
+        return Ok(());
+    }
+    let why = if profile.access == Access::ReadOnly {
+        format!("nobody may change anything through `{name}`, which is a read-only connection")
+    } else {
+        format!(
+            "the user doesn't let agents ask for changes of `{name}`. They can allow it with \
+             `querent connection edit {name}`"
+        )
+    };
+    Err(RpcError::new(code::REFUSED, why))
 }
 
 /// The last look at an error about a connection that a client has named. An agent could learn
@@ -174,7 +191,8 @@ pub fn check_run(
                 format!(
                     "`{connection}` is a production database, where agents may only run \
                      statements that certainly change nothing, and Querent isn't certain about \
-                     this one. {advice}"
+                     this one. {advice}. If the user lets agents ask for changes here, the tool \
+                     `request_change` or `querent request` asks them for this one"
                 ),
             ))
         };
@@ -279,7 +297,7 @@ pub fn no_such_connection(name: &str) -> RpcError {
 
 #[cfg(test)]
 mod tests {
-    use querent_core::{Access, DatabaseKind};
+    use querent_core::DatabaseKind;
 
     use super::*;
 
@@ -316,6 +334,18 @@ mod tests {
             "querent/testAgentLogin",
             "querent/sshLogin",
             "querent/sshLoginDone",
+            "querent/changeRequests",
+            "querent/approveChange",
+            "querent/refuseChange",
+            "querent/tryApproval",
+            "querent/silenceChanges",
+            // Each of these belongs to changing rows in Neovim, without the window of the system.
+            "querent/origin",
+            "querent/exact",
+            "querent/changes",
+            "querent/save",
+            "querent/fill",
+            "querent/tableAt",
             "textDocument/didOpen",
             "x",
         ] {

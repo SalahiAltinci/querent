@@ -6,6 +6,7 @@ use crate::{
         Argument, Catalog, Check, ForeignKey, Index, IndexPart, Key, ObjectKind, ObjectPath,
         Relation, RelationColumn, RelationKind, Routine, Schema, Trigger,
     },
+    facts::{Facts, Question, Reference, TableFacts},
 };
 
 const SCHEMA: &str = "shop";
@@ -60,6 +61,50 @@ pub fn catalog() -> Catalog {
             routines: routines(),
             ..Schema::default()
         }],
+    }
+}
+
+/// All of its tables are simple: what has triggers here only says so.
+pub fn facts(question: &Question) -> Facts {
+    let all: Vec<Relation> = relations().into_iter().map(|(found, _)| found).collect();
+    let refers_to = |child: &Relation, name: &str| -> Vec<Reference> {
+        let keys = child.foreign_keys.iter();
+        let keys = keys.filter(|key| key.target_relation == name);
+        let reference = |key: &ForeignKey| Reference {
+            schema: SCHEMA.to_owned(),
+            name: child.name.clone(),
+            columns: key.columns.clone(),
+            target_columns: key.target_columns.clone(),
+            ..Reference::default()
+        };
+        keys.map(reference).collect()
+    };
+    let table = |relation: &Relation| TableFacts {
+        schema: SCHEMA.to_owned(),
+        name: relation.name.clone(),
+        columns: relation
+            .columns
+            .iter()
+            .map(|one| one.name.clone())
+            .collect(),
+        doubt: (relation.kind != RelationKind::Table).then_some("is a view"),
+        referred_by: all
+            .iter()
+            .flat_map(|child| refers_to(child, &relation.name))
+            .collect(),
+        ..TableFacts::default()
+    };
+    let tables = question.tables.iter().map(|name| {
+        let is_here = name.schema.as_deref().is_none_or(|schema| schema == SCHEMA);
+        let found = all.iter().find(|one| is_here && one.name == name.name);
+        found.map(table)
+    });
+    Facts {
+        tables: tables.collect(),
+        types: vec![Some("isn't a type that Querent knows"); question.types.len()],
+        sequences: vec![false; question.sequences.len()],
+        new_schema: SCHEMA.to_owned(),
+        ..Facts::default()
     }
 }
 

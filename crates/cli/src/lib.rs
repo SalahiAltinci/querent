@@ -1,5 +1,6 @@
 //! The `querent` program. Each subcommand has a module of its own.
 
+mod approve;
 mod caller;
 mod client;
 mod connection;
@@ -16,6 +17,7 @@ mod lsp;
 mod mcp;
 mod memory;
 mod question;
+mod request;
 mod run;
 mod terminal;
 
@@ -38,6 +40,10 @@ enum Command {
     Run(run::Args),
     /// Show how the database would run a statement
     Explain(explain::Args),
+    /// Decide about the changes that AI agents ask for
+    Approve(approve::Args),
+    /// Ask the user for a change, for AI agents and through a forwarded engine
+    Request(request::Args),
     /// Format a file of SQL
     Format(format::Args),
     // The first lines of its documentation, which clap takes for the list of commands too.
@@ -89,6 +95,8 @@ fn run_command(command: Command, trust_clients: bool) -> Result<(), Failure> {
     match command {
         Command::Run(args) => run::run(args),
         Command::Explain(args) => explain::run(args),
+        Command::Approve(args) => approve::run(args),
+        Command::Request(args) => request::run(args),
         Command::Format(args) => format::run(args),
         Command::Export(args) => export::run(args),
         Command::Import(args) => import::run(args),

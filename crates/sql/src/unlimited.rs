@@ -97,7 +97,11 @@ fn without_disguise(statement: &str, dialect: Dialect) -> Cow<'_, str> {
 }
 
 /// Whether what begins with the first token has a condition of its own, not only one in brackets.
-fn is_limited(tokens: &[Token], is: &dyn Fn(usize, &str) -> bool, dialect: Dialect) -> bool {
+pub(crate) fn is_limited(
+    tokens: &[Token],
+    is: &dyn Fn(usize, &str) -> bool,
+    dialect: Dialect,
+) -> bool {
     let mut depth = 0_usize;
     for (at, token) in tokens.iter().enumerate() {
         if token.is(b'(') {

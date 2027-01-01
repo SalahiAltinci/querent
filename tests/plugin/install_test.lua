@@ -555,6 +555,19 @@ return {
       editor:sees('the engine has stopped')
       editor:command('Querent refresh')
       editor:sees('demo demo')
+
+      -- The line of `status` is checked in `crates/cli/tests/approve.rs`.
+      local named = world.folder .. '/with-window'
+      write(
+        named,
+        ('#!/bin/sh\n%s "$@"\n[ "$1" != status ] || echo "window    the one is open"\n'):format(world.program),
+        '755'
+      )
+      editor = world.editor({ env = env, width = 100, setup = { program = named } })
+      editor:command('Querent stop')
+      editor:sees('ends only when you have closed it')
+      editor:answers('n')
+      editor:sees('the engine keeps running')
     end,
   },
 }

@@ -35,6 +35,11 @@ pub fn read(id: i32, variables: &[&str]) -> Option<Process> {
     Some(process)
 }
 
+/// The folder in which a process works at this moment.
+pub fn folder(id: i32) -> Option<String> {
+    system::folder(id).filter(|folder| folder.starts_with('/'))
+}
+
 /// Whether there is such a process, and it runs as somebody else. Only Linux tells, because on
 /// macOS a sandbox gives the same answer about processes of the same user.
 pub fn belongs_to_another_user(id: i32) -> bool {
@@ -118,6 +123,26 @@ mod system {
         Some(lossy(path.get(..length)?))
     }
 
+    pub fn folder(id: c_int) -> Option<String> {
+        // SAFETY: the structure is plain data, for which all zeros is a valid value.
+        let mut info: libc::proc_vnodepathinfo = unsafe { mem::zeroed() };
+        let size = mem::size_of_val(&info) as c_int;
+        // SAFETY: the buffer is `size` bytes long and writable.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                id,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&raw mut info).cast::<c_void>(),
+                size,
+            )
+        };
+        let path = info.pvi_cdir.vip_path.as_flattened().iter();
+        let path = path.map(|c| c.to_ne_bytes()[0]);
+        let path: Vec<u8> = path.take_while(|byte| *byte != 0).collect();
+        (written == size).then(|| lossy(&path))
+    }
+
     fn arguments(id: c_int) -> Option<Vec<u8>> {
         let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, id];
         let mut ask = |buffer: *mut c_void, size: &mut usize| {
@@ -172,6 +197,11 @@ mod system {
         Some(process)
     }
 
+    pub fn folder(id: i32) -> Option<String> {
+        let folder = fs::read_link(format!("/proc/{id}/cwd")).ok()?;
+        Some(folder.to_string_lossy().into_owned())
+    }
+
     /// `1697 (sh) S 1693 1693 1693 0 ...`: id, name, state, parent, group, session, terminal.
     /// The name can contain anything, also spaces and parentheses.
     pub fn parse(stat: &str) -> Option<Process> {
@@ -211,6 +241,7 @@ mod tests {
             .args(["--ignored", "--exact", "process::tests::sleeps"])
             .env("QUERENT_TEST_A", "x=y")
             .env("QUERENT_TEST_B", "secret")
+            .current_dir("/usr")
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
@@ -222,8 +253,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
+        assert_eq!(folder(child.id() as i32).unwrap(), "/usr");
         child.kill().unwrap();
         child.wait().unwrap();
+        assert_eq!(folder(child.id() as i32), None);
         assert_eq!(process.parent, std::process::id() as i32);
         assert_eq!(process.program, own.to_str().map(str::to_owned));
         assert_eq!(process.arguments[1], "--ignored");

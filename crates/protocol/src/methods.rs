@@ -3,9 +3,9 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
-    Access, AgentAccess, Cell, ChangeProblem, Column, ColumnSource, Converted, DatabaseKind, Error,
-    NewValue, Notice, Origin, Row, RowChange, RowOrder, Secret, Span, StatementClass,
-    TransactionEnd, TransactionState, TransactionStep,
+    Access, AgentAccess, Cell, ChangeProblem, Column, ColumnSource, Converted, DatabaseKind,
+    Effect, Error, NewValue, Notice, Origin, Row, RowChange, RowOrder, Secret, Span,
+    StatementClass, TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -92,15 +92,31 @@ methods! {
     TableAt = "querent/tableAt", StatementAtParams => Option<TableAtResult>;
     /// Ends the engine. It works without `initialize`, so that `querent stop` can always stop
     /// an engine that speaks another version of the protocol. Don't change it.
-    Shutdown = "querent/shutdown", Empty => Empty;
+    Shutdown = "querent/shutdown", Empty => ShutdownResult;
     /// Signs in as agents do, if they have a login of their own, and tells the user what is wrong
     /// with it. If it works, agents may use it again at once.
     TestAgentLogin = "querent/testAgentLogin", OpenParams => TestAgentLoginResult;
+    /// Signs in to find out whether something keeps Querent from telling what a change does, on a
+    /// connection where agents may ask for one.
+    CheckChanges = "querent/checkChanges", OpenParams => CheckChangesResult;
     /// Asks how to sign in at the SSH server of a connection in a terminal, for a server that wants
     /// more than a key.
     SshLogin = "querent/sshLogin", OpenParams => SshLoginResult;
     /// Tells that the command of `querent/sshLogin` has worked. The engine takes over from there.
     SshLoginDone = "querent/sshLoginDone", SshLoginDoneParams => Empty;
+    /// Only for agents: asks the user for a change, and answers when it has run or won't. That can
+    /// take minutes.
+    RequestChange = "querent/requestChange", RequestChangeParams => ChangeResult;
+    /// The changes that agents ask for, and that wait for the user.
+    ChangeRequests = "querent/changeRequests", ChangeRequestsParams => ChangeRequestsResult;
+    /// The user has seen a request and agrees to it. The engine then asks the system for a proof
+    /// that a person is there, and runs the statements after that.
+    ApproveChange = "querent/approveChange", ApproveChangeParams => ChangeResult;
+    RefuseChange = "querent/refuseChange", RefuseChangeParams => Empty;
+    /// Refuses every request of agents until the user wants to be asked again.
+    SilenceChanges = "querent/silenceChanges", SilenceChangesParams => Empty;
+    /// Asks for the proof with a harmless text and runs nothing, so that the user can see it.
+    TryApproval = "querent/tryApproval", Empty => TryApprovalResult;
     /// Runs a statement that only reads, for a file: nothing is kept in the engine, so there can be
     /// any number of rows. The session ends with the statement, however that ends, because it
     /// has settings that would surprise everybody else: in Oracle it can only read. A request that
@@ -122,6 +138,19 @@ methods! {
     /// Keeps the rows. Without this request, none of them is kept, however the import ends.
     ImportEnd = "querent/importEnd", ImportEndParams => ImportEndResult;
 }
+
+/// The notification for clients that watch the requests of agents: there is a new one, or one
+/// less. It has no parameters.
+pub const CHANGE_REQUESTS_CHANGED: &str = "querent/changeRequestsChanged";
+
+/// The notification for whoever waits for the answer to `RequestChange`: the user has agreed, and
+/// the statements run now. It has no parameters.
+pub const CHANGE_RUNS: &str = "querent/changeRuns";
+
+/// The notification for whoever waits for the answer to `ApproveChange`: the engine was told to
+/// end. It answers no more requests, and waits until the window of the system is closed. It has no
+/// parameters.
+pub const ENGINE_ENDS: &str = "querent/engineEnds";
 
 /// Who a client says it is. The engine may know better, see "Rules for agents".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +206,17 @@ pub struct StatusResult {
     /// What a person should know about this engine, for example that it lives in a sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The system asks for the proof that a person is there. An agent doesn't learn it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window_open: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownResult {
+    /// The engine ends only when the user has closed the window of the system for a proof.
+    #[serde(default)]
+    pub window_open: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +243,9 @@ pub struct ConnectionInfo {
     /// Agents sign in as somebody else than the user.
     #[serde(default)]
     pub agent_login: bool,
+    /// Agents may ask for changes with `querent/requestChange`.
+    #[serde(default)]
+    pub takes_requests: bool,
     /// The SSH server on the way to the database, as the connection names it. Agents don't learn
     /// it, as they don't learn the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,6 +305,24 @@ impl From<String> for ProfileVersion {
 pub struct TestAgentLoginResult {
     /// False when there is none, so nothing was tried.
     pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckChangesResult {
+    /// Without it, every change of a table gets a warning. `None` when nothing is missing, when
+    /// nobody knows, and when agents may not ask here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<MissingRight>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingRight {
+    /// Such as `TRIGGER`.
+    pub right: String,
+    /// The statement with which an administrator gives it. The names in it are from the database.
+    pub grant: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1002,6 +1063,238 @@ pub struct FillProblem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RequestChangeParams {
+    pub connection: String,
+    /// One or more statements. They run together or not at all, where the database can do that.
+    pub sql: String,
+    /// Why, in the words of the agent, for the user.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChangeRequestsParams {
+    /// True: send a notification from now on whenever the list changes, also when a request gets
+    /// another state. False: no more. As long as nobody watches, agents hear at once that nobody
+    /// would answer them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestsResult {
+    /// The oldest first.
+    pub requests: Vec<ChangeRequest>,
+    /// Why this engine can't ask for the proof that a person is there, so nothing can be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// For how long nothing can be approved, because the last questions of the system had no good
+    /// end.
+    #[serde(default)]
+    pub pause_seconds: u64,
+    /// The user doesn't want to be asked now, see `querent/silenceChanges`.
+    #[serde(default)]
+    pub silenced: bool,
+    /// For how long something that the user has refused can't be asked for again.
+    #[serde(default)]
+    pub resting_seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilenceChangesParams {
+    /// False also lets agents ask again for what was refused.
+    pub silent: bool,
+}
+
+/// Everything that the user has to see before they agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequest {
+    pub request: u64,
+    pub connection: String,
+    pub version: ProfileVersion,
+    pub rules: ConnectionRules,
+    /// With which login the statements run, and where.
+    pub login: String,
+    /// Who asks. The engine has found it out itself.
+    pub agent: String,
+    /// The folder in which the agent works, if the system tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// In the words of the agent.
+    pub reason: String,
+    pub statements: Vec<RequestedStatement>,
+    pub undo: Undo,
+    /// What the system will say when it asks for the proof, behind "querent is trying to".
+    pub question: String,
+    pub state: ChangeState,
+    /// For how long it has been in this state.
+    pub state_seconds: u64,
+    pub waited_seconds: u64,
+    /// After that a request that waits ends by itself.
+    pub left_seconds: u64,
+    /// The same statements have run on this connection a short time ago. An agent can have missed
+    /// the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_before: Option<RanBefore>,
+    /// How many requests this kind of agent has made since the engine started, with this one, and
+    /// how many of them the user has refused.
+    pub asked: u32,
+    pub refused: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeState {
+    /// Only then it can be approved or refused.
+    Waiting,
+    /// The user has approved it, and the engine connects to the database.
+    Connecting,
+    /// The system asks for the proof that a person is there. Nothing but the person closes its
+    /// window.
+    Window,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RanBefore {
+    pub seconds: u64,
+    /// `Done`, `Partly` or `Unknown`.
+    pub outcome: ChangeOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedStatement {
+    pub text: String,
+    pub class: StatementClass,
+    /// What it does and to what, in Querent's words, the worst first. An agent can't choose them,
+    /// and never hears the number of rows in them.
+    pub does: Vec<Effect>,
+    /// Some part of it changes every row of a table.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_row: bool,
+    /// The database refuses it inside of a transaction, so it is the only one of its request, and
+    /// can't be undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
+    /// It only sets how long the others wait, and nothing of it is saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setting: bool,
+}
+
+/// What is undone when one of the statements fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Undo {
+    All,
+    /// Some statement commits by itself, such as `create table` in MySQL and Oracle, and maybe
+    /// what was before it too.
+    Partly,
+    Nothing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveChangeParams {
+    pub request: u64,
+    /// What the user has seen: this and the next two. Nothing runs when the engine holds something
+    /// else, so send what was on the screen and not a fresh copy.
+    pub connection: String,
+    pub version: ProfileVersion,
+    pub statements: Vec<SeenStatement>,
+}
+
+impl RequestedStatement {
+    /// What a client sends back to agree to it, once a person has seen it.
+    pub fn seen(&self) -> SeenStatement {
+        SeenStatement {
+            text: self.text.clone(),
+            does: self.does.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenStatement {
+    pub text: String,
+    pub does: Vec<Effect>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefuseChangeParams {
+    pub request: u64,
+    /// A word of the user to the agent, such as what would be right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeResult {
+    pub outcome: ChangeOutcome,
+    /// The same in Querent's words, without a text from the database.
+    pub message: String,
+    /// For each statement how many rows it has changed, if the database tells. Only when all of
+    /// them have run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected: Vec<Option<u64>>,
+    /// Of the database. An agent that may not see rows gets no text, which could quote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+    /// The number of the statement that failed, counted from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<usize>,
+    /// What the user says along with a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+    /// What the database said meanwhile. Only for the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
+}
+
+/// How a request for a change has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeOutcome {
+    /// All statements ran, and what they changed is saved.
+    Done,
+    /// It began to run, and nothing of it is kept.
+    Failed,
+    /// It failed on the way, and a part of it is kept.
+    Partly,
+    /// Nobody knows how much of it is kept.
+    Unknown,
+    /// The user doesn't want it. Nothing has run.
+    Refused,
+    /// Nobody has decided in time. Nothing has run.
+    Expired,
+    /// There was no proof that a person is there, so nothing has run.
+    Unproven,
+    /// It can't run any more, for example because the connection has changed. Nothing has run.
+    Ended,
+}
+
+impl ChangeOutcome {
+    pub fn may_have_changed(self) -> bool {
+        matches!(self, Self::Done | Self::Partly | Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TryApprovalResult {
+    pub proven: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadParams {
     /// Without an open transaction.
     pub session: u64,
@@ -1219,7 +1512,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (9, "63126c5c9b132279"),
+            (10, "ec5ff5770e8cabcc"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

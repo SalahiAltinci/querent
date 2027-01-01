@@ -16,7 +16,7 @@ use serde_json::{json, value::RawValue};
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixStream, unix::OwnedReadHalf},
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::AbortHandle,
 };
 
@@ -46,6 +46,10 @@ pub struct Client {
     shared: Arc<Shared>,
     next_id: AtomicI64,
     closed: watch::Receiver<bool>,
+    /// What the engine has said about itself, see `Client::requests`.
+    requests: u32,
+    /// Of the engine, by their names.
+    notifications: broadcast::Sender<String>,
     tasks: [AbortHandle; 2],
 }
 
@@ -87,8 +91,8 @@ impl Client {
             protocol: Some(PROTOCOL),
             ..options
         };
-        let client = Self::raw(stream);
-        client
+        let mut client = Self::raw(stream);
+        let hello = client
             .send::<()>(
                 "initialize",
                 json!({
@@ -101,6 +105,9 @@ impl Client {
             )?
             .answer()
             .await?;
+        let hello: serde_json::Value = serde_json::from_str(hello.get())?;
+        let requests = hello["experimental"]["querent"]["requests"].as_u64();
+        client.requests = requests.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
         client.notify("initialized", json!({}))?;
         Ok(client)
     }
@@ -121,10 +128,13 @@ impl Client {
                 }
             }
         });
+        // Whoever is this far behind learns that something was missed, which says the same.
+        let (notifications, _) = broadcast::channel(16);
         let read = tokio::spawn({
             let shared = Arc::clone(&shared);
+            let notifications = notifications.clone();
             async move {
-                read(input, &shared).await;
+                read(input, &shared, &notifications).await;
                 // Wakes everybody who still waits for an answer.
                 *shared.waiting() = None;
                 // Nobody listens when the client is already gone.
@@ -135,6 +145,8 @@ impl Client {
             shared,
             next_id: AtomicI64::new(1),
             closed,
+            requests: 0,
+            notifications,
             tasks: [write.abort_handle(), read.abort_handle()],
         }
     }
@@ -149,6 +161,18 @@ impl Client {
 
     pub fn notify(&self, method: &str, params: impl Serialize) -> Result<(), ClientError> {
         self.shared.send(&Notification::new(method, params))
+    }
+
+    /// [`REQUESTS`](crate::REQUESTS) of the engine. A smaller number than the own one means that it is
+    /// older than this program and lacks something. 0 when it is too old to say.
+    pub fn requests(&self) -> u32 {
+        self.requests
+    }
+
+    /// The names of the notifications that arrive from now on. What they carry is left out: the
+    /// ones for this client only say that it should ask again.
+    pub fn notifications(&self) -> broadcast::Receiver<String> {
+        self.notifications.subscribe()
     }
 
     /// Returns when the engine has closed the connection.
@@ -186,7 +210,7 @@ impl Drop for Client {
     }
 }
 
-async fn read(input: OwnedReadHalf, shared: &Shared) {
+async fn read(input: OwnedReadHalf, shared: &Shared, notifications: &broadcast::Sender<String>) {
     let mut frames = FrameReader::new(input);
     while let Ok(Some(frame)) = frames.next().await {
         let Ok(message) = serde_json::from_slice::<Incoming>(&frame) else {
@@ -207,7 +231,10 @@ async fn read(input: OwnedReadHalf, shared: &Shared) {
                     break;
                 }
             }
-            (Some(_), None) => {}
+            (Some(method), None) => {
+                // It is fine when nobody listens.
+                let _ = notifications.send(method.into_owned());
+            }
             (None, Some(RequestId::Number(id))) => {
                 let sender = shared
                     .waiting()

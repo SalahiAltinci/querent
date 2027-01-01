@@ -231,9 +231,9 @@ pub struct Table<'a> {
     pub open: bool,
     pub sent: usize,
     pub truncated: bool,
-    /// How many elements of a list are errors, and the first of them. Only for `exec`, whose
-    /// commands can fail one by one, so there every element is read.
-    pub failures: Option<(usize, String)>,
+    /// Which elements of a list are errors, counted from 1, and the first of them. Only for `exec`,
+    /// whose commands can fail one by one, so there every element is read.
+    pub failures: Option<(Vec<usize>, String)>,
     batch: Vec<Row>,
     bytes: usize,
 }
@@ -335,10 +335,10 @@ impl<'a> Table<'a> {
             }
             let value = self.next().await?;
             if let (Some((failed, first)), Value::Error(message)) = (&mut self.failures, &value) {
-                if *failed == 0 {
+                if failed.is_empty() {
                     first.clone_from(message);
                 }
-                *failed += 1;
+                failed.push(at + 1);
             }
             if at == 0 {
                 self.columns(vec![column("value", Some(&value))]).await;

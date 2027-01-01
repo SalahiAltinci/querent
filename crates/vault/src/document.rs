@@ -135,7 +135,10 @@ fn not_a_profile(text: &str, at: Option<Range<usize>>) -> String {
     if path.starts_with("options.") {
         format!("line {line}: {shown} must be a text in quotes")
     } else if expected(&path).is_none() {
-        format!("line {line}: a connection has no key {shown}. The spelling may be wrong")
+        format!(
+            "line {line}: a connection has no key {shown}. The spelling may be wrong, or a newer Querent has written \
+             it: `querent stop` ends an engine that is older"
+        )
     } else {
         format!(
             "line {line}: the value of {shown} is not valid. {}",
@@ -172,6 +175,7 @@ fn expected(key: &str) -> Option<&'static str> {
         "tls" => "\"disable\", \"prefer\", \"require\", \"verify-ca\" or \"verify-full\"",
         "access" => "\"read-write\" or \"read-only\"",
         "agents" => "\"none\", \"schema\" or \"rows\"",
+        "agent-changes" => "\"never\" or \"ask\"",
         "production" => "true or false",
         "port" | "ssh.port" => "a number from 0 to 65535, without quotes",
         "host"

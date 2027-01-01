@@ -177,6 +177,23 @@ impl Terminal {
         let _ = self.keyboard_and_screen.write_all(keys);
     }
 
+    /// Presses a key until a new text appears, for a program that ignores keys that come too early.
+    pub fn press_until(&mut self, key: &[u8], text: &str) {
+        for _ in 0..60 {
+            self.press(key);
+            let wait = Instant::now();
+            while wait.elapsed() < Duration::from_secs(1) {
+                if self.seen[self.answered..].contains(text) {
+                    return self.expect(text);
+                }
+                if self.has_more(100) {
+                    assert!(self.read(), "no `{text}` in `{}`", self.seen);
+                }
+            }
+        }
+        panic!("no `{text}` in `{}`", self.seen);
+    }
+
     /// False at the end of the program.
     fn read(&mut self) -> bool {
         let seconds = self.silence.as_secs();

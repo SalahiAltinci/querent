@@ -211,16 +211,26 @@ pub fn set_behind(margin: &str, text: &str) -> String {
 /// The width in columns of the terminal behind a standard stream, or `None` when there is none
 /// that tells it.
 fn width_of(file: libc::c_int) -> Option<usize> {
+    let size = size_of(file)?;
+    (size.ws_col > 0).then_some(usize::from(size.ws_col))
+}
+
+/// How many rows the terminal has that shows the errors and questions.
+pub fn rows() -> Option<usize> {
+    let size = size_of(libc::STDERR_FILENO)?;
+    (size.ws_row > 0).then_some(usize::from(size.ws_row))
+}
+
+fn size_of(file: libc::c_int) -> Option<libc::winsize> {
     let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
     // SAFETY: the pointer is valid for writing one `winsize`, and it is read only when the call
     // has worked. All zeros is a valid `winsize`.
-    let size = unsafe {
+    unsafe {
         if libc::ioctl(file, libc::TIOCGWINSZ, size.as_mut_ptr()) != 0 {
             return None;
         }
-        size.assume_init()
-    };
-    (size.ws_col > 0).then_some(usize::from(size.ws_col))
+        Some(size.assume_init())
+    }
 }
 
 /// The width of the terminal that shows the errors and questions.

@@ -1,0 +1,255 @@
+# What the window says about changes that people really make, with two to five statements. The letter
+# names the database: p for PostgreSQL, m for MySQL and MariaDB, s for SQLite, o for Oracle. Every
+# one runs. `QUERENT_MIGRATIONS=write` writes this file again. Read the difference before you keep it.
+
+# A new column, its values, and then it can't be empty.
+p alter table users add column country varchar(2); update users set country = 'CH' where country is null; alter table users alter column country set not null
+    add column “country” to “users”
+    update rows of “users” (country), MAYBE ALL
+    change column “country” of “users”
+m alter table users add column country varchar(2); update users set country = 'CH' where country is null; alter table users modify country varchar(2) not null
+    add column “country” to “users”
+    update rows of “users” (country), MAYBE ALL
+    change the type of column “country” of “users”
+s alter table users add column country varchar(2); update users set country = 'CH' where country is null; create index users_on_country on users (country)
+    add column “country” to “users”
+    update rows of “users” (country), MAYBE ALL
+    create index “users_on_country” on “users”
+o alter table users add (country varchar2(2)); update users set country = 'CH' where country is null; alter table users modify (country not null)
+    add column “country” to “users”
+    update rows of “users” (country), MAYBE ALL
+    change column “country” of “users”
+
+# A new table with the rows of an old one.
+p create table addresses (id bigserial primary key, user_id bigint not null references users (id) on delete cascade, city text); insert into addresses (user_id, city) select id, email from users
+    create table “addresses”
+    insert into “addresses” from “users”
+m create table addresses (id bigint unsigned not null auto_increment primary key, user_id bigint unsigned not null, city varchar(255), foreign key (user_id) references users (id) on delete cascade); insert into addresses (user_id, city) select id, email from users
+    create table “addresses”
+    insert into “addresses” from “users”
+s create table addresses (id integer primary key, user_id integer not null references users (id) on delete cascade, city text); insert into addresses (user_id, city) select id, email from users
+    create table “addresses”
+    insert into “addresses” from “users”
+o create table addresses (id number generated always as identity primary key, user_id number not null references users (id) on delete cascade, city varchar2(255)); insert into addresses (user_id, city) select id, email from users
+    create table “addresses”
+    insert into “addresses” from “users”
+
+# An index and a comment.
+p create index orders_on_created on orders (created_at); comment on table orders is 'Everything that was sold'
+    create index “orders_on_created” on “orders”
+    change a comment
+m create index orders_on_created on orders (created_at); alter table orders add index orders_on_deleted (deleted_at)
+    create index “orders_on_created” on “orders”
+    add an index to “orders”
+s create index orders_on_created on orders (created_at); create index orders_on_deleted on orders (deleted_at) where deleted_at is not null
+    create index “orders_on_created” on “orders”
+    create index “orders_on_deleted” on “orders”
+o create index orders_on_created on orders (created_at); comment on table orders is 'Everything that was sold'
+    create index “orders_on_created” on “orders”
+    change a comment
+
+# A column with a default, then a check.
+p alter table orders add column discount int not null default 0; alter table orders add constraint discount_range check (discount between 0 and 100)
+    add column “discount” to “orders”
+    add a constraint to “orders”
+m alter table orders add column discount int not null default 0; alter table orders add constraint discount_range check (discount between 0 and 100)
+    add column “discount” to “orders”
+    add a constraint to “orders”
+s alter table orders add column discount int not null default 0 check (discount between 0 and 100); update orders set discount = 5 where total > 100
+    add column “discount” to “orders”
+    update rows of “orders” (discount), MAYBE ALL
+o alter table orders add (discount number default 0 not null); alter table orders add constraint discount_range check (discount between 0 and 100)
+    add column “discount” to “orders”
+    add a constraint to “orders”
+
+# Two columns, filled from another one, and an index.
+p alter table users add column first_name text, add column last_name text; update users set first_name = split_part(email, '@', 1) where first_name is null; create index users_on_last_name on users (last_name)
+    add column “first_name”, “last_name” to “users”
+    update rows of “users” (first_name), MAYBE ALL
+    create index “users_on_last_name” on “users”
+m alter table users add column first_name varchar(99), add column last_name varchar(99); update users set first_name = substring_index(email, '@', 1) where first_name is null; create index users_on_last_name on users (last_name)
+    add column “first_name”, “last_name” to “users”
+    update rows of “users” (first_name), MAYBE ALL
+    create index “users_on_last_name” on “users”
+s alter table users add column first_name text; alter table users add column last_name text; update users set first_name = substr(email, 1, 5) where first_name is null; create index users_on_last_name on users (last_name)
+    add column “first_name” to “users”
+    add column “last_name” to “users”
+    update rows of “users” (first_name), MAYBE ALL
+    create index “users_on_last_name” on “users”
+o alter table users add (first_name varchar2(99), last_name varchar2(99)); update users set first_name = substr(email, 1, 5) where first_name is null; create index users_on_last_name on users (last_name)
+    add column “first_name”, “last_name” to “users”
+    update rows of “users” (first_name), MAYBE ALL
+    create index “users_on_last_name” on “users”
+
+# Values in order first, then a unique index.
+p update users set email = lower(email) where email <> lower(email); create unique index users_by_email on users (lower(email))
+    update 1 row of “users” (email)
+    create index “users_by_email” on “users”
+m update users set email = lower(email) where id = 2; create unique index users_by_email on users (email, is_active)
+    update 1 row of “users” (email)
+    create index “users_by_email” on “users”
+s update users set email = lower(email) where email <> lower(email); create unique index users_by_email on users (email)
+    update 1 row of “users” (email)
+    create index “users_by_email” on “users”
+o update users set email = lower(email) where email <> lower(email); create unique index users_by_email on users (lower(email))
+    update 1 row of “users” (email)
+    create index “users_by_email” on “users”
+
+# A list of values that another table refers to.
+p create table countries (code varchar(2) primary key, name text not null); insert into countries values ('CH', 'Switzerland'), ('DE', 'Germany'); alter table users add column country varchar(2) references countries (code); update users set country = 'CH' where id = 1
+    create table “countries”
+    insert 2 rows into “countries”
+    add column “country” to “users”
+    update rows of “users” (country), MAYBE ALL
+m create table countries (code varchar(2) primary key, name varchar(99) not null); insert into countries values ('CH', 'Switzerland'), ('DE', 'Germany'); alter table users add column country varchar(2), add foreign key (country) references countries (code); update users set country = 'CH' where id = 1
+    create table “countries”
+    insert 2 rows into “countries”
+    add column “country” to “users” + add a constraint to “users”
+    update rows of “users” (country), MAYBE ALL
+s create table countries (code varchar(2) primary key, name text not null); insert into countries values ('CH', 'Switzerland'), ('DE', 'Germany'); alter table users add column country varchar(2) references countries (code); update users set country = 'CH' where id = 1
+    create table “countries”
+    insert 2 rows into “countries”
+    add column “country” to “users”
+    update rows of “users” (country), MAYBE ALL
+o create table countries (code varchar2(2) primary key, name varchar2(99) not null); insert into countries values ('CH', 'Switzerland'); alter table users add (country varchar2(2) references countries (code)); update users set country = 'CH' where id = 1
+    create table “countries”
+    insert 1 row into “countries”
+    add column “country” to “users”
+    update rows of “users” (country), MAYBE ALL
+
+# A new table, a column for its key, the key, and its index.
+p create table coupons (id bigserial primary key, code text not null unique); alter table orders add column coupon_id bigint; alter table orders add constraint orders_coupon foreign key (coupon_id) references coupons (id) on delete set null; create index orders_on_coupon on orders (coupon_id)
+    create table “coupons”
+    add column “coupon_id” to “orders”
+    add a constraint to “orders”
+    create index “orders_on_coupon” on “orders”
+m create table coupons (id bigint unsigned not null auto_increment primary key, code varchar(99) not null unique); alter table orders add column coupon_id bigint unsigned; alter table orders add constraint orders_coupon foreign key (coupon_id) references coupons (id) on delete set null
+    create table “coupons”
+    add column “coupon_id” to “orders”
+    add a constraint to “orders”
+s create table coupons (id integer primary key, code text not null unique); alter table orders add column coupon_id integer references coupons (id) on delete set null; create index orders_on_coupon on orders (coupon_id)
+    create table “coupons”
+    add column “coupon_id” to “orders”
+    create index “orders_on_coupon” on “orders”
+o create table coupons (id number primary key, code varchar2(99) not null unique); alter table orders add (coupon_id number); alter table orders add constraint orders_coupon foreign key (coupon_id) references coupons (id) on delete set null; create index orders_on_coupon on orders (coupon_id)
+    create table “coupons”
+    add column “coupon_id” to “orders”
+    add a constraint to “orders”
+    create index “orders_on_coupon” on “orders”
+
+# A column takes the place of another one.
+p alter table orders add column closed_at timestamp(6); update orders set closed_at = deleted_at where deleted_at is not null; alter table orders drop column deleted_at
+    add column “closed_at” to “orders”
+    update rows of “orders” (closed_at), MAYBE ALL
+    drop column “deleted_at” of “orders”
+m alter table orders add column closed_at datetime(6); update orders set closed_at = deleted_at where deleted_at is not null; alter table orders drop column deleted_at
+    add column “closed_at” to “orders”
+    update rows of “orders” (closed_at), MAYBE ALL
+    drop column “deleted_at” of “orders”
+s alter table orders add column closed_at datetime; update orders set closed_at = deleted_at where deleted_at is not null; alter table orders drop column deleted_at
+    add column “closed_at” to “orders”
+    update rows of “orders” (closed_at), MAYBE ALL
+    drop column “deleted_at” of “orders”
+o alter table orders add (closed_at timestamp); update orders set closed_at = deleted_at where deleted_at is not null; alter table orders drop column deleted_at
+    add column “closed_at” to “orders”
+    update rows of “orders” (closed_at), MAYBE ALL
+    drop column “deleted_at” of “orders”
+
+# A new name for a column, and then an index on it.
+p alter table users rename column last_login to seen_at; create index users_on_seen_at on users (seen_at)
+    rename column “last_login” of “users” to “seen_at”
+    create index “users_on_seen_at” on “users”, MAYBE MORE
+m alter table users rename column last_login to seen_at; create index users_on_seen_at on users (seen_at)
+    rename column “last_login” of “users” to “seen_at”
+    create index “users_on_seen_at” on “users”, MAYBE MORE
+s alter table users rename column last_login to seen_at; create index users_on_seen_at on users (seen_at)
+    rename column “last_login” of “users” to “seen_at”
+    create index “users_on_seen_at” on “users”, MAYBE MORE
+o alter table users rename column last_login to seen_at; create index users_on_seen_at on users (seen_at)
+    rename column “last_login” of “users” to “seen_at”
+    create index “users_on_seen_at” on “users”, MAYBE MORE
+
+# Another type, and then other values.
+p alter table lines alter column amount type int; update lines set amount = 1 where amount < 1
+    change the type of column “amount” of “lines”
+    update rows of “lines” (amount), MAYBE ALL, MAYBE MORE
+m alter table `lines` modify amount bigint not null; update `lines` set amount = 1 where amount < 1
+    change the type of column “amount” of “lines”
+    update rows of “lines” (amount), MAYBE ALL, MAYBE MORE
+o alter table lines modify (name varchar2(500)); update lines set name = 'unknown' where name is null
+    change the type of column “name” of “lines”
+    update rows of “lines” (name), MAYBE ALL, MAYBE MORE
+
+# Rows go, and then a rule that there are no new ones.
+p delete from lines where amount = 0; alter table lines add constraint some_amount check (amount <> 0)
+    delete 0 rows of “lines”
+    add a constraint to “lines”
+m delete from `lines` where amount = 0; alter table `lines` add constraint some_amount check (amount <> 0)
+    delete 0 rows of “lines”
+    add a constraint to “lines”
+s delete from lines where amount = 0; create unique index lines_by_name on lines (order_id, name)
+    delete 0 rows of “lines”
+    create index “lines_by_name” on “lines”
+o delete from lines where amount = 0; alter table lines add constraint some_amount check (amount <> 0)
+    delete 0 rows of “lines”
+    add a constraint to “lines”
+
+# A list of words as a type, and a column of it.
+p create type user_role as enum ('admin', 'member'); alter table users add column role user_role not null default 'member'; update users set role = 'admin' where id = 1
+    create type “user_role”
+    add column “role” to “users”
+    update rows of “users” (role), MAYBE ALL
+
+# Numbers for a new table.
+p create sequence invoice_numbers start with 1000; create table invoices (id bigint primary key default nextval('invoice_numbers'), order_id uuid references orders (id)); insert into invoices (order_id) select id from orders
+    create sequence “invoice_numbers”
+    create table “invoices”
+    insert into “invoices” from “orders”
+o create sequence invoice_numbers start with 1000; create table invoices (id number primary key, order_id number references orders (id)); insert into invoices (id, order_id) select invoice_numbers.nextval, id from orders
+    create sequence “invoice_numbers”
+    create table “invoices”
+    insert into “invoices” from “orders”
+
+# When a row was changed, as Laravel has it.
+m alter table orders add column changed_at timestamp null default current_timestamp on update current_timestamp; update orders set changed_at = created_at where created_at is not null
+    add column “changed_at” to “orders”
+    update rows of “orders” (changed_at), MAYBE ALL
+
+# A table that nobody needs any more, and others.
+p drop table categories; create index lines_on_name on lines (name); comment on column lines.name is 'As on the bill'
+    drop table “categories”
+    create index “lines_on_name” on “lines”
+    change a comment
+m drop table categories; create index lines_on_name on `lines` (name)
+    drop table “categories”
+    create index “lines_on_name” on “lines”
+s drop table categories; create index lines_on_name on lines (name)
+    drop table “categories”
+    create index “lines_on_name” on “lines”
+o drop table categories; create index lines_on_name on lines (name)
+    drop table “categories”
+    create index “lines_on_name” on “lines”
+
+# How tools change a table in SQLite: a new one takes its place.
+s create table new_lines (id integer primary key, order_id integer not null references orders (id) on delete cascade, name text, amount integer not null default 1); insert into new_lines (id, order_id, name, amount) select id, order_id, name, amount from lines; drop table lines; alter table new_lines rename to lines
+    create table “new_lines”
+    insert into “new_lines” from “lines”
+    drop table “lines”
+    rename table “new_lines” to “lines”
+
+# Only if it isn't there yet.
+p create table if not exists users (id bigint primary key); create table if not exists notes (id bigint primary key, body text); insert into notes values (1, 'a'); update users set is_active = true where id = 1
+    create table “users”
+    create table “notes”
+    insert 1 row into “notes”
+    update 1 row of “users” (is_active)
+m create table if not exists users (id bigint primary key); create table if not exists notes (id bigint primary key, body text); insert into notes values (1, 'a'); update users set is_active = true where id = 1
+    create table “users”
+    create table “notes”
+    insert 1 row into “notes”
+    update 1 row of “users” (is_active)
+s create table if not exists users (id bigint primary key); create table if not exists notes (id bigint primary key, body text); insert into notes values (1, 'a'); update users set is_active = true where id = 1
+    create table “users”
+    create table “notes”
+    insert 1 row into “notes”
+    update 1 row of “users” (is_active)

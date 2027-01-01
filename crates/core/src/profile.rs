@@ -30,6 +30,9 @@ pub struct Profile {
     pub access: Access,
     #[serde(default)]
     pub agents: AgentAccess,
+    /// Whether agents may ask the user for changes.
+    #[serde(default)]
+    pub agent_changes: AgentChanges,
     /// A statement that may write needs a confirmation from the user.
     #[serde(default)]
     pub production: bool,
@@ -111,7 +114,32 @@ pub enum AgentAccess {
     Rows,
 }
 
+/// Whether agents may ask for a change. A person sees what would run, and proves with Touch ID or
+/// the password of the computer that they are there, for each request. Then it runs with the
+/// user's own login.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentChanges {
+    #[default]
+    Never,
+    Ask,
+}
+
+impl AgentChanges {
+    fn is_never(&self) -> bool {
+        *self == Self::Never
+    }
+}
+
 impl Profile {
+    /// Whether an agent that may see this connection may ask for a change. It never may where the
+    /// user's own sessions can only read, because a change would run in one of them.
+    pub fn takes_requests(&self) -> bool {
+        self.agent_changes == AgentChanges::Ask
+            && self.agents != AgentAccess::None
+            && self.access == Access::ReadWrite
+    }
+
     /// Whether the way to the database leads through another machine than in `old`. A host such as
     /// `localhost` is then another one too.
     pub fn goes_another_way_than(&self, old: &Self) -> bool {
@@ -237,6 +265,7 @@ impl Profile {
             ca_file: None,
             access: Access::default(),
             agents: AgentAccess::default(),
+            agent_changes: AgentChanges::default(),
             production: false,
             agent_login: None,
             ssh: None,
@@ -259,6 +288,7 @@ impl Profile {
             ca_file,
             access,
             agents,
+            agent_changes,
             production,
             agent_login,
             ssh,
@@ -276,6 +306,7 @@ impl Profile {
             ca_file: ca_file.as_ref(),
             access: *access,
             agents: *agents,
+            agent_changes: *agent_changes,
             production: *production,
             agent_login: agent_login.as_ref(),
             ssh: ssh.as_ref(),
@@ -299,6 +330,7 @@ impl fmt::Debug for Profile {
             ca_file,
             access,
             agents,
+            agent_changes,
             production,
             agent_login,
             ssh,
@@ -316,6 +348,7 @@ impl fmt::Debug for Profile {
             .field("ca_file", ca_file)
             .field("access", access)
             .field("agents", agents)
+            .field("agent_changes", agent_changes)
             .field("production", production)
             .field("agent_login", agent_login)
             .field("ssh", ssh)
@@ -346,6 +379,9 @@ pub struct ExposedProfile<'a> {
     ca_file: Option<&'a PathBuf>,
     access: Access,
     agents: AgentAccess,
+    /// Left out as long as it is the usual one, so that an older Querent can read the file.
+    #[serde(skip_serializing_if = "AgentChanges::is_never")]
+    agent_changes: AgentChanges,
     production: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_login: Option<&'a Login>,
@@ -419,6 +455,7 @@ tls = "verify-full"
 ca-file = "/etc/ca.pem"
 access = "read-only"
 agents = "rows"
+agent-changes = "ask"
 production = true
 
 [agent-login]

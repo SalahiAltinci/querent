@@ -4,7 +4,9 @@
 
 use std::{collections::BTreeSet, io, path::Path};
 
-use querent_core::{Access, AgentAccess, DatabaseKind, Login, Profile, Secret, SshTunnel, TlsMode};
+use querent_core::{
+    Access, AgentAccess, AgentChanges, DatabaseKind, Login, Profile, Secret, SshTunnel, TlsMode,
+};
 
 use querent_vault::check_host;
 
@@ -44,6 +46,8 @@ pub const AGENTS: [(&str, AgentAccess); 3] = [
     ("schema", AgentAccess::Schema),
     ("rows", AgentAccess::Rows),
 ];
+const AGENT_CHANGES: [(&str, AgentChanges); 2] =
+    [("never", AgentChanges::Never), ("ask", AgentChanges::Ask)];
 pub const YES_NO: [(&str, bool); 2] = [("no", false), ("yes", true)];
 
 pub fn name_of<T: PartialEq>(names: &[(&'static str, T)], value: T) -> &'static str {
@@ -229,10 +233,11 @@ enum Step {
     Agents,
     AgentUser,
     AgentPassword,
+    AgentChanges,
     Production,
 }
 
-const STEPS: [Step; 18] = [
+const STEPS: [Step; 19] = [
     Step::Kind,
     Step::Ssh,
     Step::SshPort,
@@ -250,6 +255,7 @@ const STEPS: [Step; 18] = [
     Step::Agents,
     Step::AgentUser,
     Step::AgentPassword,
+    Step::AgentChanges,
     Step::Production,
 ];
 
@@ -322,6 +328,11 @@ pub fn ask(console: &mut Console, old: Option<&Profile>) -> Result<Profile, Fail
         }
     }
     wizard.drop_blind_agent_login(old);
+    // Without the question, nobody has agreed to it. It mustn't come back when agents may see the
+    // connection again.
+    if !wizard.applies(Step::AgentChanges) {
+        wizard.new.agent_changes = AgentChanges::Never;
+    }
     Ok(wizard.new)
 }
 
@@ -369,6 +380,9 @@ impl Wizard<'_> {
                     && (new.ca_file.is_some()
                         || matches!(new.tls, TlsMode::VerifyCa | TlsMode::VerifyFull))
             }
+            Step::AgentChanges => {
+                new.agents != AgentAccess::None && new.access == Access::ReadWrite
+            }
             Step::AgentUser => server && new.agents != AgentAccess::None,
             Step::AgentPassword => self.applies(Step::AgentUser) && new.agent_login.is_some(),
         }
@@ -405,6 +419,7 @@ impl Wizard<'_> {
                 Ok(())
             }
             Step::Agents => self.agents(),
+            Step::AgentChanges => self.agent_changes(),
             Step::AgentUser => self.agent_user(),
             Step::AgentPassword => self.agent_password(),
             Step::Production => {
@@ -800,6 +815,23 @@ impl Wizard<'_> {
             );
         }
         self.new.agents = choose(self.console, "AI agents see", &AGENTS, self.new.agents)?;
+        Ok(())
+    }
+
+    fn agent_changes(&mut self) -> Asked<()> {
+        say(
+            "With `ask`, an AI agent can ask you for a change. You see what would run, and it runs \
+             with your own user only after you have used Touch ID or the password of this computer.",
+        );
+        if self.new.kind == DatabaseKind::Mysql {
+            say(
+                "MySQL and MariaDB show triggers only to a user with the right `TRIGGER`. Without \
+                 it each question says MAYBE MORE. The test at the end says whether yours has it.",
+            );
+        }
+        let label = "Agents may ask you for changes";
+        let old = self.new.agent_changes;
+        self.new.agent_changes = choose(self.console, label, &AGENT_CHANGES, old)?;
         Ok(())
     }
 

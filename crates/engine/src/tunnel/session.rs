@@ -82,6 +82,10 @@ impl Session for Tunneled {
         self.session.is_lost()
     }
 
+    fn keeps_failed_schema_changes(&self) -> bool {
+        self.session.keeps_failed_schema_changes()
+    }
+
     async fn catalog(&mut self) -> Result<Catalog, Error> {
         let result = self.session.catalog().await;
         self.lease.explain(result).await

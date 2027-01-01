@@ -83,7 +83,13 @@ pub fn run(args: Args) -> Result<(), Failure> {
             if let ClientError::Rpc(error) = &error {
                 print_notices(&error.notices());
             }
-            describe(error, &params.sql)
+            let is_refused = is_read_only(&error);
+            let mut text = describe(error, &params.sql).to_string();
+            if is_refused && caller::sign().is_some() {
+                text += "\nAgents can only read here. `querent request` asks the user for a change, \
+                         where they allow it.";
+            }
+            Failure::from(text)
         })?;
         match print(&client, &result, as_table).await {
             // As with `querent run ... | head`.
@@ -91,6 +97,16 @@ pub fn run(args: Args) -> Result<(), Failure> {
             printed => printed,
         }
     })?
+}
+
+fn is_read_only(error: &ClientError) -> bool {
+    let ClientError::Rpc(error) = error else {
+        return false;
+    };
+    // The second is what PostgreSQL says.
+    error.database_error().is_some_and(|error| {
+        error.kind == ErrorKind::ReadOnly || error.code.as_deref() == Some("25006")
+    })
 }
 
 /// Runs the statement. The first Ctrl-C cancels it in the database, so that the answer tells
@@ -199,7 +215,7 @@ pub fn describe(error: ClientError, sql: &str) -> Failure {
     }
 }
 
-fn error_text(error: &Error, sql: &str) -> String {
+pub(crate) fn error_text(error: &Error, sql: &str) -> String {
     let heading = match error.kind {
         ErrorKind::Unreachable
         | ErrorKind::Tunnel

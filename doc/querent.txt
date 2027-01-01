@@ -1066,6 +1066,14 @@ do. Some things it can tell:
     terminal of its own. It then sees what agents may see and can't change
     anything. Start Neovim in your own terminal.
 
+  An AI agent asks for a change ~
+    Neovim doesn't show such requests yet. `querent approve` in a terminal
+    does. Read the window in which macOS asks for Touch ID or your password:
+    only its text counts, because an agent can write into every terminal, and
+    press keys in the ones of your Neovim. Approve only what you would run
+    yourself after reading the whole statement. Querent can't name what your
+    login has no right to see, or what somebody else changes in the last moment.
+
   The program is older than the plugin ~
     `:Querent install` or `:Querent build` gets the new one. Then run
     `:Querent stop`, so

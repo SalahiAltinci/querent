@@ -64,6 +64,7 @@ pub fn changed(old: &Profile, new: &Profile) -> Vec<&'static str> {
         ca_file,
         access,
         agents,
+        agent_changes,
         production,
         agent_login,
         ssh,
@@ -81,6 +82,7 @@ pub fn changed(old: &Profile, new: &Profile) -> Vec<&'static str> {
         ("ca-file", *ca_file != new.ca_file),
         ("access", *access != new.access),
         ("agents", *agents != new.agents),
+        ("agent-changes", *agent_changes != new.agent_changes),
         ("production", *production != new.production),
         (
             "agent-login",

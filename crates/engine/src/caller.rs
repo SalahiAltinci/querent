@@ -206,6 +206,74 @@ impl fmt::Display for Sign {
     }
 }
 
+/// Who asks for a change, for the user who decides about it. All of it comes from the system and not
+/// from the client, which can't choose its words here. But a program can choose its name and its
+/// folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asker {
+    pub who: String,
+    pub folder: Option<String>,
+    /// All agents of a kind count as one when the user refuses: an agent can start as many
+    /// programs as it likes, but doesn't easily become another one.
+    pub kind: String,
+}
+
+impl Asker {
+    pub fn of(sign: Option<&Sign>, process: Option<i32>) -> Self {
+        let named = |kind: &str, agent: &str, name: &str, process: i32| Self {
+            who: format!("{agent} (process {process}, `{}`)", visible(name)),
+            folder: process::folder(process),
+            kind: kind.to_owned(),
+        };
+        let other = |kind: &str, who: String, folder| Self {
+            who,
+            folder,
+            kind: kind.to_owned(),
+        };
+        const UNNAMED: &str = "a program that calls itself an AI agent";
+        match sign {
+            Some(
+                Sign::Program {
+                    agent,
+                    name,
+                    process,
+                }
+                | Sign::Variable {
+                    agent,
+                    name,
+                    process,
+                    ..
+                },
+            ) => named(agent, agent, name, *process),
+            Some(Sign::Relay { name, process }) => other(
+                "relay",
+                format!(
+                    "somebody behind `{}` (process {process}), who can be on another computer",
+                    visible(name)
+                ),
+                None,
+            ),
+            Some(Sign::Orphan) => other(
+                "orphan",
+                "a program that nobody knows, because whoever started it is gone".to_owned(),
+                process.and_then(process::folder),
+            ),
+            Some(Sign::Unreadable(_) | Sign::Unknown) => other(
+                "unknown",
+                "a program that the system says nothing about".to_owned(),
+                None,
+            ),
+            None => match process.and_then(|id| process::read(id, &[])) {
+                Some(client) => {
+                    let above = process::read(client.parent, &[]).map(|above| above.name);
+                    named("unnamed", UNNAMED, &above.unwrap_or(client.name), client.id)
+                }
+                None => other("unnamed", UNNAMED.to_owned(), None),
+            },
+        }
+    }
+}
+
 /// A program can choose its name, and this one goes to terminals and to agents.
 fn visible(name: &str) -> String {
     let is_plain = |c: char| c.is_ascii_graphic() && c != '`' || c == ' ';
@@ -503,6 +571,32 @@ mod tests {
             None => None,
             sign => panic!("{sign:?}"),
         }
+    }
+
+    #[test]
+    fn the_user_learns_from_the_system_who_asks_and_where() {
+        let own = std::process::id() as i32;
+        let program = Sign::Program {
+            agent: "claude",
+            name: "cl\u{1b}[2Jaude`".to_owned(),
+            process: own,
+        };
+        let Asker { who, folder, kind } = Asker::of(Some(&program), Some(1));
+        assert_eq!(kind, "claude");
+        assert_eq!(who, format!("claude (process {own}, `cl?[2Jaude?`)"));
+        // Of the agent, not of the shell that it has sent somewhere else.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(folder.as_deref(), here.to_str());
+        let relay = Sign::Relay {
+            name: "ssh".to_owned(),
+            process: own,
+        };
+        let Asker { who, folder, .. } = Asker::of(Some(&relay), Some(own));
+        assert!(
+            who.contains("another computer") && folder.is_none(),
+            "{who}"
+        );
+        assert!(Asker::of(None, Some(own)).who.contains("calls itself"));
     }
 
     #[test]
