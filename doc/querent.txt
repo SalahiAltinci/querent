@@ -152,8 +152,14 @@ and the tab of this window is always there.
 
 A click goes to a tab, a click on `×` or with the middle button closes it.
 `:quit` closes the tab too when there are others, see `quit_closes_tab` in
-|querent-options|; `:quitall` leaves Neovim. A tab with an open transaction
-has a `Tx`.
+|querent-options|; `:quitall` leaves Neovim.
+
+Signs behind a name say what isn't in its place yet:
+
+    +       the text of the file isn't saved
+    ~       rows of a result of this file are changed and not saved
+    Tx      a transaction is open
+
 Neovim's own tab pages, |tabpage|, stay as they are.
 
                                                             *querent-reopen*
@@ -195,7 +201,9 @@ what is selected, also in a block, and `g Enter` runs the whole file. Several
 statements run one after the other and stop at the first error.
 
 The end of the statement says how many rows there are and how long it took.
-While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
+Where the line has no room for that, there is only a sign: `✓` for done, `✗`
+for failed or cancelled, `?` when nobody knows whether it worked. The line
+above the rows always says all of it. While something runs, the bar counts the seconds and `Ctrl-C` cancels it. You
 can go on writing.
 
 An error appears at its place in the SQL, and below in full. `Enter` there
@@ -250,7 +258,7 @@ runs before you can have seen it.
 What runs is the finished statement. It is also what the question for a
 production database shows, what an error points into, and what the history
 keeps. The file stays as it is. The values stand behind the outcome in the
-file and in the name of the result. The rows for other values take the place of
+file, where there is room, and in the name of the result. The rows for other values take the place of
 the last ones, unless you keep those or they have changes. To keep them, before
 you run the next values: `Ctrl-W b` goes to the rows, `gp` keeps them, and
 `Ctrl-W k` goes back to the SQL.
@@ -264,8 +272,14 @@ Querent takes something for a parameter that is none, the option
 `gh` or `:Querent history` lists what has run in your files, on all
 connections, the newest first. Type to search in the whole statements. `Enter`
 puts the statement into the file, below the one at the cursor, and never runs
-it. A click chooses, and a second one takes. `gh` on a connection in the list
-at the left shows only what ran there.
+it. A click chooses, and a second one takes. The key does the same in the
+results, and the statement goes into the file above them. On a connection in
+the list at the left it shows only what ran there.
+
+Rows that you have changed and saved are in it too, one entry for each save,
+with `rows:` in front of the statements that ran for it. For passwords, see
+below, all values and columns of the row count too: where the name of a setting
+is `smtp_password`, its value isn't kept.
 
 Each connection keeps at least its last 1,000 statements, in
 `stdpath('state')/querent/history`, unless they are very long together, and
@@ -417,6 +431,9 @@ A small window opens for the value. The first line says what the keys do: >
     Ctrl-U      empty the value, up to the cursor
     Ctrl-J      a new line in any value
     Ctrl-C      leave the value as it was
+    Ctrl-W      after `Esc`: take it and go to another window, as in
+                `Ctrl-W k`. `gh` and `gb` take it too. `Ctrl-W c`
+                only takes it, and the rows stay open
 <
 The word null is a text here, and so is a value with nothing in it. Only `gn`
 sets no value at all. In a new row, `<default>` is what the database fills in,
@@ -440,7 +457,8 @@ its reason.
 "Saved" and "not saved" are certain. If the connection ends in the moment in
 which the changes are being kept, Querent says that nobody knows.
 
-Nothing that you have typed goes away without a question, but with `:qa!`.
+Nothing that you have typed goes away without a question, but with `:qa!`, or
+when the window of the terminal closes, see |querent-transactions|.
 
 What can be changed ~
 
@@ -526,6 +544,9 @@ what should become of an open transaction, and of rows with changes. `:qa!`
 doesn't ask, and the database then undoes the changes. `:bdelete` can't be
 stopped: it keeps the transaction and the rows, and opening the file again
 brings them back. For a buffer without a name there is a question.
+
+Rows that you save while a transaction is open belong to it. So rolling back
+gives them up too, and the question says so.
 
 If the window of the terminal closes, or the terminal crashes, Neovim ends
 without a question. The database undoes an open transaction, and rows with
@@ -682,6 +703,7 @@ your files a mapping of yours always wins, also a global one;
     copy             `Y`         copy rows, also those of a selection
     more             `M`         get more rows
     messages         `m`         show what the database has said
+    history          `gh` `<D-e>`   what has run before
     next             `L`         next tab
     previous         `H`         previous tab
     tabs             `gb`        list of tabs; `3gb` goes to the third
@@ -697,7 +719,7 @@ your files a mapping of yours always wins, also a global one;
     collapse         `<Left>` `h`     close, or go to what it is in
     console          `c`         write SQL for this connection
     new_console      `C`         list its consoles, or make another one
-    history          `gh`        what has run on this connection
+    history          `gh` `<D-e>`   what has run on this connection
     use              `u`         use it for the file next to the list
     rows             `r`         first rows of a table
     definition       `d`         the SQL that creates something

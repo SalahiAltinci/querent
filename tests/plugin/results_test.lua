@@ -150,7 +150,7 @@ return {
         editor:keys('<CR>')
         editor:sees('row 1 · five')
         editor:is_done()
-        editor:keys('<C-w>j')
+        editor:goes_to_results()
         editor:lua(
           [[
             local results = require('querent.results')
@@ -164,6 +164,7 @@ return {
           how
         )
         editor:until_true([[return #require('querent.session').all[1].tabs == 0]])
+        editor:sees_no('row 1 · five')
         equal(editor:lua([[return vim.fn.execute('messages'):find('stack traceback') == nil]]), true)
       end
     end,
@@ -201,9 +202,20 @@ return {
         editor:is_done()
         return editor:lua([[return vim.tbl_map(function(tab) return tab.title end, require('querent.buffers').current_session().tabs)]])
       end
-      for _, line in ipairs({ 1, 2, 1, 1 }) do
+      for turn, line in ipairs({ 1, 2, 1, 1 }) do
         editor:keys(line .. 'G<CR>')
-        editor:sees(line == 1 and ' one ' or ' two ')
+        -- Each run makes a new tab, also when it takes the place of another one.
+        editor:until_true(
+          [[
+            local current = require('querent.buffers').current_session().current
+            _G.before = _G.before or {}
+            if current and not vim.list_contains(_G.before, current.number) then
+              table.insert(_G.before, current.number)
+            end
+            return #_G.before == ...
+          ]],
+          turn
+        )
         titles()
       end
       equal(titles(), { 'select 1 as one', 'select 2 as two' })

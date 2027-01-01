@@ -541,6 +541,25 @@ return {
     end,
   },
   {
+    'the outcome of the first statement in a new console stays when Neovim looks at its files',
+    function()
+      world.add_connection('fresh')
+      local editor = world.editor({ env = world.fresh_home() })
+      editor:command('Querent console fresh')
+      editor:until_true('return vim.b.querent == "fresh"')
+      editor:type('iselect 5;<Esc><CR>')
+      editor:sees('1 row,')
+      editor:is_done()
+      equal(editor:lua([[
+        local before = { vim.b.changedtick, vim.bo.modified }
+        -- It does so by itself when a file has changed, and when one comes back to its window.
+        vim.cmd.checktime()
+        return { vim.b.changedtick - before[1], before[2], vim.uv.fs_stat(vim.api.nvim_buf_get_name(0)).mode % 512 }
+      ]]), { 0, false, tonumber('600', 8) })
+      editor:sees('1 row,')
+    end,
+  },
+  {
     'a new name of a connection that differs only in its letters loses nothing',
     function()
       world.add_connection('mixed')
@@ -593,13 +612,7 @@ return {
     function()
       local text = 'select o.id\nfrom orders o\njoin cheap c on true;\nselect relname from pg_class;\n'
       local editor = world.with('shop', text, { env = world.fresh_home(), height = 40 })
-      -- Completion knows the tables once the catalog is there.
-      editor:until_true([[
-        local client = vim.lsp.get_clients({ name = 'querent' })[1]
-        local at = { uri = vim.uri_from_bufnr(0), position = { line = 1, character = 6 } }
-        local found = client and client:request_sync('querent/tableAt', at, 2000, 0)
-        return found ~= nil and type(found.result) == 'table'
-      ]])
+      editor:knows_the_table_at(1, 6)
       -- On the other name of the table: to where it stands first, as in every file.
       editor:type('2G$gd')
       editor:until_true('return vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 7 })')
@@ -625,7 +638,7 @@ return {
       editor:until_true('return vim.b.querent == "shop"')
       editor:command('call cursor(3, 6)')
       editor:type('i')
-      vim.fn.chansend(editor.job, '\27[98;9u')
+      editor:sends('\27[98;9u')
       editor:until_true('return vim.api.nvim_get_current_line():find("▾ cheap", 1, true) ~= nil')
       equal(editor:lua('return vim.api.nvim_buf_get_lines(vim.fn.bufnr("sql"), 2, 3, false)'), { 'join cheap c on true;' })
     end,

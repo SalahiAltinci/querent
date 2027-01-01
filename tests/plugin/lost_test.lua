@@ -4,6 +4,72 @@ local equal = world.equal
 
 return {
   {
+    'whoever stops the question for the passphrase gets it once with the next Enter, which then runs',
+    function()
+      local folder = world.folder .. '/q'
+      for _, name in ipairs({ 's', 'c', 'x' }) do
+        vim.fn.mkdir(folder .. '/' .. name, 'p', tonumber('700', 8))
+      end
+      vim.system({ 'ssh-keygen', '-q', '-t', 'ed25519', '-N', 'secret43', '-C', 'test', '-f', folder .. '/key' }):wait()
+      local env = {
+        QUERENT_STATE_DIR = folder .. '/s',
+        QUERENT_CONFIG_DIR = folder .. '/c',
+        QUERENT_SSH_KEY = folder .. '/key',
+        QUERENT_DEMO = '',
+      }
+      for _, name in ipairs({ 'CONFIG', 'STATE', 'DATA', 'CACHE' }) do
+        env['XDG_' .. name .. '_HOME'] = folder .. '/x'
+      end
+      world.stop_later(env)
+      vim.fn.writefile({}, folder .. '/locked.db')
+      local first = world.editor({ env = env })
+      first:command('Querent add locked')
+      for _, step in ipairs({
+        { 'Database (', 'sqlite' },
+        { 'File', folder .. '/locked.db' },
+      }) do
+        first:sees(step[1])
+        first:keys(step[2] .. '<CR>')
+      end
+      for _ = 1, 12 do
+        vim.wait(150)
+        if first:screen():find('Enter closes this', 1, true) then
+          break
+        end
+        first:keys(first:screen():find('Test it now?', 1, true) and 'n<CR>' or '<CR>')
+      end
+      first:sees('Enter closes this')
+      first:keys('<CR>')
+      local editor = world.editor({ env = env, file = world.file('locked.sql', 'select 41 + 1 as n;\n') })
+      editor:command('Querent connect locked')
+      editor:sees('Passphrase')
+      editor:keys('<C-c>')
+      editor:sees('Enter closes this')
+      editor:keys('<CR>')
+      editor:sees_no('Passphrase')
+      for _ = 1, 2 do
+        vim.wait(200)
+        editor:keys('<CR>')
+        editor:sees('Passphrase')
+        editor:keys('<C-c>')
+        editor:sees('Enter closes this')
+        editor:keys('<CR>')
+        editor:sees_no('Enter closes this')
+        vim.wait(500)
+        equal(editor:screen():find('Passphrase', 1, true), nil)
+      end
+      editor:keys('<CR>')
+      editor:sees('Passphrase')
+      editor:keys('secret43<CR>')
+      editor:sees_no('Passphrase')
+      editor:sees('1 row, ')
+      equal(editor:result().row, { '42' })
+      vim.wait(300)
+      equal(editor:lua('return require("querent.buffers").state[vim.api.nvim_get_current_buf()].problem == nil'), true)
+      equal(editor:lua('return #vim.lsp.get_clients({ bufnr = 0 })'), 1)
+    end,
+  },
+  {
     'the end of the engine says that the changes are undone',
     function()
       world.fill()

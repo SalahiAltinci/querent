@@ -28,9 +28,14 @@ end
 --- Grows for a buffer whenever its marks are cleared.
 local ages = {}
 
+--- What became of the statements of a buffer, by their marks: the `forms` of the text, from the longest
+--- to the shortest, and the `group`.
+local outcomes = {}
+
 --- Takes away what earlier statements have left in the text.
 function M.clear(buffer)
   ages[buffer] = (ages[buffer] or 0) + 1
+  outcomes[buffer] = nil
   vim.api.nvim_buf_clear_namespace(buffer, marks, 0, -1)
   problems.set(buffer, nil)
 end
@@ -116,39 +121,122 @@ local function place(statement, position)
   return start.line + breaks, #before:match('[^\n]*$')
 end
 
---- Marks the lines of a statement while it runs, and says at its end what became of it.
-local function mark(buffer, statement, text, group)
-  if not (buffer and vim.api.nvim_buf_is_loaded(buffer)) then
-    return
+--- How many columns are free behind a line from 0, in its last row on the screen.
+local function room_behind(window, line)
+  local info = vim.fn.getwininfo(window)[1]
+  local room = info.width - info.textoff
+  local used = vim.fn.virtcol({ line + 1, '$' }, false, window) - 1
+  if not vim.wo[window].wrap then
+    used = used - info.leftcol
+  elseif used > 0 then
+    used = (used - 1) % room + 1
   end
-  local range = statement.range
-  local last = vim.api.nvim_buf_line_count(buffer) - 1
-  local options = {
-    id = statement.mark,
-    end_row = math.min(range['end'].line, last),
-    end_col = range['end'].line <= last and range['end'].character or 0,
-    strict = false,
-  }
-  if not text then
-    options.hl_group = 'QuerentRunning'
-    options.priority = 300
-  end
-  local line = math.min(range.start.line, last)
-  statement.mark = vim.api.nvim_buf_set_extmark(buffer, marks, line, range.start.character, options)
-  if text then
-    -- Its own mark, because this belongs behind the last line.
-    statement.outcome = vim.api.nvim_buf_set_extmark(buffer, marks, options.end_row, 0, {
-      id = statement.outcome,
-      virt_text = { { '  ' .. text, group } },
-      virt_text_pos = 'eol',
-      hl_mode = 'combine',
+  -- Neovim leaves a column free there, and with `list` maybe one more for the sign at the end.
+  local has_sign = vim.wo[window].list and vim.wo[window].listchars:find('eol:')
+  return room - used - (has_sign and 2 or 1)
+end
+
+-- Each window draws the longest form for which it has room, and never covers a letter: a condition that
+-- can't be seen would make another statement of it. Done while drawing, so it is right after everything
+-- that changes the room: another width, `wrap`, numbers, signs, scrolling.
+vim.api.nvim_set_decoration_provider(marks, {
+  on_win = function(_, _, buffer)
+    return outcomes[buffer] ~= nil
+  end,
+  on_line = function(_, window, buffer, line)
+    local room
+    for _, at in ipairs(vim.api.nvim_buf_get_extmarks(buffer, marks, { line, 0 }, { line, -1 }, {})) do
+      local its = outcomes[buffer][at[1]]
+      room = its and (room or room_behind(window, line))
+      for _, form in ipairs(its and its.forms or {}) do
+        if util.width(form) <= room then
+          vim.api.nvim_buf_set_extmark(buffer, marks, line, 0, {
+            ephemeral = true,
+            virt_text = { { form, its.group } },
+            virt_text_pos = 'eol',
+            hl_mode = 'combine',
+          })
+          break
+        end
+      end
+    end
+  end,
+})
+
+--- Takes hold of the places of statements before the first one runs. What is said about them later goes
+--- there, and nowhere when the text has changed meanwhile: it would look as if another one had run.
+local function bind(buffer, statements)
+  for _, statement in ipairs(statements) do
+    local from, to = statement.range.start, statement.range['end']
+    statement.age = ages[buffer]
+    statement.mark = vim.api.nvim_buf_set_extmark(buffer, marks, from.line, from.character, {
+      end_row = to.line,
+      end_col = to.character,
+      strict = false,
+      -- Another program can take its lines away, which changes no age. Then the mark goes too.
+      invalidate = true,
+      undo_restore = false,
     })
   end
 end
 
---- The values that a statement ran with, for behind its outcome.
-local function with_values(statement)
-  return statement.with and '   ' .. statement.with or ''
+--- Where a statement is by now: its first line, the column there, its last line and the column there,
+--- from 0. Nothing if its text has changed.
+local function find(buffer, statement)
+  if not buffer or not vim.api.nvim_buf_is_loaded(buffer) or not statement.age or statement.age ~= ages[buffer] then
+    return nil
+  end
+  local at = vim.api.nvim_buf_get_extmark_by_id(buffer, marks, statement.mark, { details = true })
+  if at[1] and not at[3].invalid then
+    return at[1], at[2], at[3].end_row, at[3].end_col
+  end
+end
+
+--- Marks the lines of a statement while it runs, and says at its end what became of it, in the first of
+--- the `forms` for which there is room.
+local function mark(buffer, statement, forms, group)
+  local line, column, last, last_column = find(buffer, statement)
+  if not line then
+    return
+  end
+  vim.api.nvim_buf_set_extmark(buffer, marks, line, column, {
+    id = statement.mark,
+    end_row = last,
+    end_col = last_column,
+    hl_group = not forms and 'QuerentRunning' or nil,
+    priority = not forms and 300 or nil,
+    strict = false,
+    invalidate = true,
+    undo_restore = false,
+  })
+  if forms then
+    -- Its own mark, because this belongs behind the last line. The empty text makes Neovim draw it.
+    statement.outcome = vim.api.nvim_buf_set_extmark(buffer, marks, last, 0, {
+      id = statement.outcome,
+      virt_text = { { '' } },
+      virt_text_pos = 'overlay',
+      -- Another program can replace the line. The next one has nothing to do with this.
+      invalidate = true,
+      undo_restore = false,
+    })
+    outcomes[buffer] = outcomes[buffer] or {}
+    outcomes[buffer][statement.outcome] = { forms = forms, group = group }
+  end
+end
+
+--- What can stand behind a statement: some `texts`, from the longest to the shortest, and a `sign` for
+--- where there is no room for a word. The values that it ran with only come with the longest. They are
+--- in the title of the rows too.
+local function forms_of(statement, texts, sign)
+  local forms = {}
+  for _, text in ipairs(texts) do
+    table.insert(forms, '  ' .. text)
+  end
+  if statement.with then
+    table.insert(forms, 1, (forms[1] or '  ') .. '   ' .. statement.with)
+  end
+  table.insert(forms, sign)
+  return forms
 end
 
 --- How long the highlight stays at least, so that one sees it.
@@ -156,34 +244,29 @@ local SHORTEST = 150
 
 --- Says at the end of a statement what became of it, when its highlight was there long enough.
 --- Nothing waits for that, and nothing comes if something else has begun in the buffer meanwhile.
-local function mark_end(buffer, statement, text, group)
+local function mark_end(buffer, statement, forms, group)
   if not buffer then
     return
   end
   local rest = SHORTEST - (vim.uv.hrtime() - statement.began) / 1000000
   if rest <= 0 or statement.is_one_of_many then
-    mark(buffer, statement, text, group)
+    mark(buffer, statement, forms, group)
     return
   end
-  local age = ages[buffer]
   vim.defer_fn(function()
-    if ages[buffer] == age then
-      mark(buffer, statement, text, group)
-    end
+    mark(buffer, statement, forms, group)
   end, math.ceil(rest))
 end
 
-local function outcome(answer, statement)
-  local parts = {}
+--- What became of a statement, with and without its time.
+local function outcome(answer)
+  local what = 'done'
   if answer.columns then
-    table.insert(parts, (answer.truncated and 'first ' or '') .. util.many(answer.rowCount, 'row'))
+    what = (answer.truncated and 'first ' or '') .. util.many(answer.rowCount, 'row')
   elseif answer.affected then
-    table.insert(parts, util.many(answer.affected, 'row') .. ' changed')
-  else
-    table.insert(parts, 'done')
+    what = util.many(answer.affected, 'row') .. ' changed'
   end
-  table.insert(parts, util.duration(answer.elapsedMs))
-  return table.concat(parts, ', ') .. with_values(statement)
+  return { what .. ', ' .. util.duration(answer.elapsedMs), what }
 end
 
 --- Errors about the way to the database, which say nothing about the statement.
@@ -207,11 +290,15 @@ local function show_error(order, statement, err, options)
     local became = cancelled and 'cancelled' or err.is_unknown and 'nobody knows whether it worked' or 'failed'
     if data.position and data.position ~= vim.NIL and not cancelled then
       local line, column = place(statement, data.position)
+      local now = find(buffer, statement)
+      line = line + (now or statement.range.start.line) - statement.range.start.line
       err.line, err.column = line, column
-      problems.set(buffer, { line = line, column = column, message = util.one_line(err.message) })
-      mark_end(buffer, statement, with_values(statement), 'QuerentError')
+      -- A mark in a text that has changed since would stand at something else.
+      problems.set(buffer, now and { line = line, column = column, message = util.one_line(err.message) })
+      -- The words of the database stand there already.
+      mark_end(buffer, statement, forms_of(statement, {}), 'QuerentError')
     else
-      mark_end(buffer, statement, became .. with_values(statement), 'QuerentError')
+      mark_end(buffer, statement, forms_of(statement, { became }, err.is_unknown and '?' or '✗'), 'QuerentError')
     end
   end
   results.add_error(order, statement, err, options)
@@ -419,7 +506,7 @@ local function run_all(order, statements, agreed, options)
       client.send('querent/release', { result = answer.result }, {}, function() end)
       return false
     end
-    mark_end(buffer, statement, outcome(answer, statement), 'QuerentOutcome')
+    mark_end(buffer, statement, forms_of(statement, outcome(answer), '✓'), 'QuerentOutcome')
     local lost = before == 'open' and order.session.lost
     totals.affected = totals.affected + (answer.affected or 0)
     totals.elapsed = totals.elapsed + answer.elapsedMs
@@ -505,9 +592,11 @@ local function carry_out(order, what, options)
       options.buffer = nil
     else
       M.clear(buffer)
+      bind(buffer, statements)
     end
   end
   local choices = {}
+  local put_back = results.remember()
   if options.is_automatic and (options.instead.unsaved > 0 or options.instead.closed) then
     return false
   end
@@ -525,6 +614,9 @@ local function carry_out(order, what, options)
   end
   local go_on, agreed = prepare(order, statements)
   if not go_on then
+    if next(choices) then
+      put_back()
+    end
     util.say(agreed)
     return false
   end

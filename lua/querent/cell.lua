@@ -217,6 +217,8 @@ end
 --- - `is_selected`: the value is there as if it was selected: what is typed takes its place, and an
 ---   arrow key keeps it
 --- - `large`: whatever the value is
+--- - `save_keys`: take the value and save
+--- - `window_keys`: take the value, once typing is over, and do in the table what they do there
 --- - `is_json`: gets the large window, where `Enter` makes a line
 --- - `is_document`: JSON that the database writes in its own way, so spaces and line breaks between
 ---   its parts mean nothing
@@ -612,6 +614,34 @@ function M.edit(options)
     end, 'Take this value and go to the one before')
   end
   map('n', 'ZQ', self.close, 'Leave the value as it was')
+  -- What leads to another window takes the value first, and then does what it does in the table.
+  local function go(key, count)
+    self.finish(nil, true)
+    vim.api.nvim_feedkeys((count > 0 and count or '') .. key, 'mi', false)
+  end
+  for _, key in ipairs(options.window_keys) do
+    map('n', key, function()
+      go(vim.keycode(key), vim.v.count)
+    end, 'Take this value and go there')
+  end
+  map('n', '<C-w>', function()
+    local count, typed = vim.v.count, vim.keycode('<C-w>')
+    local key
+    repeat
+      local ok
+      ok, key = pcall(vim.fn.getcharstr, -1, { cursor = 'keep' })
+      if not ok or key == vim.keycode('<Esc>') or key == vim.keycode('<C-c>') then
+        return
+      end
+      typed = typed .. key
+    until not key:find('^%d$')
+    if key == 'c' or key == 'q' or key == vim.keycode('<C-q>') then
+      -- As for any window: only this one closes.
+      self.finish(nil, true)
+    else
+      go(typed, count)
+    end
+  end, 'Take this value and go to another window')
   map('n', 'g?', function()
     is_helping = true
     float.show({
@@ -624,6 +654,8 @@ function M.edit(options)
         ' Ctrl-U           Empty the value up to the cursor',
         ' Esc              Stop typing. Esc again takes the value, and so does Enter',
         ' Up, Down         After Esc: take it and go to another row',
+        ' Ctrl-W           After Esc: take it and go to another window, as in `Ctrl-W k`.',
+        '                  `Ctrl-W c` only takes it',
         ' Ctrl-S, :w       Take it, and show all changes as SQL to save them',
         ' Ctrl-C, :q!      Leave the value as it was',
       },

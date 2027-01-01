@@ -63,6 +63,7 @@ M.places = {
     { 'copy', 'Copy rows as CSV, JSON or insert. In a selection: these rows', 'copy' },
     { 'more', 'Get more rows, when there are more', 'more' },
     { 'messages', 'Show what the database has said', 'messages' },
+    { 'history', 'Show what has run before, and put one of it into the file', 'history' },
     { 'next', 'Go to the next tab, a newer result' },
     { 'previous', 'Go to the previous tab, an older result' },
     { 'tabs', 'Pick a result from a list; 3gb goes to the third' },
