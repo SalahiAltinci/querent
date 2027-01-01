@@ -349,6 +349,7 @@ function M.show(connection)
     empty = is_off and 'The history is off. `:Querent history on` turns it on.'
       or 'Nothing yet. What runs in a file will be here.',
     nothing = 'No statement has this in it.',
+    smartcase = true,
     looks_first = true,
     footer = 'Type to search, Enter puts it into the file and runs nothing',
     preview = function(item)

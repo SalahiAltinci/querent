@@ -10,23 +10,26 @@ local marks = vim.api.nvim_create_namespace('querent.picker')
 --- Nobody scrolls through more. Typing another letter is faster.
 local MOST = 200
 
-local function matching(items, typed)
-  local words = vim.split(typed:lower(), '%s+', { trimempty = true })
+local function matching(items, typed, smartcase)
+  -- As in Neovim: with a capital letter, exactly that.
+  local is_exact = smartcase and typed:find('%u') ~= nil
+  local words = vim.split(is_exact and typed or typed:lower(), '%s+', { trimempty = true })
   if #words == 0 then
     return items
   end
   local first, others = {}, {}
   for _, item in ipairs(items) do
     item.lower = item.lower or item.text:lower()
+    local text = is_exact and item.text or item.lower
     local is_match = true
     for _, word in ipairs(words) do
-      if not item.lower:find(word, 1, true) then
+      if not text:find(word, 1, true) then
         is_match = false
         break
       end
     end
     if is_match then
-      table.insert(vim.startswith(item.lower, words[1]) and first or others, item)
+      table.insert(vim.startswith(text, words[1]) and first or others, item)
     end
   end
   return vim.list_extend(first, others)
@@ -55,6 +58,7 @@ end
 ---
 --- - `nothing`: what to say when nothing has what is typed
 --- - `create`: gets what is typed and returns another item for the end of the list, or nothing
+--- - `smartcase`: a capital letter in what is typed counts. Names are found without it
 --- - `looks_first`: a click only chooses, and the second one takes
 --- - `footer`: what the keys do, instead of the usual text
 --- - `preview`: gets an item and returns the text to show in full below the list, SQL
@@ -146,7 +150,7 @@ function M.pick(options, done)
   local typed = ''
   --- The items that have what is typed.
   local function find()
-    local found = matching(items, typed)
+    local found = matching(items, typed, options.smartcase)
     local new = options.create and options.create(typed)
     return new and vim.list_extend(vim.list_extend({}, found), { new }) or found
   end

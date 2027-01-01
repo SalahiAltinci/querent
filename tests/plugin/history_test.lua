@@ -238,6 +238,33 @@ return {
     end,
   },
   {
+    'a capital letter in what is typed counts',
+    function()
+      local editor = world.with('shop', "select 'Ada';\nselect 'ada';\nSELECT 3;\n", { env = world.fresh_home() })
+      run(editor, 'gg<CR>', '1 row,')
+      run(editor, 'j<CR>', "2 select 'ada'")
+      run(editor, 'j<CR>', '3 SELECT 3')
+      editor:type('gh')
+      editor:sees('1 row  SELECT 3')
+      editor:type('ada')
+      editor:sees_no('1 row  SELECT 3')
+      editor:sees("select 'Ada'")
+      editor:sees("select 'ada'")
+      editor:type('<C-u>SE')
+      editor:sees_no("select 'Ada'")
+      editor:sees('1 row  SELECT 3')
+      -- As in Neovim, one capital letter counts for all that is typed.
+      editor:type('<C-u>select A')
+      editor:sees("1 row  select 'Ada'")
+      editor:sees_no("select 'ada'")
+      editor:sees_no('SELECT 3')
+      editor:type('<C-u>select a')
+      editor:sees("1 row  select 'ada'")
+      editor:type('<Esc>')
+      editor:sees_no('Type to search')
+    end,
+  },
+  {
     'only the user can read the history, and it holds no password',
     function()
       local env, home = world.fresh_home()
