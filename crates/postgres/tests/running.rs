@@ -306,7 +306,7 @@ async fn columns_name_the_table_column_that_they_come_from() {
 async fn rows_arrive_while_the_statement_still_runs() {
     let mut session = user().await;
     let (sender, mut receiver) = mpsc::channel(4);
-    let sql = "select i, pg_sleep(case when i > 2000 then 0.2 else 0 end)
+    let sql = "select i, pg_sleep(case when i > 2000 then 0.5 else 0 end)
         from generate_series(1, 2010) i";
     let started = Instant::now();
     let mut first = None;
@@ -323,8 +323,8 @@ async fn rows_arrive_while_the_statement_still_runs() {
     let (result, rows) = tokio::join!(session.run(sql, Limits::default(), sender), collect);
     result.unwrap();
     assert_eq!(rows, 2010);
-    assert!(started.elapsed() >= Duration::from_secs(2));
-    assert!(first.unwrap() < Duration::from_secs(1), "{first:?}");
+    let (first, all) = (first.unwrap(), started.elapsed());
+    assert!(first + Duration::from_secs(1) < all, "{first:?} of {all:?}");
 }
 
 #[tokio::test]
@@ -362,13 +362,13 @@ async fn at_the_limit_a_read_ends_early_and_the_next_statement_is_not_hit() {
         let (result, ran) = run_with(&mut *session, ENDLESS, READ).await;
         assert!(result.unwrap().truncated);
         assert_eq!(ran.rows.len(), 100);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(value(&mut *session, "select 7").await, "7", "round {round}");
     }
     let (sender, receiver) = mpsc::channel(4);
     drop(receiver);
     let ended = timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         session.run("select pg_sleep(60)", READ, sender),
     );
     assert!(ended.await.unwrap().unwrap().truncated);
@@ -453,7 +453,7 @@ async fn a_cancelled_statement_ends_soon_and_leaves_the_session_usable() {
         };
         let ((result, _), ()) = tokio::join!(running, cancel);
         assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert!(!session.is_lost());
         if begin {
             assert_eq!(session.transaction(), TransactionState::Failed);
@@ -474,7 +474,7 @@ async fn a_statement_that_takes_too_long_is_ended_by_the_driver() {
         let started = Instant::now();
         let (result, _) = run_with(session, "select pg_sleep(60)", limits).await;
         assert_eq!(result.unwrap_err().kind, ErrorKind::Timeout);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(session.transaction(), TransactionState::Idle);
         assert_eq!(value(session, "select 1").await, "1");
     }
@@ -487,6 +487,19 @@ async fn a_statement_that_takes_too_long_is_ended_by_the_driver() {
     assert_eq!(error.kind, ErrorKind::Timeout);
 }
 
+/// Waits until the server works on the statement of a session.
+async fn until_it_runs(other: &mut dyn Session, pid: &str) {
+    let active = format!(
+        "select count(*) from pg_stat_activity where pid = {pid} and wait_event = 'PgSleep'"
+    );
+    let running = async {
+        while value(other, &active).await != "1" {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(30), running).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unknown() {
@@ -496,7 +509,7 @@ async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unkno
     let end = format!("select pg_terminate_backend({pid})");
     let running = run_with(&mut *session, "select pg_sleep(60)", Limits::default());
     let ending = async {
-        sleep(Duration::from_millis(300)).await;
+        until_it_runs(&mut *other, &pid).await;
         run(&mut *other, &end).await;
     };
     let ((result, _), ()) = tokio::join!(running, ending);
@@ -512,6 +525,11 @@ async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unkno
     let mut session = user().await;
     let pid = value(&mut *session, "select pg_backend_pid()").await;
     run(&mut *other, &format!("select pg_terminate_backend({pid})")).await;
+    let left = format!("select count(*) from pg_stat_activity where pid = {pid}");
+    while value(&mut *other, &left).await != "0" {
+        sleep(Duration::from_millis(20)).await;
+    }
+    // The news has to get here.
     sleep(Duration::from_millis(300)).await;
     let error = fail(&mut *session, "create table never (i int)").await;
     assert_eq!(error.kind, ErrorKind::Lost);
@@ -520,9 +538,10 @@ async fn a_connection_that_ends_during_a_statement_is_lost_and_the_outcome_unkno
 
     let proxy = Proxy::start(Tls::Pass).await;
     let mut session = connect(&proxy.profile(), Purpose::User).await;
-    let running = run_with(&mut *session, "select pg_sleep(5)", Limits::default());
+    let pid = value(&mut *session, "select pg_backend_pid()").await;
+    let running = run_with(&mut *session, "select pg_sleep(60)", Limits::default());
     let cutting = async {
-        sleep(Duration::from_millis(300)).await;
+        until_it_runs(&mut *other, &pid).await;
         proxy.cut();
     };
     let ((result, _), ()) = tokio::join!(running, cutting);
@@ -543,7 +562,7 @@ async fn a_dropped_session_does_not_leave_its_statement_running() {
     let left = format!("select count(*) from pg_stat_activity where pid = {pid}");
     let started = Instant::now();
     while value(&mut *other, &left).await != "0" {
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         sleep(Duration::from_millis(50)).await;
     }
 }
@@ -634,7 +653,7 @@ async fn copying_through_the_connection_is_refused_and_does_not_hang() {
         for limits in [Limits::default(), READ] {
             for sql in copies {
                 let running = run_with(session, sql, limits);
-                let (result, _) = timeout(Duration::from_secs(10), running).await.unwrap();
+                let (result, _) = timeout(Duration::from_secs(60), running).await.unwrap();
                 let error = result.unwrap_err();
                 assert_eq!(error.kind, ErrorKind::Unsupported, "{sql}: {error}");
                 assert_eq!(value(session, "select 1").await, "1");

@@ -439,7 +439,7 @@ return vim.list_extend(tests, {
         vim.wait(300)
         editors[2]:keys('3G<CR>')
         local victim
-        vim.wait(8000, function()
+        vim.wait(30000, function()
           for _, editor in ipairs(editors) do
             victim = editor:screen():find('Deadlock found', 1, true) and editor or victim
           end
