@@ -199,7 +199,8 @@ local function start(attempt)
                   util.say('the tables are still being read. Try again in a moment')
                 end)
               end
-              callback(err, vim.NIL)
+              -- Not `vim.NIL`, which Neovim takes for a place.
+              callback(err, nil)
             end
           end, ...)
         end

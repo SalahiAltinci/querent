@@ -628,6 +628,21 @@ return {
     end,
   },
   {
+    'the keys of Neovim for a definition say so where there is no table',
+    function()
+      local editor = world.with('shop', 'select id\nfrom orders;\n', { env = world.fresh_home() })
+      editor:knows_the_table_at(1, 5)
+      editor:command('lua vim.lsp.buf.definition()')
+      editor:sees('No definition found')
+      editor:type('<C-]>')
+      editor:sees('E433')
+      local messages = editor:lua('return vim.fn.execute("messages")')
+      equal(messages:find('attempt to', 1, true), nil, messages)
+      equal(messages:find('traceback', 1, true), nil, messages)
+      equal(editor:lua('return vim.api.nvim_win_get_cursor(0)'), { 1, 0 })
+    end,
+  },
+  {
     'gd shows a table in the list of connections, and does the usual on everything else',
     function()
       local text = 'select o.id\nfrom orders o\njoin cheap c on true;\nselect relname from pg_class;\n'
