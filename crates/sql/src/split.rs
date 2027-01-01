@@ -29,6 +29,8 @@ pub struct Piece {
     endless_copy: bool,
     /// The piece is a line, as in Redis, where each line is a command.
     whole_line: bool,
+    /// The statement is a command of a command line client, which ends with its line.
+    pub(crate) command: bool,
 }
 
 impl Piece {
@@ -62,8 +64,19 @@ pub fn split(text: &str, dialect: Option<Dialect>) -> Vec<Piece> {
     .collect()
 }
 
+/// The statements of a text that is read as PostgreSQL only because nobody knows its database.
+/// Lines that no database takes for SQL, such as `system ls` and `.print x`, are commands here too.
+pub(crate) fn split_guessing(text: &str) -> Vec<Piece> {
+    let dialect = Some(Dialect::Postgres);
+    let next = |last: &Piece| {
+        let endless_copy = last.endless_copy || last.reach == usize::MAX;
+        piece(text, dialect, last.end, None, endless_copy, true)
+    };
+    std::iter::successors(piece(text, dialect, 0, None, false, true), next).collect()
+}
+
 pub(crate) fn first_piece(text: &str, dialect: Option<Dialect>) -> Option<Piece> {
-    piece(text, dialect, 0, None, false)
+    piece(text, dialect, 0, None, false, false)
 }
 
 pub(crate) fn next_piece(text: &str, dialect: Option<Dialect>, last: &Piece) -> Option<Piece> {
@@ -73,7 +86,7 @@ pub(crate) fn next_piece(text: &str, dialect: Option<Dialect>, last: &Piece) -> 
     };
     // Only the search for the end of the data looks at everything and still leaves a next piece.
     let endless_copy = last.endless_copy || last.reach == usize::MAX;
-    piece(text, dialect, last.end, delimiter, endless_copy)
+    piece(text, dialect, last.end, delimiter, endless_copy, false)
 }
 
 /// The statement at a position: the one around it, else the one before it on the same line,
@@ -431,12 +444,38 @@ pub(crate) fn is_sqlplus(word: &str) -> bool {
     SQLPLUS.contains(&word)
 }
 
+/// Commands of `mysql` that take what follows them on the line, and begin with a word that no
+/// statement of a server begins with, but for `help`. `use` is missing, as it often shares its
+/// line with statements.
+const MYSQL: [&str; 14] = [
+    "?",
+    "charset",
+    "connect",
+    "help",
+    "nopager",
+    "notee",
+    "pager",
+    "prompt",
+    "query_attributes",
+    "source",
+    "ssl_session_data_print",
+    "system",
+    "tee",
+    "warnings",
+];
+
+pub(crate) fn is_mysql_line(word: &str) -> bool {
+    MYSQL.contains(&word)
+}
+
 fn piece(
     text: &str,
     dialect: Option<Dialect>,
     start: usize,
     delimiter: Option<Arc<str>>,
     endless_copy: bool,
+    // The database isn't known, and `dialect` is only a guess.
+    guess: bool,
 ) -> Option<Piece> {
     if start >= text.len() {
         return None;
@@ -453,6 +492,7 @@ fn piece(
         delimiter: delimiter.clone(),
         endless_copy,
         whole_line: false,
+        command: false,
     };
     let mut blocks = Blocks::new();
     let mut head = Head {
@@ -492,13 +532,15 @@ fn piece(
         };
         if first.is_none() {
             first = Some(token);
-            if let Some(whole_line) = command_line(text, dialect, &word, &token, &mut lexer) {
+            if let Some(whole_line) = command_line(text, dialect, guess, &word, &token, &mut lexer)
+            {
                 if whole_line == Command::Delimiter {
                     // Not a statement, but it decides how the next ones end.
                     piece.body = token.start..token.start;
                 } else {
                     let line = text[token.start..lexer.pos].trim_end();
                     piece.body = token.start..token.start + line.len();
+                    piece.command = true;
                 }
                 piece.end = lexer.pos;
                 piece.reach = lexer.reach;
@@ -603,6 +645,7 @@ fn line(text: &str, start: usize) -> Piece {
         delimiter: None,
         endless_copy: false,
         whole_line: true,
+        command: false,
     }
 }
 
@@ -617,14 +660,24 @@ enum Command {
 fn command_line(
     text: &str,
     dialect: Dialect,
+    guess: bool,
     word: &str,
     token: &Token,
     lexer: &mut Lexer,
 ) -> Option<Command> {
+    // Not `\'` and the like: `mysql` skips those two and reads on.
+    let backslash = || token.is(b'\\') && !text[token.end..].starts_with(['\'', '"', '`']);
+    // `?` is no word.
+    let of_mysql = || is_mysql_line(word) || is_mysql_line(&text[token.start..token.end]);
     let command = match dialect {
         Dialect::Mysql if word == "delimiter" => Command::Delimiter,
+        Dialect::Mysql if backslash() || of_mysql() => Command::Other,
+        Dialect::Sqlite if token.is(b'.') => Command::Other,
         Dialect::Postgres if token.is(b'\\') => Command::Other,
-        Dialect::Oracle if token.is(b'@') || is_sqlplus(word) => Command::Other,
+        Dialect::Postgres if guess && (token.is(b'.') || token.is(b'!') || of_mysql()) => {
+            Command::Other
+        }
+        Dialect::Oracle if token.is(b'@') || token.is(b'!') || is_sqlplus(word) => Command::Other,
         Dialect::Oracle if word == "set" => {
             // Not the whole line, because it can have many statements.
             let at = skip_blanks(text, token.end);
@@ -748,8 +801,10 @@ fn skip_copy_data(text: &str, lexer: &mut Lexer) {
 #[cfg(test)]
 pub(crate) mod tests {
     use proptest::prelude::*;
+    use querent_core::{DatabaseKind, StatementClass};
 
     use super::*;
+    use crate::classify;
 
     fn bodies(text: &str, dialect: Dialect) -> Vec<&str> {
         split(text, Some(dialect))
@@ -757,6 +812,52 @@ pub(crate) mod tests {
             .filter(|piece| !piece.is_empty())
             .map(|piece| &text[piece.body])
             .collect()
+    }
+
+    #[test]
+    fn a_line_command_ends_with_its_line() {
+        use Dialect::{Mysql, Oracle, Sqlite};
+        for (dialect, command) in [
+            (Mysql, "prompt it's>"),
+            (Mysql, "system echo Don't"),
+            (Mysql, "source it's.sql"),
+            (Mysql, "tee it's.log"),
+            (Mysql, "pager echo it's"),
+            (Mysql, "NoTee it's"),
+            (Mysql, "warnings it's"),
+            (Mysql, "help Don't"),
+            (Mysql, r"\! echo it's"),
+            (Mysql, r"\. it's.sql"),
+            (Mysql, r"\T it's.log"),
+            (Mysql, r"\C it's"),
+            (Mysql, r"\R it's>"),
+            (Sqlite, ".print Don't worry"),
+            (Sqlite, ".read it's.sql"),
+            (Oracle, "! echo it's"),
+        ] {
+            for newline in ["\n", "\r\n"] {
+                let text = format!("{command}{newline}select 1;{newline}{command}");
+                let found = bodies(&text, dialect);
+                assert_eq!(
+                    found,
+                    [command, "select 1", command],
+                    "{dialect:?} {text:?}"
+                );
+                // Sent to a server, it isn't a read, so no agent gets it past the one who
+                // has to allow writes.
+                let kind = match dialect {
+                    Mysql => DatabaseKind::Mysql,
+                    Sqlite => DatabaseKind::Sqlite,
+                    _ => DatabaseKind::Oracle,
+                };
+                assert_ne!(classify(command, kind), StatementClass::Read, "{command}");
+            }
+        }
+        // `mysql` skips a `\` and the quote behind it, and reads on in the same line.
+        assert_eq!(
+            bodies("\\' select 1; select 2", Mysql),
+            ["\\' select 1; select 2"]
+        );
     }
 
     #[test]

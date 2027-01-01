@@ -74,6 +74,8 @@ pub struct Server {
     offsets: HashMap<Moment, (i32, String)>,
     /// Of the database, in seconds.
     zone: i32,
+    /// Those outside of ASCII that a database without Unicode has shown to know.
+    pub stored_characters: HashSet<char>,
 }
 
 /// All of the answer to a question of the driver.
@@ -96,6 +98,7 @@ impl Server {
             types: Types::default(),
             offsets: HashMap::new(),
             zone: connected.database_zone,
+            stored_characters: HashSet::new(),
         }
     }
 
@@ -251,11 +254,40 @@ impl Server {
         self.schema_now.clear();
     }
 
-    /// Sends a request that only succeeds or fails.
-    pub async fn simple(&mut self, whose: Whose, request: &Writer) -> Result<Done, Error> {
+    /// Sends a request that only succeeds or fails, and leaves the error in the answer.
+    pub async fn try_simple(&mut self, whose: Whose, request: &Writer) -> Result<Done, Error> {
         self.send(whose, request).await?;
         let done = self.last(&mut Answer::default()).await?;
         self.end(&done).await?;
+        Ok(done)
+    }
+
+    /// The first of these characters that comes back as another one.
+    pub async fn first_not_stored(&mut self, characters: &str) -> Result<Option<char>, Error> {
+        let sent: Vec<char> = characters.chars().collect();
+        // Short enough for a text in any version.
+        for part in sent.chunks(500) {
+            let sent: String = part.iter().collect();
+            let rows = self
+                .ask("select :1 from sys.dual", &[Bind::Text(&sent)])
+                .await?;
+            let back = rows
+                .into_iter()
+                .flatten()
+                .flatten()
+                .next()
+                .unwrap_or_default();
+            if back != sent {
+                let mut back = back.chars();
+                return Ok(part.iter().copied().find(|c| back.next() != Some(*c)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Sends a request that only succeeds or fails.
+    pub async fn simple(&mut self, whose: Whose, request: &Writer) -> Result<Done, Error> {
+        let done = self.try_simple(whose, request).await?;
         self.failed(&done).await?;
         Ok(done)
     }

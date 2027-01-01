@@ -309,37 +309,75 @@ pub(crate) fn quoted(value: &str, dialect: Dialect) -> String {
     text
 }
 
-/// Texts for Oracle, which takes only 4,000 bytes at once.
-fn oracle_text(value: &str, national: bool, large: bool) -> String {
+/// As `quoted`, for a file. Programs that run such a file go through it line by line, and some
+/// change the line breaks, so a value never has one. `mark` stands before each text of Oracle.
+fn quoted_in_file(value: &str, dialect: Dialect, mark: &str) -> String {
+    let code = |char: char| match (char, dialect) {
+        ('\n', Dialect::Postgres | Dialect::Mysql) => Some("\\n".to_owned()),
+        ('\r', Dialect::Postgres | Dialect::Mysql) => Some("\\r".to_owned()),
+        ('\n' | '\r' | '\0', Dialect::Oracle) => {
+            Some(format!("' || chr({}) || {mark}'", u32::from(char)))
+        }
+        ('\0', Dialect::Sqlite) => Some("' || char(0) || '".to_owned()),
+        _ => None,
+    };
+    if !value.contains(|char| code(char).is_some()) {
+        return format!("{mark}{}", quoted(value, dialect));
+    }
+    let mut text = match dialect {
+        Dialect::Postgres => "E'".to_owned(),
+        _ => format!("{mark}'"),
+    };
+    for char in value.chars() {
+        match (char, dialect) {
+            ('\'', _) => text.push_str("''"),
+            ('\\', Dialect::Postgres | Dialect::Mysql) => text.push_str("\\\\"),
+            ('\0', Dialect::Mysql) => text.push_str("\\0"),
+            _ => match code(char) {
+                Some(code) => text.push_str(&code),
+                None => text.push(char),
+            },
+        }
+    }
+    text.push('\'');
+    text
+}
+
+/// Texts for Oracle, which takes only 4,000 bytes at once. In a file they are shorter, because
+/// SQL*Plus takes no line over 2,499 characters.
+fn oracle_text(value: &str, national: bool, large: bool, in_file: bool) -> String {
     let (mark, convert) = if national {
         ("n", "to_nclob")
     } else {
         ("", "to_clob")
     };
-    if value.len() <= ORACLE_TEXT {
-        let text = format!("{mark}{}", quoted(value, Dialect::Oracle));
-        return if large {
-            format!("{convert}({text})")
-        } else {
-            text
-        };
-    }
+    let is_long = value.len() > ORACLE_TEXT;
+    let convert = (large || is_long).then_some(convert);
     let mut parts = Vec::new();
     let mut rest = value;
-    while !rest.is_empty() {
+    loop {
         // A quarter, because a character has up to four bytes in any character set.
         let end = rest
             .char_indices()
             .nth(ORACLE_TEXT / 4)
+            .filter(|_| is_long || in_file)
             .map_or(rest.len(), |(at, _)| at);
         let (part, behind) = rest.split_at(end);
-        parts.push(format!(
-            "{convert}({mark}{})",
-            quoted(part, Dialect::Oracle)
-        ));
+        let text = if in_file {
+            quoted_in_file(part, Dialect::Oracle, mark)
+        } else {
+            format!("{mark}{}", quoted(part, Dialect::Oracle))
+        };
+        parts.push(match convert {
+            Some(convert) => format!("{convert}({text})"),
+            None => text,
+        });
         rest = behind;
+        if rest.is_empty() {
+            break;
+        }
     }
-    parts.join(" || ")
+    parts.join(if in_file { "\n || " } else { " || " })
 }
 
 /// A value for a column, or what is wrong with it. `None` is NULL.
@@ -349,25 +387,92 @@ pub(crate) fn literal(
     type_name: &str,
     value: Option<&str>,
 ) -> Result<String, String> {
+    write(dialect, class, type_name, value, false)
+}
+
+/// The same for a file with statements, which can run in any session and program. Here a value
+/// comes from the database itself and not from a person, so more of them can be written.
+pub(crate) fn literal_in_file(
+    dialect: Dialect,
+    class: Class,
+    type_name: &str,
+    value: Option<&str>,
+) -> Result<String, String> {
+    write(dialect, class, type_name, value, true)
+}
+
+fn write(
+    dialect: Dialect,
+    class: Class,
+    type_name: &str,
+    value: Option<&str>,
+    in_file: bool,
+) -> Result<String, String> {
     use Class::{
         AsText, Bits, Boolean, Bytes, Day, Decimal, Fixed, Float, Integer, Large, Moment, Months,
         National, Opaque, Plain, Seconds, Text, Untyped,
     };
+    // The one empty thing that isn't null for Oracle.
+    if in_file && dialect == Dialect::Oracle && value == Some("") {
+        match type_name.to_ascii_lowercase().as_str() {
+            "clob" | "nclob" => return Ok("empty_clob()".to_owned()),
+            "blob" => return Ok("empty_blob()".to_owned()),
+            _ => {}
+        }
+    }
     // Oracle knows no empty text.
     let Some(value) = value.filter(|value| !(value.is_empty() && dialect == Dialect::Oracle))
     else {
         return Ok("null".to_owned());
     };
-    if value.contains('\0') && dialect != Dialect::Mysql {
+    let takes_zero = match dialect {
+        Dialect::Mysql => true,
+        Dialect::Oracle | Dialect::Sqlite => in_file,
+        Dialect::Postgres => false,
+    };
+    if value.contains('\0') && !takes_zero {
         return Err("it has a character with the number 0, which can't be written here".to_owned());
     }
-    let in_quotes = || Ok(quoted(value, dialect));
+    let in_quotes = || {
+        Ok(if in_file {
+            quoted_in_file(value, dialect, "")
+        } else {
+            quoted(value, dialect)
+        })
+    };
     match (class, dialect) {
+        // The kind of a value is what it looks like, and `querent export` tells of that.
+        (Untyped, Dialect::Sqlite) if in_file => match digits_of_bytes(value, dialect) {
+            Some(digits) => Ok(format!("x'{digits}'")),
+            None if is_scientific(value) => Ok(value.to_owned()),
+            None => in_quotes(),
+        },
+        // Any column of SQLite can hold a text too.
+        (Bytes, Dialect::Sqlite) if in_file && digits_of_bytes(value, dialect).is_none() => {
+            in_quotes()
+        }
+        (Float, Dialect::Sqlite) if matches!(value, "Inf" | "-Inf") => {
+            Ok(value.replace("Inf", "9e999"))
+        }
+        // With its kind, or it would be a decimal number on its way.
+        (Float, Dialect::Oracle) if in_file => {
+            oracle_float(type_name, value).ok_or_else(|| no_number(value))
+        }
         (Fixed | Untyped, _) => Err(format!("nobody can write a `{type_name}` here")),
         (Bytes, _) => match digits_of_bytes(value, dialect) {
             Some(digits) => Ok(match dialect {
                 Dialect::Postgres => quoted(value, dialect),
-                Dialect::Oracle => format!("hextoraw('{digits}')"),
+                Dialect::Oracle if digits.len() > ORACLE_TEXT => {
+                    return Err(format!(
+                        "it has {} bytes, and a statement of Oracle can hold only {} of a \
+                         `{type_name}`",
+                        digits.len() / 2,
+                        ORACLE_TEXT / 2
+                    ));
+                }
+                Dialect::Oracle => {
+                    format!("hextoraw({})", oracle_text(digits, false, false, in_file))
+                }
                 Dialect::Mysql | Dialect::Sqlite => format!("x'{digits}'"),
             }),
             None => Err(format!(
@@ -392,15 +497,15 @@ pub(crate) fn literal(
         (Integer | Decimal | Float, _) if is_integer(value) => Ok(value.to_owned()),
         (Decimal | Float, _) if is_decimal(value) => Ok(value.to_owned()),
         (Integer, Dialect::Sqlite) if is_decimal(value) => Ok(value.to_owned()),
+        // As Oracle shows very small and very large numbers.
+        (Decimal, Dialect::Oracle) if is_scientific(value) => Ok(value.to_owned()),
         (Float, Dialect::Oracle) if is_scientific(value) => Ok(format!("{value}d")),
         (Float, Dialect::Oracle) if matches!(value, "Nan" | "Inf") => Ok(format!(
             "binary_double_{}",
             if value == "Nan" { "nan" } else { "infinity" }
         )),
         // In quotes, the settings of the session would decide what the point means.
-        (Integer | Decimal | Float, Dialect::Oracle) => {
-            Err(format!("`{}` is no number", shortened(value)))
-        }
+        (Integer | Decimal | Float, Dialect::Oracle) => Err(no_number(value)),
         (Integer | Decimal | Float, _) => in_quotes(),
         (Boolean, _) => match value.to_ascii_lowercase().as_str() {
             "t" | "true" => Ok("true".to_owned()),
@@ -408,22 +513,51 @@ pub(crate) fn literal(
             _ if dialect == Dialect::Oracle => Err("write `true` or `false`".to_owned()),
             _ => in_quotes(),
         },
-        (Text, Dialect::Oracle) => Ok(oracle_text(value, false, false)),
-        (National, _) => Ok(oracle_text(value, true, false)),
+        (Text, Dialect::Oracle) => Ok(oracle_text(value, false, false, in_file)),
+        (National, _) => Ok(oracle_text(value, true, false, in_file)),
         (Large, _) => {
             let national = type_name.to_lowercase().starts_with('n');
-            Ok(oracle_text(value, national, true))
+            Ok(oracle_text(value, national, true, in_file))
         }
-        (Day | Moment, Dialect::Oracle) => oracle_time(class, type_name, value),
+        (Day | Moment, Dialect::Oracle) => oracle_time(class, type_name, value, in_file),
         (Seconds, _) => Ok(format!("to_dsinterval({})", quoted(value, dialect))),
         (Months, _) => Ok(format!("to_yminterval({})", quoted(value, dialect))),
-        (Opaque, _) => Ok(format!("json({})", oracle_text(value, false, false))),
+        (Opaque, _) => Ok(format!(
+            "json({})",
+            oracle_text(value, false, in_file, in_file)
+        )),
         (Text | Day | Moment | Plain | AsText, _) => in_quotes(),
     }
 }
 
+fn no_number(value: &str) -> String {
+    format!("`{}` is no number", shortened(value))
+}
+
+/// `1.5f` for a `binary_float`, and `1.5d` for a `binary_double`.
+fn oracle_float(type_name: &str, value: &str) -> Option<String> {
+    let is_single = type_name.to_ascii_lowercase().starts_with("binary_float");
+    let (kind, mark) = if is_single {
+        ("float", 'f')
+    } else {
+        ("double", 'd')
+    };
+    Some(match value.to_ascii_lowercase().as_str() {
+        "nan" => format!("binary_{kind}_nan"),
+        "inf" => format!("binary_{kind}_infinity"),
+        "-inf" => format!("-binary_{kind}_infinity"),
+        _ if is_scientific(value) => format!("{value}{mark}"),
+        _ => return None,
+    })
+}
+
 /// With its form next to it, because the settings of the session decide about any other way.
-fn oracle_time(class: Class, type_name: &str, value: &str) -> Result<String, String> {
+fn oracle_time(
+    class: Class,
+    type_name: &str,
+    value: &str,
+    in_file: bool,
+) -> Result<String, String> {
     let wrong = || {
         let example = match class {
             Class::Moment => "2024-01-31 12:30:00 +01:00",
@@ -431,11 +565,24 @@ fn oracle_time(class: Class, type_name: &str, value: &str) -> Result<String, Str
         };
         Err(format!("write it as `{example}`"))
     };
-    let Some((day, time)) = day_and_time(value).filter(|(day, _)| day.len() == 10) else {
+    // A minus stands for the years before Christ, for which there is no short way to write them.
+    let (sign, after) = match value.strip_prefix('-') {
+        Some(after) => ("-", after),
+        None => ("", value),
+    };
+    let Some((day, time)) = day_and_time(after).filter(|(day, _)| day.len() == 10) else {
         return wrong();
+    };
+    let long = |function: &str, clock: &str, form: &str| {
+        format!("{function}('{sign}{day} {clock}', 'SYYYY-MM-DD HH24:MI:SS{form}')")
     };
     if type_name.eq_ignore_ascii_case("date") {
         return match (time, colons(time)) {
+            ("", _) if !sign.is_empty() => Ok(long("to_date", "00:00:00", "")),
+            (_, Some(2)) if !sign.is_empty() && !time.contains('.') => {
+                Ok(long("to_date", time, ""))
+            }
+            _ if !sign.is_empty() => wrong(),
             ("", _) => Ok(format!("date '{day}'")),
             (_, Some(2)) if !time.contains('.') => {
                 Ok(format!("to_date('{day} {time}', 'YYYY-MM-DD HH24:MI:SS')"))
@@ -452,23 +599,37 @@ fn oracle_time(class: Class, type_name: &str, value: &str) -> Result<String, Str
         _ => return wrong(),
     };
     if class == Class::Day {
-        return if zone.is_empty() {
+        return if zone.is_empty() && !sign.is_empty() {
+            Ok(long("to_timestamp", &clock, ".FF"))
+        } else if zone.is_empty() {
             Ok(format!("timestamp '{day} {clock}'"))
         } else {
             wrong()
         };
     }
-    // `+01:00`, and maybe the name of the region behind it, which decides.
-    let zone = zone.rsplit(' ').next().unwrap_or_default();
-    let is_zone = !zone.is_empty()
-        && zone
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"+-:/_".contains(&byte));
-    if is_zone {
-        Ok(format!("timestamp '{day} {clock} {zone}'"))
-    } else {
-        wrong()
+    let is_zone = |zone: &str| {
+        let is_part = |byte: u8| byte.is_ascii_alphanumeric() || b"+-:/_".contains(&byte);
+        !zone.is_empty() && zone.bytes().all(is_part)
+    };
+    // `+01:00`, and maybe the name of the region behind it. In a value that a person has changed the
+    // region decides. In a file it can't: once a year it has two moments for the same time.
+    let (offset, region) = zone.split_once(' ').unwrap_or((zone, ""));
+    if !(is_zone(offset) && (region.is_empty() || is_zone(region))) {
+        return wrong();
     }
+    if in_file && !region.is_empty() || !sign.is_empty() {
+        let moment = long(
+            "to_timestamp_tz",
+            &format!("{clock} {offset}"),
+            ".FF TZH:TZM",
+        );
+        return Ok(match region {
+            "" => moment,
+            region => format!("{moment} at time zone '{region}'"),
+        });
+    }
+    let zone = if region.is_empty() { offset } else { region };
+    Ok(format!("timestamp '{day} {clock} {zone}'"))
 }
 
 fn shortened(value: &str) -> String {

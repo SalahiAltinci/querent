@@ -85,7 +85,30 @@ fn blank_above(last: &Typed) -> io::Result<()> {
     let chars: Vec<char> = printable(&text).chars().collect();
     let (part, _) = window(&chars, 0, room(now, &last.prefix));
     let mut out = io::stderr();
-    writeln!(out, "\r\x1b[{rows}A\x1b[J{}{part}", last.prefix)
+    let prefix = with_alarm(&last.prefix);
+    writeln!(out, "\r\x1b[{rows}A\x1b[J{prefix}{part}")
+}
+
+/// A piece of a question, with the word in red that says that the database is a production one. The
+/// words around it can be on other lines. A table can have that name too, and stays as it is.
+fn with_alarm(text: &str) -> String {
+    const WORD: &str = "PRODUCTION";
+    let found = text.rfind(WORD).filter(|at| {
+        let mut before = text[..*at].split_whitespace().rev();
+        let behind = text[at + WORD.len()..].split_whitespace().next();
+        before.next().is_none_or(|word| word == "a")
+            && before.next().is_none_or(|word| word.ends_with(','))
+            && behind.is_none_or(|word| word == "database?")
+    });
+    match found {
+        Some(at) => format!(
+            "{}{}{}",
+            &text[..at],
+            terminal::alarm(WORD),
+            &text[at + WORD.len()..]
+        ),
+        None => text.to_owned(),
+    }
 }
 
 impl Drop for Console {
@@ -206,7 +229,7 @@ impl Line<'_> {
             self.start_over(now)?;
         }
         let (part, behind) = window(&self.text, self.cursor, self.room);
-        write!(self.out, "\r{}{part}\x1b[K", self.prefix)?;
+        write!(self.out, "\r{}{part}\x1b[K", with_alarm(&self.prefix))?;
         if behind > 0 {
             write!(self.out, "\x1b[{behind}D")?;
         }
@@ -459,9 +482,9 @@ impl Console {
             None => (None, label + " "),
         };
         if let Some(above) = above {
-            writeln!(out, "{above}")?;
+            writeln!(out, "{}", with_alarm(&above))?;
         }
-        write!(out, "{prefix}")?;
+        write!(out, "{}", with_alarm(&prefix))?;
         out.flush()?;
         let mut line = Line {
             column: prefix.width(),

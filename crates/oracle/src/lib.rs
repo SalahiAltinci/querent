@@ -12,6 +12,7 @@ mod column;
 mod connect;
 mod definition;
 mod error;
+mod load;
 mod login;
 mod names;
 mod object;

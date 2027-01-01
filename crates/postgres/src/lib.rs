@@ -4,6 +4,7 @@ mod catalog;
 mod connect;
 mod definition;
 mod error;
+mod load;
 mod names;
 mod session;
 mod statement;

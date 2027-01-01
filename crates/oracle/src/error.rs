@@ -64,7 +64,13 @@ pub fn plain(error: &ServerError) -> Error {
     if !detail.is_empty() {
         result = result.detail(detail.join("\n"));
     }
-    if let Some(help) = help.first() {
+    // Whichever command was the one too many, also one of the driver's own.
+    if error.number == 1000 {
+        result = result.hint(
+            "This session has too many open cursors, and a new one begins without them. In \
+             Neovim, `:Querent disconnect` and then `:Querent connect` begin one.",
+        );
+    } else if let Some(help) = help.first() {
         result = result.hint((*help).to_owned());
     }
     result
@@ -215,6 +221,15 @@ mod tests {
         assert_eq!(result.position, Some(14));
         let message = "PLS-00201: identifier 'NOPE' (line 3, column 3)";
         assert_eq!(result.message, message);
+    }
+
+    #[test]
+    fn whoever_has_too_many_open_cursors_learns_the_way_out() {
+        let error = error(1000, 0, "ORA-01000: x\nHelp: https://docs.oracle.com/x");
+        let own = not_run(plain(&error));
+        for result in [of_statement(&error, "select 1 from dual"), own] {
+            assert!(result.hint.unwrap().contains(":Querent disconnect"));
+        }
     }
 
     #[test]
