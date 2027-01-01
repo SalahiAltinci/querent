@@ -140,14 +140,14 @@ fn a_table_of_oracle_that_changes_while_the_import_waits_for_it_takes_nothing() 
         other.run(&change);
         other.close();
     });
-    // Only this user may see who waits.
+    // Only this user may see who waits. `v$lock` doesn't always have all of them.
     let mut admin = Server::connect_as(Profile {
         user: Some("system".to_owned()),
         ..test_database(kind, port)
     });
     let waiting = format!(
-        "select count(*) from v$lock l join dba_objects o on o.object_id = l.id1 \
-         where l.type = 'TM' and l.request > 0 and o.object_name = '{table}'"
+        "select count(*) from v$session s join dba_objects o on o.object_id = s.p2 \
+         where s.event = 'enq: TM - contention' and s.state = 'WAITING' and o.object_name = '{table}'"
     );
     admin.wait_for(&waiting, "1", &mut terminal);
     terminal.press(b"y\n");
