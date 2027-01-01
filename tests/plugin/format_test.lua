@@ -230,8 +230,20 @@ return {
       wait_for(editor, { 'select 1;', '', 'select 2;', 'select   3;', '', 'select (1;' })
       editor:command('Querent format')
       wait_for(editor, { 'select 1;', '', 'select 2;', 'select 3;', '', 'select (1;' })
-      editor:sees('line 6 kept. `gs` picks its database')
+      editor:sees('line 6 kept: There is no `)` for this `(`. `gs` picks its database')
       equal(editor:lua('return #vim.lsp.get_clients({ bufnr = 0 })'), 0, 'language servers')
+    end,
+  },
+  {
+    '`.` does what `g=` has done, and a plain mistake is named before the hint',
+    function()
+      local editor = bare('select   1;\nselect   2;\nselec 3;\n', { width = 120 })
+      editor:keys('ggg=')
+      wait_for(editor, { 'select 1;', 'select   2;', 'selec 3;' })
+      editor:keys('j.')
+      wait_for(editor, { 'select 1;', 'select 2;', 'selec 3;' })
+      editor:keys('j.')
+      editor:sees('not formatted: `selec` begins no statement. Did you mean `select`? `gs` picks')
     end,
   },
   {
@@ -356,7 +368,8 @@ return {
     function()
       world.add_lines('mine', { 'kind = "sqlite"', ('database = "%s/files/mine.db"'):format(world.folder) })
       -- In SQLite a name can stand in backticks, which PostgreSQL wouldn't understand.
-      local editor = world.with('mine', 'select   `a`,[b] from t where (x = 1;\nselect   `a`,[b] from t;\n')
+      local text = 'select   `a`,[b] from t where (x = 1;\nselect   `a`,[b] from t;\n'
+      local editor = world.with('mine', text, { width = 120 })
       editor:keys('Gg=')
       wait_for(editor, { 'select   `a`,[b] from t where (x = 1;', 'select `a`, [b] from t;' })
       editor:keys('ggg=')
@@ -365,7 +378,7 @@ return {
       editor:command('Querent disconnect')
       editor:until_true('return vim.b.querent == nil')
       editor:keys('ggg=')
-      editor:sees('line 1 kept. `gs` picks its database')
+      editor:sees('not formatted: There is no `)` for this `(`. `gs` picks its database')
     end,
   },
 }

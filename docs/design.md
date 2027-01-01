@@ -526,7 +526,7 @@ MySQL and SQLite name the column of an expression without an alias after its tex
 
 **In the editor** there are two ways, both in `lua/querent/format.lua`.
 
-- `g=`, `<D-M-l>`, `:Querent format` and `gq` run `querent format` with the text of the buffer and wait for it. It needs no engine, so they work in a file without a connection, where no language server is attached; `--json` gives the changes and why a statement stays, which one line then says. With a connection they pass its kind as `--dialect`. `formatexpr` is set for every SQL buffer whose user hasn't set it or `formatprg`.
+- `g=`, `<D-M-l>`, `:Querent format` and `gq` run `querent format` with the text of the buffer and wait for it. It needs no engine, so they work in a file without a connection, where no language server is attached; `--json` gives the changes and why a statement stays, which one line then says, for a file without a connection with the key that picks its database behind the reason. `.` repeats `g=`. With a connection they pass its kind as `--dialect`. `formatexpr` is set for every SQL buffer whose user hasn't set it or `formatprg`.
 - `vim.lsp.buf.format()` asks the language server. The protocol has no place for the width and the case of keywords, so the request gets `textWidth` and `keywordCase` in its options, and the answer is applied here.
 
 Both change only what stands between tokens, so the cursor stays on its word and one `u` takes all of it back. A statement that was formatted as a whole because a line of it was selected is as it should be: half a statement has no layout of its own.

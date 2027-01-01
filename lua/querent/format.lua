@@ -223,15 +223,18 @@ local function report(left, what, is_bare, changed)
   -- Short, so that the reason is still there in a window of 80 columns.
   local text
   local key = keys.first('sql', 'connection')
-  if is_bare and key and (first.kind == 'mistake' or first.kind == 'unsure') then
-    -- Without a connection the file was read as PostgreSQL, which it may not be.
-    text = ('line %d kept. `%s` picks its database'):format(first.line, key)
-  elseif what == 'statement' and #shown == 1 then
+  if what == 'statement' and #shown == 1 then
     text = 'not formatted: ' .. first.why
   elseif #shown == 1 then
     text = ('line %d kept: %s'):format(first.line, first.why)
   else
     text = ('%d kept. Line %d: %s'):format(#shown, first.line, first.why)
+  end
+  -- Without a connection the file was read as PostgreSQL, which it may not be. The reason comes
+  -- first, because most of the time it is a plain mistake.
+  if is_bare and key and (first.kind == 'mistake' or first.kind == 'unsure') then
+    local stop = text:find('[.?!]$') and '' or '.'
+    text = ('%s%s `%s` picks its database'):format(text, stop, key)
   end
   -- More than this would open a window over the text.
   util.say(util.shorten(text, math.max(30, vim.o.columns - 39)))
@@ -341,8 +344,18 @@ end
 
 -- Buffers
 
+--- What `g@` calls for the statement at the cursor, and so does `.` after it.
+function M.operator()
+  M.statement(vim.api.nvim_get_current_buf())
+end
+
 --- Maps the keys for formatting. A mapping of the user wins.
 function M.map(buffer)
+  -- Through an operator, so that `.` does it again. Ahead of whatever has been typed meanwhile.
+  local function repeatable()
+    vim.go.operatorfunc = "v:lua.require'querent.format'.operator"
+    vim.api.nvim_feedkeys('g@l', 'ni', false)
+  end
   local function here()
     M.statement(buffer)
   end
@@ -350,8 +363,8 @@ function M.map(buffer)
     M.selection(buffer)
   end
   keys.map(buffer, 'sql', {
-    format = { n = here, x = selected },
-    format_always = { n = here, x = selected, i = here },
+    format = { n = repeatable, x = selected },
+    format_always = { n = repeatable, x = selected, i = here },
   }, true)
 end
 
