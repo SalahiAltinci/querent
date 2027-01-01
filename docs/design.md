@@ -525,6 +525,55 @@ The engine is a language server for editors: buffers with incremental changes, c
 - Marks appear 250 ms after the last change. Before something is called missing, the engine loads the catalog again, at most every five minutes per connection and for all clients together, because other programs can create tables too. That happens over a session of the engine's own, which sees neither temporary tables nor those of an open transaction. So the engine notes the tables that its sessions create, change or drop, and leaves their names alone in all buffers of the connection: until the transaction ends, and temporary ones until the session ends. Completion doesn't know them.
 - A changed letter splits only the statement around it again, and only that one is checked again. Completion reads one statement.
 
+## Formatting
+
+`querent-sql` formats, the language server offers it (`textDocument/formatting` and `rangeFormatting`) and `querent format` does the same for a file, without engine or database.
+
+**It changes only blanks, line breaks and, on request, the case of keywords.** The check for this is in `format/safety.rs` and looks at the **whole** old and new text, never only at statements that somebody has cut, because another setting of a server cuts elsewhere.
+
+- Old and new text are cut into tokens by every setting that can apply: all settings of the known database (`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` in MySQL, `standard_conforming_strings` in PostgreSQL), or all databases when it isn't known. The tokens have to be the same, strings and block comments byte for byte; only blanks at the end of a `--` comment don't count. Where blanks matter without showing in tokens, they are compared too: between the characters of an operator, and in MySQL before a `(`, where `count (*)` can call another function. And the text has to split into the same statements.
+- The usual settings of each database read the whole text. A server with another setting, such as one with backslash escapes, gets the statements one by one, so it compares each statement by itself, all of it, as far as that setting takes it: a quote without end is one token to the end of the text, and a comment that hides the usual end of the statement takes along what follows. Where such a server stops behind the statement, at a `;` or at a command of its client such as `\G` or `\g`, it begins the next one, which is compared from there too. MariaDB, where `$$` is a name and no quote, counts as such a setting. Only a difference in what such a server refuses anyway, before and after, doesn't count: a statement with a quote left open, a stray `\` or a mistake that the parser finds, and behind such a statement the comparison doesn't go on. Else `'it\'s'` of MySQL, which is a mistake without backslash escapes, would keep all that follows as it is, and so would an apostrophe in a comment or a `;` in a string further down. The reason given is that a setting may change it. Of the 51,234 statements in PostgreSQL's regression files, one stays for this reason.
+- Known limit: for a server with a setting other than the usual one, the comparison only comes close to how its client cuts statements, at `;` and at a backslash with a command behind it, not by `delimiter`, blocks or the arguments of a command, and it takes an open quote, a stray backslash or what the parser calls a mistake for refused, though a server may run such a thing, as with `for system_time`. A text made up for it can therefore still change a string on such a server, while with the usual settings no such case is known.
+- The data of `copy ... from stdin` and `\copy` is no SQL: it is left out of the comparison and no edit may touch it. Behind a `copy` whose data has no `\.`, nothing is touched.
+- Where the check finds a difference, the statements whose edits are there are taken back, and it looks again.
+- Without a known database, only statements that all four databases cut out in the same way are touched. So a text that one of them reads differently from some place on, for example with `E'a\'b'` or `escape '\'`, stays as it is from there; the message says to choose a connection.
+- Nothing is changed in the gap next to a statement that stays.
+
+**What stays as it is:** in Oracle, or without a known database, a statement whose first line ends in `-` or would after formatting, also in a comment, because SQL*Plus joins the next line to it (nor is such a line broken between two statements); a statement in which the check for marks finds a mistake, `create function`, `procedure`, `trigger` and `type`, PL/SQL, commands of `psql`, `mysql`, `sqlite3` and SQL*Plus, which end with their line (for a database that isn't known, those that no database takes for SQL), in MySQL everything from a `\\` outside of quotes on, or from a `use` with an open quote on its line, because nobody knows what `mysql` takes for a string there, everything between `delimiter` and `delimiter ;`, statements with `{`, `\` or, in Oracle, `&`, `match_recognize`, statements of more than 1 MB or nested more than 40 deep, and the kinds that have no layout, such as `drop`, `grant` and `set`. Redis has nothing to format. A document of more than 16 MB is refused by the language server.
+
+**It says why.** For each statement that stays, `querent format` names the line and the reason, and Neovim says one line. Short statements without a layout go without saying when something else in the file has changed. `--check` writes nothing and fails when the text isn't formatted or a statement has a mistake or isn't understood. `-w` replaces the file by renaming, keeps its mode and extended attributes, and refuses a file that can't be written or has a second name (hard link), and one that somebody has written to while it was formatted, which it looks at once more just before it renames.
+
+**The style** has no options besides the width, the indentation and the case of keywords:
+
+- **What somebody has broken stays broken.** A query stays open when a line ends before one of its clauses, behind `select` or `set`, before the first `when`, before or behind `and` and `or`, or behind a comma of a list. This needs no option, and formatting again finds the same breaks.
+- Else, whatever fits in the line stays there, also a whole statement. The width is `textwidth` of the editor, else 100.
+- A statement that doesn't fit has each clause on a line of its own. A list that doesn't fit its line has one item on each, below its clause. A condition breaks before `or` and `and`, with `and` a step further in where both are there, so that what binds more is shown so. Long lists of values fill their lines, long calculations break before their operators.
+- Always on lines of their own: the items of `create table`, the rows of an `insert` with several, several common table expressions, the clauses of a query with two joins or a `union`, the branches of `merge`, and a `case` with three `when` or more.
+- Parentheses that open take a query with more than `select`, `from` and `where`, and a window with three parts, along.
+- Keys and values of `json_object`, `jsonb_build_object`, `decode` and the like stay on a line together. A long constraint breaks before `references`, and then before `on delete`.
+- Operators have a blank on both sides, a sign sticks to its value, also behind another operator, as in `a != -1`. In PostgreSQL `!=-` and `%-` are operators of their own and stay together. `%s` and `%(name)s` stay as written.
+- In MySQL and SQLite, and without a known database, an item without an alias in the list of an inner `select` (a subquery, a common table expression, a view) stays as written, whatever it is, also `(a+b)`, `case` or a query as a value: its text is the name of the column there.
+- Commas stand at the end of a line. Comments keep their place among the tokens, so a comma that follows a `--` comment begins the next line.
+- Columns aren't aligned: one long name would move every line.
+- Between statements at most two empty lines stay, and each statement begins a line. Several on one line get a line each when only blanks and the `;` stand between two of them, neither has a mistake or is left alone for its meaning, and no data of `copy` begins below.
+- Keywords keep their case unless `keyword_case` (`--keywords`) says `upper` or `lower`, also those of kinds without a layout and those that are keywords only together, as `on conflict` or `at time zone`. Names, functions and types keep theirs, and so does a word that stands where a name does, as `key` in `where key = 1`. Behind `as` stands a name, unless the word is reserved or begins a query. In MySQL, where names can depend on their case, only reserved words change, and without a known database only words that MySQL reserves too.
+- Lines end as in Windows only when every line of the text does.
+
+MySQL and SQLite name the column of an expression without an alias after its text, so in an outermost `select` the header `a+1` becomes `a + 1`.
+
+**In the editor** there are two ways, both in `lua/querent/format.lua`.
+
+- `g=`, `<D-M-l>`, `:Querent format` and `gq` run `querent format` with the text of the buffer and wait for it. It needs no engine, so they work in a file without a connection, where no language server is attached; `--json` gives the changes and why a statement stays, which one line then says, for a file without a connection with the key that picks its database behind the reason, in fewer words or not at all where the window is too narrow. `.` repeats `g=`. With a connection they pass its kind as `--dialect`. `formatexpr` is set for every SQL buffer whose user hasn't set it or `formatprg`.
+- `vim.lsp.buf.format()` asks the language server. The protocol has no place for the width and the case of keywords, so the request gets `textWidth` and `keywordCase` in its options, and the answer is applied here.
+
+Both change only what stands between tokens, so the cursor stays on its word and one `u` takes all of it back. A statement that was formatted as a whole because a line of it was selected is as it should be: half a statement has no layout of its own.
+
+- **Nothing moves under a running statement.** While the session of the buffer has an order, running or asking, nothing is formatted.
+- **What became of statements stays.** The marks of outcomes go behind the new last line of their statement, the mark of an error to the new place of its word. A change by formatting is the only one that doesn't clear them.
+- **Indentation** is what the file uses. Else what the user or an `.editorconfig` has set, else four spaces, because Neovim's own tabs of eight columns push SQL far to the right. `nvim_get_option_info2` tells who has set an option: a script of Neovim's runtime doesn't count, and a script id of 0, which is also that of a copied value, only when the value differs from the default.
+
+Formatting raised `requests`: an older engine offers none, and `vim.lsp.buf.format()` would then say only that no server can.
+
 ## Rules for agents
 
 An agent is a client that says so, or one that the engine recognizes. The rules hold for both.

@@ -26,7 +26,8 @@ CONTENTS                                                  *querent-contents*
    14. Options ............................... |querent-options|
    15. Colors ................................ |querent-colors|
    16. Coming from DataGrip .................. |querent-datagrip|
-   17. When something doesn't work ........... |querent-problems|
+   17. Formatting SQL ........................ |querent-format|
+   18. When something doesn't work ........... |querent-problems|
 
 ==============================================================================
 1. INSTALL                                                 *querent-install*
@@ -606,7 +607,8 @@ there.
 ==============================================================================
 13. KEYS                                                      *querent-keys*
 
-Keys exist only in Querent's own windows and in files with a connection. In
+Keys exist only in Querent's own windows, in files with a connection, and,
+for formatting, in every file with SQL. In
 your files a mapping of yours always wins, also a global one;
 `:checkhealth querent` lists those. The names at the left are for the option
 `keys`.
@@ -614,6 +616,8 @@ your files a mapping of yours always wins, also a global one;
   In a file with a connection: `keys.sql` ~
     run              `<CR>`      run the statement, or the selection
     run_file         `g<CR>`     run the whole file
+    format           `g=`        format the statement, or the selection
+    format_always    `<D-M-l>`   the same, also while typing
     run_always       `<C-CR>` `<D-CR>`   the same as `run`, also while typing
     run_typing       `<C-j>`     while typing: run the statement
     cancel           `<C-c>`     cancel what runs
@@ -708,6 +712,8 @@ Everything works without this. To change something: >lua
       history = true,
       -- `:quit` in a file closes its tab when there are others.
       quit_closes_tab = true,
+      -- The case of keywords after formatting: 'keep', 'upper' or 'lower'.
+      keyword_case = 'keep',
       -- Other keys. A list gives several, `false` none.
       keys = {
         sql = { run = '<leader>r', next = false },
@@ -742,6 +748,7 @@ darker. To change one, set the group after the color scheme.
 
     What you want                 DataGrip      here ~
     Run the statement             Cmd-Enter     `Enter`, while typing `Ctrl-J`
+    Reformat the code             Cmd-Alt-L     `g=`, or Cmd-Alt-L
     See what ran before           a history     `gh`, or Cmd-E
     Go to a table                 Cmd-B         `gd`, or Cmd-B
     Another console               a new query   `C` at the left
@@ -752,18 +759,62 @@ darker. To change one, set the group after the color scheme.
     Change the value there        double click  `i`, and `Ctrl-S` saves
     Keep a result                 pin the tab   `Ctrl-W b`, `gp`, `Ctrl-W k`
 
-`Cmd-Enter`, `Cmd-E` and `Cmd-B` work here too, also while typing, if the
-terminal passes them on. That needs the keyboard protocol of kitty, see
-|querent-typing|, and that the terminal doesn't use these keys itself. Ghostty
-does for `Cmd-Enter`; `keybind = super+enter=unbind` in its configuration
-changes that.
+`Cmd-Enter`, `Cmd-E`, `Cmd-B` and `Cmd-Alt-L` work here too, also while
+typing, if the terminal passes them on. That needs the keyboard protocol of
+kitty, see |querent-typing|, and that the terminal doesn't use these keys
+itself. Ghostty does for `Cmd-Enter`; `keybind = super+enter=unbind` in its
+configuration changes that.
 
 Inside of tmux they don't arrive. It sends `Esc` and the letter instead, so
 `Cmd-E` ends insert mode and moves the cursor to the end of a word. Use
-`Ctrl-J`, `gh` and `gd` there.
+`Ctrl-J`, `gh`, `gd` and `g=` there.
 
 ==============================================================================
-17. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
+17. FORMATTING SQL                                          *querent-format*
+
+In any file with SQL, with a connection or without:
+
+    `g=`               format the statement under the cursor, or the selection
+    `Cmd-Alt-L`        the same, also while typing, if the terminal sends it
+    `:Querent format`  format the whole file, or the lines of a range
+
+The cursor stays at its word, one `u` takes it back, and `.` does `g=`
+again. Neovim's `gq` works too: `gqq`, `gqip`, `gggqG`, and `gq` in a
+selection. A statement is always formatted as a whole. A `formatexpr` or
+`formatprg` of yours stays for `gq`.
+
+Only blanks and line breaks change, and the case of keywords if you set the
+option `keyword_case`. Comments stay. A statement with a mistake, a procedure
+or function, PL/SQL, commands of `psql`, `mysql`, `sqlite3` or SQL*Plus and what follows
+`delimiter` stay as they are, and a line at the bottom says why.
+
+That line is short. "a setting may change it" means that a server with a setting
+other than the usual one, such as `NO_BACKSLASH_ESCAPES` in MySQL, could read
+the statement differently once it is formatted, so it stays. "first line ends
+in `-`" means that in Oracle, or without a connection, the first line of the
+statement ends in `-`, or would after formatting, and SQL*Plus would join the
+next line to it.
+
+What you have broken onto lines stays broken: a query that has a line break
+before a clause, behind `select` or `set`, before `when`, `and` or `or`, or
+in a list, gets a line for each clause.
+
+A file without a connection is read as PostgreSQL, and a statement that
+another database would read differently stays: give the file its connection
+with `gs`. While a statement of the file runs, or a question about it is open,
+nothing is formatted.
+
+The longest line is 'textwidth', or 100 when that is 0. The indentation is the
+one that the file already uses. Else it is yours, if you or an `.editorconfig`
+have set 'expandtab', 'shiftwidth' or 'tabstop', and else four spaces.
+Neovim's own `gw` doesn't ask Querent.
+
+In a shell, `querent format file.sql` prints the formatted file, `-w` writes
+it, `--check` only says whether it is formatted, and `--dialect mysql` says
+for which database it is.
+
+==============================================================================
+18. WHEN SOMETHING DOESN'T WORK                           *querent-problems*
 
 `:checkhealth querent` looks for the program and the engine, and says what to
 do. Some things it can tell:

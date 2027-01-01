@@ -84,7 +84,7 @@ querent run shop "select 1"        # `shop` is the name that you gave your conne
 7. Oracle. Done.
 8. MySQL, SQLite and Redis. Done.
 9. SSH tunnels, and use from servers. Done.
-10. Query plans are done. Comparing schemas, import, export and formatting are not.
+10. Query plans and formatting are done. Comparing schemas, import and export are not.
 11. Packages to install, and tests on GitHub. Done, but nothing is released yet.
 
 The code refers to these numbers, for example as "task 4".
@@ -189,6 +189,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 - `Ctrl-J` runs the statement while you type.
 - `gd` on a table shows it in the list of connections.
 - The next day, `:Querent` and `Enter` bring your files back.
+
+`g=` formats the statement under the cursor or the selection, `:Querent format` the whole file, `gq` works too, and `querent format file.sql` does the same in a shell, see `:help querent-format`. It changes nothing but blanks, line breaks and, if you want, the case of keywords.
 
 A key for the list is a line in your `init.lua`: `vim.keymap.set('n', '<Space>q', '<Cmd>Querent<CR>')`.
 

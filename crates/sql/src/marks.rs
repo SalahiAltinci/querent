@@ -154,17 +154,29 @@ pub fn touched(statement: &str, dialect: Dialect) -> Vec<String> {
 }
 
 /// Of a command line client, whose arguments follow no rules.
-fn is_command(text: &str, tokens: &[Token], dialect: Dialect) -> bool {
+pub(crate) fn is_command(text: &str, tokens: &[Token], dialect: Dialect) -> bool {
     let Some(first) = tokens.first() else {
         return true;
     };
     let word = text[first.start..first.end].to_ascii_lowercase();
     match dialect {
         Dialect::Postgres => tokens.iter().any(|token| token.is(b'\\')),
-        Dialect::Oracle => first.is(b'@') || crate::split::is_sqlplus(&word) || word == "set",
-        Dialect::Mysql => matches!(word.as_str(), "source" | "use" | "delimiter"),
+        Dialect::Oracle => {
+            first.is(b'@') || first.is(b'!') || crate::split::is_sqlplus(&word) || word == "set"
+        }
+        Dialect::Mysql => {
+            first.is(b'\\')
+                || matches!(word.as_str(), "use" | "delimiter")
+                || crate::split::is_mysql_line(&word)
+        }
         Dialect::Sqlite => first.is(b'.'),
     }
+}
+
+/// Whether these tokens, without comments, certainly aren't a statement that runs. They can come
+/// from another way of reading the text than the usual one.
+pub(crate) fn has_mistake(text: &str, tokens: Vec<Token>, dialect: Dialect) -> bool {
+    unbalanced(&tokens).is_some() || parse(text, tokens, dialect).problem.is_some()
 }
 
 fn unclosed(token: &Token, text: &str) -> Mark {
