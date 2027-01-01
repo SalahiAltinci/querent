@@ -90,7 +90,8 @@ pub enum Why {
     Mistake(String),
     /// Nothing says that a new layout would keep its meaning.
     Unsure,
-    /// With a setting that changes how a server reads quotes, it might.
+    /// With a setting that changes how a server reads quotes, it might. Neovim has one line for
+    /// the reason, so the fixed ones are short; the help says more.
     Setting,
     /// In Oracle, where SQL*Plus would read the next line as part of the first one.
     Continued,
@@ -104,11 +105,8 @@ impl std::fmt::Display for Why {
         match self {
             Self::Mistake(what) => write!(out, "{what}"),
             Self::Unsure => write!(out, "its meaning might change"),
-            Self::Setting => write!(out, "another server setting would read it differently"),
-            Self::Continued => write!(
-                out,
-                "a first line that ends in `-` joins the next one in SQL*Plus"
-            ),
+            Self::Setting => write!(out, "a setting may change it"),
+            Self::Continued => write!(out, "first line ends in `-`"),
             Self::TooLong => write!(out, "longer than 1 MB"),
             Self::NoLayout(what) => write!(out, "no layout for {what}"),
         }
@@ -274,7 +272,7 @@ pub fn format(
             .as_ref()
             .is_none_or(|agreed| agreed.contains(&(body.start, body.end)));
         let outcome = if delimited[number] {
-            Outcome::no_layout("what follows `delimiter`")
+            Outcome::no_layout("`delimiter`")
         } else if part.len() > LONGEST_STATEMENT {
             Outcome::stays(0, Why::TooLong)
         } else {
@@ -886,13 +884,10 @@ fn statement(body: &str, dialect: Dialect, known: bool, style: &Style, place: &P
     for token in &all {
         match token.kind {
             Kind::Symbol(b'{' | b'}') => return Outcome::no_layout("templates"),
-            Kind::Symbol(b'\\') if dialect == Dialect::Mysql => {
-                return Outcome::no_layout("commands of `mysql`");
-            }
-            Kind::Symbol(b'\\') => return Outcome::no_layout("commands of psql"),
-            Kind::Symbol(b';') => return Outcome::no_layout("procedural code"),
+            Kind::Symbol(b'\\') => return Outcome::no_layout("`\\` command"),
+            Kind::Symbol(b';') => return Outcome::no_layout("code blocks"),
             Kind::Symbol(b'&') if dialect == Dialect::Oracle => {
-                return Outcome::no_layout("a statement with `&`");
+                return Outcome::no_layout("`&`");
             }
             _ => {}
         }
@@ -903,10 +898,10 @@ fn statement(body: &str, dialect: Dialect, known: bool, style: &Style, place: &P
         body[token.start..token.end].eq_ignore_ascii_case("match_recognize")
     });
     if pattern {
-        return Outcome::no_layout("`match_recognize`");
+        return Outcome::no_layout("patterns");
     }
     if is_command(body, &code, dialect) {
-        return Outcome::no_layout("commands of the client");
+        return Outcome::no_layout("a command");
     }
     let unsure = || Outcome::stays(0, Why::Unsure);
     let Some(atoms) = atoms(body, dialect) else {
@@ -953,7 +948,7 @@ fn kind_of(atoms: &[Atom]) -> String {
         _ => None,
     };
     match second {
-        _ if first.is_empty() => "such a statement".to_owned(),
+        _ if first.is_empty() => "this".to_owned(),
         Some(second) if !second.is_empty() => format!("`{first} {second}`"),
         _ => format!("`{first}`"),
     }

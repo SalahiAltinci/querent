@@ -727,7 +727,7 @@ fn what_another_server_setting_reads_as_a_string_stays() {
         assert!(new.contains(string), "{dialect:?}: {new}");
         let done = format(text, dialect, true, None, &Style::default());
         let why: Vec<String> = done.left.iter().map(|left| left.why.to_string()).collect();
-        let setting = "another server setting would read it differently";
+        let setting = "a setting may change it";
         assert!(why.iter().any(|why| why == setting), "{dialect:?}: {why:?}");
     }
 }
@@ -739,10 +739,7 @@ fn a_first_line_ending_in_a_hyphen_is_not_made_for_oracle() {
     assert_eq!(check(text, Dialect::Oracle, &style, true), text);
     let done = format(text, Dialect::Oracle, true, None, &style);
     let why: Vec<String> = done.left.iter().map(|left| left.why.to_string()).collect();
-    assert_eq!(
-        why,
-        ["a first line that ends in `-` joins the next one in SQL*Plus"]
-    );
+    assert_eq!(why, ["first line ends in `-`"]);
     // Behind the `;` is on the same line.
     let behind = "select   1 from dual; -- ---";
     assert_eq!(check(behind, Dialect::Oracle, &style, true), behind);
@@ -883,14 +880,134 @@ fn a_statement_that_postgres_begins_in_the_middle_of_another_is_compared() {
 }
 
 #[test]
-fn what_the_parser_does_not_know_is_compared_all_the_same() {
-    let new = check(
-        "select 'C:\\' as a, ';  select   1;  x' as b from s for system_time all; -- don't",
-        Dialect::Mysql,
-        &Style::default(),
-        true,
+fn a_comment_that_runs_past_the_semicolon_keeps_its_line_break() {
+    for (dialect, text, line) in [
+        // MariaDB as it is: `$$` is a name, so a comment begins behind `b`.
+        (
+            Dialect::Mysql,
+            "select 1 as $$, '$$' as b -- don't; select 1\n, 2;",
+            "-- don't; select 1\n",
+        ),
+        (
+            Dialect::Mysql,
+            "call $$('$$') -- don't; delete from t\n;",
+            "-- don't; delete from t\n",
+        ),
+        // Without backslash escapes.
+        (
+            Dialect::Mysql,
+            "select 'C:\\' as a -- don't; select 1\n, 2;",
+            "-- don't; select 1\n",
+        ),
+        (
+            Dialect::Mysql,
+            "select 'C:\\' as a # don't; select 1\n, 2;",
+            "# don't; select 1\n",
+        ),
+        // With them.
+        (
+            Dialect::Postgres,
+            "select 'it\\'s' as a -- don't; select 1\n, 2;",
+            "-- don't; select 1\n",
+        ),
+    ] {
+        let new = check(text, dialect, &Style::default(), true);
+        assert!(new.contains(line), "{dialect:?}: {new:?}");
+        // Nor does a line break come behind the `;` inside of the comment.
+        assert_eq!(
+            new.matches('\n').count(),
+            text.matches('\n').count(),
+            "{new:?}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_mysql_with_escaped_quotes_apostrophes_and_semicolons_is_formatted() {
+    for text in [
+        "update  notes set body = 'it\\'s here' where id = 1; -- don't forget\n",
+        "-- don't forget this one\ninsert into  notes (body) values ('it\\'s');\n",
+        "insert into  notes (body) values ('a; b'), ('it\\'s; fine');\n",
+        "select  * from notes where body = 'they\\'re;  done';\n-- isn't it\nselect  1;\n",
+        "update  notes set a = 'x\\'y' where b = ';'; # can't be\ndelete from  notes where a = '\\';';\n",
+        "-- the user's rows\nselect  'x;y', 'z\\'s' from t;\nselect  'a\\'; b' from t; -- it's so\n",
+        // With `NO_BACKSLASH_ESCAPES` these are cut elsewhere, into what no server runs.
+        "update  notes set b = 'x', t = 'a\\'s' where id = 1;\nselect  id from notes where b = 'y' and id > 7;\n-- don't forget this one\n",
+        "select  id from notes where b = 'a\\'s' and id > 2;\nselect  id from notes where b = 'c' and id > 9;\nselect  id from notes where b = 'd ; e' and id > 7;\n",
+        "update  notes set b = 'x', t = 'a\\'s' where id = 2;\nupdate  notes set b = 'o\\'s', t = 'o\\'s d ; r' where id = 1;\nupdate  notes set b = 'g ; n', t = 'r\\'s' where id = 4;\n-- don't forget this one\n",
+        "select  id from notes where b = 's\\'s' and id > 6;\nupdate  notes set b = 'a\\'s', t = 'o\\'s ; g' where id = 1;\nselect  id from notes where b = 'n d' and id > 9;\nselect  id from notes where b = 'b ; s' and id > 1;\n",
+    ] {
+        let done = format(text, Dialect::Mysql, true, None, &Style::default());
+        assert!(done.left.is_empty(), "{text:?}: {:?}", done.left);
+        assert!(!done.edits.is_empty(), "{text:?}");
+    }
+}
+
+/// Neovim says on one line why something stayed. In 80 columns that line has room for 41
+/// characters, see `lua/querent/format.lua`.
+#[test]
+fn every_fixed_reason_fits_on_the_line_of_neovim() {
+    let long = format!("select '{}';", "x".repeat(1 << 20));
+    let mut seen = Vec::new();
+    for (dialect, known, text) in [
+        (
+            Dialect::Mysql,
+            true,
+            "select 'C:\\' as a, ';  select   2;  x' as b; -- don't",
+        ),
+        (
+            Dialect::Oracle,
+            true,
+            "delete\nfrom t -- old rows ---\nwhere id = 1;",
+        ),
+        (Dialect::Postgres, false, "select E'a\\'b';\nselect   1;"),
+        (Dialect::Postgres, true, &long),
+        (Dialect::Postgres, true, "select {x} from t;"),
+        (Dialect::Mysql, true, "select 1 \\x from t;"),
+        (
+            Dialect::Postgres,
+            true,
+            "create rule r as on delete to t do (delete from a; delete from b);",
+        ),
+        (Dialect::Oracle, true, "select &x from dual;"),
+        (
+            Dialect::Oracle,
+            true,
+            "select * from t match_recognize (whatever);",
+        ),
+        (
+            Dialect::Mysql,
+            true,
+            "delimiter $$\nselect   1$$\ndelimiter ;\n",
+        ),
+        (Dialect::Mysql, true, "use shop;"),
+    ] {
+        let done = format(text, dialect, known, None, &Style::default());
+        seen.extend(done.left.iter().map(|left| left.why.to_string()));
+    }
+    for why in &seen {
+        let line = format!("line 1234 kept: {why}");
+        assert!(line.chars().count() <= 41, "{line}");
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        [
+            "a setting may change it",
+            "first line ends in `-`",
+            "its meaning might change",
+            "longer than 1 MB",
+            "no layout for `&`",
+            "no layout for `\\` command",
+            "no layout for `delimiter`",
+            "no layout for a command",
+            "no layout for code blocks",
+            "no layout for patterns",
+            "no layout for templates",
+            "no layout for this",
+        ]
     );
-    assert!(new.contains("';  select   1;  x'"), "{new}");
 }
 
 #[test]

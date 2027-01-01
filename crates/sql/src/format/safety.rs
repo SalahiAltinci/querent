@@ -11,14 +11,16 @@
 //! A server with another setting, such as one with backslash escapes, gets the statements one
 //! by one. So each is compared by itself, all of it, as far as that setting takes it: a quote
 //! without end is a token to the end of the text, and where it stops behind the statement, it
-//! begins the next one. Only a difference in what such a server refuses anyway, before and
-//! after, doesn't count: with a quote left open or a stray `\`.
+//! begins the next one. What such a server refuses anyway doesn't count, before and after: a
+//! statement with a quote left open, a stray `\` or a mistake that our parser is sure of. Nor
+//! does the comparison go on behind such a statement.
 
 use std::{collections::HashSet, ops::Range};
 
 use super::{Edit, apply, phrase_word, takes_a_space};
 use crate::{
     Dialect,
+    marks::has_mistake,
     split::{Piece, split},
     token::{Kind, Lexer, Token},
 };
@@ -234,19 +236,28 @@ fn ends_statement(text: &str, token: &Token, dialect: Dialect) -> Option<usize> 
 }
 
 /// All tokens of the statement that begins at `start`, as this way of reading takes it: to `end`
-/// when that leaves nothing open, else on to where it ends a statement at or behind `end`. A quote
-/// or comment without end is a token that reaches to the end of the text. Also says how far it
-/// has read, and where the next statement begins when it has gone past `end`.
+/// when all of them end up to there, else on to where it ends a statement at or behind `end`. A
+/// quote or comment without end is a token that reaches to the end of the text. Also says how far
+/// it has read, and where the next statement begins when it has gone past `end`.
 fn own_tokens(
     text: &str,
     start: usize,
     end: usize,
     reading: Reading,
 ) -> (Vec<Token>, usize, Option<usize>) {
-    let mut lexer_to_end = lexer(&text[..end], start, reading);
-    let tokens: Vec<Token> = std::iter::from_fn(|| lexer_to_end.next()).collect();
-    if tokens.iter().all(|token| token.closed) {
-        return (tokens, 0, None);
+    // Read as it stands in the whole text: cut off at `end`, a comment that hides the `;` and
+    // what follows would look as if it ended there.
+    let mut within = lexer(text, start, reading);
+    let mut tokens = Vec::new();
+    loop {
+        within.skip_space();
+        if within.pos >= end {
+            return (tokens, 0, None);
+        }
+        match within.next() {
+            Some(token) if token.closed && token.end <= end => tokens.push(token),
+            _ => break,
+        }
     }
     let mut lexer = lexer(text, start, reading);
     let mut next = None;
@@ -264,7 +275,8 @@ fn own_tokens(
 
 /// Each statement by itself, all of it. A difference counts unless the server refuses what it is
 /// in, before and after: `'it\'s'` of MySQL is a mistake without backslash escapes, and would
-/// else keep all that follows up to the next quote as it is.
+/// else keep all that follows up to the next quote as it is. For the same reason it goes on
+/// behind a statement only when the server runs that one.
 fn by_statement(
     old: &str,
     new: &str,
@@ -315,6 +327,13 @@ fn by_statement(
             let (Some(next_old), Some(next_new)) = (next_old, next_new) else {
                 break;
             };
+            let refused = |text, tokens: &[Token], usual| {
+                let last = tokens.len().checked_sub(1);
+                last.is_some_and(|at| !runs(text, tokens, at, reading.0, usual, &mut (0..0, false)))
+            };
+            if refused(old, &before, usual.0) && refused(new, &after, usual.1) {
+                break;
+            }
             let later = statements.partition_point(|statement| statement.0.end <= next_old);
             let Some((old_one, new_one)) = statements.get(later) else {
                 break;
@@ -334,10 +353,8 @@ fn by_statement(
     places
 }
 
-/// Whether the token at `at` is in a statement that a server could run: one with no quote or
-/// comment left open and no stray `\`. `last` keeps the answer for the other tokens of it.
-///
-/// What a parser calls a mistake isn't asked: it doesn't know everything that a server runs.
+/// Whether the token at `at` is in a statement that a server could run, one that ends where
+/// this reading ends statements. `last` keeps the answer for the other tokens of it.
 fn runs(
     text: &str,
     tokens: &[Token],
@@ -353,10 +370,15 @@ fn runs(
             .iter()
             .position(ends)
             .map_or(tokens.len(), |length| at + length);
-        let broken = tokens[start..end]
+        let part = &tokens[start..end];
+        let broken = part
             .iter()
             .any(|token| !token.closed || token.is(b'\\') && !usual.contains(&token.start));
-        *last = (start..end + 1, !broken);
+        let code = part.iter().filter(|token| !token.is_comment()).copied();
+        *last = (
+            start..end + 1,
+            !broken && !has_mistake(text, code.collect(), dialect),
+        );
     }
     last.1
 }

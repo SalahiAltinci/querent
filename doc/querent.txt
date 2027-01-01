@@ -766,6 +766,13 @@ option `keyword_case`. Comments stay. A statement with a mistake, a procedure
 or function, PL/SQL, commands of `psql`, `mysql` or SQL*Plus and what follows
 `delimiter` stay as they are, and a line at the bottom says why.
 
+That line is short. "a setting may change it" means that a server with a setting
+other than the usual one, such as `NO_BACKSLASH_ESCAPES` in MySQL, could read
+the statement differently once it is formatted, so it stays. "first line ends
+in `-`" means that in Oracle, or without a connection, the first line of the
+statement ends in `-`, or would after formatting, and SQL*Plus would join the
+next line to it.
+
 What you have broken onto lines stays broken: a query that has a line break
 before a clause, behind `select` or `set`, before `when`, `and` or `or`, or
 in a list, gets a line for each clause.

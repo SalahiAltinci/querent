@@ -278,6 +278,14 @@ return {
     end,
   },
   {
+    'at 80 columns the reason is whole',
+    function()
+      local editor = bare('delete\nfrom t -- old rows ---\nwhere id = 1;\n', { width = 80 })
+      editor:keys('ggg=')
+      editor:sees('not formatted: first line ends in `-`')
+    end,
+  },
+  {
     'a formatprg or formatexpr of the user stays',
     function()
       local with_program = bare('select 1;\n', {
