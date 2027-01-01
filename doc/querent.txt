@@ -457,9 +457,11 @@ foreign key: `gd goes to customers`. A click on it does the same.
 `Backspace` or `Ctrl-O` goes back to the result from which you came. Its tab is
 the one before this.
 
-Querent shows the statement that it runs for this, and it is in the history.
-The rows belong to that table, so you can change them like others. `gd` also
-follows a value that you have typed and not saved yet.
+Querent shows the statement that it runs for this. It isn't in the history,
+which has what you have run yourself. The rows belong to that table, so you can
+change them like others. When the same rows are open already, with changes that
+you haven't saved, `gd` goes there. It also follows a value that you have typed
+and not saved yet.
 
 When it can't go anywhere, it says why: a null, a calculated value, a view, or
 a key of several columns of which one isn't in the result. Redis has no such

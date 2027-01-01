@@ -59,6 +59,16 @@ local function open(tab, its)
     return
   end
   require('querent.record').close()
+  for _, other in ipairs(tab.session.tabs) do
+    local is_same = other.sql == its.text and other.connection == tab.connection and other.version == tab.version
+    if is_same and other.kind == 'rows' and (other.unsaved > 0 or other.editing) then
+      -- To run it again would mean to ask what happens to these changes, and somebody only wants to look.
+      other.from = M.way_back(tab.session.tabs, { from = M.from(tab) }, { other })
+      results().bring(other)
+      util.say('these rows are open already, with changes that aren\'t saved')
+      return
+    end
+  end
   local worked = require('querent.run').run(tab.session, {
     text = its.text,
     -- The table alone would be the same for each of its rows.

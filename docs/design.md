@@ -548,7 +548,7 @@ An editor changes rows of a result as text, and the engine turns that into state
 - SQLite has foreign keys in its catalog also when it doesn't look after them, so the row can be missing. Then the result is empty. It also keeps the target as it was written, in any case, so the catalog takes the names that the table and its columns have.
 - A value is compared as what it is in its own column. So a `char` column that points to a `varchar` one can find nothing, because the blanks at the end of its value count there. This is a known limit.
 - These statements aren't in the history, because nobody has typed them.
-
+- Somebody who only looks isn't asked about changes: when the same rows are open in a tab with changes that aren't saved, `gd` goes to that tab and runs nothing.
 
 ## Language server
 

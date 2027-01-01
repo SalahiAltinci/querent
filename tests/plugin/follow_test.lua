@@ -190,6 +190,34 @@ local tests = {
     end,
   },
   {
+    'gd goes to rows that are open and changed without a question',
+    function()
+      local editor = result_of(ORDERS)
+      editor:type('<Tab>gd')
+      gets(editor, 'Grace')
+      editor:sees('i change')
+      editor:type('<Tab>sHopper<CR>')
+      editor:sees('1 changed')
+      editor:type('<BS>')
+      editor:sees('120 rows')
+      -- From another row that points there.
+      editor:type('3jgd')
+      editor:sees("these rows are open already, with changes that aren't saved")
+      editor:sees('Hopper')
+      equal(#tabs(editor), 2)
+      editor:type('<BS>')
+      editor:sees('120 rows')
+      equal(place(editor), { 4, 2 })
+      -- From the window with one row too, which goes.
+      editor:type('K')
+      editor:sees('╭ Row 4 of 120')
+      editor:type('gd')
+      editor:sees('Hopper')
+      editor:sees_no('╭ Row')
+      equal(#tabs(editor), 2)
+    end,
+  },
+  {
     'gd and a plan do nothing once the connection or the engine is another one',
     function()
       world.add_connection('changing')
