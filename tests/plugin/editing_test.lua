@@ -920,6 +920,42 @@ return {
     end,
   },
   {
+    'after the first Esc, a key for another window takes the value and goes there at once',
+    function()
+      people()
+      local editor = rows_of(PEOPLE, { env = world.fresh_home() })
+      local function place()
+        return editor:lua('return { vim.w.querent or "file", vim.api.nvim_win_get_cursor(0) }')
+      end
+      editor:keys('<C-w>k')
+      local file = place()
+      editor:keys('<C-w>j<Tab>AX')
+      editor:sees('Esc Esc takes it')
+      -- All at once, as somebody types it.
+      editor:keys('<Esc><C-w>k')
+      editor:sees('*AdaX')
+      editor:until_true('return vim.w.querent == nil')
+      equal(place(), file)
+      equal(value_of(editor, 1, 2), 'AdaX')
+      editor:keys('<C-w>jAY')
+      editor:sees('Esc Esc takes it')
+      editor:keys('<Esc>gh')
+      editor:sees('Type to search')
+      editor:keys('<Esc>')
+      editor:sees_no('Type to search')
+      editor:sees('*AdaXY')
+      equal(place()[1], 'results')
+      editor:keys('AZ<Esc>gb')
+      editor:sees('Results')
+      editor:keys('<Esc>')
+      editor:sees('*AdaXYZ')
+      -- While typing, the key is the one of insert mode.
+      editor:keys('A one<C-w><CR>')
+      editor:sees('*AdaXYZ␣')
+      equal(rows(), BEFORE)
+    end,
+  },
+  {
     'rows with changes go only when new ones come',
     function()
       people()

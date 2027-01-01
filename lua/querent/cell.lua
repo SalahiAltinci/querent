@@ -217,6 +217,8 @@ end
 --- - `is_selected`: the value is there as if it was selected: what is typed takes its place, and an
 ---   arrow key keeps it
 --- - `large`: whatever the value is
+--- - `save_keys`: take the value and save
+--- - `window_keys`: take the value, once typing is over, and do in the table what they do there
 --- - `is_json`: gets the large window, where `Enter` makes a line
 --- - `is_document`: JSON that the database writes in its own way, so spaces and line breaks between
 ---   its parts mean nothing
@@ -612,6 +614,13 @@ function M.edit(options)
     end, 'Take this value and go to the one before')
   end
   map('n', 'ZQ', self.close, 'Leave the value as it was')
+  -- What leads to another window takes the value first, and then does what it does in the table.
+  for _, key in ipairs(vim.list_extend({ '<C-w>' }, options.window_keys)) do
+    map('n', key, function()
+      self.finish(nil, true)
+      vim.api.nvim_feedkeys(vim.keycode(key), 'mi', false)
+    end, 'Take this value and go there')
+  end
   map('n', 'g?', function()
     is_helping = true
     float.show({
@@ -624,6 +633,7 @@ function M.edit(options)
         ' Ctrl-U           Empty the value up to the cursor',
         ' Esc              Stop typing. Esc again takes the value, and so does Enter',
         ' Up, Down         After Esc: take it and go to another row',
+        ' Ctrl-W           After Esc: take it and go to another window, as in `Ctrl-W k`',
         ' Ctrl-S, :w       Take it, and show all changes as SQL to save them',
         ' Ctrl-C, :q!      Leave the value as it was',
       },

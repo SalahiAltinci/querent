@@ -624,6 +624,7 @@ function M.change(options)
     is_selected = options.is_selected,
     save_keys = keys.of('results', 'save'),
     large = options.large,
+    window_keys = vim.list_extend(vim.list_extend({}, keys.of('results', 'history')), keys.of('results', 'tabs')),
     changed = function(ways)
       results().set_editing(tab, { column = column, rows = #rows, ways = ways })
     end,
