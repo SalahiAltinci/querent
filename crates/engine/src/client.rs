@@ -443,6 +443,8 @@ impl Client {
             // An error means that the client is gone. The queue empties itself or breaks, so
             // this can't wait forever once the client goes away.
             tokio::select! {
+                // An engine that is being stopped still says what became of a statement.
+                biased;
                 _ = client.output.send(message) => {}
                 () = client.gone.cancelled() => {}
             }
