@@ -43,6 +43,20 @@ end
 
 return {
   {
+    'the cursor stays where somebody has gone while the connections are read again',
+    function()
+      local editor = world.with('shop', 'select 1;\n')
+      editor:keys(':Querent<CR>gg')
+      editor:sees('shop PostgreSQL')
+      vim.wait(500)
+      equal(editor:lua('return { vim.w.querent, vim.api.nvim_win_get_cursor(0)[1] }'), { 'sidebar', 1 })
+      -- It begins at the first connection, not at the hints.
+      editor:type('q')
+      editor:command('Querent')
+      editor:until_true('return vim.w.querent == "sidebar" and vim.api.nvim_win_get_cursor(0)[1] > 1')
+    end,
+  },
+  {
     'the list shows what each connection is and what is wrong with it',
     function()
       local broken = world.folder .. '/c/connections/broken.age'

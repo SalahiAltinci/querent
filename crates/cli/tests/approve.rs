@@ -15,7 +15,7 @@ use std::{
 
 use common::{
     Terminal,
-    home::{Home, bad, good, text},
+    home::{Home, bad, good, is_there, text},
 };
 use serde_json::{Value, json};
 
@@ -514,7 +514,8 @@ fn a_trigger_that_comes_while_the_window_is_open_stops_the_change() {
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
 fn a_trigger_that_comes_while_the_window_is_open_stops_the_change_on_servers_too() {
-    for (kind, port) in [("postgres", 54329), ("mysql", 33069), ("oracle", 15219)] {
+    let servers = [("postgres", 54329), ("mysql", 33069), ("oracle", 15219)];
+    for (kind, port) in servers.into_iter().filter(|(kind, _)| is_there(kind)) {
         let home = Home::new("");
         // With its binary log, MySQL lets only an administrator create a trigger.
         let user = if kind == "mysql" { "root" } else { "querent" };

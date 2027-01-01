@@ -34,11 +34,12 @@ use tracing::info;
 
 use crate::{
     Engine,
+    arrange::Arranged,
     catalogs::{Change, Version},
     explain::{self, show},
     language::Unseen,
     policy,
-    results::{Collector, FIRST_ROWS, Results},
+    results::{Collector, FIRST_ROWS, Names, NamesNow, Results},
     room::{Room, Taken},
     save::{Order, save},
 };
@@ -62,6 +63,7 @@ pub struct Session {
     pub version: Version,
     jobs: mpsc::UnboundedSender<Job>,
     results: Arc<Mutex<Results>>,
+    names: Arc<Mutex<NamesNow>>,
 }
 
 /// With the memory that it takes until the client has read it.
@@ -93,6 +95,8 @@ impl After {
 enum Job {
     Run {
         params: Box<RunParams>,
+        /// The result whose statement this is, with something around it.
+        arranged: Option<Box<Arranged>>,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
@@ -123,6 +127,7 @@ struct Worker {
     connection: String,
     rules: ConnectionRules,
     results: Arc<Mutex<Results>>,
+    names: Arc<Mutex<NamesNow>>,
     /// The place among the sessions of agents, until the connection to the database is closed.
     /// Only agents need one.
     place: Option<OwnedSemaphorePermit>,
@@ -140,6 +145,11 @@ impl Session {
     ) -> Self {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let results = Arc::<Mutex<Results>>::default();
+        let names = Names {
+            session,
+            changes: 0,
+        };
+        let names = Arc::new(Mutex::new(NamesNow { names, last: None }));
         info!(session, connection, kind = %rules.kind, "session opened");
         let worker = Worker {
             engine: Arc::clone(engine),
@@ -147,6 +157,7 @@ impl Session {
             connection: connection.clone(),
             rules,
             results: Arc::clone(&results),
+            names: Arc::clone(&names),
             place,
         };
         engine.workers.spawn(worker.work(database, receiver));
@@ -156,6 +167,7 @@ impl Session {
             version,
             jobs,
             results,
+            names,
         }
     }
 
@@ -163,6 +175,7 @@ impl Session {
     pub fn run(
         &self,
         params: RunParams,
+        arranged: Option<Arranged>,
         limits: Limits,
         cancel: CancellationToken,
         room: Room,
@@ -172,6 +185,7 @@ impl Session {
         let lost = lost(&self.connection);
         let sent = self.jobs.send(Job::Run {
             params: Box::new(params),
+            arranged: arranged.map(Box::new),
             limits,
             cancel,
             room,
@@ -240,10 +254,19 @@ impl Session {
     pub fn results(&self) -> MutexGuard<'_, Results> {
         lock(&self.results)
     }
+
+    /// What names mean in this session, or meant at its end.
+    pub fn names(&self) -> NamesNow {
+        lock_names(&self.names).clone()
+    }
 }
 
 fn lock(results: &Mutex<Results>) -> MutexGuard<'_, Results> {
     results.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_names(names: &Mutex<NamesNow>) -> MutexGuard<'_, NamesNow> {
+    names.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn lost(connection: &str) -> RpcError {
@@ -291,8 +314,10 @@ impl Worker {
         let mut may_hide = false;
         // How often a statement can have changed the settings of the session.
         let mut settings = 0;
+        // How often names had got another meaning before the open transaction.
+        let mut before_transaction = 0;
         while let Some(job) = jobs.recv().await {
-            let (params, limits, cancel, room, check, answer) = match job {
+            let (params, arranged, limits, cancel, room, check, answer) = match job {
                 Job::Close(answer) => {
                     closing = Some(answer);
                     break;
@@ -301,6 +326,8 @@ impl Worker {
                     let done = AssertUnwindSafe(work(&mut *database)).catch_unwind().await;
                     // It has set how values are written, for files.
                     settings += 1;
+                    // It can also create a table.
+                    self.may_rename("an import".to_owned());
                     match done.unwrap_or(After::Lost) {
                         After::GoesOn => continue,
                         After::Ends => break,
@@ -362,12 +389,13 @@ impl Worker {
                 }
                 Job::Run {
                     params,
+                    arranged,
                     limits,
                     cancel,
                     room,
                     check,
                     answer,
-                } => (params, limits, cancel, room, check, answer),
+                } => (params, arranged, limits, cancel, room, check, answer),
             };
             let checked = cancel.run_until_cancelled(check).await;
             let refused = if cancel.is_cancelled() {
@@ -398,11 +426,25 @@ impl Worker {
                     continue;
                 }
             }
+            let now = lock_names(&self.names).clone();
+            if let Some(arranged) = &arranged
+                && let Err(error) = arranged.check_names(&now)
+            {
+                let error = failure(error, database.transaction(), &[]);
+                let _ = answer.send((Err(error), None));
+                continue;
+            }
+            let has_open_changes = now.names.changes > before_transaction;
+            if can_change_names(&params.sql, self.rules.kind, has_open_changes) {
+                self.may_rename(shown(&params.sql, self.rules.kind));
+            }
+            let names = lock_names(&self.names).names;
             may_hide |= can_hide_tables(&params.sql, self.rules.kind);
             let sets = can_change_settings(&params.sql, self.rules.kind, settings > 0);
             settings += u64::from(sets);
-            let seen = (may_hide, settings);
-            let executed = self.execute(&mut *database, &params, limits, &cancel, &room, seen);
+            let seen = (may_hide, settings, names);
+            let what = (&*params, arranged);
+            let executed = self.execute(&mut *database, what, limits, &cancel, &room, seen);
             let result;
             (result, usable) = AssertUnwindSafe(executed)
                 .catch_unwind()
@@ -427,6 +469,7 @@ impl Worker {
             // Nobody else sees the change before the transaction ends.
             let idle = database.transaction() == TransactionState::Idle;
             if idle {
+                before_transaction = names.changes;
                 unseen.transaction_ended();
             }
             if schema_changed && idle {
@@ -451,6 +494,13 @@ impl Worker {
         if let Some(answer) = closing {
             let _ = answer.send(());
         }
+    }
+
+    /// Counts something that can have given a name another meaning.
+    fn may_rename(&self, what: String) {
+        let mut now = lock_names(&self.names);
+        now.names.changes += 1;
+        now.last = Some(what);
     }
 
     /// Tells the language servers what no catalog can have, so that they don't call it missing.
@@ -523,15 +573,21 @@ impl Worker {
     async fn execute(
         &self,
         database: &mut dyn Database,
-        params: &RunParams,
+        (params, arranged): (&RunParams, Option<Box<Arranged>>),
         limits: Limits,
         cancel: &CancellationToken,
         room: &Room,
-        (may_hide, settings): (bool, u64),
+        (may_hide, settings, names): (bool, u64, Names),
     ) -> (RunAnswer, bool) {
         let started = Instant::now();
         let mut collector = Collector::default();
         let schema = database.current_schema();
+        // In PostgreSQL, a mistake ends the open transaction with all that it has changed. Nobody
+        // expects that of a filter.
+        let is_guarded = arranged.is_some()
+            && self.rules.kind == DatabaseKind::Postgres
+            && database.transaction() == TransactionState::Open
+            && ask(database, "savepoint querent_rows").await.1;
         let ended = match params.plan {
             Some(PlanKind::Shown) => {
                 let (sql, rules) = (&params.sql, &self.rules);
@@ -539,6 +595,12 @@ impl Worker {
             }
             _ => run(database, &params.sql, limits, cancel, &mut collector).await,
         };
+        if is_guarded && !matches!(ended, Ended::GivenUp | Ended::NotUndone) {
+            if database.transaction() == TransactionState::Failed {
+                ask(database, "rollback to savepoint querent_rows").await;
+            }
+            ask(database, "release savepoint querent_rows").await;
+        }
         let ended = match ended {
             Ended::Normally(Ok(_)) if params.plan == Some(PlanKind::Measured) => {
                 let (kind, sql) = (self.rules.kind, &params.sql);
@@ -561,12 +623,12 @@ impl Worker {
         let error = match ended {
             Ended::Normally(Ok(summary)) => {
                 info!(session = self.session, elapsed_ms, rows, "statement done");
-                let columns = collector.columns.clone();
+                let has_rows = collector.columns.is_some();
                 let notices_size = collector.notices_size;
                 let mut notices = collector.take_notices();
                 let answer = params.plan.map(|how| {
                     notices = plan::remarks(std::mem::take(&mut notices));
-                    let columns = columns.as_deref().unwrap_or_default();
+                    let columns = collector.columns.as_deref().unwrap_or_default();
                     explain::answer(self.rules.kind, how, &params.sql, columns, &collector.rows)
                 });
                 let (plan, is_cut) = answer.unzip();
@@ -575,8 +637,19 @@ impl Worker {
                     collector.into_result(&params.sql, schema, limits.cell, params.show_cell);
                 stored.may_hide = may_hide;
                 stored.settings = settings;
+                stored.names = names;
+                stored.needs_escapes = params.needs_escapes;
+                stored.truncated = truncated;
+                if let Some(arranged) = arranged {
+                    stored = match arranged.finish(stored).await {
+                        Ok(stored) => stored,
+                        Err(error) => {
+                            return ((Err(failure(error, transaction, &notices)), None), usable);
+                        }
+                    };
+                }
                 let stored = Arc::new(stored);
-                let result = columns.is_some().then(|| {
+                let result = has_rows.then(|| {
                     let id = self.engine.next_id();
                     lock(&self.results).add(id, Arc::clone(&stored));
                     id
@@ -587,8 +660,11 @@ impl Worker {
                 let plan_size = plan.as_ref().and_then(|plan| plan.text.as_ref());
                 let plan_size = plan_size.map_or(0, String::len);
                 let taken = room.take(page.size + notices_size + plan_size).await;
+                let columns = has_rows.then(|| stored.columns.clone());
                 let table = Dialect::of(self.rules.kind)
-                    .and_then(|dialect| single_table(columns.as_deref()?, &params.sql, dialect))
+                    .and_then(|dialect| {
+                        single_table(columns.as_deref()?, &stored.statement, dialect)
+                    })
                     .map(|source| TableName {
                         schema: source.schema.clone(),
                         name: source.relation.clone(),
@@ -628,6 +704,10 @@ impl Worker {
             code = error.code,
             "statement failed"
         );
+        let error = match &arranged {
+            Some(arranged) => arranged.explain(error),
+            None => error,
+        };
         let taken = room.take(collector.notices_size).await;
         let error = failure(error, transaction, &collector.take_notices());
         ((Err(error), taken), usable)
@@ -688,6 +768,41 @@ fn can_change_settings(sql: &str, kind: DatabaseKind, has_before: bool) -> bool 
             sql.contains("set_config") || words.windows(2).any(|pair| pair == ["alter", "session"])
         }
     }
+}
+
+/// Whether a statement can give the names of tables another meaning in its session: another current
+/// schema, a temporary table, or one that comes first in the `search_path`. In doubt it can.
+/// `has_open_changes`: one before it in the same transaction did, and the end of that can undo it.
+fn can_change_names(sql: &str, kind: DatabaseKind, has_open_changes: bool) -> bool {
+    match querent_sql::classify(sql, kind) {
+        StatementClass::Transaction => {
+            has_open_changes && matches!(kind, DatabaseKind::Postgres | DatabaseKind::Sqlite)
+        }
+        _ => !querent_sql::keeps_names(sql, kind),
+    }
+}
+
+/// The beginning of a statement, for a sentence about it.
+fn shown(sql: &str, kind: DatabaseKind) -> String {
+    const ROOM: usize = 50;
+    if querent_sql::holds_password(sql, kind) {
+        return "a statement with a password".to_owned();
+    }
+    let sql = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let mut text = String::new();
+    for word in sql.split_whitespace() {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(word);
+        if let Some((end, _)) = text.char_indices().nth(ROOM) {
+            text.truncate(end);
+            text.push('…');
+            break;
+        }
+    }
+    // A name in MySQL has such quotes too.
+    format!("`{}`", text.replace('`', ""))
 }
 
 /// Nobody knows how far it had come.
@@ -817,6 +932,32 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+
+    #[test]
+    fn the_end_of_a_transaction_can_give_a_name_another_meaning() {
+        use DatabaseKind::{Mysql, Postgres, Sqlite};
+        // It takes back what was set in it, but not in all databases.
+        for (kind, expected) in [(Postgres, true), (Sqlite, true), (Mysql, false)] {
+            assert_eq!(can_change_names("rollback", kind, true), expected);
+            assert!(!can_change_names("rollback", kind, false));
+            assert!(can_change_names("create table t (id int)", kind, false));
+            assert!(!can_change_names("create index i on t (id)", kind, true));
+        }
+    }
+
+    #[test]
+    fn a_statement_in_a_sentence_is_short_and_without_a_password() {
+        let shown = |sql| shown(sql, DatabaseKind::Mysql);
+        assert_eq!(shown("use `other` ;\n"), "`use other`");
+        assert_eq!(
+            shown("create table\n  orders_of_last_year as\n  select * from orders"),
+            "`create table orders_of_last_year as select * from …`"
+        );
+        assert_eq!(
+            shown("create user a identified by 'hunter2'"),
+            "a statement with a password"
+        );
+    }
 
     /// Reacts only to the request to cancel with this number, with an error of this kind.
     struct Stubborn {

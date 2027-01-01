@@ -2,6 +2,7 @@
 //! shell are clients of its socket. See "Engine lifecycle" and "Protocol" in `docs/design.md`.
 
 mod approval;
+mod arrange;
 pub mod caller;
 mod catalogs;
 mod client;
@@ -11,6 +12,7 @@ mod fenced;
 mod host;
 mod language;
 mod log;
+mod order;
 mod origin;
 mod policy;
 mod presence;

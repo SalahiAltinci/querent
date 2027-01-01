@@ -553,23 +553,29 @@ local function run_all(order, statements, agreed, options)
     local answer, err = execute(order, statement, {
       confirmed = agreed[statement],
       max_rows = options.max_rows,
+      arranged = options.arranged,
+      instead = options.instead,
     })
     if entry then
       -- The lines of a plan are no rows.
       history.finish(entry, answer and statement.plan and {} or answer, err)
     end
     local about = {
-      of = #statements > 1 and { number, #statements } or nil,
+      of = #statements > 1 and { number, #statements } or options.instead and options.instead.of or nil,
       buffer = buffer,
       many = options.max_rows ~= nil,
       row = options.row,
       column = options.column,
       instead = options.instead,
+      arranged = options.arranged,
       from = options.from,
       -- Some databases end a statement normally that somebody has cancelled.
       cancelled = order.cancelled,
     }
-    if err then
+    if err and options.on_error then
+      options.on_error(err)
+      return false
+    elseif err then
       local is_cancelled = err.code == 'stopped'
         or (type(err.data) == 'table' and err.data.kind == 'cancelled')
       if is_cancelled and order.session.closed then
@@ -589,6 +595,11 @@ local function run_all(order, statements, agreed, options)
       show_error(order, statement, err, about)
       return false
     end
+    if options.instead and options.instead.closed and answer.result then
+      -- Somebody has closed the tab meanwhile.
+      client.send('querent/release', { result = answer.result }, {}, function() end)
+      return false
+    end
     local long, short = outcome(answer, statement)
     mark_end(buffer, statement, forms_of(statement, long, short, '✓'), 'QuerentOutcome')
     local lost = before == 'open' and order.session.lost
@@ -596,6 +607,9 @@ local function run_all(order, statements, agreed, options)
     totals.elapsed = totals.elapsed + answer.elapsedMs
     if answer.columns then
       shown = results.add(order, statement, answer, about)
+      if options.on_rows then
+        options.on_rows(shown)
+      end
     elseif number == #statements and not shown then
       about.totals = #statements > 1 and totals or nil
       results.add(order, statement, answer, about)
@@ -632,8 +646,11 @@ local function carry_out(order, what, options)
   end
   order.version, order.rules, order.is_typing = found.version, found.rules, options.is_typing
   if options.version and options.version ~= order.version then
+    local is_gone = options.instead and options.instead.gone
     util.warn(
-      ('`%s` has been changed since, so these rows would come from somewhere else. Run the statement itself again'):format(
+      -- Each engine has versions of its own, so nobody knows whether something has changed.
+      (is_gone and '`%s` may have been changed since, so these rows could come from somewhere else. Run the statement itself again'
+        or '`%s` has been changed since, so these rows would come from somewhere else. Run the statement itself again'):format(
         order.connection
       )
     )
@@ -699,7 +716,7 @@ local function carry_out(order, what, options)
   end
   for _, statement in ipairs(statements) do
     -- Its rows would take the place of those that somebody has changed.
-    local tab = results.last_of(order.session, statement.text)
+    local tab = options.instead or results.last_of(order.session, statement.text)
     local has_answer = tab and tab.may_go and tab.may_go == tab.turn
     if tab and not has_answer and not options.is_automatic and not choices[tab] then
       choices[tab] = while_typing(order, edit.decide, tab, 'Run it again')
@@ -744,6 +761,9 @@ end
 --- - `max_rows`: instead of the usual limit
 --- - `row` and `column`: where the cursor goes in the results
 --- - `instead`: the result whose place the rows take
+--- - `arranged`: the `filter` and the `order` that these rows get, see `arrange.lua`
+--- - `on_error`: gets an error of the statement, which then isn't shown in a tab
+--- - `on_rows`: gets the tab with the rows
 --- - `from`: the result from which the user has come, see `follow.lua`
 --- - `is_noted`: for the history, also without a `buffer`
 --- - `plan`: `shown` or `measured`. Not the statement itself, but how the database runs it, see `plan.lua`
@@ -764,7 +784,8 @@ function M.run(session, what, options)
     end
     return false
   end
-  local ok, worked = xpcall(carry_out, debug.traceback, order, what, vim.deepcopy(options or {}))
+  -- Not a deep copy: `instead` is the tab itself.
+  local ok, worked = xpcall(carry_out, debug.traceback, order, what, vim.tbl_extend('force', {}, options or {}))
   -- Whatever happens, the next statement can run.
   sessions.finish(order)
   unfollow(options and options.buffer, order.bound or {})

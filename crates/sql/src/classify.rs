@@ -21,6 +21,10 @@ use crate::{
     token::{Kind, Lexer, Token},
 };
 
+mod names;
+
+pub use names::keeps_names;
+
 use StatementClass::{Read, Schema, Transaction, Unknown, Write};
 
 /// Says what a single statement does. A text with several is `Unknown`.

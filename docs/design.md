@@ -203,6 +203,10 @@ Requests, all with camelCase fields:
 | `querent/endTransaction` | `session`, `how` (`commit` or `rollback`) | As `querent/run`. The engine sends the statement that the database has for it: Redis knows `exec` and `discard`. |
 | `querent/rows` | `result`, `offset`, `limit` | `rows` |
 | `querent/cell` | `result`, `row`, `column` | `value`: one whole cell |
+| `querent/sort` | `result`, `order?` (`column` from 0, `descending`) | A new `result` with the same rows in this order, without the database, and its first `rows` and the `rowCount`. Without `order`, the one that the database had sent. `-32003` when only the database can do it, see "Sorting and filtering". Only for the user, as the next three. |
+| `querent/arrange` | `session`, `result`, `filter?`, `order?`, `connection?`, `version?`, and the limits of `querent/run` | Runs the statement of the result again with this condition and this order around it, and answers as `querent/run` does. An error counts its position in `filter`. `-32006` when the engine doesn't have the result any more. |
+| `querent/condition` | `result`, `row`, `column` | `text`: a condition that finds this value, for the user to go on writing |
+| `querent/completeCondition` | `result`, `text`, `position` in characters | `items` with `label`, `kind`, `detail`, `insert` and `wantsArguments`, and the word that they replace, also the part behind the cursor (`start`, `end`) |
 | `querent/export` | `result`, `format` (`csv`, `json` or `insert`), `offset?`, `limit?`, `withoutHeader?` | `text`, `rows`, and `cut`: how many values lack their end. `insert` needs a `table`, see below. At most 16 MB, more is an error. |
 | `querent/release` | `result` | |
 | `querent/origin` | `result`, `hold?` | Which table the rows are from and what of them can be changed, see "Changing rows": `table`, `key`, `columns`, each with its `source`, or a `problem`. With `hold`, newer results don't push this one out. Only for the user, as the next two. |
@@ -422,7 +426,13 @@ Oracle calls functions without parentheses. A column without its table in front 
 
 **Values.** They look like in SQL*Plus with these differences: numbers have all their digits and a zero in front (`0.5`), and dates and times have one fixed format, whatever the `nls` settings say. `timestamp with time zone` shows the offset, and the region if it has one. Objects and collections are written as SQL*Plus does, cursors inside of rows as `{<A=1,B=x>}` with at most 100 rows, and what can't be read as its type in parentheses, such as `(ANYDATA)`. Large values are read only as far as `limits.cell` goes. The server counts characters outside of the basic plane twice, so the length of a cut text can be too large by those that weren't read. An object shows its own type, which can be one under that of the column. An empty text is NULL, because it is for Oracle. The server doesn't say from which table a column comes, so `source` is always empty, see "Changing rows".
 
-**Catalog.** It comes from the views `all_*` with a fixed number of queries, so everybody sees what they may see. These views are large queries themselves, and one that joined four of them took the server half a minute for a handful of tables. So each query asks one kind of view, and the driver puts the answers together. Schemas that Oracle has brought along are left out, unless one is the current schema. A package is a type with the comment `a package`, and its members are routines with `package`, because a call names both. A synonym is a copy of what it stands for, with a comment that says so; public ones are in the schema `PUBLIC`.
+**Catalog.** It comes from the views `all_*`, so everybody sees what they may see. These views are large queries themselves: the server often needs longer to plan a query on them than to answer it, and one that joined four of them took it half a minute for a handful of tables. So each query asks one kind of view, and the driver puts the answers together. Three rules keep a load fast:
+
+- Only the queries that find objects ask for all schemas, because the server then goes through the objects of everybody. Those that describe what was found, such as the columns, name the schemas that have something. The names go into a list with 10 places, or with 100 for whoever sees more than 30 schemas, and the last list is filled up. So the number of queries doesn't depend on the number of tables, and hardly on that of the schemas. This also saves the server's memory: to describe everybody's objects it keeps all comments and arguments of the database there, and when several sessions did that at once on the small test server, it wrote them to disk, and one query took a minute.
+- The texts are the same for every user and schema, so one plan serves all.
+- The server compares how many rows it expected with how many came, and plans the query anew the next time, up to six times in a row and not always better ("statistics feedback"). All queries switch that off with the hint `opt_param('_optimizer_use_feedback' 'false')`. Oracle doesn't document it, but has no other way for a single query. It needs no right, leaves the user's own statements alone, and a server that doesn't know it ignores it.
+
+The server can still lose its plans: when its memory is short, and when the user is dropped whose session was the first to ask. Tests do that all the time, so how long a load takes on a shared test server says little. Changes of schemas and rights don't matter. With 5,000 tables, the rules halve the time of a load from the second one on, to about a second, with a third of the CPU and a quarter fewer reads. The first is hardly faster, because most of it is planning. Schemas that Oracle has brought along are left out, unless one is the current schema. A package is a type with the comment `a package`, and its members are routines with `package`, because a call names both. A synonym is a copy of what it stands for, with a comment that says so; public ones are in the schema `PUBLIC`.
 
 **Definitions** come from `dbms_metadata`, without storage. It needs to write, so it doesn't work for agents, for read-only users, and for objects of others without the role `select_catalog_role`. Then the driver puts the definition together from the catalog, and a comment in its first line says so. Partitions, `deferrable` and descending indexes are missing there.
 
@@ -545,6 +555,52 @@ An editor changes rows of a result as text, and the engine turns that into state
 **Copies.** A new row that is a copy gets what the user sees, so what the screen rounds would be stored rounded. Only MySQL and MariaDB do that, with `float`. `querent/exact` reads these values as double numbers, which have all digits. If the row has changed since or can't be found, the new row says that the value is rounded.
 
 **What remains.** Triggers and foreign keys change other rows when the database is told so; for `cascade` and `set null` the question says it. A deferred trigger runs with the `commit`, after the rows were read again. If a table lost its key since the catalog was read and has two rows that are equal in all columns that count, reading finds two and refuses.
+
+## Sorting and filtering
+
+Somebody looks at a result and wants its rows in another order, or only some of them. `order.rs` and `arrange.rs` in the engine and `around.rs` in `querent-sql` do that. It is only for the user: agents write another statement.
+
+**Sorting in the engine.** If all rows are there, the engine sorts them and asks nobody. That also works for the rows of a statement that must not run twice. The result is a new one and the old one stays as it is, because changes that aren't saved know their rows by number. Rows with the same value keep the order that they had.
+
+- Numbers go by all their digits, times by time with their zone, intervals with 30 days for a month as in PostgreSQL, addresses by their bytes, and arrays and ranges by their parts. Null stands where that database has it: last in PostgreSQL and Oracle, first elsewhere, and the other way around when the order is descending.
+- Texts go as a person expects it: capitals and accents count only between texts that are otherwise the same. So their order is the same for all databases, and not always the one of the database, which depends on the collation of each column.
+- An `enum` or a `set` goes by the order of its values, as in the database. They are in the catalog, for which the engine waits two seconds at most. Where it doesn't know them, because of that or because the column is of no table, as in a `union`, the database sorts.
+- In Redis, where everything is a text, what looks like a number is one.
+- Times that PostgreSQL writes in another form than ISO (`datestyle`, `intervalstyle`) are left to the database, because `02/03/2024` means two days.
+
+**Sorting in the database.** If the result was cut, the first 5,000 of the sorted rows aren't the sorted first 5,000. Then the statement runs again. If all rows fit this time, for example with a condition, the engine puts them into its own order afterwards, so that the order doesn't depend on how many there are.
+
+**Filtering** is always for the database. The condition is the user's SQL, which the engine doesn't understand and doesn't try to.
+
+**Around the statement.** The statement stays as it is, on lines of its own, inside of another query that gives names to its columns:
+
+| Database | Form |
+|---|---|
+| PostgreSQL | `select * from (...) as result (a, b) where (...) order by 2 desc limit 5001`. Not a `with`, because versions before 12 would read everything in it. |
+| MySQL, MariaDB, SQLite | `with result (a, b) as (...) select * from result where ...` |
+| Oracle | The same with `fetch first`. If the statement begins with a `with` of its own, `result` is the last one in that list: a query that uses itself can't be inside of another `with`. |
+
+- So two columns can have the same name, and one can have none. The second `id` is `id_2` in a condition, and the fourth column without a name `column_4`. The order names a column by its place.
+- The name `result` is another one when the statement or the condition has this word already, where the statement could see it.
+- One row more than wanted is asked for, which tells whether there are others.
+- The order of the statement holds as long as nobody wants another. SQL doesn't promise that for a query inside of another one, but most servers do it. In MariaDB the statement gets `limit 18446744073709551615`, which keeps it, and only when it has an order and no limit. PostgreSQL can lose it when the condition has a query of its own, which it may join the other way around. The help names that as a limit.
+- The condition is in parentheses. It is refused before anything runs if it could end these, or if it has something that isn't a part of any condition: a `;`, a quote or a comment without an end, a parameter, `order by`.
+- All of it, with the condition inside, has to be a `read` for the engine, as in "Rules for agents". A function that it doesn't know isn't allowed, and the error names it. In Oracle a function without parameters looks like a column. So there, every name has to be a column for certain, also behind `select *`. What isn't a query, such as `show` and `explain`, or may change something, doesn't run again.
+- The new result takes its statement and its columns from the old one. So where its values are from, whether they can be changed, and how rows are copied stays the same. If the database now names other tables or another number of columns for the same statement, somebody has changed the schema in between, and the answer is an error.
+- Without a filter and an order, the statement runs as it is. That is how `M` gets more rows, and the same rules hold for it.
+- In PostgreSQL a mistake ends an open transaction with everything in it. So there is a savepoint around the run.
+
+**The same tables.** A filter that reads another table of the same name would show its rows as those of the first one, and a save would go to a table that nobody sees. So the statement runs again only if its names still mean the same, in doubt not. The error names the statement that has run in between, and says to run this one again first.
+
+- Each session counts the statements that can change what a name means (`NamesNow` in `results.rs`). Only what certainly leaves names alone isn't counted, see `classify/names.rs` in `querent-sql`: what reads, what writes without a function that the engine doesn't know, `create index`, `drop index` and `analyze`, and the settings on a list there, such as the time zone and those of the planner. Whoever makes a query faster looks, makes an index and looks again, and none of that is in the way. Everything else counts: `use`, `set search_path`, each other change of the schema, which can be a temporary table, a call, an import, and several settings in one `set` or `alter session` if one of them isn't known. In PostgreSQL and SQLite the end of a transaction counts too, when it can take back such a change.
+- Each result keeps its session and this number. Both have to be the same. In a new session, after the connection was lost, names have their first meaning again. That is the one of the rows only if nothing was counted in either session, also not after the rows were read: a `create synonym` stays.
+- In PostgreSQL and SQLite the columns say which table they are from. If the statement has only one table and a column of it, that is proof enough, and the number doesn't matter. MySQL and Oracle don't tell such a thing reliably, and a `count(*)` has no column of a table.
+- What a trigger changes isn't seen, nor what a function of Oracle does that an `insert`, `update` or `delete` calls without parentheses.
+- Nobody can count what other sessions do. When one of them gives two tables with the same columns each other's name, a filter can show the rows of the other one. This is a known limit.
+
+**Thrown away results.** The engine keeps the rows of 20 results for a session. Of a hundred more it keeps the statement, the columns and what is above, so that these can still be filtered, and read again.
+
+**The condition for a value** (`querent/condition`) is written as `change.rs` writes values, and has to find the row that it is from. Long texts, those with several lines and those that were cut become `like 'The beginning%'`. Where no comparison is certain, such as for a shape in MySQL, there is only the name of the column.
 
 ## Following foreign keys
 
@@ -1036,13 +1092,25 @@ Between a key and its effect there is always a wait: for the engine, the network
 - The words of a database have a margin, as on the command line, so that nobody takes them for Querent's.
 - Values are cut at 300 characters in the table and at 40 columns on the screen. The engine has them in full for `querent/cell` and `querent/export`.
 
+**Sorting and filtering rows** (`arrange.lua`). What the engine does for it is in "Sorting and filtering" above.
+
+- `tab.arranged` has the condition, the order, and how many rows there are without the condition. `tab.sql` stays the statement of the file, so a new run of that takes the place of this tab and begins without both. Whatever reads the rows again keeps them: `M`, and a save that needs it. `tab.asked` goes from a tab to the one that takes its place, and has what somebody has typed for these rows.
+- The new rows are a new tab in the place of the old one, as after each run. So there is one way to ask about changes that aren't saved, to keep what somebody has typed meanwhile, and to put the cursor back. After sorting it goes to the first row, because one sorts to see what is first. After filtering it stays on its row if that is still there. The column, the widths of all columns and the view to the side stay, so the second click on a name finds it in the same place.
+- The next keys wait for the new rows for half a second, because they are meant for these. After that, the old rows can be used again, and their first line says what runs and how to cancel it. When the new ones come then, what is typed in this moment does nothing, as everywhere, because nobody can tell which row it was meant for. But the first key counts if it means no row: the ones for sorting and filtering, and a click on a name. Whoever has waited for the rows presses just these.
+- Closing the tab ends what runs for it, but not in an open transaction: in PostgreSQL a cancel can end that too.
+- "of 120" is how many rows the run without a condition had. It isn't there when that run was cut, when the user has added or deleted rows since, or when there are more rows than that by now.
+- Who sorts again while the rows are being sorted, or filters while they are being filtered, replaces what runs: it is cancelled, and only then the next one begins. So there is never more than one, and no key has to wait for a slow database.
+- The line for the condition is a window over the first line of the rows. What somebody types there isn't lost when it doesn't run, whether that is because of an error, `Ctrl-C`, another statement that still runs, or changes that the user wants to keep: the next `f` has it again (`asked.draft`). Up and Down have all conditions of this tab. A click beside the line closes it and does what it would have done without. Nothing is chosen in the list of names until somebody does that, because Enter has to apply what stands there. An error brings the line back at once. It stands below the names of the columns, which one may need then, and what is typed in this moment does nothing, because it was meant for the rows.
+- The engine doesn't hold results for ever. One that it has thrown away can still be filtered, because the engine keeps its statement, and is sorted by the database. After the end of an engine this doesn't happen: the next one has other versions of the connections, so nobody can tell whether the rows would come from the same database.
+- In the two lines at the top, the mouse presses what is written there and doesn't move the cursor, because the hints mean the value under it. A click out of a file into one of Querent's windows ends insert mode, where no key would work there.
+
 **Messages.** A message that doesn't fit into the last line would make Neovim wait for Enter. Such a message gets a small window above that line, which leaves with a key after three seconds, or when something new begins. When a plugin has replaced `vim.notify`, all messages go there.
 
 **Keys of Redis.** A `scan` answers with two columns, `key` and `type`. Enter on a key asks `querent/readKey` for the command that reads this type, and runs it in the session of the file, where one sees and can change it.
 
 **Completion** is Neovim's own, with two differences: it also asks after a space, and the first entry is chosen from the start where only something that exists can stand. The engine decides that and says it with `preselect` on the first entry. It chooses none where no word has begun, except for the condition behind `on`, and none where somebody can write a name of their own: behind a table, behind an expression in `select`, and after `as`. There Enter ends the line, however many letters are typed, and Tab takes the first entry. Because one letter can decide it, the engine calls such a list incomplete and Neovim asks again with the next letter. The list moves to the left where it would be cut. Neovim shows whichever answer comes last, so `client.lua` lets only the answer to the last question through, and only while the text still fits. When there is no list because the engine is still reading the catalog, it asks again. Next to nvim-cmp, blink.cmp, mini.completion or coq_nvim it stays off.
 
-**Modules.** `client.lua` is the only one that talks to the engine, `buffers.lua` knows which buffer has which connection, `run.lua` runs, `results.lua` shows, `edit.lua` changes rows, `record.lua`, `follow.lua`, `plan.lua`, `history.lua`, `parameters.lua` and `reopen.lua` do what their names say. What waits for an answer is written as a coroutine, see `async.lua`, and nothing blocks. Modules tell each other about changes with `events.lua`.
+**Modules.** `client.lua` is the only one that talks to the engine, `buffers.lua` knows which buffer has which connection, `run.lua` runs, `results.lua` shows, `arrange.lua` sorts and filters, `edit.lua` changes rows, `record.lua`, `follow.lua`, `plan.lua`, `history.lua`, `parameters.lua` and `reopen.lua` do what their names say. What waits for an answer is written as a coroutine, see `async.lua`, and nothing blocks. Modules tell each other about changes with `events.lua`.
 
 ## Packages
 

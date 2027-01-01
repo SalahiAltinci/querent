@@ -502,7 +502,7 @@ return {
       editor:sees('*Gr1cae Ü')
       editor:keys('u0<Tab>llla2<CR>')
       editor:sees('*Grca2e Ü')
-      editor:keys('u0<Tab>$F│hhhhi3<CR>')
+      editor:keys('u0<Tab>$T│hhhhhi3<CR>')
       editor:sees('*Grcae3 Ü')
       editor:keys('uA4<CR>')
       editor:sees('*Grcae Ü4')
@@ -517,7 +517,7 @@ return {
       equal(editor:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]]), 1)
       editor:keys('<C-c>')
       editor:sees_no('leaves it')
-      editor:keys('<Tab>f2i')
+      editor:keys('<Tab>t2li')
       editor:sees('leaves it')
       equal(editor:lua([[
         local at = vim.api.nvim_win_get_cursor(0)
@@ -1395,6 +1395,8 @@ return {
       people()
       local editor = rows_of(PEOPLE)
       editor:keys('sNew<Tab>')
+      -- Neovim drops what is typed but not read yet when Ctrl-C comes.
+      editor:sees('typing replaces it')
       editor:keys('<C-c>u')
       editor:sees_no('not saved')
       editor:keys('gg0i7<Tab>')

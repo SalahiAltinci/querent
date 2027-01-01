@@ -32,4 +32,4 @@ pub use profile::{
 pub use secret::{Secret, serialize_exposed};
 pub use statement::{ChangedRows, Effect, StatementClass, TransactionEnd, TransactionStep};
 pub use temporary::{is_temporary, leads_into_temporary, resolved};
-pub use value::{Cell, Column, ColumnSource, Row, ValueKind};
+pub use value::{Cell, Column, ColumnSource, Row, RowOrder, ValueKind};

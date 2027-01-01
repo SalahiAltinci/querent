@@ -437,7 +437,7 @@ return {
   {
     'the hint for the keys is the last to go when it gets narrow',
     function()
-      for _, case in ipairs({ { 140, 'Tab next column' }, { 100, 'Enter whole value' }, { 64, 'g? keys' } }) do
+      for _, case in ipairs({ { 165, 'Tab next column' }, { 120, 'Enter whole value' }, { 100, 'S sort' }, { 64, 'g? keys' } }) do
         local editor = world.with('shop', 'select g from generate_series(1, 9000) g;\n', { width = case[1] })
         editor:keys('<CR>')
         editor:sees('first 5,000 rows')

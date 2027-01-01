@@ -349,7 +349,7 @@ return {
     'keys that change text in a file name the right ones and close nothing',
     function()
       local editor = rows_of('select 1 as one;\n')
-      for _, key in ipairs({ 'x', 'D', 'R', 'S' }) do
+      for _, key in ipairs({ 'x', 'D', 'R', 'O' }) do
         editor:keys(key)
         editor:sees('i changes a value')
         editor:sees(' one ')

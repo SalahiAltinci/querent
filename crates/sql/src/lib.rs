@@ -3,6 +3,7 @@
 
 mod action;
 mod allowed;
+mod around;
 mod change;
 mod classify;
 mod complete;
@@ -22,6 +23,7 @@ mod lookup;
 mod marks;
 mod number;
 mod origin;
+mod own_order;
 mod parameters;
 mod parse;
 mod place;
@@ -40,8 +42,12 @@ mod world;
 mod write;
 
 pub use action::{Count, first_word, most_rows};
+pub use around::{
+    Around, Arrangement, OTHER_COLUMNS, around, complete_condition, condition, doubt,
+    forgets_order, written_names,
+};
 pub use change::{After, Given, GivenKind, Plan, Rounded, Step, plan, rounded};
-pub use classify::{classify, possible_call};
+pub use classify::{classify, keeps_names, possible_call};
 pub use complete::{Completions, Item, ItemKind, complete};
 pub use dialect::Dialect;
 pub use document::{Document, Encoding, Numbered};
@@ -53,8 +59,9 @@ pub use hover::{Hover, hover, table_at};
 pub use index::Index;
 pub use lookup::Lookup;
 pub use marks::{Mark, MarkKind, check, touched};
-pub use number::canonical_number;
+pub use number::{canonical_number, compare_numbers};
 pub use origin::origin;
+pub use own_order::{OwnOrder, own_order};
 pub use parameters::{Filled, Parameter, Place, fill, parameters};
 pub use place::{Place as StatementPlace, place};
 pub use querent_core::StatementClass;
@@ -69,4 +76,4 @@ pub use transfer::{
 pub use unlimited::changes_every_row;
 pub use words::functions_that_compute;
 pub use world::World;
-pub use write::{Insert, select_all, single_table};
+pub use write::{Insert, select_all, shows_its_tables, single_table};

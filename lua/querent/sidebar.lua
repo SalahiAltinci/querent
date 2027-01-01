@@ -1161,6 +1161,9 @@ function M.restore(window)
   M.draw()
 end
 
+-- Whether the cursor still has to go to the first connection, once it is known.
+local first = true
+
 --- Opens the window, or goes there.
 function M.show()
   local window = M.window()
@@ -1178,6 +1181,8 @@ function M.show()
   offers = reopen.offers()
   M.draw()
   go_to_first(window)
+  -- They are read again, and by then somebody can have gone to the hints above.
+  first = first and not connections.list
   async.go(connections.load)
 end
 
@@ -1214,7 +1219,6 @@ function M.refresh()
   end
 end
 
-local first = true
 events.on('connections', function()
   M.draw()
   -- The first connection is where people begin, not the hints above.

@@ -11,7 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use common::home::{Home, good};
+use common::home::{Home, good, is_there};
 use querent_core::{Cell, StatementClass, TransactionState};
 use querent_protocol::{Client, ClientError, ClientKind, RpcError, code, methods::*};
 use tokio::net::UnixStream;
@@ -24,12 +24,6 @@ const SERVERS: [(&str, &str, u16, &str); 6] = [
     ("mysql-root", "mysql", 33069, "root"),
     ("mariadb-root", "mysql", 33079, "root"),
 ];
-
-/// Whether `QUERENT_TEST_SKIP` doesn't leave this database out, as on GitHub, which has no Oracle.
-fn is_there(connection: &str) -> bool {
-    let skipped = std::env::var("QUERENT_TEST_SKIP").unwrap_or_default();
-    !skipped.split(',').any(|skipped| skipped == connection)
-}
 
 /// A name of its own for what a test makes on a shared server.
 fn unique() -> String {

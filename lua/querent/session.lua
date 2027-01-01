@@ -83,6 +83,10 @@ local function end_in_engine(id)
   end
 end
 
+--- For rows that are `gone`, whatever the reason: the engine has ended, or this session, or there was no
+--- room for them any more.
+M.NOT_THERE = 'the engine doesn\'t have these rows any more. Run the statement again'
+
 --- What a lost transaction means. `unsure` when something could have committed it: whoever believes
 --- that it is undone would do everything twice.
 M.LOST = {
@@ -239,7 +243,8 @@ end
 
 --- Runs one statement of an order and waits for its answer. `confirmed` means that the user has
 --- just agreed to this very statement. With `statement.how` instead of a text, ends the transaction
---- with whatever the database has for that.
+--- with whatever the database has for that. With `arranged`, the engine runs the statement of the
+--- result in the tab `instead` once more, with a condition and an order around it.
 ---
 --- Not for others to call: `run.lua` asks the user. No function that a program outside of this
 --- Neovim could call by its name takes the agreement as a parameter.
@@ -265,17 +270,26 @@ local function execute(order, statement, options)
       maxCell = MAX_CELL,
       showCell = SHOW_CELL,
     }
-    if options.confirmed then
+    local method = 'querent/run'
+    if options.arranged then
+      local its = options.arranged.order
+      method, params.sql, params.needsEscapes = 'querent/arrange', nil, nil
+      params.result, params.filter = options.instead.id, options.arranged.filter
+      params.order = its and { column = its.column - 1, descending = its.descending }
+    elseif options.confirmed then
       confirm('querent/run', params)
     end
     local result, err = async.wait(function(done)
       if M.stopped(order) then
         done(nil, CANCELLED)
+      elseif options.arranged and options.instead.gone then
+        -- Another engine has begun, where this number can be that of another result.
+        done(nil, { code = client.OUTDATED, message = M.NOT_THERE })
       elseif statement.how then
         order.request =
           client.send('querent/endTransaction', { session = session.id, how = statement.how }, {}, done)
       else
-        order.request = client.send('querent/run', params, {}, done)
+        order.request = client.send(method, params, {}, done)
       end
     end)
     sent = order.request ~= nil

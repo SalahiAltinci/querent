@@ -7,6 +7,7 @@ use querent_core::{Column, ColumnSource, ValueKind};
 use crate::{
     Dialect,
     origin::{read, uses},
+    parse::From,
     resolve::Resolver,
 };
 
@@ -93,6 +94,29 @@ pub fn single_table<'c>(
     (count == 1 && !resolver.is_doubtful()).then_some(first)
 }
 
+/// Whether the columns of a result tell which tables its statement reads: there is only one, and one
+/// of them comes from it. Otherwise nobody could see it if a name meant another table the next time.
+pub fn shows_its_tables(columns: &[Column], statement: &str, dialect: Dialect) -> bool {
+    let Some((parsed, _)) = read(statement, dialect).filter(|(parsed, _)| !parsed.unread) else {
+        return false;
+    };
+    let resolver = Resolver::new(&parsed, None, dialect);
+    let mut tables = 0;
+    for (scope, its) in parsed.scopes.iter().enumerate() {
+        for source in &its.sources {
+            match &source.from {
+                From::Unknown => return false,
+                From::Query(_) => {}
+                From::Relation(path) => match path.as_slice() {
+                    [name] if resolver.cte(scope, name).is_some() => {}
+                    _ => tables += 1,
+                },
+            }
+        }
+    }
+    tables == 1 && columns.iter().any(|column| column.source.is_some())
+}
+
 fn literal(text: &mut String, value: &str, kind: ValueKind, dialect: Dialect) {
     match (kind, value) {
         (ValueKind::Number, _) if is_number(value) => text.push_str(value),
@@ -120,6 +144,39 @@ fn is_number(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_table_shows_in_the_columns_and_several_do_not() {
+        let source = Some(("orders", "id"));
+        let table = [column("id", ValueKind::Number, source)];
+        let computed = [column("n", ValueKind::Number, None)];
+        for (statement, expected) in [
+            ("select id from orders", true),
+            ("select id from (select id from orders) x", true),
+            ("with a as (select id from orders) select id from a", true),
+            ("select id from orders where id in (select 1)", true),
+            (
+                "select id from orders where id in (select id from others)",
+                false,
+            ),
+            ("select o.id from orders o join others using (id)", false),
+            (
+                "select id from orders union all select id from others",
+                false,
+            ),
+            ("select o.id from orders o, generate_series(1, 2)", false),
+            ("select id from orders /*! join others */", false),
+        ] {
+            for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+                if dialect == Dialect::Mysql || !statement.contains("/*!") {
+                    let found = shows_its_tables(&table, statement, dialect);
+                    assert_eq!(found, expected, "{dialect:?}: {statement}");
+                }
+            }
+        }
+        let count = "select count(*) as n from orders";
+        assert!(!shows_its_tables(&computed, count, Dialect::Postgres));
+    }
 
     fn column(name: &str, kind: ValueKind, source: Option<(&str, &str)>) -> Column {
         Column {

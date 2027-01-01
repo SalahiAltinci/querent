@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use querent_core::{
     Access, AgentAccess, Cell, ChangeProblem, Column, ColumnSource, Converted, DatabaseKind,
-    Effect, Error, NewValue, Notice, Origin, Row, RowChange, Secret, Span, StatementClass,
-    TransactionEnd, TransactionState, TransactionStep,
+    Effect, Error, NewValue, Notice, Origin, Row, RowChange, RowOrder, Secret, Span,
+    StatementClass, TransactionEnd, TransactionState, TransactionStep,
     catalog::{Catalog, ObjectPath, Relation},
     serialize_exposed,
 };
@@ -48,6 +48,16 @@ methods! {
     /// Rows as a text that other programs understand.
     Export = "querent/export", ExportParams => ExportResult;
     Release = "querent/release", ReleaseParams => Empty;
+    /// The rows of a result in another order, without the database. `code::REFUSED` when only the
+    /// database can do it.
+    Sort = "querent/sort", SortParams => SortResult;
+    /// Runs the statement of a result again, with a condition and an order around it. Only if it
+    /// certainly just reads.
+    Arrange = "querent/arrange", ArrangeParams => RunResult;
+    /// A condition that finds a value of a result, for the user to go on writing.
+    GetCondition = "querent/condition", CellParams => ConditionResult;
+    /// What can be typed in a condition.
+    CompleteCondition = "querent/completeCondition", CompleteConditionParams => CompleteConditionResult;
     /// Which table the rows of a result belong to, and what of them can be changed.
     GetOrigin = "querent/origin", OriginParams => Origin;
     /// The values of a row that the result shows only rounded, for a copy of the row.
@@ -531,6 +541,91 @@ pub struct CellParams {
 pub struct CellResult {
     /// Still cut when it was longer than `max_cell` of the statement.
     pub value: Cell,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SortParams {
+    pub result: u64,
+    /// Missing means the order in which the database has sent the rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<RowOrder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SortResult {
+    /// A new one. The old one stays as it is.
+    pub result: u64,
+    /// The first ones, as in [`RunResult`].
+    pub rows: Vec<Row>,
+    pub row_count: usize,
+}
+
+/// The fields that [`RunParams`] has too mean the same here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrangeParams {
+    /// Where it runs. The result can be from another one, which has lost its connection.
+    pub session: u64,
+    /// When the engine doesn't have it any more, the error is `code::OUTDATED`.
+    pub result: u64,
+    /// What stands behind `where`, in the words of this database. An error counts its position in
+    /// here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<RowOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cell: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_cell: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<ProfileVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConditionResult {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteConditionParams {
+    pub result: u64,
+    pub text: String,
+    /// In characters from 0.
+    pub position: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteConditionResult {
+    /// Where the word begins that an item replaces, in characters.
+    pub start: usize,
+    /// Where it ends, which can be behind the cursor.
+    pub end: usize,
+    pub items: Vec<ConditionItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConditionItem {
+    pub label: String,
+    /// In one word, such as `column`.
+    pub kind: String,
+    /// Such as the type of a column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub insert: String,
+    /// A function whose arguments are still to be written, with their parentheses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wants_arguments: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1417,7 +1512,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (8, "0fef578cd6f0259b"),
+            (10, "ec5ff5770e8cabcc"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"
