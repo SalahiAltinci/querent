@@ -381,6 +381,7 @@ return {
       editor:keys('<CR>')
       editor:sees('No rows.')
       editor:keys('<C-w>j')
+      editor:sees('i change')
       editor:keys('o')
       editor:sees('<needed>')
       editor:keys('<C-c>:w<CR>')

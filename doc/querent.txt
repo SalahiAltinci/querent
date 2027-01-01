@@ -406,9 +406,8 @@ its reason.
 "Saved" and "not saved" are certain. If the connection ends in the moment in
 which the changes are being kept, Querent says that nobody knows.
 
-Nothing that you have typed goes away without a question, but with `:qa!`, and
-when the window of the terminal is closed: changed rows are only in Neovim
-until you save them.
+Nothing that you have typed goes away without a question, but with `:qa!`, or
+when the window of the terminal closes, see |querent-transactions|.
 
 What can be changed ~
 
@@ -497,6 +496,12 @@ brings them back. For a buffer without a name there is a question.
 
 Rows that you save while a transaction is open belong to it. So rolling back
 gives them up too, and the question says so.
+
+If the window of the terminal closes, or the terminal crashes, Neovim ends
+without a question. The database undoes an open transaction, and rows with
+changes and a value that you were typing are lost. The text of a file is in
+Neovim's swap file: open the file again and choose `R`. `nvim -r` doesn't work
+with a name that ends with `.sql`, because Neovim takes it for a swap file.
 
 ==============================================================================
 9. PRODUCTION DATABASES                                 *querent-production*
