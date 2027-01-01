@@ -644,7 +644,7 @@ return {
       editor:until_true('return vim.b.querent == "shop"')
       editor:command('call cursor(3, 6)')
       editor:type('i')
-      vim.fn.chansend(editor.job, '\27[98;9u')
+      editor:sends('\27[98;9u')
       editor:until_true('return vim.api.nvim_get_current_line():find("▾ cheap", 1, true) ~= nil')
       equal(editor:lua('return vim.api.nvim_buf_get_lines(vim.fn.bufnr("sql"), 2, 3, false)'), { 'join cheap c on true;' })
     end,

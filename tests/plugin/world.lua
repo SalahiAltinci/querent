@@ -366,6 +366,21 @@ function Editor:lua(code, ...)
   return vim.rpcrequest(self.channel, 'nvim_exec_lua', code, { ... })
 end
 
+--- Keys go through the process that draws the screen, and what a test asks goes straight to Neovim.
+--- So on a busy computer the answer can come before the keys do. They always come late here, in
+--- milliseconds: a test that doesn't wait for what its keys do fails every time, not now and then.
+local LATE = 15
+
+--- Sends what a terminal sends.
+function Editor:sends(bytes)
+  vim.defer_fn(function()
+    if not self.ended then
+      -- It can be about to end.
+      pcall(vim.fn.chansend, self.job, bytes)
+    end
+  end, LATE)
+end
+
 --- Presses keys, as named in mappings.
 function Editor:keys(keys)
   -- As a terminal sends them.
@@ -374,7 +389,7 @@ function Editor:keys(keys)
     :gsub('<S%-Tab>', '\27[Z')
     :gsub('<S%-Down>', '\27[1;2B')
     :gsub('<S%-Up>', '\27[1;2A')
-  vim.fn.chansend(self.job, vim.api.nvim_replace_termcodes(keys, true, true, true))
+  self:sends(vim.api.nvim_replace_termcodes(keys, true, true, true))
 end
 
 --- Types as a person does, one key after the other.
@@ -451,6 +466,12 @@ end
 --- Waits until the session has nothing to do.
 function Editor:is_done()
   self:until_true([[return require('querent.buffers').current_session().order == nil]])
+end
+
+--- Goes to the rows, and waits until the cursor is there.
+function Editor:goes_to_results()
+  self:keys('<C-w>j')
+  self:until_true([[return vim.api.nvim_get_current_win() == require('querent.results').window()]])
 end
 
 --- Clicks on a text, `more` columns behind its beginning.

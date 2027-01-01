@@ -316,7 +316,7 @@ return {
       editor:command('Querent connect reports')
       editor:sees('has an open transaction on shop')
       editor:answers('c')
-      editor:sees(' reports ')
+      editor:until_true('return vim.b.querent == "reports"')
       local answer = world.querent('run', 'shop', 'select email from customers where id = 2')
       assert(answer:find('new'), answer)
       world.querent('run', 'shop', 'update customers set email = \'\' where id = 2')

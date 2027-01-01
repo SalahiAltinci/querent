@@ -491,7 +491,9 @@ return {
       editor:keys('0lli')
       editor:sees('leaves it')
       equal(editor:lua([[return vim.api.nvim_win_get_cursor(0)[2] ]]), 1)
-      editor:keys('<C-c><Tab>f2i')
+      editor:keys('<C-c>')
+      editor:sees_no('leaves it')
+      editor:keys('<Tab>f2i')
       editor:sees('leaves it')
       equal(editor:lua([[
         local at = vim.api.nvim_win_get_cursor(0)
@@ -898,6 +900,7 @@ return {
           editor:sees('shop PostgreSQL')
           editor:keys('5<C-w>><C-w>l<C-w>k')
         end
+        editor:until_true([[return vim.bo.filetype == 'sql']])
         equal(places(editor)[2]:match('%.sql$'), '.sql')
         for _, keys in ipairs({ ':q<CR>', ':qa<CR>', 'ZZ', ':wq<CR>', ':x<CR>' }) do
           stays(editor, keys, enter)
@@ -906,13 +909,14 @@ return {
         stays(editor, ':q<CR>', no)
         stays(editor, ':qa<CR>', no)
         -- From the rows too, and with another file.
-        editor:keys('<C-w>j')
+        editor:goes_to_results()
         stays(editor, ':qa<CR>', enter)
         editor:keys('<C-w>k')
         editor:command('edit ' .. world.file('second.sql', 'select 2;\n'))
         editor:command('Querent connect shop')
         editor:sees('second.sql shop')
         editor:command('buffer #')
+        editor:until_true([[return not vim.api.nvim_buf_get_name(0):find('second')]])
         editor:sees('*AdaX')
         stays(editor, ':qa<CR>', enter)
         stays(editor, ':qa<CR>', no)
@@ -1571,8 +1575,10 @@ return {
       editor:keys('<C-r>')
       -- A longer value in a column at the left, undone and done again.
       editor = fresh()
-      editor:keys('<S-Tab>A and a much longer name<CR><Tab>ll')
-      editor:sees('row 2 · email')
+      editor:keys('<S-Tab>A and a much longer name<CR>')
+      editor:sees('1 changed')
+      editor:keys('<Tab>ll')
+      editor:until_true([[return require('querent.results').place().letters == 2]])
       equal(at(editor), { 2, 3, 2, 'f' })
       editor:keys('gg')
       editor:keys('u')

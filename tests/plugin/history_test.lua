@@ -484,7 +484,7 @@ return {
       editor:type('<Esc>')
       -- As a terminal sends Cmd-E, also while typing.
       editor:type('i')
-      vim.fn.chansend(editor.job, '\27[101;9u')
+      editor:sends('\27[101;9u')
       vim.wait(100)
       editor:sees('Type to search')
       -- The first one leads back to typing.

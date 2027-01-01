@@ -22,11 +22,11 @@ end
 --- Puts the cursor there, and begins to type if that is wanted.
 local function go(editor, column, is_typing)
   editor:keys('<Esc>')
-  vim.wait(60)
+  editor:until_true([[return vim.api.nvim_get_mode().mode == 'n']])
   editor:lua('vim.api.nvim_win_set_cursor(0, { 1, ... })', column)
   if is_typing then
     editor:keys('i')
-    vim.wait(60)
+    editor:until_true([[return vim.api.nvim_get_mode().mode == 'i']])
   end
 end
 
@@ -295,13 +295,13 @@ return {
       editor:keys('<CR>')
       editor:sees('Values for shop')
       vim.wait(400)
-      vim.fn.chansend(editor.job, '\27[200~Ada Lovelace\n\27[201~')
+      editor:sends('\27[200~Ada Lovelace\n\27[201~')
       shows('Ada Lovelace')
       editor:type('!')
       shows('Ada Lovelace!')
       editor:keys('<C-u>')
       shows('')
-      vim.fn.chansend(editor.job, '\27[200~Ada\nLovelace\n\27[201~')
+      editor:sends('\27[200~Ada\nLovelace\n\27[201~')
       shows('Ada↵Lovelace')
       editor:type('!<CR>')
       has_run(editor, "select 'Ada\nLovelace!', 1")
