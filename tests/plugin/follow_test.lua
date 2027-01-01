@@ -77,7 +77,11 @@ local tests = {
       editor:sees('120 rows')
       equal(place(editor), { 2, 2 }, 'the cursor is where it was')
       equal(tabs(editor), { '*' .. ORDERS, 'select * from public.customers where id = 3', 'select 1 as one' })
-      equal(history(editor), { ORDERS, 'select 1 as one', 'select * from public.customers where id = 3' })
+      equal(history(editor), { ORDERS, 'select 1 as one' }, 'nobody has typed the other one')
+      editor:sees('gd goes to customers')
+      editor:click('gd goes to customers')
+      editor:sees('customers id = 3')
+      editor:sees('Backspace back')
     end,
   },
   {

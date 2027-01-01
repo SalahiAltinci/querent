@@ -1,8 +1,8 @@
 --- Goes from a value to the rows that belong to it by a foreign key, and back again.
 ---
 --- The engine writes the statement, and it runs like one that the user has typed: with the same rights,
---- limits and questions, and for the history. Its rows get a tab of their own next to the one that they
---- come from.
+--- limits and questions. Nobody has typed it, so it isn't in the history. Its rows get a tab of their
+--- own next to the one that they come from.
 local async = require('querent.async')
 local client = require('querent.client')
 local edit = require('querent.edit')
@@ -66,7 +66,6 @@ local function open(tab, its)
     needs_escapes = its.needsEscapes,
   }, {
     version = tab.version,
-    is_noted = true,
     from = M.from(tab),
   })
   if worked then
