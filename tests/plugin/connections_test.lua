@@ -46,6 +46,8 @@ return {
     'the cursor stays where somebody has gone while the connections are read again',
     function()
       local editor = world.with('shop', 'select 1;\n')
+      -- Before that there are only the hints, and the cursor goes to the first one that comes.
+      editor:until_true('return require("querent.connections").list ~= nil')
       editor:keys(':Querent<CR>gg')
       editor:sees('shop PostgreSQL')
       vim.wait(500)
