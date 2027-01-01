@@ -350,9 +350,12 @@ says what you see: >
 
      shop  30 of 120 rows · where status = 'open' · sorted by price ↓
 <
-These rows stay in their tab and can be changed as before. If some have changes
-that aren't saved, Querent asks first. Your file stays as it is, and when you
-run the statement again from there, it begins with all rows.
+The 120 are how many there were before you filtered, if Querent had all of them.
+The rows stay in their tab and can be changed as before. What you save stays in
+its place, also if the condition doesn't fit any more, until you sort or filter
+again. If there are changes that aren't saved, Querent asks first. Your file
+stays as it is, and when you run the statement again from there, it begins with
+all rows.
 
 The condition is SQL of this database, about the columns of the result: with
 `price * 2 as total`, it is `total > 10`. The second of two columns with the
