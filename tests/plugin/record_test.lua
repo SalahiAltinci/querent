@@ -265,6 +265,31 @@ return {
     end,
   },
   {
+    'why a row was not deleted is said at the row, and goes with the mark',
+    function()
+      people()
+      sql('create table about (id int primary key, r int references r)')
+      sql('insert into about values (1, 1)')
+      local editor = row_of(PEOPLE, { width = 90, height = 34 })
+      editor:sees('i change')
+      editor:type('jjsnew<CR>dd')
+      editor:sees('╭ Row 1 of 3, deleted')
+      editor:type('<C-s>')
+      editor:sees('Save on shop')
+      editor:answers('y')
+      editor:sees('! the database refuses this')
+      local lines = editor:lines()
+      local at = vim.iter(ipairs(lines)):find(function(_, line)
+        return line:find('│ id     │', 1, true)
+      end)
+      assert(at and lines[at + 1]:find('! the database refuses this', 1, true), editor:screen())
+      editor:type('dd')
+      editor:sees_no('the database refuses this')
+      editor:sees('│ note   │*new')
+      sql('drop table about')
+    end,
+  },
+  {
     'closing or leaving the window after a change leads to the rows, in every way',
     function()
       people()

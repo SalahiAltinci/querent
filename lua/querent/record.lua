@@ -261,8 +261,8 @@ local function draw(its)
     kinds[column] = type_parts
   end
 
-  -- A reason that is about no single value belongs to what has been changed.
-  local below = problem and (problem.column or look.changed and vim.iter(vim.fn.range(1, #lines)):find(function(column)
+  -- A reason that is about no single value belongs to what has been changed, unless the row was to go.
+  local below = problem and (problem.column or not look.all and look.changed and vim.iter(vim.fn.range(1, #lines)):find(function(column)
     return look.changed[column]
   end)) or 1
   local text = vim.inspect({ lines, parts, kinds, reasons, below })

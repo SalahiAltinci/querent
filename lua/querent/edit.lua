@@ -341,15 +341,17 @@ local function refresh(tab)
   end
 end
 
---- Notes how things are, so that `u` can go back to it.
+--- Notes how things are, so that `u` can go back to it. Returns that.
 local function remember(tab)
   if not tab.edits then
     tab.edits = nothing()
     client.send('querent/origin', { result = tab.id, hold = true }, {}, function() end)
   end
-  table.insert(tab.undo, vim.deepcopy(tab.edits))
+  local before = vim.deepcopy(tab.edits)
+  table.insert(tab.undo, before)
   tab.redo = {}
   tab.turn = tab.turn + 1
+  return before
 end
 
 --- Forgets what was wrong with a row, because the user is about to correct it.
@@ -895,8 +897,7 @@ function M.revert(selected)
     util.say(selected and 'these rows have no changes' or 'this row has no changes')
     return
   end
-  local before = tab.edits
-  remember(tab)
+  local before = remember(tab)
   local edits = tab.edits
   for row = math.max(1, from), math.min(to, tab.count) do
     edits.cells[row], edits.deleted[row] = nil, nil
@@ -1048,7 +1049,6 @@ function M.delete(first, last, count, is_again)
     return rows_problem(origin)
   end, function()
     local tab = place.tab
-    local before = tab.edits
     local from, to = unpack(place.selected or { place.row, place.row })
     from, to = math.max(1, from), math.min(to, tab.count + M.new_rows(tab))
     if to < from then
@@ -1057,9 +1057,9 @@ function M.delete(first, last, count, is_again)
       util.warn(('more than %s rows can\'t be saved at once. A `delete` can do it'):format(util.count(MOST)))
       return
     end
-    local are_marked = before ~= nil
+    local are_marked = tab.edits ~= nil
     for row = from, math.min(to, tab.count) do
-      are_marked = are_marked and before.deleted[row] == true
+      are_marked = are_marked and tab.edits.deleted[row] == true
     end
     if is_again and are_marked and to <= tab.count then
       util.say(from == to and 'this row is marked as deleted already' or 'these rows are marked as deleted already')
@@ -1067,7 +1067,7 @@ function M.delete(first, last, count, is_again)
     elseif to > tab.count or not are_marked then
       last_change = { deleted = to - from + 1 }
     end
-    remember(tab)
+    local before = remember(tab)
     local edits = tab.edits
     for row = from, math.min(to, tab.count) do
       edits.deleted[row] = not are_marked or nil
