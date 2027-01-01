@@ -385,6 +385,18 @@ for _, name in ipairs({ 'mysql', 'mariadb', 'oracle', 'sqlite' }) do
         equal(place(editor), { 1, 2 })
         editor:type('<S-Tab>gd')
         editor:sees('has no foreign key, and none points to it')
+        if name == 'mysql' then
+          -- There a backslash is a letter like others, and what Querent writes would mean two of them.
+          editor = world.with(name, ("set sql_mode = 'NO_BACKSLASH_ESCAPES';\nselect id, p_code as c, p_part from %s;\n"):format(child), { width = 120 })
+          editor:type('<CR>')
+          editor:sees('done')
+          editor:is_done()
+          editor:type('2G<CR>')
+          gets(editor, 'row 1 ')
+          editor:type('<C-w>j<Tab>gd')
+          editor:sees('NO_BACKSLASH_ESCAPES`')
+          editor:sees('a value has a backslash')
+        end
       end, debug.traceback)
       world.querent('run', name, 'drop table ' .. child)
       world.querent('run', name, 'drop table ' .. parent)

@@ -361,37 +361,103 @@ pub fn answer(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use querent_core::{AgentAccess, Cancel, Output, Summary, catalog::ObjectPath};
+    use tokio::sync::mpsc;
+
     use super::*;
 
-    #[test]
-    fn a_transaction_of_the_user_is_never_ended_by_a_plan() {
-        let kinds = [
-            DatabaseKind::Postgres,
-            DatabaseKind::Mysql,
-            DatabaseKind::Oracle,
-            DatabaseKind::Sqlite,
-        ];
-        for kind in kinds {
-            for sql in ["select 1", "delete from t", "(select f(1))"] {
-                for access in [Access::ReadWrite, Access::ReadOnly] {
-                    let guard = guard(kind, sql, access, TransactionState::Open);
-                    for statement in guard.before.iter().chain(guard.after) {
-                        let is_safe = statement.contains("savepoint")
-                            || *statement == "select 1"
-                            || *statement == "set transaction read only"
-                                && guard.before[0].starts_with("savepoint");
-                        assert!(is_safe, "{kind} {sql}: {statement}");
-                    }
-                }
-            }
-            let failed = guard(
-                kind,
-                "select 1",
-                Access::ReadWrite,
-                TransactionState::Failed,
-            );
-            assert_eq!(failed, NONE);
+    /// A database that fails at one statement, and maybe loses its connection with it.
+    struct Fails {
+        at: &'static str,
+        loses: bool,
+        ran: Vec<String>,
+    }
+
+    struct Nothing;
+
+    #[async_trait]
+    impl Cancel for Nothing {
+        async fn cancel(&self) -> Result<(), Error> {
+            Ok(())
         }
+    }
+
+    #[async_trait]
+    impl Database for Fails {
+        async fn run(
+            &mut self,
+            sql: &str,
+            _: Limits,
+            _: mpsc::Sender<Output>,
+        ) -> Result<Summary, Error> {
+            self.ran.push(sql.to_owned());
+            if sql == self.at {
+                return Err(Error::new(ErrorKind::Statement, "it failed"));
+            }
+            Ok(Summary::default())
+        }
+
+        fn canceler(&self) -> Arc<dyn Cancel> {
+            Arc::new(Nothing)
+        }
+
+        fn transaction(&self) -> TransactionState {
+            TransactionState::Idle
+        }
+
+        fn is_lost(&self) -> bool {
+            self.loses && self.ran.last().is_some_and(|sql| sql == self.at)
+        }
+
+        async fn catalog(&mut self) -> Result<Catalog, Error> {
+            Ok(Catalog::default())
+        }
+
+        async fn definition(&mut self, _: &ObjectPath) -> Result<String, Error> {
+            Ok(String::new())
+        }
+
+        async fn close(self: Box<Self>) {}
+    }
+
+    /// The plan of a query in MySQL, where one statement fails, and what has run.
+    async fn with_failure(at: &'static str, loses: bool) -> (Ended, Vec<String>) {
+        let mut database = Fails {
+            at,
+            loses,
+            ran: Vec::new(),
+        };
+        let rules = ConnectionRules {
+            kind: DatabaseKind::Mysql,
+            access: Access::ReadWrite,
+            agents: AgentAccess::None,
+            production: false,
+        };
+        let sql = plan::statement(rules.kind, "select 1").unwrap();
+        let (cancel, mut collector) = (CancellationToken::new(), Collector::default());
+        let limits = Limits::default();
+        let ended = show(&mut database, &rules, &sql, limits, &cancel, &mut collector).await;
+        (ended, database.ran)
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_undo_what_a_plan_needed_is_given_up() {
+        let (ended, ran) = with_failure("rollback", false).await;
+        assert!(matches!(ended, Ended::NotUndone));
+        assert_eq!(ran.len(), 3, "{ran:?}");
+        // Without a connection, the database undoes it, and what came before still counts.
+        let (ended, _) = with_failure("rollback", true).await;
+        assert!(matches!(ended, Ended::Normally(Ok(_))));
+        // A plan that fails is undone too, and where nothing has begun, nothing ends.
+        let (ended, ran) = with_failure("explain format=traditional select 1", false).await;
+        assert!(matches!(ended, Ended::Normally(Err(_))));
+        assert_eq!(ran.last().unwrap(), "rollback");
+        let (ended, ran) = with_failure("start transaction read only", false).await;
+        assert!(matches!(ended, Ended::Normally(Err(_))));
+        assert_eq!(ran.len(), 1, "{ran:?}");
     }
 
     #[test]
