@@ -1,4 +1,4 @@
-//! Loads the catalog from the `all_*` views, with a fixed number of queries. Oracle brings
+//! Loads the catalog from the `all_*` views, with a few queries for each kind of object. Oracle brings
 //! dozens of schemas along, and these are left out, unless one is the current schema.
 //!
 //! The catalog has no places for two kinds of objects, so they go into others:
@@ -12,7 +12,7 @@
     reason = "another task can add a field to a type of the catalog"
 )]
 
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use querent_core::{
     Error, ErrorKind,
@@ -35,11 +35,25 @@ const MOST_STEPS: usize = 5;
 
 // In the queries, `{only}` stands for the condition on `owner` and `table_name`, or on the
 // columns that are named there: `{only:name}` or `{only:name:owner}`.
+//
+// The views are large queries themselves, and whoever asks them for all schemas makes the server go
+// through the objects of everybody, for a handful of tables as for thousands. So only the queries
+// that find objects do that. Those that describe them name the schemas that have some, and the
+// server goes straight to these. The texts are the same for every user and schema, because planning
+// a new one takes the server longer than answering it. The first column of a query that describes is
+// the one that its condition compares with the names of the schemas, see `Only::ask`.
 
-// The views are large queries themselves, and the server plans what asks them. From the second time
-// on it does that with what it has learned from the first, and can choose worse: all of these in one
-// query, which left out of the tables what the others had found, took it half a minute for a handful
-// of tables. So these ask as little as possible, and `load_relations` does the rest.
+/// Without this, the server compares how many rows it expected with how many came, and plans the
+/// query anew the next time, up to six times in a row and not always better. The parameter exists
+/// since 11.2. Oracle documents none that does the same: `optimizer_adaptive_statistics` leaves this
+/// on for single tables. A server that doesn't know it ignores the hint.
+const HINTS: &str = "/*+ opt_param('_optimizer_use_feedback' 'false') */";
+
+/// For how many schemas a query asks at a time. The server plans for as many as there are places,
+/// and not for as many as are named there. So the short list is for most users, and the long one
+/// saves round trips for those who see many schemas.
+const FEW_SCHEMAS: usize = 10;
+const MANY_SCHEMAS: usize = 100;
 
 const NO_TABLES: &str = "\
 select owner, table_name, 'E' from sys.all_external_tables where {only} \
@@ -51,8 +65,7 @@ const TABLES: &str = "\
 select owner, table_name, partitioned, num_rows, iot_type, nested, secondary, dropped \
 from sys.all_tables where {only}";
 
-/// Those with one object in each row (`create table ... of`) aren't among the others. The server works
-/// longer for this than for all other queries here together, and hardly any schema has such tables.
+/// Those with one object in each row (`create table ... of`) aren't among the others.
 const OBJECT_TABLES: &str = "\
 select owner, table_name, partitioned, num_rows, iot_type, nested, secondary, dropped \
 from sys.all_object_tables where {only}";
@@ -109,11 +122,12 @@ from sys.all_indexes where index_type <> 'LOB' and {only:table_name:table_owner}
 order by index_name";
 
 const INDEX_COLUMNS: &str = "\
-select index_owner, index_name, column_position, column_name from sys.all_ind_columns \
-where {only:table_name:table_owner} order by index_owner, index_name, column_position";
+select table_owner, index_owner, index_name, column_position, column_name \
+from sys.all_ind_columns where {only:table_name:table_owner} \
+order by index_owner, index_name, column_position";
 
 const INDEX_EXPRESSIONS: &str = "\
-select index_owner, index_name, column_position, column_expression \
+select table_owner, index_owner, index_name, column_position, column_expression \
 from sys.all_ind_expressions where {only:table_name:table_owner}";
 
 const TRIGGERS: &str = "\
@@ -166,47 +180,90 @@ order by synonym_name";
 /// An owner and the name of something that it has.
 pub type Path = (String, String);
 
-/// Everything, or only what belongs to one object.
+/// Everything, or only what belongs to some schemas or to one object.
 #[derive(Clone, Copy)]
 pub enum Only<'a> {
     All,
+    In(&'a BTreeSet<String>),
     One(&'a Path),
 }
 
 impl Only<'_> {
-    fn condition(self, name: &str, owner: &str) -> String {
+    pub async fn ask(self, server: &mut Server, query: &str) -> Result<Rows, Error> {
         match self {
             // The current schema counts also when it came with the server.
-            Self::All => format!(
-                "{owner} <> '{PUBLIC}' and {owner} not in (select username from sys.all_users \
-                 where oracle_maintained = 'Y' and username <> :1)"
-            ),
-            Self::One(_) => format!("{owner} = :1 and {name} = :2"),
+            Self::All => {
+                let schema = server.schema.clone();
+                let condition = |_: &str, owner: &str| {
+                    format!(
+                        "{owner} <> '{PUBLIC}' and {owner} not in (select username from \
+                         sys.all_users where oracle_maintained = 'Y' and username <> :1)"
+                    )
+                };
+                ask(server, query, condition, &[&schema]).await
+            }
+            Self::One((schema, name)) => {
+                let condition = |name: &str, owner: &str| format!("{owner} = :1 and {name} = :2");
+                ask(server, query, condition, &[schema, name]).await
+            }
+            Self::In(schemas) => {
+                let schemas: Vec<&str> = schemas.iter().map(String::as_str).collect();
+                let places = places_for(schemas.len());
+                let list = vec![":1"; places].join(", ");
+                let condition = |_: &str, owner: &str| format!("{owner} in ({list})");
+                let mut rows = Rows::new();
+                for some in schemas.chunks(places) {
+                    // The places that are left name the first one again.
+                    let mut names = some.to_vec();
+                    names.resize(places, some[0]);
+                    let mut found = ask(server, query, &condition, &names).await?;
+                    // A session can compare without regard to case (`nls_comp`). Then the rows of
+                    // `"a"` come for `A` too, and once more when `"a"` is in another list.
+                    found.retain(
+                        |row| matches!(&row[..], [Some(owner), ..] if some.contains(&&owner[..])),
+                    );
+                    rows.extend(found);
+                }
+                Ok(rows)
+            }
         }
     }
+}
 
-    pub async fn ask(self, server: &mut Server, query: &str) -> Result<Rows, Error> {
-        let schema = server.schema.clone();
-        let values: Vec<&str> = match self {
-            Self::All => vec![&schema],
-            Self::One((owner, name)) => vec![owner, name],
-        };
-        let mut text = String::new();
-        // The server takes them by their places, also those of the same name.
-        let mut binds = Vec::new();
-        let mut parts = query.split("{only");
-        text.push_str(parts.next().unwrap_or_default());
-        for part in parts {
-            let (columns, rest) = part.split_once('}').unwrap_or(("", part));
-            let mut columns = columns.split(':').skip(1);
-            let name = columns.next().unwrap_or("table_name");
-            let owner = columns.next().unwrap_or("owner");
-            text.push_str(&self.condition(name, owner));
-            binds.extend(values.iter().map(|value| Bind::Text(value)));
-            text.push_str(rest);
-        }
-        server.ask(&text, &binds).await
+fn places_for(schemas: usize) -> usize {
+    if schemas > 3 * FEW_SCHEMAS {
+        MANY_SCHEMAS
+    } else {
+        FEW_SCHEMAS
     }
+}
+
+/// Puts the condition, which gets the names of both columns, into its places.
+async fn ask(
+    server: &mut Server,
+    query: &str,
+    condition: impl Fn(&str, &str) -> String,
+    values: &[&str],
+) -> Result<Rows, Error> {
+    let mut text = String::new();
+    // The server takes them by their places, also those of the same name.
+    let mut binds = Vec::new();
+    let mut parts = query.split("{only");
+    text.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let (columns, rest) = part.split_once('}').unwrap_or(("", part));
+        let mut columns = columns.split(':').skip(1);
+        let name = columns.next().unwrap_or("table_name");
+        let owner = columns.next().unwrap_or("owner");
+        text.push_str(&condition(name, owner));
+        binds.extend(values.iter().map(|value| Bind::Text(value)));
+        text.push_str(rest);
+    }
+    server.ask(&with_hints(&text), &binds).await
+}
+
+fn with_hints(query: &str) -> String {
+    query.replacen("select", &format!("select {HINTS}"), 1)
 }
 
 /// Tables and views before they go into their schemas.
@@ -238,7 +295,7 @@ type Schemas = BTreeMap<String, Schema>;
 pub async fn load(server: &mut Server) -> Result<Catalog, Error> {
     let schema = server.schema.clone();
     let maintained = "select username from sys.all_users where oracle_maintained = 'Y'";
-    let maintained = server.ask(maintained, &[]).await?;
+    let maintained = server.ask(&with_hints(maintained), &[]).await?;
     let maintained: HashSet<String> = maintained.into_iter().flatten().flatten().collect();
     let mut schemas = Schemas::new();
     schemas.insert(schema.clone(), Schema::default());
@@ -261,7 +318,8 @@ pub async fn load(server: &mut Server) -> Result<Catalog, Error> {
             ..Sequence::default()
         });
     }
-    let synonyms = server.ask(SYNONYMS, &[Bind::Text(&schema)]).await?;
+    let synonyms = with_hints(SYNONYMS);
+    let synonyms = server.ask(&synonyms, &[Bind::Text(&schema)]).await?;
     add_synonyms(synonyms, &mut schemas)?;
 
     let mut default_schemas = vec![schema];
@@ -288,7 +346,9 @@ pub async fn load_relations(server: &mut Server, only: Only<'_>) -> Result<Relat
         order: Vec::new(),
         identities: HashMap::new(),
     };
-    for row in only.ask(server, NO_TABLES).await? {
+    let rows = only.ask(server, NO_TABLES).await?;
+    let mut schemas = owners_in(&rows);
+    for row in rows {
         let [owner, name, kind] = row_of(row)?;
         let kind = match text(kind).as_str() {
             "E" => RelationKind::ForeignTable,
@@ -297,16 +357,20 @@ pub async fn load_relations(server: &mut Server, only: Only<'_>) -> Result<Relat
         };
         relations.add(path_of([owner, name]), kind, None);
     }
-    let tables = only.ask(server, TABLES).await?;
-    let left_out = add_tables(tables, &mut relations)?;
-    let columns = only.ask(server, COLUMNS).await?;
-    let is_known = |path: &Path| relations.found.contains_key(path) || left_out.contains(path);
-    if !tables_of(&columns).all(|path| is_known(&path)) {
-        let tables = only.ask(server, OBJECT_TABLES).await?;
-        add_tables(tables, &mut relations)?;
+    for query in [TABLES, OBJECT_TABLES] {
+        if matches!(only, Only::One(path) if relations.found.contains_key(path)) {
+            break;
+        }
+        let rows = only.ask(server, query).await?;
+        schemas.extend(owners_in(&rows));
+        add_tables(rows, &mut relations)?;
     }
     relations.order.sort_by(|a, b| a.1.cmp(&b.1));
-    load_columns(server, only, columns, &mut relations).await?;
+    let only = match only {
+        Only::One(_) => only,
+        _ => Only::In(&schemas),
+    };
+    load_columns(server, only, &mut relations).await?;
     let found = &mut relations.found;
     for row in only.ask(server, TABLE_COMMENTS).await? {
         let [owner, table, comment] = row_of(row)?;
@@ -340,10 +404,15 @@ pub async fn load_relations(server: &mut Server, only: Only<'_>) -> Result<Relat
     Ok(relations)
 }
 
-/// Returns those that only serve others: what belongs to another table or to an index, and what is in
-/// the recycle bin.
-fn add_tables(rows: Rows, relations: &mut Relations) -> Result<HashSet<Path>, Error> {
-    let mut left_out = HashSet::new();
+/// The first column of each row.
+fn owners_in(rows: &Rows) -> BTreeSet<String> {
+    let owners = rows.iter().filter_map(|row| row.first().cloned().flatten());
+    owners.collect()
+}
+
+/// Leaves out those that only serve others: what belongs to another table or to an index, and what
+/// is in the recycle bin.
+fn add_tables(rows: Rows, relations: &mut Relations) -> Result<(), Error> {
     for row in rows {
         let [
             owner,
@@ -358,7 +427,6 @@ fn add_tables(rows: Rows, relations: &mut Relations) -> Result<HashSet<Path>, Er
         let path = path_of([owner, name]);
         let is_overflow = part_of.is_some_and(|part| part != "IOT");
         if is_overflow || is_yes(nested) || is_yes(helper) || is_yes(dropped) {
-            left_out.insert(path);
             continue;
         }
         let kind = if is_yes(partitioned) {
@@ -369,22 +437,12 @@ fn add_tables(rows: Rows, relations: &mut Relations) -> Result<HashSet<Path>, Er
         let rows = rows.and_then(|rows| rows.parse().ok());
         relations.add(path, kind, rows);
     }
-    Ok(left_out)
-}
-
-/// The tables that these columns belong to. They come table by table.
-fn tables_of(columns: &Rows) -> impl Iterator<Item = Path> {
-    let tables = columns.chunk_by(|a, b| a.get(..2) == b.get(..2));
-    tables.filter_map(|columns| match columns.first().map(Vec::as_slice) {
-        Some([owner, name, ..]) => Some(path_of([owner.clone(), name.clone()])),
-        _ => None,
-    })
+    Ok(())
 }
 
 async fn load_columns(
     server: &mut Server,
     only: Only<'_>,
-    columns: Rows,
     relations: &mut Relations,
 ) -> Result<(), Error> {
     let schema = server.schema.clone();
@@ -408,7 +466,7 @@ async fn load_columns(
         };
         identities.insert((path, column), identity);
     }
-    for row in columns {
+    for row in only.ask(server, COLUMNS).await? {
         let [
             owner,
             table,
@@ -552,13 +610,13 @@ async fn load_indexes(
 ) -> Result<(), Error> {
     let mut expressions: HashMap<(Path, String), String> = HashMap::new();
     for row in only.ask(server, INDEX_EXPRESSIONS).await? {
-        let [owner, name, position, expression] = row_of(row)?;
+        let [_, owner, name, position, expression] = row_of(row)?;
         let key = (path_of([owner, name]), text(position));
         expressions.insert(key, text(expression).trim().to_owned());
     }
     let mut parts: HashMap<Path, Vec<IndexPart>> = HashMap::new();
     for row in only.ask(server, INDEX_COLUMNS).await? {
-        let [owner, name, position, column] = row_of(row)?;
+        let [_, owner, name, position, column] = row_of(row)?;
         let key = (path_of([owner, name]), text(position));
         let part = match expressions.remove(&key) {
             // A column in descending order counts as an expression too.
@@ -591,7 +649,9 @@ async fn load_routines(server: &mut Server, schemas: &mut Schemas) -> Result<(),
     let names = Names { schema: &schema };
     let mut arguments: HashMap<(Path, String), Vec<Argument>> = HashMap::new();
     let mut results: HashMap<(Path, String), String> = HashMap::new();
-    for row in Only::All.ask(server, ARGUMENTS).await? {
+    let routines = Only::All.ask(server, ROUTINES).await?;
+    let with_routines = owners_in(&routines);
+    for row in Only::In(&with_routines).ask(server, ARGUMENTS).await? {
         let [
             owner,
             object,
@@ -631,7 +691,7 @@ async fn load_routines(server: &mut Server, schemas: &mut Schemas) -> Result<(),
             ..Argument::default()
         });
     }
-    for row in Only::All.ask(server, ROUTINES).await? {
+    for row in routines {
         let [owner, object, member, kind, number, aggregate] = row_of(row)?;
         let key = (path_of([owner, object]), text(number));
         let object = key.0.1.clone();
@@ -672,7 +732,9 @@ async fn load_types(server: &mut Server, schemas: &mut Schemas) -> Result<(), Er
     let schema = server.schema.clone();
     let names = Names { schema: &schema };
     let mut fields: HashMap<Path, Vec<RelationColumn>> = HashMap::new();
-    for row in Only::All.ask(server, TYPE_FIELDS).await? {
+    let types = Only::All.ask(server, TYPES).await?;
+    let with_types = owners_in(&types);
+    for row in Only::In(&with_types).ask(server, TYPE_FIELDS).await? {
         let [
             owner,
             of,
@@ -699,7 +761,7 @@ async fn load_types(server: &mut Server, schemas: &mut Schemas) -> Result<(), Er
             ..RelationColumn::default()
         });
     }
-    for row in Only::All.ask(server, TYPES).await? {
+    for row in types {
         let [
             owner,
             name,
