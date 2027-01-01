@@ -152,8 +152,14 @@ and the tab of this window is always there.
 
 A click goes to a tab, a click on `×` or with the middle button closes it.
 `:quit` closes the tab too when there are others, see `quit_closes_tab` in
-|querent-options|; `:quitall` leaves Neovim. A tab with an open transaction
-has a `Tx`.
+|querent-options|; `:quitall` leaves Neovim.
+
+Signs behind a name say what isn't in its place yet:
+
+    +       the text of the file isn't saved
+    ~       rows of a result of this file are changed and not saved
+    Tx      a transaction is open
+
 Neovim's own tab pages, |tabpage|, stay as they are.
 
                                                             *querent-reopen*
@@ -394,7 +400,9 @@ its reason.
 "Saved" and "not saved" are certain. If the connection ends in the moment in
 which the changes are being kept, Querent says that nobody knows.
 
-Nothing that you have typed goes away without a question, but with `:qa!`.
+Nothing that you have typed goes away without a question, but with `:qa!`, and
+when the window of the terminal is closed: changed rows are only in Neovim
+until you save them.
 
 What can be changed ~
 

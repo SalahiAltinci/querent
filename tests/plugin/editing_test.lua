@@ -68,7 +68,7 @@ return {
       editor:keys('o9<Tab>dd<Tab>new<CR>')
       editor:sees('+        9 │ dd')
       editor:sees('3 changed, 1 new, 1 deleted, not saved')
-      editor:sees(' +')
+      editor:sees('p order by id ~ ×')
       equal(rows(), BEFORE, 'nothing is saved yet')
       editor:keys(':w<CR>')
       editor:sees('Save on shop')
@@ -1060,7 +1060,7 @@ return {
       editor:command('Querent connect shop')
       editor:sees('other.sql')
       editor:until_true([[return #require('querent.buffers').tabs() == 2]])
-      assert(editor:lines()[1]:find('1 sql%d+%.sql%+'), editor:lines()[1])
+      assert(editor:lines()[1]:find('1 sql%d+%.sql~'), editor:lines()[1])
     end,
   },
   {
