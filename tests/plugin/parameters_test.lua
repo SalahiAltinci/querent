@@ -108,7 +108,20 @@ return {
       editor:sees('as last time')
       -- Blanks hide what was typed the last time, so they don't stand for it.
       vim.wait(400)
+      -- The preview of the last blank comes after Enter, and doesn't take away what that has said.
+      editor:lua([[
+        local client = require('querent.client')
+        local send = client.send
+        client.send = function(method, params, options, done)
+          return send(method, params, options, method ~= 'querent/fill' and done or function(...)
+            local answer = { ... }
+            vim.defer_fn(function() done(unpack(answer)) end, 300)
+          end)
+        end
+      ]])
       editor:type('  <CR>')
+      editor:sees('no value yet')
+      vim.wait(600)
       editor:sees('no value yet')
       editor:keys('<C-u>')
       editor:sees('as last time')

@@ -655,7 +655,8 @@ return {
         holder:sees('transaction open')
         holder:is_done()
         holder:keys('j<CR>')
-        holder:sees('done, ')
+        -- Not only `done`: the `begin` before has said that.
+        holder:sees(('lock table %s;   done, '):format(name))
         holder:is_done()
         return editor, function()
           holder:keys('j<CR>')

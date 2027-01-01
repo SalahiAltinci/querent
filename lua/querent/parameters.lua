@@ -195,8 +195,9 @@ local function open(connection, statements, fields, uses, does, done)
   local opened = vim.uv.hrtime()
   --- Keys were lost that came before anybody can have read this.
   local has_dropped = false
-  --- What is wrong with a value, by field.
-  local problems = {}
+  --- What is wrong with a value, by field: what the last preview said, and why Enter didn't run it.
+  --- A preview can come after that, and must not take it away.
+  local problems, refused = {}, {}
   local finished, sending = false, false
 
   local function draw()
@@ -216,7 +217,7 @@ local function open(connection, statements, fields, uses, does, done)
       end
       lines[index - first + 1] = text
     end
-    local problem = problems[current]
+    local problem = refused[current] or problems[current]
     local special = problem
       or has_dropped and 'What you typed came too early and isn\'t taken, neither here nor in the file.'
       or hint_for(current, connection)
@@ -336,16 +337,14 @@ local function open(connection, statements, fields, uses, does, done)
 
   local function run()
     read()
+    refused = {}
     for _, field in ipairs(fields) do
       if not value_of(field) then
-        problems[field] = 'This one has no value yet. \'\' is an empty text, and null is none.'
-        local problem = problems[field]
+        refused[field] = 'This one has no value yet. \'\' is an empty text, and null is none.'
         if field == current then
           draw()
         else
           go_to(field)
-          problems[field] = problem
-          draw()
         end
         return
       end
@@ -368,7 +367,7 @@ local function open(connection, statements, fields, uses, does, done)
       if finished then
         return
       elseif not answer then
-        problems[current] = client.describe(err)
+        refused[current] = client.describe(err)
         draw()
         return
       end
@@ -379,7 +378,7 @@ local function open(connection, statements, fields, uses, does, done)
           if field ~= current then
             go_to(field)
           end
-          problems[field] = util.sentence(problem.message)
+          refused[field] = util.sentence(problem.message)
           draw()
           return
         end
@@ -475,6 +474,7 @@ local function open(connection, statements, fields, uses, does, done)
     buffer = input,
     callback = function()
       if read() then
+        refused[current] = nil
         draw()
         draw_preview()
       end

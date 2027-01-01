@@ -606,6 +606,8 @@ local tests = {
       editor:click('S sort')
       editor:sees('sorted by customer_id ↑')
       shows(editor, 1, { '4', '5' })
+      -- Here too. For where it leads there is no room now.
+      editor:sees(' ms    f filter  F all rows  g? keys')
       editor:click('F all rows')
       editor:sees(' 120 rows · sorted by customer_id ↑')
       editor:sees_no('F all rows')
