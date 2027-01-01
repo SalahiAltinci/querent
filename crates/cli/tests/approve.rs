@@ -801,6 +801,72 @@ fn saves_a_part(kind: &str, port: u16) {
     leave(terminal);
 }
 
+/// Without the right `TRIGGER`, all questions are warnings. The test of the connection says so, and
+/// what it prints ends it.
+#[test]
+#[ignore = "needs scripts/test-db.sh up"]
+fn the_test_of_a_connection_names_the_right_that_is_missing() {
+    for port in [33069, 33079] {
+        let home = Home::new("");
+        let root = server("mysql", port).replace("user = \"querent\"", "user = \"root\"");
+        good(&home.add("root", &root));
+        let name = unique("ask");
+        let _end = AtTheEnd {
+            home: &home,
+            connection: "root",
+            statements: vec![
+                format!("drop database {name}"),
+                format!("drop user '{name}'@'%'"),
+            ],
+        };
+        for sql in [
+            format!("create database {name}"),
+            format!("create table {name}.t (id int)"),
+            format!("create user '{name}'@'%' identified by 'only-a-test'"),
+            format!("grant select, update on {name}.* to '{name}'@'%'"),
+        ] {
+            run(&home, "root", &sql);
+        }
+        let own = format!(
+            "kind = \"mysql\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"{name}\"\n\
+             user = \"{name}\"\npassword = \"only-a-test\"\nagents = \"rows\"\n"
+        );
+        good(&home.add("quiet", &own));
+        let asks = home.add("shop", &format!("{own}agent-changes = \"ask\"\n"));
+        good(&asks);
+        assert!(text(&asks.stderr).contains("querent connection test shop"));
+        let test = |connection: &str| {
+            let output = home.run(&["connection", "test", connection]);
+            assert!(good(&output).contains("Connected to"));
+            text(&output.stderr)
+        };
+        assert!(!test("quiet").contains("TRIGGER"));
+        assert!(!test("root").contains("TRIGGER"));
+        let said = test("shop");
+        assert!(
+            said.contains("MAYBE MORE") && said.contains("`TRIGGER`"),
+            "{said}"
+        );
+        let grant = said.lines().map(|line| line.trim_start_matches([' ', '|']));
+        let mut grant = grant.filter(|line| line.starts_with("grant trigger on "));
+        let grant = grant.next_back().unwrap_or_else(|| panic!("{said}"));
+        // Agents hear nothing of it.
+        let agent = agent(&home, &["connection", "test", "shop"])
+            .output()
+            .unwrap();
+        assert!(!text(&agent.stderr).contains("TRIGGER"));
+        run(&home, "root", grant);
+        assert!(!test("shop").contains("TRIGGER"));
+        let mut terminal = approve(&home);
+        let sql = format!("update {name}.t set id = 1 where id = 2");
+        let agent = request(&home, "shop", &sql);
+        let window = agree(&home, &mut terminal);
+        assert!(!window.contains("MAYBE"), "{window}");
+        assert!(answer(agent).0);
+        leave(terminal);
+    }
+}
+
 #[test]
 #[ignore = "needs scripts/test-db.sh up"]
 fn mysql_says_what_it_has_saved_by_itself() {

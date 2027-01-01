@@ -81,6 +81,9 @@ methods! {
     /// Signs in as agents do, if they have a login of their own, and tells the user what is wrong
     /// with it. If it works, agents may use it again at once.
     TestAgentLogin = "querent/testAgentLogin", OpenParams => TestAgentLoginResult;
+    /// Signs in to find out whether something keeps Querent from telling what a change does, on a
+    /// connection where agents may ask for one.
+    CheckChanges = "querent/checkChanges", OpenParams => CheckChangesResult;
     /// Asks how to sign in at the SSH server of a connection in a terminal, for a server that wants
     /// more than a key.
     SshLogin = "querent/sshLogin", OpenParams => SshLoginResult;
@@ -287,6 +290,24 @@ impl From<String> for ProfileVersion {
 pub struct TestAgentLoginResult {
     /// False when there is none, so nothing was tried.
     pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckChangesResult {
+    /// Without it, every change of a table gets a warning. `None` when nothing is missing, when
+    /// nobody knows, and when agents may not ask here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<MissingRight>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingRight {
+    /// Such as `TRIGGER`.
+    pub right: String,
+    /// The statement with which an administrator gives it. The names in it are from the database.
+    pub grant: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1285,7 +1306,7 @@ mod tests {
             });
         assert_eq!(
             (crate::REQUESTS, format!("{hash:016x}").as_str()),
-            (6, "e667111bae3f4492"),
+            (6, "173c1cff64a82e1e"),
             "the requests or their fields have changed. If `main` had the ones from before, raise \
              REQUESTS in crates/protocol/src/lib.rs and in lua/querent/client.lua. Then write the \
              pair on the left into this test"

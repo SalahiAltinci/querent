@@ -21,7 +21,7 @@ use querent_core::{
     Access, Cancel, Converted, Error, ErrorKind, Limits, LoadError, LoadRow, LoadTarget, Notice,
     Output, Purpose, Session, Summary, TransactionState,
     catalog::{Catalog, ObjectPath},
-    facts::{Facts, ObjectName, Question},
+    facts::{Facts, MissingRight, ObjectName, Question},
 };
 use tokio::{
     runtime::Handle,
@@ -699,6 +699,25 @@ impl Session for MysqlSession {
         let result = match self.set_for_own_queries().await {
             Ok(back) => {
                 let result = facts::load(&mut self.wire, question).await;
+                self.set_back(&back).await;
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.refresh_status().await;
+        }
+        self.busy = false;
+        result.map_err(|error| self.by_us(error))
+    }
+
+    async fn missing_right(&mut self) -> Result<Option<MissingRight>, Error> {
+        self.settle().await?;
+        self.busy = true;
+        self.canceler.asked.store(false, Ordering::SeqCst);
+        let result = match self.set_for_own_queries().await {
+            Ok(back) => {
+                let result = facts::missing_right(&mut self.wire).await;
                 self.set_back(&back).await;
                 result
             }

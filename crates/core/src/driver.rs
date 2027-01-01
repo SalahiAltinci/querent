@@ -11,7 +11,7 @@ use crate::{
     Column, Converted, DatabaseKind, Error, ErrorKind, LoadError, LoadRow, LoadTarget, Profile,
     Row,
     catalog::{Catalog, ObjectPath},
-    facts::{Facts, ObjectName, Question},
+    facts::{Facts, MissingRight, ObjectName, Question},
 };
 
 #[async_trait]
@@ -90,6 +90,11 @@ pub trait Session: Send {
     /// defined, and works within a transaction that is open.
     async fn facts(&mut self, question: &Question) -> Result<Facts, Error> {
         Ok(Facts::unknown(question))
+    }
+
+    /// The right without which [`Self::facts`] says of every table that it isn't simple.
+    async fn missing_right(&mut self) -> Result<Option<MissingRight>, Error> {
+        Ok(None)
     }
 
     /// Keeps others from giving these tables a trigger, a rule or the like until the transaction

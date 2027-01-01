@@ -25,15 +25,15 @@ use querent_protocol::{
     RequestId, Response, RpcError, VERSION, code, encode,
     methods::{
         ApproveChange, CHANGE_REQUESTS_CHANGED, CHANGE_RUNS, CellResult, ChangeRequests,
-        ChangeStatement, Changes, ChangesResult, Close, ConnectionInfo, Connections,
-        ConnectionsResult, Convert, Definition, DefinitionResult, ENGINE_ENDS, Empty,
-        EndTransaction, ExactResult, ExactValue, Export, Fill, FillResult, GetCatalog, GetCell,
-        GetExact, GetOrigin, GetRelation, GetStructure, Import, ImportEnd, ImportParams,
-        ImportResult, ImportRows, InitializationOptions, More, Open, OpenResult, Outline,
-        ProfileVersion, Read, ReadKey, ReadKeyResult, RefuseChange, RelationResult, Release,
-        RequestChange, Rows, Run, RunParams, Save, SaveParams, Shutdown, ShutdownResult,
-        SilenceChanges, SshCommand, SshLogin, SshLoginDone, SshLoginResult, Statements,
-        StatementsResult, Status, StatusResult, StructureResult, TestAgentLogin,
+        ChangeStatement, Changes, ChangesResult, CheckChanges, CheckChangesResult, Close,
+        ConnectionInfo, Connections, ConnectionsResult, Convert, Definition, DefinitionResult,
+        ENGINE_ENDS, Empty, EndTransaction, ExactResult, ExactValue, Export, Fill, FillResult,
+        GetCatalog, GetCell, GetExact, GetOrigin, GetRelation, GetStructure, Import, ImportEnd,
+        ImportParams, ImportResult, ImportRows, InitializationOptions, MissingRight, More, Open,
+        OpenResult, Outline, ProfileVersion, Read, ReadKey, ReadKeyResult, RefuseChange,
+        RelationResult, Release, RequestChange, Rows, Run, RunParams, Save, SaveParams, Shutdown,
+        ShutdownResult, SilenceChanges, SshCommand, SshLogin, SshLoginDone, SshLoginResult,
+        Statements, StatementsResult, Status, StatusResult, StructureResult, TestAgentLogin,
         TestAgentLoginResult, TryApproval, Unlock,
     },
 };
@@ -199,6 +199,9 @@ struct Hello {
 /// How long a look at the program behind a client may take. Longer than that, and somebody who
 /// starts Neovim would notice.
 const PATIENCE: Duration = Duration::from_secs(3);
+
+/// The same for a hint that nobody has asked for.
+const CHECK_TIME: Duration = Duration::from_secs(10);
 
 /// `None` when it took too long, so that nobody knows yet.
 async fn recognize(look: Look, process: Option<i32>) -> Option<Option<Sign>> {
@@ -526,6 +529,10 @@ impl Client {
             TestAgentLogin::NAME => {
                 let params = read::<TestAgentLogin>(params)?;
                 work(async move { client.test_agent_login(params.connection).await })
+            }
+            CheckChanges::NAME => {
+                let params = read::<CheckChanges>(params)?;
+                work(async move { client.check_changes(params.connection).await })
             }
             SshLogin::NAME => {
                 let params = read::<SshLogin>(params)?;
@@ -1410,6 +1417,28 @@ impl Client {
         }
         database.close().await;
         Ok(TestAgentLoginResult { exists: true })
+    }
+
+    async fn check_changes(&self, connection: String) -> Result<CheckChangesResult, RpcError> {
+        let engine = &self.engine;
+        let profile = engine.profile(Role::User, &connection, Need::Rows).await?;
+        // Nobody else hides something without a word.
+        if !profile.takes_requests() || profile.kind != DatabaseKind::Mysql {
+            return Ok(CheckChangesResult { missing: None });
+        }
+        let mut database = engine.try_login(&profile, Purpose::User).await?;
+        let missing = timeout(CHECK_TIME, database.missing_right()).await;
+        let missing = match missing {
+            Ok(missing) => missing?,
+            Err(_) => None,
+        };
+        database.close().await;
+        Ok(CheckChangesResult {
+            missing: missing.map(|missing| MissingRight {
+                right: missing.name,
+                grant: missing.grant,
+            }),
+        })
     }
 
     async fn ssh_login(&self, connection: String) -> Result<SshLoginResult, RpcError> {

@@ -20,13 +20,14 @@ use std::{
 };
 
 use querent_core::{
-    Access, AgentAccess, AgentChanges, Profile, ProfileStore, SshTunnel, StoreError, paths,
+    Access, AgentAccess, AgentChanges, DatabaseKind, Profile, ProfileStore, SshTunnel, StoreError,
+    paths,
 };
 use querent_protocol::{
     Client, ClientError, code,
     methods::{
-        Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams, SshLogin,
-        SshLoginDone, SshLoginDoneParams, SshLoginResult, Status, TestAgentLogin,
+        CheckChanges, Close, CloseParams, ConnectionInfo, Connections, Empty, Open, OpenParams,
+        SshLogin, SshLoginDone, SshLoginDoneParams, SshLoginResult, Status, TestAgentLogin,
     },
 };
 use querent_vault::{ConnectionFile, Content, PublicKey, Vault};
@@ -564,6 +565,12 @@ fn read_stdin(name: &str) -> Result<Content, Failure> {
             }
         );
     }
+    if profile.takes_requests() && profile.kind == DatabaseKind::Mysql {
+        note!(
+            "`querent connection test {name}` says whether this login can see all triggers. \
+             Without that, each question of an agent for a change says MAYBE MORE."
+        );
+    }
     Ok(content)
 }
 
@@ -698,6 +705,9 @@ fn test(name: String) -> Result<(), Failure> {
         // It works, whatever becomes of this.
         let _ = client.request::<Close>(CloseParams { session })?.await;
         tell(&format!("Connected to `{name}` in {elapsed} ms."))?;
+        if caller::sign().is_none() {
+            check_changes(&client, name.clone()).await?;
+        }
         // A login that agents can't use stays where it is: nothing sends its password.
         let found = client.request::<Connections>(Empty {})?.await?.connections;
         let is_blind = found.iter().any(|found| {
@@ -771,6 +781,25 @@ fn login(name: String) -> Result<(), Failure> {
         ))?;
         Ok(())
     })?
+}
+
+/// Says what would make every question about a change a warning, where somebody can end it. The
+/// connection itself works, so nothing here is an error.
+async fn check_changes(client: &Client, name: String) -> Result<(), Failure> {
+    let params = OpenParams { connection: name };
+    let Ok(found) = client.request::<CheckChanges>(params)?.await else {
+        return Ok(());
+    };
+    if let Some(missing) = found.missing {
+        note_wrapped(&format!(
+            "AI agents may ask you for changes here, and each question will say MAYBE MORE: this \
+             login has no right `{}`, so the database doesn't show it all triggers. An \
+             administrator can give it the right, with which it can also create triggers:\n{}",
+            printable(&missing.right),
+            set_apart(&missing.grant)
+        ));
+    }
+    Ok(())
 }
 
 /// Agents only learn that their login doesn't work. Here the user sees why.

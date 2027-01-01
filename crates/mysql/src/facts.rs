@@ -5,7 +5,7 @@
 use querent_core::{
     Error,
     facts::{
-        Change, Doubt, Facts, FollowUp, ObjectName, Question, Reference, TableFacts,
+        Change, Doubt, Facts, FollowUp, MissingRight, ObjectName, Question, Reference, TableFacts,
     },
 };
 
@@ -121,6 +121,61 @@ async fn routines(wire: &mut Wire, names: &[String]) -> Result<Vec<String>, Erro
         rows.iter().any(|row| at(row, 0).to_lowercase() == name)
     };
     Ok(names.iter().filter(is_there).cloned().collect())
+}
+
+/// Nothing when this login sees the triggers of all tables of its database, or has none.
+pub async fn missing_right(wire: &mut Wire) -> Result<Option<MissingRight>, Error> {
+    let session = wire
+        .query("select @@lower_case_table_names, database(), current_user()")
+        .await?;
+    let Some(session) = session.first() else {
+        return Ok(None);
+    };
+    let (schema, login) = (at(session, 1), at(session, 2));
+    let Some((user, host)) = login.rsplit_once('@').filter(|_| !schema.is_empty()) else {
+        return Ok(None);
+    };
+    let names = Names {
+        ignores_case: at(session, 0) != "0",
+        schema: schema.to_owned(),
+    };
+    let rights = grants::load(wire, false).await?;
+    let sql = format!(
+        "select table_name from information_schema.tables \
+         where table_schema = {} and table_type = 'BASE TABLE'",
+        literal(schema)
+    );
+    let tables = wire.query(&sql).await?;
+    let is_hidden = |table: &str| !sees_triggers(&rights, schema, table, &names);
+    let is_missing = match tables.is_empty() {
+        true => is_hidden(""),
+        false => tables.iter().any(|row| is_hidden(at(row, 0))),
+    };
+    Ok(is_missing.then(|| MissingRight {
+        name: "TRIGGER".to_owned(),
+        grant: format!(
+            "grant trigger on {}.* to {}@{}",
+            place_in_grants(&rights, &names),
+            literal(user),
+            literal(host)
+        ),
+    }))
+}
+
+/// The database as the grants of this login write it already, which can be with `%` or a backslash.
+/// The server takes only one of several that fit. So another way to write it could do nothing, or
+/// take away what the old one gives.
+fn place_in_grants(rights: &[String], names: &Names) -> String {
+    let quoted = |name: &str| format!("`{}`", name.replace('`', "``"));
+    let letters = |text: &str| -> Vec<char> { names.folded(text).chars().collect() };
+    let written = rights.iter().find_map(|line| {
+        let (schema, table) = grants::parse(line)?.names()?;
+        let schema = schema.filter(|_| table.is_none())?;
+        let fits = names.is_same(&schema, &names.schema)
+            || is_like(&letters(&schema), &letters(&names.schema));
+        fits.then_some(schema)
+    });
+    quoted(&written.unwrap_or_else(|| names.schema.clone()))
 }
 
 async fn table(

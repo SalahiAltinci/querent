@@ -6,7 +6,7 @@ mod common;
 use common::{admin, connect, in_database, profile_in, run, value, with_login};
 use querent_core::{
     Login, Profile, Purpose, Session,
-    facts::{Change, Facts, FollowUp, ObjectName, Question, TableFacts},
+    facts::{Change, Facts, FollowUp, MissingRight, ObjectName, Question, TableFacts},
 };
 
 async fn ask(session: &mut dyn Session, tables: &[&str]) -> Facts {
@@ -174,6 +174,64 @@ async fn a_login_that_may_not_see_triggers_is_told_so() {
                 let facts = ask(&mut *user, &["a", "b"]).await;
                 let doubts = facts.tables.iter().map(|one| one.as_ref().unwrap().doubt);
                 assert_eq!(doubts.collect::<Vec<_>>(), expected, "{grants:?}");
+                user.close().await;
+            })
+            .await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_login_without_the_right_learns_which_grant_ends_it() {
+    in_database(async |session, database| {
+        run(session, "create table a (id int)").await;
+        run(session, "create table b (id int)").await;
+        assert_eq!(session.missing_right().await.unwrap(), None);
+        // `_` stands for any letter, and the server takes only one of the grants that fit.
+        let pattern = database.replacen('_', "\\_", 1);
+        for (grants, place) in [
+            (
+                vec!["grant select on {db}.* to '{user}'@'%'".to_owned()],
+                database,
+            ),
+            (
+                vec![format!("grant select on `{pattern}`.* to '{{user}}'@'%'")],
+                &*pattern,
+            ),
+            (
+                vec![
+                    "grant select on {db}.* to '{user}'@'%'".to_owned(),
+                    "grant trigger on {db}.a to '{user}'@'%'".to_owned(),
+                ],
+                database,
+            ),
+        ] {
+            let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
+            with_login(database, &grants, async |login| {
+                let profile = Profile {
+                    user: Some(login.user.clone()),
+                    password: login.password.clone(),
+                    agent_login: None,
+                    ..profile_in(database, &login)
+                };
+                let mut user = connect(&profile, Purpose::User).await;
+                let missing = user.missing_right().await.unwrap();
+                let grant = format!("grant trigger on `{place}`.* to '{}'@'%'", login.user);
+                let expected = MissingRight {
+                    name: "TRIGGER".to_owned(),
+                    grant: grant.clone(),
+                };
+                assert_eq!(missing, Some(expected), "{grants:?}");
+                user.close().await;
+                // And it does.
+                let mut admin = admin().await;
+                run(&mut *admin, &grant).await;
+                admin.close().await;
+                let mut user = connect(&profile, Purpose::User).await;
+                assert_eq!(user.missing_right().await.unwrap(), None, "{grants:?}");
+                assert_eq!(table(&mut *user, "b").await.doubt, None, "{grants:?}");
                 user.close().await;
             })
             .await;

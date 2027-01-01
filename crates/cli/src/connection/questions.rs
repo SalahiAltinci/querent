@@ -823,6 +823,12 @@ impl Wizard<'_> {
             "With `ask`, an AI agent can ask you for a change. You see what would run, and it runs \
              with your own user only after you have used Touch ID or the password of this computer.",
         );
+        if self.new.kind == DatabaseKind::Mysql {
+            say(
+                "MySQL and MariaDB show triggers only to a user with the right `TRIGGER`. Without \
+                 it each question says MAYBE MORE. The test at the end says whether yours has it.",
+            );
+        }
         let label = "Agents may ask you for changes";
         let old = self.new.agent_changes;
         self.new.agent_changes = choose(self.console, label, &AGENT_CHANGES, old)?;

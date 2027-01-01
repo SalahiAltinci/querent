@@ -259,6 +259,8 @@ When the agent wants to change something, this shows the database, what each sta
 
 If that isn't what you want, cancel. Then all statements run once, in one transaction where the database can do that, with your own login, and the agent hears how many rows they changed.
 
+With MySQL and MariaDB, give your user the right `TRIGGER`, otherwise every question says `MAYBE MORE`: these databases don't show triggers to anybody else. `querent connection test <name>` tells you whether it is missing, and the `grant` for it.
+
 `querent approve --try` shows you that window once, and nothing runs. Querent never sees your password. Be careful with it:
 
 - A window that asks for the password when you haven't just pressed `a` isn't from Querent.

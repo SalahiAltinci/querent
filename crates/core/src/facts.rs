@@ -74,6 +74,14 @@ pub enum Change {
     Truncate,
 }
 
+/// A right that the login lacks, so that no table can be proven simple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingRight {
+    pub name: String,
+    /// The statement with which an administrator gives it.
+    pub grant: String,
+}
+
 /// A foreign key, seen from the table that it leads to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reference {
