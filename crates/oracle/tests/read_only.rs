@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
     DEVELOPER, agent_as, as_user, connect, drop_user, fail, profile, run, run_with, value,
@@ -13,7 +13,7 @@ use common::{
 use querent_core::{
     Access, Error, ErrorKind, Limits, Login, Profile, Purpose, Session, TransactionState,
 };
-use tokio::time::sleep;
+use tokio::task::yield_now;
 
 /// Creates what the attempts below need: a table with one row, a sequence, and code that writes
 /// in a transaction of its own.
@@ -363,28 +363,83 @@ async fn a_read_only_user_may_own_what_it_reads() {
     .await;
 }
 
+/// Cancels a statement a little later each time, from its first request to after its last one. A
+/// server that listens for urgent bytes can cancel a request after having done all of it, which
+/// happens in about one of 30 tries at the right moment, so there it takes more of them.
+async fn cancel_at_any_moment(session: &mut dyn Session, sql: &str) {
+    let urgent = std::env::var_os("QUERENT_TEST_URGENT").is_some();
+    let steps = if urgent { 1000 } else { 100 };
+    let mut whole = Duration::MAX;
+    for _ in 0..10 {
+        let started = Instant::now();
+        run(session, sql).await;
+        whole = whole.min(started.elapsed());
+        end(session).await;
+    }
+    let canceler = session.canceler();
+    let mut cancelled = 0;
+    for step in 0..steps {
+        let at = whole * 3 / 2 * step / steps;
+        let cancel = async {
+            // `sleep` knows only whole milliseconds.
+            let started = Instant::now();
+            while started.elapsed() < at {
+                yield_now().await;
+            }
+            canceler.cancel().await.unwrap();
+        };
+        let ((result, _), ()) = tokio::join!(run_with(session, sql, Limits::default()), cancel);
+        if let Err(error) = result {
+            assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
+            assert_eq!(
+                session.transaction(),
+                TransactionState::Idle,
+                "{sql}, {at:?}"
+            );
+            cancelled += 1;
+        }
+        assert!(!session.is_lost());
+        end(session).await;
+        // Fails when the server still has a transaction.
+        assert_eq!(
+            value(session, "select 1 from dual").await,
+            "1",
+            "{sql}, {at:?}"
+        );
+        assert_eq!(session.transaction(), TransactionState::Idle);
+    }
+    // Without urgent bytes the server may have done something short before it looks.
+    assert!(cancelled > 0 || sql.starts_with("set"), "{sql}");
+}
+
+/// Ends the transaction that a statement has begun.
+async fn end(session: &mut dyn Session) {
+    if session.transaction() == TransactionState::Open {
+        run(session, "rollback").await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh up"]
 async fn cancelling_an_agent_at_any_moment_leaves_no_open_transaction() {
     with_agent(async |agent| {
-        let canceler = agent.canceler();
-        let mut cancelled = 0;
-        for step in 0..40 {
-            let cancel = async {
-                sleep(Duration::from_micros(step * 300)).await;
-                canceler.cancel().await.unwrap();
-            };
-            let sql = "select level from dual connect by level <= 3000";
-            let ((result, _), ()) = tokio::join!(run_with(agent, sql, Limits::default()), cancel);
-            if let Err(error) = result {
-                assert_eq!(error.kind, ErrorKind::Cancelled, "{error:?}");
-                cancelled += 1;
-            }
-            assert_eq!(agent.transaction(), TransactionState::Idle);
-            assert!(!agent.is_lost());
-            assert_eq!(value(agent, "select 1 from dual").await, "1");
+        for sql in [
+            "select level from dual connect by level <= 3000",
+            "select 1 from dual",
+        ] {
+            cancel_at_any_moment(agent, sql).await;
         }
-        assert!(cancelled > 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh up"]
+async fn a_transaction_that_was_cancelled_while_it_began_is_not_open() {
+    with_user("create session", "", async |_, login| {
+        let mut session = connect(&read_only(login), Purpose::User).await;
+        cancel_at_any_moment(&mut *session, "set transaction read only").await;
+        session.close().await;
     })
     .await;
 }
